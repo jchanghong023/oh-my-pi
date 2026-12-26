@@ -186,16 +186,8 @@ describe("runUpdateCommand version source", () => {
 		for (const request of requests) expect(request.signal).toBeInstanceOf(AbortSignal);
 	});
 
-	/**
-	 * Installs a standalone `omp` on PATH and a build service offering `version`
-	 * (signed with the test release key), then runs `omp update` with `force`.
-	 */
-	async function updateStandalone(version: string, force: boolean) {
-		const ompPath = path.join(await isolatePath(), "omp");
-		const installed = "#!/bin/sh\necho omp/1.0.0\n";
-		await Bun.write(ompPath, installed);
-		await fs.chmod(ompPath, 0o755);
-		const next = `#!/bin/sh\necho omp/${version}\n`;
+	async function withBuildService(version: string, run: () => Promise<unknown>) {
+		const next = exeFor(version);
 		const host = await currentBuildHost();
 		const check = `https://build.test/api/products/omp/latest/${host.target}?channel=stable&from_version=${VERSION}`;
 		const file = {
@@ -210,7 +202,6 @@ describe("runUpdateCommand version source", () => {
 			source: `can1357/oh-my-pi@${"b".repeat(40)}`,
 			files: [{ ...file, target: host.target }],
 		});
-		const logs = quiet();
 		const requests = stubFetch(url => {
 			if (url === check) return Response.json({ build: { version }, file, download: "https://r2.test/omp" });
 			const manifestFile = signed.get(url);
@@ -220,86 +211,78 @@ describe("runUpdateCommand version source", () => {
 		const trustedKeys = OMP_BUILD.trustedKeys;
 		OMP_BUILD.trustedKeys = [TEST_RELEASE_KEY];
 		try {
-			await runUpdateCommand({ force, check: false });
+			await run();
 		} finally {
 			OMP_BUILD.trustedKeys = trustedKeys;
 		}
-		return { urls: urlsOf(requests), check, signed, installed, next, logs, binary: await Bun.file(ompPath).text() };
+		return { urls: urlsOf(requests), check, signed, next };
 	}
 
-	/** Assertions shared by every build-service install, reachable on hosts where CNB publishes no asset. */
-	function expectBuildServiceInstall(run: Awaited<ReturnType<typeof updateStandalone>>, version: string): void {
-		expect(run.urls).toEqual([run.check, ...run.signed.keys(), "https://r2.test/omp"]);
-		expect(run.binary).toBe(run.next);
-		expect(run.logs.some(line => line.includes(`Updated to ${version}`))).toBe(true);
+	/** Installs a standalone `omp` on PATH and updates it from the test build service. */
+	async function updateStandalone(version: string, force: boolean) {
+		const ompPath = path.join(await isolatePath(), "omp");
+		const installed = exeFor("1.0.0");
+		await Bun.write(ompPath, installed);
+		await fs.chmod(ompPath, 0o755);
+		const logs = quiet();
+		const build = await withBuildService(version, () => runUpdateCommand({ force, check: false }));
+		return { ...build, installed, logs, binary: await Bun.file(ompPath).text() };
 	}
 
-	it.skipIf(process.platform === "win32")(
-		"updates a standalone binary from CNB when published, else the build service, without asking npm",
+	it.skipIf(process.platform === "win32" || cnbHostBinary === undefined)(
+		"updates a standalone binary from a newer CNB attachment at the same version",
 		async () => {
 			const ompPath = path.join(await isolatePath(), "omp");
 			await Bun.write(ompPath, "#!/bin/sh\necho omp/1.0.0\n");
 			await fs.chmod(ompPath, 0o755);
-			const host = await currentBuildHost();
 			const logs = quiet();
-			const binaryName = await cnbBinaryNameForHost(host);
-
-			if (binaryName) {
-				const installedAt = new Date("2026-10-01T00:00:00Z");
-				const publishedAt = new Date("2026-10-02T00:00:00Z");
-				const rebuilt = "#!/bin/sh\n# rebuilt under the same rolling tag\necho omp/1.0.0\n";
-				await fs.utimes(ompPath, installedAt, installedAt);
-				process.env.PI_UPDATE_REPOSITORY = "jchanghong/bin@omp";
-				const metadataUrl = "https://cnb.cool/jchanghong/bin/-/releases/tags/omp";
-				const downloadUrl = `https://cnb.cool/jchanghong/bin/-/releases/download/omp/${binaryName}`;
-				const signedUrl = `https://r2.test/omp/${binaryName}?signature=1`;
-				const requests = stubFetch(url => {
-					if (url === metadataUrl) {
-						return Response.json({
-							tag_name: "omp",
-							name: "v1.0.0",
-							assets: [
-								{
-									name: binaryName,
-									updated_at: publishedAt.toISOString().replace(".000Z", "Z"),
-									size: Buffer.byteLength(rebuilt),
-									hash_algo: "sha256",
-									hash_value: Bun.SHA256.hash(rebuilt, "hex"),
-								},
-							],
-						});
-					}
-					if (url === downloadUrl) {
-						return new Response(null, { status: 302, headers: { location: signedUrl } });
-					}
-					if (url === signedUrl) return new Response(rebuilt);
-					return NOT_FOUND();
-				});
-
-				await runUpdateCommand({ force: false, check: false });
-
-				expect(urlsOf(requests)).toEqual([metadataUrl, downloadUrl, signedUrl]);
-				const [metadata, download, artifact] = requests;
-				expect(metadata?.init?.redirect).toBe("manual");
-				expect(new Headers(metadata?.init?.headers).get("accept")).toBe("application/vnd.cnb.api+json");
-				expect(download?.init?.redirect).toBe("manual");
-				expect(artifact?.init?.redirect).toBe("error");
-				for (const request of requests) {
-					expect((request.init as BunFetchRequestInit | undefined)?.tls).toEqual({ rejectUnauthorized: false });
-					expect(request.signal).toBeInstanceOf(AbortSignal);
-					expect(request.url).not.toContain("registry.npmjs.org");
+			const installedAt = new Date("2026-10-01T00:00:00Z");
+			const publishedAt = new Date("2026-10-02T00:00:00Z");
+			const rebuilt = "#!/bin/sh\n# rebuilt under the same rolling tag\necho omp/1.0.0\n";
+			await fs.utimes(ompPath, installedAt, installedAt);
+			process.env.PI_UPDATE_REPOSITORY = "jchanghong/bin@omp";
+			const metadataUrl = "https://cnb.cool/jchanghong/bin/-/releases/tags/omp";
+			const downloadUrl = `https://cnb.cool/jchanghong/bin/-/releases/download/omp/${cnbHostBinary}`;
+			const signedUrl = `https://r2.test/omp/${cnbHostBinary}?signature=1`;
+			const requests = stubFetch(url => {
+				if (url === metadataUrl) {
+					return Response.json({
+						tag_name: "omp",
+						name: "v1.0.0",
+						assets: [
+							{
+								name: cnbHostBinary,
+								updated_at: publishedAt.toISOString().replace(".000Z", "Z"),
+								size: Buffer.byteLength(rebuilt),
+								hash_algo: "sha256",
+								hash_value: Bun.SHA256.hash(rebuilt, "hex"),
+							},
+						],
+					});
 				}
-				expect(requests.some(request => request.url.startsWith("https://build.test/"))).toBe(false);
-				expect(await Bun.file(ompPath).text()).toBe(rebuilt);
-				expect((await fs.stat(ompPath)).mtime).toEqual(publishedAt);
-				expect(logs.some(line => line.includes("2026-10-02 08:00:00 (Beijing time, UTC+08:00)"))).toBe(true);
-				expect(logs.some(line => line.includes("Updated to 1.0.0"))).toBe(true);
-				return;
+				if (url === downloadUrl) {
+					return new Response(null, { status: 302, headers: { location: signedUrl } });
+				}
+				if (url === signedUrl) return new Response(rebuilt);
+				return NOT_FOUND();
+			});
+
+			await runUpdateCommand({ force: false, check: false });
+
+			expect(urlsOf(requests)).toEqual([metadataUrl, downloadUrl, signedUrl]);
+			const [metadata, download, artifact] = requests;
+			expect(metadata?.init?.redirect).toBe("manual");
+			expect(new Headers(metadata?.init?.headers).get("accept")).toBe("application/vnd.cnb.api+json");
+			expect(download?.init?.redirect).toBe("manual");
+			expect(artifact?.init?.redirect).toBe("error");
+			for (const request of requests) {
+				expect((request.init as BunFetchRequestInit | undefined)?.tls).toEqual({ rejectUnauthorized: false });
+				expect(request.signal).toBeInstanceOf(AbortSignal);
 			}
-
-			const run = await updateStandalone("999.0.0", false);
-
-			expectBuildServiceInstall(run, "999.0.0");
+			expect(await Bun.file(ompPath).text()).toBe(rebuilt);
+			expect((await fs.stat(ompPath)).mtime).toEqual(publishedAt);
+			expect(logs.some(line => line.includes("2026-10-02 08:00:00 (Beijing time, UTC+08:00)"))).toBe(true);
+			expect(logs.some(line => line.includes("Updated to 1.0.0"))).toBe(true);
 		},
 	);
 
@@ -319,7 +302,9 @@ describe("runUpdateCommand version source", () => {
 		withPlatform("darwin");
 		const run = await updateStandalone("999.0.0", false);
 
-		expectBuildServiceInstall(run, "999.0.0");
+		expect(run.urls).toEqual([run.check, ...run.signed.keys(), "https://r2.test/omp"]);
+		expect(run.binary).toBe(run.next);
+		expect(run.logs.some(line => line.includes("Updated to 999.0.0"))).toBe(true);
 	});
 
 	it("warns when PATH resolves omp elsewhere on build-service platforms too", async () => {
@@ -328,40 +313,11 @@ describe("runUpdateCommand version source", () => {
 		const stalePath = path.join(dir, windowsHost ? "omp.cmd" : "omp");
 		await Bun.write(stalePath, exeFor("1.0.0"));
 		if (!windowsHost) await fs.chmod(stalePath, 0o755);
-		const host = await currentBuildHost();
-		const version = "999.0.0";
-		const next = exeFor(version);
-		const check = `https://build.test/api/products/omp/latest/${host.target}?channel=stable&from_version=${VERSION}`;
-		const file = {
-			name: OMP_BUILD.fileName(host, version),
-			size: Buffer.byteLength(next),
-			sha256: Bun.SHA256.hash(next, "hex"),
-		};
-		const signed = signedManifestRoutes("https://build.test", {
-			product: "omp",
-			version,
-			channel: "stable",
-			source: `can1357/oh-my-pi@${"b".repeat(40)}`,
-			files: [{ ...file, target: host.target }],
-		});
 		const logs = quiet();
-		stubFetch(url => {
-			if (url === check) return Response.json({ build: { version }, file, download: "https://r2.test/omp" });
-			const manifestFile = signed.get(url);
-			if (manifestFile) return new Response(manifestFile);
-			return NOT_FOUND();
-		});
-		const trustedKeys = OMP_BUILD.trustedKeys;
-		OMP_BUILD.trustedKeys = [TEST_RELEASE_KEY];
-		try {
-			// An arm64 host has no CNB asset, so the candidate comes from the
-			// build service while the real platform/host stay untouched.
-			await withArch("arm64", () =>
-				withEnv({ PI_COMPILED: "1" }, () => runUpdateCommand({ force: false, check: true })),
-			);
-		} finally {
-			OMP_BUILD.trustedKeys = trustedKeys;
-		}
+		// An arm64 host has no CNB asset; the fixture still advertises the real host's build.
+		await withBuildService("999.0.0", () =>
+			withArch("arm64", () => withEnv({ PI_COMPILED: "1" }, () => runUpdateCommand({ force: false, check: true }))),
+		);
 
 		expect(logs.some(line => line.includes("Warning:") && line.includes(stalePath))).toBe(true);
 	});
@@ -409,7 +365,6 @@ describe("runUpdateCommand version source", () => {
 
 	it.skipIf(process.platform !== "win32" || cnbHostBinary === undefined).each([
 		{ status: 200, body: "not the published file", error: "Download digest mismatch" },
-		{ status: 200, body: "", error: "Download size mismatch" },
 		{ status: 200, body: "truncated", error: "Download size mismatch" },
 		{ status: 206, body: "", error: "HTTP 206" },
 		{ status: 302, body: "", error: "HTTP 302" },

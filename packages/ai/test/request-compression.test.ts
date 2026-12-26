@@ -291,17 +291,18 @@ describe("bounded HTTP transport", () => {
 		expect(calls[1].body).toBe(LARGE_BODY);
 	});
 
-	it("retains the cap while rerouting an already wrapped free model to its serving endpoint", async () => {
+	it("records an oversized Go request against the replacement budget after rewrapping", async () => {
 		const { calls, fetch } = captureFetch([]);
-		const free = model("jch", "openai-completions", "https://virtual.invalid");
-		const stale: RequestBudget = { httpOnly: false };
-		const budget: RequestBudget = { httpOnly: false };
-		const wrapped = withTransportFetch(free, { fetch, requestBudget: stale });
-		const routed = withTransportFetch(go, wrapped, budget);
-		await expect(routed.fetch(goUrl, { ...post(), body: large })).rejects.toThrow(REQUEST_SIZE_EXCEEDED);
+		const previousBudget: RequestBudget = { httpOnly: false };
+		const requestBudget: RequestBudget = { httpOnly: false };
+		const wrapped = withTransportFetch(go, { fetch, requestBudget: previousBudget });
+		const updated = withTransportFetch(go, { ...wrapped, requestBudget });
+
+		await expect(updated.fetch(goUrl, { ...post(), body: large })).rejects.toThrow(REQUEST_SIZE_EXCEEDED);
+
 		expect(calls).toHaveLength(0);
-		expect(stale.rejected).toBeUndefined();
-		expect(budget.rejected).toEqual({ bytes: Buffer.byteLength(large), incremental: false });
+		expect(previousBudget.rejected).toBeUndefined();
+		expect(requestBudget.rejected).toEqual({ bytes: Buffer.byteLength(large), incremental: false });
 	});
 });
 

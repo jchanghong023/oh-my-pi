@@ -22,7 +22,9 @@ import {
 	removeExitWorktrees,
 	removeSessionWorktree,
 	runSessionWorktreeHook,
+	type SessionWorktreeResult,
 	type SessionWorktreeState,
+	type WorktreeExitPolicy,
 } from "../../src/session/session-worktree";
 import { managedGitWorktrees } from "../../src/worktree/git-managed";
 import { makeAssistantMessage } from "../session-manager/helpers";
@@ -93,6 +95,37 @@ const installHook = async (repo: string, script: string) => {
 	await fs.chmod(path.join(hooks, "post-checkout"), 0o755);
 	git(repo, "config", "core.hooksPath", hooks);
 };
+
+/** Plans exit with warnings dropped; `confirm` answers prompts (default: none may come). */
+const plan = (worktrees: SessionWorktreeResult[], policy: WorktreeExitPolicy, confirm?: () => Promise<boolean>) =>
+	planWorktreeExit(
+		worktrees,
+		policy,
+		confirm ??
+			(async () => {
+				throw new Error(`${policy} must not prompt here`);
+			}),
+		() => {},
+	);
+
+/** Runs the post-checkout hook for `wt`, counting rescans; `rescan` runs inside each. */
+async function runHook(
+	wt: SessionWorktreeResult,
+	rescan: () => Promise<void> = async () => {},
+	disposed = () => false,
+) {
+	let rescans = 0;
+	const warnings = await runSessionWorktreeHook(wt, {
+		get isDisposed() {
+			return disposed();
+		},
+		refreshSkillsAndCommands: async () => {
+			rescans++;
+			await rescan();
+		},
+	});
+	return { warnings, rescans };
+}
 
 describe("session worktree helpers (real git)", () => {
 	let root: string;
@@ -217,14 +250,6 @@ describe("session worktree helpers (real git)", () => {
 		git(repo, "worktree", "prune");
 		expect(worktreePaths(repo)).not.toContain(wt.path);
 		expect(await inspectSessionWorktree(wt)).toEqual({ ...clean, moved: true });
-	});
-
-	it("rejects and keeps the branch when the worktree is already gone", async () => {
-		const wt = await create();
-		await fs.rm(wt.path, { recursive: true, force: true });
-		git(repo, "worktree", "prune");
-		await expect(removeSessionWorktree(wt, false)).rejects.toThrow(`branch '${branch}' was kept`);
-		expect(branchSha(repo, branch)).toBe(wt.baseCommit);
 	});
 
 	it("starts from committed HEAD and leaves staged, unstaged, and untracked changes in the source", async () => {
@@ -455,17 +480,10 @@ describe("session worktree helpers (real git)", () => {
 	it("plans newest first and removes from inside the newest worktree", async () => {
 		const older = await create("wt/older");
 		const newer = await create("wt/newer");
-		const plan = await planWorktreeExit(
-			[older, newer],
-			"remove",
-			async () => {
-				throw new Error("clean worktrees must not prompt");
-			},
-			() => {},
-		);
-		expect(plan.map(p => p.worktree.branch)).toEqual(["wt/newer", "wt/older"]);
+		const exitPlan = await plan([older, newer], "remove");
+		expect(exitPlan.map(p => p.worktree.branch)).toEqual(["wt/newer", "wt/older"]);
 		process.chdir(newer.path);
-		expect(await removeExitWorktrees(plan)).toEqual([
+		expect(await removeExitWorktrees(exitPlan)).toEqual([
 			`Removed worktree ${shortenPath(newer.path)}. Resuming opens in the directory you launch omp from.`,
 		]);
 		expect(await fs.realpath(process.cwd())).toBe(repo);
@@ -474,52 +492,31 @@ describe("session worktree helpers (real git)", () => {
 		expect(branchSha(repo, "wt/older")).toBeNull();
 	});
 
-	it("keeps a worktree removed without a prompt that changed after planning", async () => {
+	it.each([
+		{ policy: "remove", dirty: false },
+		{ policy: "ask", dirty: true },
+	] as const)("keeps late worktree edits after planning with $policy", async ({ policy, dirty }) => {
 		const wt = await create();
-		const plan = await planWorktreeExit(
-			[wt],
-			"remove",
-			async () => true,
-			() => {},
-		);
-		expect(plan.map(p => p.worktree)).toEqual([wt]);
-		await Bun.write(path.join(wt.path, "late.txt"), "written during teardown\n");
-		const messages = await removeExitWorktrees(plan);
-		expect(messages).toHaveLength(1);
-		expect(messages[0]).toContain("changed while the session was closing");
-		expect(await Bun.file(path.join(wt.path, "late.txt")).text()).toBe("written during teardown\n");
-	});
+		const edited = path.join(wt.path, "late.txt");
+		if (dirty) await Bun.write(edited, "before the prompt\n");
+		const confirm = vi.fn(async () => true);
+		const exitPlan = await plan([wt], policy, confirm);
+		expect(confirm).toHaveBeenCalledTimes(dirty ? 1 : 0);
 
-	it("keeps a confirmed dirty worktree that got more uncommitted edits after the prompt", async () => {
-		const wt = await create();
-		await Bun.write(path.join(wt.path, "dirty.txt"), "d\n");
-		const plan = await planWorktreeExit(
-			[wt],
-			"ask",
-			async () => true,
-			() => {},
-		);
-		expect(plan.map(p => p.worktree)).toEqual([wt]);
-		await Bun.write(path.join(wt.path, "dirty.txt"), "more work written during teardown\n");
-		const messages = await removeExitWorktrees(plan);
-		expect(messages).toHaveLength(1);
-		expect(messages[0]).toContain("changed while the session was closing");
-		expect(await exists(wt.path)).toBe(true);
+		await Bun.write(edited, "written during teardown\n");
+		expect(await removeExitWorktrees(exitPlan)).toEqual([
+			expect.stringContaining("changed while the session was closing"),
+		]);
+		expect(await Bun.file(edited).text()).toBe("written during teardown\n");
 	});
 
 	it("removes a confirmed dirty worktree, keeps a moved branch, and names it in the resume note", async () => {
 		const wt = await create();
 		const tip = await commitFile(wt.path, "work.txt");
 		await Bun.write(path.join(wt.path, "dirty.txt"), "d\n");
-		const plan = await planWorktreeExit(
-			[wt],
-			"ask",
-			async () => true,
-			() => {},
-		);
-		expect(plan.map(p => p.worktree)).toEqual([wt]);
+		const exitPlan = await plan([wt], "ask", async () => true);
 		process.chdir(wt.path);
-		expect(await removeExitWorktrees(plan)).toEqual([
+		expect(await removeExitWorktrees(exitPlan)).toEqual([
 			`Removed worktree ${shortenPath(wt.path)}. Resuming opens in the directory you launch omp from; its commits are on branch ${branch}.`,
 		]);
 		expect(await exists(wt.path)).toBe(false);
@@ -530,35 +527,23 @@ describe("session worktree helpers (real git)", () => {
 		const wt = await create();
 		const tip = await commitFile(wt.path, "work.txt");
 		await Bun.write(path.join(wt.path, "dirty.txt"), "d\n");
-		const plan = await planWorktreeExit(
-			[wt],
-			"force",
-			async () => {
-				throw new Error("force must not prompt");
-			},
-			() => {},
-		);
-		expect(plan.map(p => p.worktree)).toEqual([wt]);
+		const exitPlan = await plan([wt], "force");
 		await Bun.write(path.join(wt.path, "dirty.txt"), "written during teardown\n");
-		expect(await removeExitWorktrees(plan)).toEqual([]);
+		expect(await removeExitWorktrees(exitPlan)).toEqual([]);
 		expect(await exists(wt.path)).toBe(false);
 		expect(branchSha(repo, branch)).toBe(tip);
 	});
 
-	it("reports the kept worktree instead of throwing when it is already gone", async () => {
+	it("keeps the branch and reports, not throws, on exit when git cannot remove the worktree", async () => {
 		const wt = await create();
-		const plan = await planWorktreeExit(
-			[wt],
-			"remove",
-			async () => true,
-			() => {},
-		);
+		const exitPlan = await plan([wt], "remove");
 		await fs.rm(wt.path, { recursive: true, force: true });
 		git(repo, "worktree", "prune");
-		const messages = await removeExitWorktrees(plan);
-		expect(messages.join("\n")).toContain("Kept worktree");
-		expect(messages.join("\n")).toContain(shortenPath(wt.path));
-		expect(messages.join("\n")).toContain(`branch '${branch}' was kept`);
+		await expect(removeSessionWorktree(wt, false)).rejects.toThrow(`branch '${branch}' was kept`);
+		const messages = await removeExitWorktrees(exitPlan);
+		expect(messages).toHaveLength(1);
+		expect(messages[0]).toStartWith(`Kept worktree ${shortenPath(wt.path)}:`);
+		expect(messages[0]).toContain(`branch '${branch}' was kept`);
 		expect(branchSha(repo, branch)).toBe(wt.baseCommit);
 	});
 
@@ -568,11 +553,8 @@ describe("session worktree helpers (real git)", () => {
 			await installHook(repo, 'printf "%s\\n" "$PWD" "$1" "$2" "$3" > .hook-ran');
 			const wt = await create();
 			let seenByRescan = "";
-			const warnings = await runSessionWorktreeHook(wt, {
-				isDisposed: false,
-				refreshSkillsAndCommands: async () => {
-					seenByRescan = await Bun.file(path.join(wt.path, ".hook-ran")).text();
-				},
+			const { warnings } = await runHook(wt, async () => {
+				seenByRescan = await Bun.file(path.join(wt.path, ".hook-ran")).text();
 			});
 			expect(warnings).toEqual([]);
 			expect(seenByRescan.trim().split("\n")).toEqual([
@@ -589,13 +571,7 @@ describe("session worktree helpers (real git)", () => {
 		async () => {
 			await installHook(repo, "printf 'copying files\\n\\033[31mcp:\\tcannot stat %0200d\\033[0m\\n' 0 >&2; exit 1");
 			const wt = await create();
-			let rescans = 0;
-			const warnings = await runSessionWorktreeHook(wt, {
-				isDisposed: false,
-				refreshSkillsAndCommands: async () => {
-					rescans++;
-				},
-			});
+			const { warnings, rescans } = await runHook(wt);
 			expect(warnings).toHaveLength(1);
 			expect(warnings[0]).toStartWith("Worktree created, but post-checkout hook exited with 1: cp:");
 			expect(warnings[0]).toContain("cannot stat");
@@ -608,12 +584,8 @@ describe("session worktree helpers (real git)", () => {
 
 	it("reports a rescan that throws as a warning", async () => {
 		await installHook(repo, "exit 0");
-		const wt = await create();
-		const warnings = await runSessionWorktreeHook(wt, {
-			isDisposed: false,
-			refreshSkillsAndCommands: async () => {
-				throw new Error("bad skill file");
-			},
+		const { warnings } = await runHook(await create(), async () => {
+			throw new Error("bad skill file");
 		});
 		expect(warnings).toEqual(["Worktree created, but skill and command rescan failed: bad skill file"]);
 	});
@@ -621,32 +593,17 @@ describe("session worktree helpers (real git)", () => {
 	it("does not rescan a session that ended while the hook ran", async () => {
 		const wt = await create();
 		let ended = false;
-		let rescans = 0;
 		vi.spyOn(vcs, "runPostCheckoutHook").mockImplementation(async () => {
 			ended = true;
 			return { exitCode: 0, stdout: new Uint8Array(), stderr: new Uint8Array() };
 		});
-		await runSessionWorktreeHook(wt, {
-			get isDisposed() {
-				return ended;
-			},
-			refreshSkillsAndCommands: async () => {
-				rescans++;
-			},
-		});
-		expect(rescans).toBe(0);
+		expect((await runHook(wt, undefined, () => ended)).rescans).toBe(0);
 	});
 
 	it("reports a hook that could not be started and still rescans", async () => {
 		const wt = await create();
 		await fs.rm(wt.path, { recursive: true, force: true });
-		let rescans = 0;
-		const warnings = await runSessionWorktreeHook(wt, {
-			isDisposed: false,
-			refreshSkillsAndCommands: async () => {
-				rescans++;
-			},
-		});
+		const { warnings, rescans } = await runHook(wt);
 		expect(warnings).toHaveLength(1);
 		expect(warnings[0]).toStartWith("Worktree created, but post-checkout hook could not run: ");
 		expect(rescans).toBe(1);
@@ -656,16 +613,8 @@ describe("session worktree helpers (real git)", () => {
 		await installHook(repo, "touch .hook-ran");
 		const wt = await create();
 		vi.spyOn(piUtils, "$which").mockReturnValue(null);
-		let rescans = 0;
-		const warnings = await runSessionWorktreeHook(wt, {
-			isDisposed: false,
-			refreshSkillsAndCommands: async () => {
-				rescans++;
-			},
-		});
-		expect(warnings).toEqual([]);
+		expect(await runHook(wt)).toEqual({ warnings: [], rescans: 0 });
 		expect(await exists(path.join(wt.path, ".hook-ran"))).toBe(false);
-		expect(rescans).toBe(0);
 	});
 });
 
@@ -791,11 +740,8 @@ describe("session worktree helpers (ovnfs checkout)", () => {
 		await installHook(repo, 'printf "%s\\n" "$PWD" "$1" "$2" "$3" > .hook-ran');
 		const wt = await createSessionWorktree(repo, settings, branch);
 		let seenByRescan = "";
-		const warnings = await runSessionWorktreeHook(wt, {
-			isDisposed: false,
-			refreshSkillsAndCommands: async () => {
-				seenByRescan = await Bun.file(path.join(wt.path, ".hook-ran")).text();
-			},
+		const { warnings } = await runHook(wt, async () => {
+			seenByRescan = await Bun.file(path.join(wt.path, ".hook-ran")).text();
 		});
 		expect(warnings).toEqual([]);
 		expect(seenByRescan.trim().split("\n")).toEqual([wt.path, "0".repeat(wt.baseCommit.length), wt.baseCommit, "1"]);

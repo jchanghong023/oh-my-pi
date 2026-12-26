@@ -39,6 +39,7 @@ import { reasonShows, type SpotlightReason, spotlightDetails } from "@oh-my-pi/p
 import { formatOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { CLIENT_IDENTITY, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { asGlobalFetch, mockFetch } from "../helpers/fetch-mock";
+import { saveEnv } from "../helpers/t-coding-agen-41";
 
 const PUBLIC_SPOTLIGHT_URL = `${providerBaseUrl("stencil")}/v1/spotlight`;
 
@@ -121,9 +122,7 @@ async function scoreOnce(client: SpotlightClient) {
 }
 
 it("uses distinct credentials for the fixed Spotlight origin and an explicit gateway", async () => {
-	const cloudKey = Bun.env.STENCIL_CLOUD_API_KEY;
-	const cloudUrl = Bun.env.STENCIL_CLOUD_URL;
-	const genericKey = Bun.env.STENCIL_API_KEY;
+	const restore = saveEnv(["STENCIL_CLOUD_API_KEY", "STENCIL_CLOUD_URL", "STENCIL_API_KEY"]);
 	const sent: [string, string | null][] = [];
 	const reply = fakeSpotlight({ score: () => 0.5 });
 	const capture = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -150,12 +149,7 @@ it("uses distinct credentials for the fixed Spotlight origin and an explicit gat
 		cloud.close();
 		deployment.close();
 		gateway.close();
-		if (cloudKey === undefined) delete Bun.env.STENCIL_CLOUD_API_KEY;
-		else Bun.env.STENCIL_CLOUD_API_KEY = cloudKey;
-		if (cloudUrl === undefined) delete Bun.env.STENCIL_CLOUD_URL;
-		else Bun.env.STENCIL_CLOUD_URL = cloudUrl;
-		if (genericKey === undefined) delete Bun.env.STENCIL_API_KEY;
-		else Bun.env.STENCIL_API_KEY = genericKey;
+		restore();
 	}
 });
 

@@ -175,26 +175,23 @@ describe("runtime log files", () => {
 		}
 	});
 
-	it.each(["temp write", "rename"])("preserves the original on failed compaction (%s)", async failure => {
+	it("preserves the original when the compaction temp write fails", async () => {
 		const existing = sized("info", 10 * MiB, "existing");
 		files.write(source, "omp", [existing, existing], onFailure);
 		await files.drain();
 		const before = await fs.readFile(file);
 		const open = fs.open.bind(fs);
-		const hook =
-			failure === "rename"
-				? spyOn(fs, "rename").mockRejectedValue(storageError("EPERM"))
-				: spyOn(fs, "open").mockImplementation(async (target, flags, mode) => {
-						const handle = await open(target, flags, mode);
-						if (String(target).endsWith(".tmp")) {
-							const write = handle.write.bind(handle);
-							handle.write = ((buffer: Buffer, offset: number, _length: number, position: number) => {
-								if (offset > 0) throw storageError("ENOSPC");
-								return write(buffer, offset, 13, position);
-							}) as typeof handle.write;
-						}
-						return handle;
-					});
+		const hook = spyOn(fs, "open").mockImplementation(async (target, flags, mode) => {
+			const handle = await open(target, flags, mode);
+			if (String(target).endsWith(".tmp")) {
+				const write = handle.write.bind(handle);
+				handle.write = ((buffer: Buffer, offset: number, _length: number, position: number) => {
+					if (offset > 0) throw storageError("ENOSPC");
+					return write(buffer, offset, 13, position);
+				}) as typeof handle.write;
+			}
+			return handle;
+		});
 		try {
 			files.write(source, "omp", [record("info", "not committed")], onFailure);
 			await files.drain();
@@ -212,13 +209,14 @@ describe("runtime log files", () => {
 		const full = sized("info", 10 * MiB, "existing");
 		files.write({ offline: true }, "omp", [full, full], onFailure);
 		await files.drain();
+		const before = await fs.readFile(file);
 		const rename = spyOn(fs, "rename").mockRejectedValue(storageError("ENOSPC"));
 		try {
 			const incoming = record("info", "new");
 			files.write({ offline: true }, "omp", [incoming], onFailure);
 			await files.drain();
 			expect(await fs.readFile(path.join(fallback, "info_omp.log"), "utf8")).toBe(`${incoming.line}\n`);
-			expect((await fs.stat(file)).size).toBe(20 * MiB);
+			expect((await fs.readFile(file)).equals(before)).toBe(true);
 			expect(await fs.readdir(directory)).toEqual(["info_omp.log"]);
 			expect(failures).toBe(0);
 		} finally {

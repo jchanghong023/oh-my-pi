@@ -7,6 +7,7 @@ import { appendOfflineSystemNotice } from "@oh-my-pi/pi-coding-agent/system-prom
 import { prompt, TempDir } from "@oh-my-pi/pi-utils";
 import offlineNoticeFull from "../src/prompts/system/offline-notice.md" with { type: "text" };
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { withEnv } from "./helpers/Ucodingagen4";
 
 describe("--pi launch prompt", () => {
 	it.each([
@@ -40,27 +41,13 @@ describe("--pi launch prompt", () => {
 		}
 	});
 
-	it("keeps the full notice for ordinary OMP_OFFLINE sessions", () => {
-		const previousOffline = process.env.OMP_OFFLINE;
-		const previousShell = process.env.SHELL;
-		try {
-			process.env.OMP_OFFLINE = "1";
-			process.env.SHELL = "/bin/csh";
-			const full = prompt
-				.render(offlineNoticeFull, {
-					linux: process.platform === "linux",
-					csh: true,
-				})
-				.trim();
+	it("keeps the full notice for ordinary OMP_OFFLINE sessions", async () => {
+		await withEnv({ OMP_OFFLINE: "1", SHELL: "/bin/csh" }, () => {
+			const full = prompt.render(offlineNoticeFull, { linux: process.platform === "linux", csh: true }).trim();
 			expect(appendOfflineSystemNotice(["base"])).toEqual(["base", full]);
-
-			delete process.env.OMP_OFFLINE;
+		});
+		await withEnv({ OMP_OFFLINE: undefined, SHELL: "/bin/csh" }, () => {
 			expect(appendOfflineSystemNotice(["base"])).toEqual(["base"]);
-		} finally {
-			if (previousOffline === undefined) delete process.env.OMP_OFFLINE;
-			else process.env.OMP_OFFLINE = previousOffline;
-			if (previousShell === undefined) delete process.env.SHELL;
-			else process.env.SHELL = previousShell;
-		}
+		});
 	});
 });

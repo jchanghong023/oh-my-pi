@@ -326,11 +326,6 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.updateHelp,
 	},
 	{
-		name: "updatefree",
-		load: () => import("./commands/updatefree").then(m => m.default),
-		help: commandHelp.updatefreeHelp,
-	},
-	{
 		name: "usage",
 		load: () => import("./commands/usage").then(m => m.default),
 		help: commandHelp.usageHelp,

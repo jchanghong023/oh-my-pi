@@ -11,7 +11,6 @@ import {
 	intranetFallbackPath,
 	isIntranetStorageError,
 	refreshDirsFromEnv,
-	resolveLinuxPrivateCacheRoot,
 	setProfile,
 } from "@oh-my-pi/pi-utils/dirs";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
@@ -44,7 +43,6 @@ describe("Linux intranet cache root (/dev/shm)", () => {
 
 		expect(getStatsDbPath()).toBe(path.join(privateRoot, "stats.db"));
 		expect(getNativeGrammarsDir()).toBe(path.join(privateRoot, "natives", "grammars"));
-		expect(resolveLinuxPrivateCacheRoot()).toBe(privateRoot);
 		expect(shm.entries.get(privateRoot)).toEqual({ mode: DIRECTORY_MODE | 0o700, uid: UID });
 	});
 
@@ -157,26 +155,6 @@ describe("Linux intranet cache root (/dev/shm)", () => {
 		process.env.PI_NATIVES_DIR = path.join(SHM_ROOT, "grammars-override");
 		expect(intranetFallbackPath(getNativeGrammarsDir())).toBe(path.join(configRoot, "natives", "grammars"));
 		expect(intranetFallbackPath(path.join(SHM_ROOT, "unrelated"))).toBeUndefined();
-	});
-
-	it("keeps the configured root on non-Linux platforms", () => {
-		shm.platform = "darwin";
-		process.env.OMP_OFFLINE = "1";
-		process.env.OMP_CONFIG_ROOT = configRoot;
-		refreshDirsFromEnv();
-
-		expect(getStatsDbPath()).toBe(path.join(configRoot, "stats.db"));
-		expect(getNativeGrammarsDir()).toBe(path.join(configRoot, "natives", "grammars"));
-		expect(shm.entries.has(privateRoot)).toBe(false);
-	});
-
-	it("keeps the configured root when OMP_OFFLINE is unset", () => {
-		process.env.OMP_CONFIG_ROOT = configRoot;
-		refreshDirsFromEnv();
-
-		expect(getStatsDbPath()).toBe(path.join(configRoot, "stats.db"));
-		expect(getNativeGrammarsDir()).toBe(path.join(configRoot, "natives", "grammars"));
-		expect(shm.entries.has(privateRoot)).toBe(false);
 	});
 });
 

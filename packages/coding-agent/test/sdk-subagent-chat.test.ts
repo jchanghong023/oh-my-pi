@@ -7,7 +7,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import { createSessionCommands } from "@oh-my-pi/pi-coding-agent/sdk-commands";
 import { type AgentSession, CollabReplicaTurnError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
@@ -38,6 +38,18 @@ function userTurns(session: AgentSession, userAuthoredOnly = false): string[] {
 				? [textOf(entry.message)]
 				: [],
 		);
+}
+
+function watchReplies(bus: CreateAgentSessionResult["subagentEventBus"], childId: string) {
+	if (!bus) throw new Error("Expected the SDK's subagent event bus");
+	const replies: string[] = [];
+	const stop = bus.on(TASK_SUBAGENT_EVENT_CHANNEL, data => {
+		const { id, event } = data as SubagentEventPayload;
+		if (id !== childId || event.type !== "message_end" || event.message.role !== "assistant") return;
+		const text = textOf(event.message);
+		if (text) replies.push(text);
+	});
+	return { replies, stop };
 }
 
 function quietOptions(
@@ -184,14 +196,7 @@ describe("SDK subagent chat", () => {
 			toolNames: ["task"],
 			sessionManager: SessionManager.create(kit.dir.path(), kit.dir.join("sessions")),
 		});
-		const replies: string[] = [];
-		if (!subagentEventBus) throw new Error("Expected the SDK's subagent event bus");
-		const stopReading = subagentEventBus.on(TASK_SUBAGENT_EVENT_CHANNEL, data => {
-			const { id, event } = data as SubagentEventPayload;
-			if (id !== CHILD || event.type !== "message_end" || event.message.role !== "assistant") return;
-			const text = textOf(event.message);
-			if (text) replies.push(text);
-		});
+		const { replies, stop } = watchReplies(subagentEventBus, CHILD);
 
 		const spawn = session.prompt(delegate);
 		try {
@@ -233,7 +238,7 @@ describe("SDK subagent chat", () => {
 		} finally {
 			releaseFirstStep.resolve();
 			await spawn.catch(() => {});
-			stopReading();
+			stop();
 		}
 
 		const rootFile = session.sessionFile!;
@@ -755,14 +760,7 @@ describe("SDK subagent chat", () => {
 		const other = await kit.start({ ...settings, model: parentModel, agentRegistry: new AgentRegistry() });
 		await (await createSessionCommands(other)).submit("/team");
 		const commands = await createSessionCommands(session);
-		const replies: string[] = [];
-		const stopReading = subagentEventBus!.on(TASK_SUBAGENT_EVENT_CHANNEL, data => {
-			const payload = data as SubagentEventPayload;
-			if (payload.id === id && payload.event.type === "message_end" && payload.event.message.role === "assistant") {
-				const text = textOf(payload.event.message);
-				if (text) replies.push(text);
-			}
-		});
+		const { replies, stop } = watchReplies(subagentEventBus, id);
 		try {
 			expect((await commands.submit("/team Assign the project code.")).agentInvoked).toBe(true);
 			const firstTurn = session.asyncJobManager?.getJob(`${id}-t1`);
@@ -788,7 +786,7 @@ describe("SDK subagent chat", () => {
 			expect(await session.promptSubagent(id, question)).toBe(true);
 			expect(replies).toEqual([initialReply, answer, answer]);
 		} finally {
-			stopReading();
+			stop();
 		}
 	});
 
@@ -975,14 +973,14 @@ describe("SDK subagent chat", () => {
 		return kit.start({ ...quietOptions(), model, ...options });
 	}
 
-	async function openChild(owner: AgentSession, id = CHILD): Promise<AgentSession> {
+	async function openChild(owner: AgentSession): Promise<AgentSession> {
 		const child = await openRoot({
-			agentId: id,
-			parentTaskPrefix: id,
+			agentId: CHILD,
+			parentTaskPrefix: CHILD,
 			taskDepth: 1,
 			rootSessionId: owner.sessionManager.getSessionId(),
 		});
-		AgentRegistry.global().setStatus(id, "idle", child);
+		AgentRegistry.global().setStatus(CHILD, "idle", child);
 		return child;
 	}
 
@@ -1027,9 +1025,7 @@ describe("SDK subagent chat", () => {
 		async change => {
 			const sessionDir = kit.dir.join("sessions");
 			const root = await openRoot({ sessionManager: SessionManager.create(kit.dir.path(), sessionDir) });
-			const other = await openRoot({ agentId: "OtherRoot" });
 			const original = await openChild(root);
-			const unrelated = await openChild(other, "OtherChild");
 			const waiting = Promise.withResolvers<void>();
 			const wake = Promise.withResolvers<AgentSession>();
 			// Only control the lifecycle boundary: session changes, registry replacement, and delivery are real.
@@ -1043,10 +1039,12 @@ describe("SDK subagent chat", () => {
 				() => "rejected",
 			);
 			let replacement: AgentSession | undefined;
+			let other: AgentSession | undefined;
 			try {
 				expect(await Promise.race([waiting.promise.then(() => "waiting"), settled])).toBe("waiting");
 				if (change === "foreign replacement" || change === "same-root replacement") {
-					replacement = await openChild(change === "foreign replacement" ? other : root);
+					if (change === "foreign replacement") other = await openRoot({ agentId: "OtherRoot" });
+					replacement = await openChild(other ?? root);
 				} else if (change === "switch away and back") {
 					await root.sessionManager.ensureOnDisk();
 					const originalFile = root.sessionFile!;
@@ -1063,8 +1061,9 @@ describe("SDK subagent chat", () => {
 				// Catch both sending to a stale old handle and accepting a new handle that matches the current row.
 				wake.resolve(change === "same-root replacement" ? replacement! : original);
 				await expect(sent).rejects.toThrow();
-				for (const session of [root, other, original, unrelated]) expect(userTurns(session)).toEqual([]);
-				if (replacement) expect(userTurns(replacement)).toEqual([]);
+				for (const session of [root, original, other, replacement]) {
+					if (session) expect(userTurns(session)).toEqual([]);
+				}
 			} finally {
 				wake.resolve(original);
 				await settled;

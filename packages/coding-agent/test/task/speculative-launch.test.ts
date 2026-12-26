@@ -87,7 +87,6 @@ describe("BatchArgsScanner", () => {
 
 describe("task speculative launch", () => {
 	const spawns = new Map<string, SpawnEvents>();
-	const startedIds = new Set<string>();
 	const spawn = (id: string): SpawnEvents => {
 		let events = spawns.get(id);
 		if (!events) {
@@ -121,7 +120,6 @@ describe("task speculative launch", () => {
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
 			const id = options.id ?? "?";
 			const events = spawn(id);
-			startedIds.add(id);
 			options.signal?.addEventListener(
 				"abort",
 				() => {
@@ -138,7 +136,6 @@ describe("task speculative launch", () => {
 	afterEach(() => {
 		for (const events of spawns.values()) events.release.resolve();
 		spawns.clear();
-		startedIds.clear();
 	});
 
 	const createManager = useJobManagers();
@@ -217,7 +214,7 @@ describe("task speculative launch", () => {
 		// discarded the prepared run, or adoption hands it back instead of none.
 		const adopted = await session.adopt([{ agent: "task", name: "Alpha", task: "Do A.", context: "ctx" }]);
 		expect(adopted.size).toBe(0);
-		expect(startedIds.size).toBe(0);
+		expect(executorModule.runSubprocess).not.toHaveBeenCalled();
 	});
 });
 

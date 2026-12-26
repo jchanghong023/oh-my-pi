@@ -835,15 +835,7 @@ describe("runSubprocess soft request budget", () => {
 		const eventBus = new EventBus();
 		const lifecycleFrames: Array<{ status?: string }> = [];
 		eventBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, frame => lifecycleFrames.push(frame as { status?: string }));
-		const fake = scoutSession(handle => {
-			// The tool-less wrap-up: its text is the report.
-			if (handle.prompts.at(-1)?.options?.reportOnly) {
-				handle.say(assistantText(report));
-				return;
-			}
-			// A direct wake prompt would burn past the bundled scan budget's 1.5x stop.
-			for (let request = 1; request <= 6; request++) handle.say(assistantText(`exploring ${request}`));
-		});
+		const fake = scoutSession(handle => handle.say(assistantText(report)));
 		AgentRegistry.global().register({
 			id: "PeerAgent",
 			displayName: "PeerAgent",
@@ -863,7 +855,7 @@ describe("runSubprocess soft request budget", () => {
 		const finishTurn = fake.wakeObserver()?.([ircRecord("PeerAgent", "scan the routes", "msg-1")]);
 		if (!finishTurn) throw new Error("wake turn was not observed");
 
-		for (let request = 1; request <= 6; request++) fake.say(assistantText(`exploring ${request}`));
+		burn(fake, 6);
 		expect(fake.aborts).toBe(1);
 
 		const relay = IrcBus.global().wait("PeerAgent", { from: id }, 1000);
@@ -899,13 +891,7 @@ describe("runSubprocess soft request budget", () => {
 			delivered.push(text);
 		});
 		try {
-			const fake = scoutSession(handle => {
-				if (handle.prompts.at(-1)?.options?.reportOnly) {
-					handle.say(assistantText(reply));
-					return;
-				}
-				for (let request = 1; request <= 6; request++) handle.say(assistantText(`exploring ${request}`));
-			});
+			const fake = scoutSession(handle => handle.say(assistantText(reply)));
 			Object.assign(fake.session, { asyncJobManager: manager });
 			AgentRegistry.global().register({
 				id: "Parent",
@@ -943,7 +929,7 @@ describe("runSubprocess soft request budget", () => {
 			]);
 			if (!finishTurn) throw new Error("wake turn was not observed");
 
-			for (let request = 1; request <= 6; request++) fake.say(assistantText(`exploring ${request}`));
+			burn(fake, 6);
 			expect(fake.aborts).toBe(1);
 
 			// The parent receives the turn through its wake job; the peer through the relay.

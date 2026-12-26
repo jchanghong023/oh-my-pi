@@ -44,7 +44,6 @@ import type { SessionPickerOptions } from "./modes/view-model/apps/session-picke
 import { applyStartupCwd } from "./cli/startup-cwd";
 import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "./config/auxiliary-model-policy";
 import { initializeModelLane } from "./config/company-models";
-import { isJchFree, JCH_FREE_AUTH_ERROR } from "./config/jch-free";
 import { type HydrateStartupModelCaches, ModelRegistry } from "./config/model-registry";
 import {
 	getModelPreset,
@@ -1755,11 +1754,7 @@ export async function buildSessionOptions(
 			);
 		}
 		if (!modelRegistry.hasConfiguredAuth(resolved.model)) {
-			throw new Error(
-				isJchFree(resolved.model)
-					? JCH_FREE_AUTH_ERROR
-					: `No API key for ${resolved.model.provider}/${resolved.model.id}`,
-			);
+			throw new Error(`No API key for ${resolved.model.provider}/${resolved.model.id}`);
 		}
 		options.planYolo = { target: resolved.model, thinkingLevel: resolved.thinkingLevel };
 	}

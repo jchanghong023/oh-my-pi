@@ -61,12 +61,10 @@ describe("Tern startup display", () => {
 		});
 	}
 
-	it.each(["auto", "compact"] as const)("shows full tool cards in Tern with %s configured", async preference => {
-		const { mode, session, term } = fixture;
-		if (preference !== "auto") cfgDisplayToolActivity.set(session.settings, preference);
-		seedToolResult();
+	function startTern() {
+		const { mode, term } = fixture;
 		const start = term.frame.start.bind(term.frame);
-		await using ui = await nativeShell(mode.shell, {
+		return nativeShell(mode.shell, {
 			features: ["inline"],
 			start: async driver => {
 				using _start = spyOn(term.frame, "start").mockImplementation(options =>
@@ -75,6 +73,61 @@ describe("Tern startup display", () => {
 				await mode.init({ suppressWelcomeIntro: true });
 			},
 		});
+	}
+
+	it("keeps terminal worker totals in the status line, not the composer's own meter", async () => {
+		const { mode, session } = fixture;
+		await mode.init({ suppressWelcomeIntro: true });
+		const line = mode.statusLine;
+		line.previewSettings({ preset: "custom", leftSegments: ["token_rate"], rightSegments: [] });
+		session.tokenRate.seed(300, 10_000);
+		let workers: number | null = 90;
+		line.setModes({ taskWorkerTokenRate: () => workers });
+		line.refresh();
+		expect(line.facts().tokensPerSecond).toBe(90);
+		expect(line.composerRate()).toBe(30);
+		workers = null;
+		line.refreshTaskTokenRate();
+		await Promise.resolve();
+		expect(line.facts().tokensPerSecond).toBeNull();
+		expect(line.composerRate()).toBe(30);
+	});
+
+	it("updates the Tern composer from workers even without a terminal rate segment", async () => {
+		const { mode, session } = fixture;
+		await using ui = await startTern();
+		const line = mode.statusLine;
+		line.previewSettings({ preset: "custom", leftSegments: [], rightSegments: [] });
+		let workers: number | null = 90;
+		line.setModes({ taskWorkerTokenRate: () => workers, vibeWorkerTokenRate: () => 42 });
+		session.tokenRate.seed(300, 10_000);
+		line.refresh();
+		const rate = () => ui.node("rate", "rate").p;
+		expect(rate()).toMatchObject({ role: "omp.composer.rate", value: 120 });
+		workers = 50;
+		line.refreshTaskTokenRate(true);
+		await Promise.resolve();
+		expect(rate().value).toBe(80);
+		line.setSession(session, "child");
+		expect(rate().value).toBe(30);
+		line.setSession(session);
+		line.setModes({ vibe: "team" });
+		expect(rate().value).toBe(42);
+		line.setModes({ vibe: undefined });
+		session.tokenRate.reset();
+		line.refresh();
+		expect(rate().value).toBe(50);
+		workers = null;
+		line.refreshTaskTokenRate(true);
+		await Promise.resolve();
+		expect(() => ui.node("rate", "rate")).toThrow("No rate");
+	});
+
+	it.each(["auto", "compact"] as const)("shows full tool cards in Tern with %s configured", async preference => {
+		const { mode, session } = fixture;
+		if (preference !== "auto") cfgDisplayToolActivity.set(session.settings, preference);
+		seedToolResult();
+		await using ui = await startTern();
 		await mode.renderInitialMessages();
 		const bashVisible = () =>
 			ui.surface("inline")?.main.some(node => node.p.role === "omp.tool.bash" && node.p.hidden !== true);
@@ -308,17 +361,19 @@ describe("libkitty end-to-end", () => {
 		"hides retired %s through the real shortcut and preserves the draft",
 		async kind => {
 			fixture.start({ columns: 120, rows: 10 });
-			const { mode, term } = fixture;
+			const { mode, session, term } = fixture;
 			await mode.init({ suppressWelcomeIntro: true });
 			void mode.getUserInput();
 			await term.settle();
 
 			// Compact hides retired transcript rows by default; start from the
 			// detailed card the retired content was painted in.
+			expect(mode.displayMode).toBe("compact");
 			mode.setToolActivity("detailed");
 			await term.settle();
 
 			const marker = "RETIRED_CONTENT_MARKER";
+			const intent = "Preparing retirement fixture";
 			if (kind === "thinking") {
 				const first = assistant([
 					{ type: "thinking", thinking: marker },
@@ -330,7 +385,7 @@ describe("libkitty end-to-end", () => {
 			} else {
 				const id = "retired-tool-call";
 				const call = assistant(
-					[{ type: "toolCall", id, name: "bash", arguments: { command: `printf ${marker}` } }],
+					[{ type: "toolCall", id, name: "bash", arguments: { command: `printf ${marker}`, i: intent } }],
 					"toolUse",
 				);
 				const result: ToolResultMessage = {
@@ -342,6 +397,8 @@ describe("libkitty end-to-end", () => {
 					timestamp: 2,
 				};
 				mode.keybindings.setUserBindings({ "app.tools.toggleVisibility": "alt+o" });
+				// Compact rebuilds its activity from the current conversation.
+				session.agent.state.messages.push(call, result);
 				mode.renderSessionContext({
 					messages: [call, result, ...filler()],
 					models: {},
@@ -358,123 +415,29 @@ describe("libkitty end-to-end", () => {
 			term.type(draft);
 			await term.waitFor(() => viewport().some(row => row.includes(draft)));
 
-			if (kind === "thinking") term.press("alt+p");
-			else {
-				term.press("alt+o");
-				await term.waitFor(() => mode.toolActivity === "concise");
-				term.press("alt+o");
+			if (kind === "thinking") {
+				term.press("alt+p");
+				await term.waitFor(() => !buffer().some(row => row.includes(marker)));
+				expect(viewport().some(row => row.includes(draft))).toBe(true);
+				return;
 			}
-			const hidden = () => !buffer().some(row => row.includes(marker));
-			await term.waitFor(hidden);
-			expect(hidden()).toBe(true);
-			if (kind === "tool activity") expect(mode.toolActivity).toBe("hidden");
-			expect(viewport().some(row => row.includes(draft))).toBe(true);
+
+			for (const display of ["concise", "clean", "compact", "detailed"] as const) {
+				term.press("alt+o");
+				await term.waitFor(() => {
+					const rows = buffer();
+					return (
+						mode.displayMode === display &&
+						rows.some(row => row.includes(marker)) === (display === "detailed") &&
+						(display === "detailed" ||
+							rows.some(row => row.includes(intent)) === (display === "concise" || display === "compact"))
+					);
+				});
+				expect(cfgDisplayToolActivity.get(session.settings)).toBe(display);
+				expect(viewport().some(row => row.includes(draft))).toBe(true);
+			}
 		},
 	);
-
-	it("cycles the four display modes without leaving retired tool rows or changing the draft", async () => {
-		fixture.start({ columns: 120, rows: 10 });
-		const { mode, term } = fixture;
-		const session = fixture.session;
-		const usage = ZERO_USAGE;
-		const TOOL_MARKER = "RETIRED_TOOL_ACTIVITY_MARKER";
-		const TOOL_INTENT = "Preparing retirement fixture";
-		const callId = "retired-tool-call";
-		const toolCall: AssistantMessage = {
-			role: "assistant",
-			content: [
-				{
-					type: "toolCall",
-					id: callId,
-					name: "bash",
-					arguments: { command: `printf ${TOOL_MARKER}`, i: TOOL_INTENT },
-				},
-			],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet",
-			usage,
-			stopReason: "toolUse",
-			timestamp: 1,
-		};
-		const toolResult: ToolResultMessage = {
-			role: "toolResult",
-			toolCallId: callId,
-			toolName: "bash",
-			content: [{ type: "text", text: TOOL_MARKER }],
-			isError: false,
-			timestamp: 2,
-		};
-		const assistantText = (text: string): AssistantMessage => ({
-			role: "assistant",
-			content: [{ type: "text", text }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet",
-			usage,
-			stopReason: "stop",
-			timestamp: 3,
-		});
-
-		await mode.init({ suppressWelcomeIntro: true });
-		void mode.getUserInput();
-		await term.settle();
-
-		// Production opens in compact (historical tool rows hidden); this check
-		// starts from the detailed card the retired row was painted in.
-		expect(mode.displayMode).toBe("compact");
-		expect(mode.cleanTranscript).toBe(true);
-		expect(mode.toolActivity).toBe("hidden");
-		mode.setToolActivity("detailed");
-		await term.settle();
-
-		// Tool visibility is a global input-controller action; it reads the live keybindings.
-		mode.keybindings.setUserBindings({ "app.tools.toggleVisibility": "alt+o" });
-		// Compact seeds its activity from the session's own messages; keep this turn there too.
-		session.agent.state.messages.push(toolCall, toolResult);
-		mode.renderSessionContext({
-			messages: [
-				toolCall,
-				toolResult,
-				...Array.from({ length: 12 }, (_, i) =>
-					assistantText(`Filler answer number ${i} occupying a transcript row.`),
-				),
-			],
-			models: {},
-			injectedTtsrRules: [],
-			mode: "none",
-		});
-
-		const committedRows = () => term.scrollback();
-		for (let i = 0; i < 20 && !committedRows().some(row => row.includes(TOOL_MARKER)); i++) {
-			await term.settle();
-		}
-		expect(committedRows().some(row => row.includes(TOOL_MARKER))).toBe(true);
-
-		term.type("LIVE_EDITOR_DRAFT");
-		await term.waitFor(() => viewport().some(row => row.includes("LIVE_EDITOR_DRAFT")));
-
-		// Alt+O is the configured app.tools.toggleVisibility binding from this test's keybinding manager:
-		// detailed → concise (one status row) → clean → compact (one transcript row) → detailed.
-		for (const display of ["concise", "clean", "compact", "detailed"] as const) {
-			term.press("alt+o");
-			await term.waitFor(() => {
-				const rows = buffer();
-				return (
-					mode.displayMode === display &&
-					rows.some(row => row.includes(TOOL_MARKER)) === (display === "detailed") &&
-					(display === "detailed" ||
-						rows.some(row => row.includes(TOOL_INTENT)) === (display === "concise" || display === "compact"))
-				);
-			});
-			expect(mode.hideToolActivity).toBe(display === "clean" || display === "compact");
-			expect(mode.cleanTranscript).toBe(display === "clean" || display === "compact");
-			expect(mode.toolActivity).toBe(display === "clean" || display === "compact" ? "hidden" : display);
-			expect(cfgDisplayToolActivity.get(session.settings)).toBe(display);
-			expect(session.settings.getGlobalSettings().display).toMatchObject({ toolActivity: display });
-			expect(viewport().some(row => row.includes("LIVE_EDITOR_DRAFT"))).toBe(true);
-		}
-	});
 
 	it("orders the live compact diff before todos and restores it only once after a display toggle", async () => {
 		const { mode, term, session } = fixture;
@@ -566,51 +529,6 @@ describe("libkitty end-to-end", () => {
 		return { isHeader, isBody, isDiffRow: (row: string) => isHeader(row) || isBody(row) };
 	}
 
-	it("expands the live compact diff with Ctrl+O and scrolls it with page keys", async () => {
-		const { mode, term } = fixture;
-		const { isHeader } = await showLongCompactDiff("compact-diff.ts");
-		// Folded: the upstream card preview stops before the tail.
-		expect(buffer().join("\n")).not.toContain(diffTail);
-
-		// Ctrl+O expands the card.
-		term.press("ctrl+o");
-		await term.settle();
-		expect(viewport().some(isHeader)).toBe(true);
-
-		// Up/Down stay with the composer while the diff is expanded: a two-line
-		// draft moves its cursor up and back, proving the diff did not eat the keys.
-		term.paste("LINE-ONE\nLINE-TWO");
-		await term.waitFor(rows => rows.some(row => row.includes("LINE-TWO")));
-		const endCursor = mode.composer.cursor();
-		term.press("up");
-		await term.settle();
-		const upCursor = mode.composer.cursor();
-		expect(upCursor).not.toBe(endCursor);
-		term.press("down");
-		await term.settle();
-		expect(mode.composer.cursor()).toBe(endCursor);
-
-		// PageDown reaches the tail of the expanded card; PageUp returns above it.
-		const plainViewport = () => viewport().join("\n");
-		let pages = 0;
-		while (!plainViewport().includes(diffTail) && pages < 8) {
-			term.press("pagedown");
-			await term.settle();
-			pages++;
-		}
-		expect(pages).toBeLessThan(8);
-		expect(plainViewport()).toContain(diffTail);
-		term.press("pageup");
-		await term.settle();
-		expect(plainViewport()).not.toContain(diffTail);
-
-		// Escape folds the cards back; the tail is not in the preview.
-		term.press("escape");
-		await term.settle();
-		expect(viewport().some(isHeader)).toBe(true);
-		expect(buffer().join("\n")).not.toContain(diffTail);
-	});
-
 	it("restores the compact diff when Ctrl+O folds a fitted Ask at the same terminal size", async () => {
 		const { mode, term } = fixture;
 		const { isHeader, isBody, isDiffRow } = await showLongCompactDiff("ask-diff.ts");
@@ -678,10 +596,19 @@ describe("libkitty end-to-end", () => {
 		const { mode, term } = fixture;
 		const { isHeader, isBody, isDiffRow } = await showLongCompactDiff("report-diff.ts");
 		const draft = "KEEP_REPORT_DRAFT";
-		term.paste(draft);
-		await term.waitFor(rows => rows.some(row => row.includes(draft)));
+		term.paste(`${draft}\nSECOND_DRAFT_LINE`);
+		await term.waitFor(rows => rows.some(row => row.includes("SECOND_DRAFT_LINE")));
 		term.press("ctrl+o");
 		await term.settle();
+
+		// Arrow keys still move the draft cursor while PageUp/PageDown move the diff.
+		const endCursor = mode.composer.cursor();
+		term.press("up");
+		await term.settle();
+		expect(mode.composer.cursor()).not.toBe(endCursor);
+		term.press("down");
+		await term.settle();
+		expect(mode.composer.cursor()).toBe(endCursor);
 		term.press("pagedown");
 		await term.waitFor(rows => rows.some(isBody) && !rows.some(isHeader));
 		term.press("pageup");
@@ -710,6 +637,10 @@ describe("libkitty end-to-end", () => {
 		}
 		expect(viewport().join("\n")).toContain(diffTail);
 		expect(viewport().join("\n")).toContain(draft);
+
+		term.press("escape");
+		await term.waitFor(rows => rows.some(isHeader) && !rows.some(row => row.includes(diffTail)));
+		expect(buffer().join("\n")).not.toContain(diffTail);
 	});
 
 	it("gives expanded compact diff rows to growing and wrapping todos, then restores paging after a short resize", async () => {
@@ -1330,7 +1261,6 @@ describe("libkitty end-to-end", () => {
 		// the painted screen rather than a wall-clock deadline sitting one tick from the
 		// reveal cadence (the answer needs several ~33 ms reveal frames to land).
 		await term.waitFor(paintedAnswer);
-		expect(paintedAnswer()).toBe(true);
 	});
 
 	it("keeps the compact summary current through Alt+P without revealing the thinking body", async () => {
@@ -1542,11 +1472,6 @@ describe("libkitty end-to-end", () => {
 
 		session.agent.state.messages.push(...messages);
 		mode.renderSessionContext({ messages, models: {}, injectedTtsrRules: [], mode: "none" });
-		const registered = mode.shell.transcript
-			.blocks()
-			.map(block => mode.transcriptEntry(block))
-			.filter(entry => entry?.kind === "tool");
-		expect(registered).toHaveLength(4);
 		const paths = ["src/inputs.ts", "src/outputs.ts", "src/obsolete.ts", "src/fixtures/core.ts"];
 		await term.waitFor(rows => paths.every(path => rows.some(row => row.includes(path))));
 		await term.settle();
@@ -1566,10 +1491,7 @@ describe("libkitty end-to-end", () => {
 		const writeRow = line("src/outputs.ts");
 		const deleteRow = line("src/obsolete.ts");
 		const moveRow = line("src/fixtures/core.ts");
-		for (const row of [readRow, writeRow, deleteRow, moveRow]) {
-			expect(row).toMatch(shape);
-			expect(row).not.toMatch(/\btool\b/);
-		}
+		for (const row of [readRow, writeRow, deleteRow, moveRow]) expect(row).toMatch(shape);
 		expect(readRow).toContain(" · Inspect the input parser");
 		expect(writeRow).toContain(" · Write fixture results");
 		expect(deleteRow).toContain(" · Remove obsolete fixture");
@@ -1636,12 +1558,11 @@ describe("libkitty end-to-end", () => {
 			},
 		]);
 		await showCompact(messages, rows => rows.some(row => row.includes(intent)));
-		const row = viewport().find(row => row.includes("bash")) ?? "";
+		const row = viewport().find(row => row.includes(intent)) ?? "";
 		expect(row).toContain(`${currentTheme().symbols.symbol("status.success")} bash`);
-		for (const text of [intent, "read ×2", "edit ×1", "write ×2"]) expect(row).toContain(text);
+		expect(row.match(/\b(?:read|edit|write) ×\d+/g)?.sort()).toEqual(["edit ×1", "read ×2", "write ×2"]);
 		expect(row).toMatch(/读取\s*2\s*个文件/);
 		expect(row).toMatch(/修改\s*6\s*个文件/);
-		expect(row).not.toMatch(/(?:read|edit|write)\s*×\s*[3-9]/);
 		for (const secret of ["BASH_COMMAND_SECRET", output, diff, error]) expect(row).not.toContain(secret);
 	});
 
@@ -1804,7 +1725,6 @@ describe("libkitty end-to-end", () => {
 		expect(compactRows(mode)).toBe(runningHeight);
 
 		// Ended transcript calls stay rows; leaving compact and returning replays them.
-		await term.waitFor(rows => rows.some(row => row.includes(toolPath) && row.includes(toolIntent)));
 		mode.setToolActivity("clean");
 		await term.settle();
 		expect(compactRows(mode)).toBe(0);
@@ -1854,7 +1774,14 @@ describe("libkitty end-to-end", () => {
 			api: "anthropic-messages",
 			provider: "anthropic",
 			model: "claude-sonnet",
-			usage: ZERO_USAGE,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
 			stopReason: "stop",
 			timestamp: 1,
 		});

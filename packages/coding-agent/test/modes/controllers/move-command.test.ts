@@ -104,6 +104,33 @@ function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void
 		});
 		return gate;
 	};
+	const recordRunningMove = () => {
+		const order: string[] = [];
+		Object.defineProperty(ctx.session, "isStreaming", { value: true });
+		ctx.session.withQueueDrainPaused = vi.fn(async (teardown: () => Promise<void>) => {
+			order.push("pause");
+			await teardown();
+			order.push("resume");
+		});
+		ctx.session.abort = vi.fn(async () => {
+			order.push("abort");
+		});
+		ctx.session.moveSession = vi.fn(async (cwd: string) => {
+			order.push("move");
+			state.cwd = cwd;
+			state.movedTo = cwd;
+		});
+		ctx.applyCwdChange = vi.fn(async (cwd: string) => {
+			expect(state.cwd).toBe(cwd);
+			order.push("rebind");
+			return true;
+		});
+		sendCustomMessage.mockImplementation(async () => {
+			order.push("notice");
+			return false;
+		});
+		return order;
+	};
 	return {
 		ctx,
 		state,
@@ -114,6 +141,7 @@ function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void
 		sendCustomMessage,
 		expectUnmoved,
 		trackGate,
+		recordRunningMove,
 	};
 }
 
@@ -287,34 +315,11 @@ describe("CommandController /wt", () => {
 
 	it("resolves the worktree before interrupting, then relocates before the queued turn resumes", async () => {
 		await withDirs(async (sourceDir, targetDir) => {
-			const { ctx, state, sendCustomMessage } = createMoveContext(sourceDir);
-			const order: string[] = [];
-			Object.defineProperty(ctx.session, "isStreaming", { value: true });
-			ctx.session.withQueueDrainPaused = vi.fn(async (teardown: () => Promise<void>) => {
-				order.push("pause");
-				await teardown();
-				order.push("resume");
-			});
-			ctx.session.abort = vi.fn(async () => {
-				order.push("abort");
-			});
+			const { ctx, sendCustomMessage, recordRunningMove } = createMoveContext(sourceDir);
+			const order = recordRunningMove();
 			vi.spyOn(sessionWorktree, "createSessionWorktree").mockImplementation(async () => {
 				order.push("create");
 				return worktree(targetDir, sourceDir);
-			});
-			ctx.session.moveSession = vi.fn(async (cwd: string) => {
-				order.push("move");
-				state.cwd = cwd;
-				state.movedTo = cwd;
-			});
-			ctx.applyCwdChange = vi.fn(async (cwd: string) => {
-				expect(state.cwd).toBe(cwd);
-				order.push("rebind");
-				return true;
-			});
-			sendCustomMessage.mockImplementation(async () => {
-				order.push("notice");
-				return false;
 			});
 
 			expect(await new CommandController(ctx).handleWorktreeCommand("feature")).toMatchObject({
@@ -376,31 +381,8 @@ describe("CommandController /move", () => {
 
 	it("interrupts a running turn and records the relocation before queued input resumes", async () => {
 		await withDirs(async (sourceDir, targetDir) => {
-			const { ctx, state, sendCustomMessage } = createMoveContext(sourceDir);
-			const order: string[] = [];
-			Object.defineProperty(ctx.session, "isStreaming", { value: true });
-			ctx.session.withQueueDrainPaused = vi.fn(async (teardown: () => Promise<void>) => {
-				order.push("pause");
-				await teardown();
-				order.push("resume");
-			});
-			ctx.session.abort = vi.fn(async () => {
-				order.push("abort");
-			});
-			ctx.session.moveSession = vi.fn(async (cwd: string) => {
-				order.push("move");
-				state.cwd = cwd;
-				state.movedTo = cwd;
-			});
-			ctx.applyCwdChange = vi.fn(async (cwd: string) => {
-				expect(state.cwd).toBe(cwd);
-				order.push("rebind");
-				return true;
-			});
-			sendCustomMessage.mockImplementation(async () => {
-				order.push("notice");
-				return false;
-			});
+			const { ctx, state, sendCustomMessage, recordRunningMove } = createMoveContext(sourceDir);
+			const order = recordRunningMove();
 
 			await new CommandController(ctx).handleMoveCommand(targetDir);
 

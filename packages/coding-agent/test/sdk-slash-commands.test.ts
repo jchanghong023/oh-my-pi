@@ -1,4 +1,4 @@
-import { describe, expect, it, spyOn } from "bun:test";
+import { describe, expect, it, mock, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -40,8 +40,8 @@ async function isolateMcpConfig(kit: LeanSessionKit): Promise<() => void> {
 	};
 }
 
-const excludedCommands = ["move", "wt", "worktree", "settings", "vibe", "requirements"];
 const directoryCommands = ["move", "wt", "worktree"];
+const excludedCommands = [...directoryCommands, "settings", "vibe", "requirements"];
 
 function reasoningModel(id: "claude-sonnet-4-5" | "claude-sonnet-4-6") {
 	const model = getBundledModel("anthropic", id);
@@ -244,20 +244,16 @@ describe("SDK slash commands", () => {
 			const commands = await createSessionCommands(session);
 			let initial = alreadyStreaming ? session.prompt("Keep generating.") : undefined;
 			let current = true;
-			let admitted = false;
-			let queued = false;
+			const onPromptAdmitted = mock(() => {});
+			const onPromptQueued = mock(() => {});
 			try {
 				if (initial) await running.promise;
 				const submission = commands.submit("/skill:superseded", {
 					images: [{ type: "image", mimeType: "image/png", data: "AAAA" }],
 					streamingBehavior,
 					isStillCurrent: () => current,
-					onPromptAdmitted: () => {
-						admitted = true;
-					},
-					onPromptQueued: () => {
-						queued = true;
-					},
+					onPromptAdmitted,
+					onPromptQueued,
 				});
 				await Promise.race([
 					preparing.promise,
@@ -272,7 +268,8 @@ describe("SDK slash commands", () => {
 				current = false;
 				finishPreparation.resolve();
 				expect(await submission).toEqual({ agentInvoked: false, output: [] });
-				expect({ admitted, queued }).toEqual({ admitted: false, queued: false });
+				expect(onPromptAdmitted).not.toHaveBeenCalled();
+				expect(onPromptQueued).not.toHaveBeenCalled();
 				expect(session.getQueuedMessages()).toMatchObject({ steering: [], followUp: [] });
 			} finally {
 				finishPreparation.resolve();
@@ -460,12 +457,7 @@ describe("SDK slash commands", () => {
 		const input = `/team ${task}`;
 		expect(commands.getAvailableCommands().some(({ name }) => name === "team")).toBe(false);
 		expect(await commands.complete("/te")).not.toContainEqual(expect.objectContaining({ label: "team" }));
-		expect(await commands.submit(input, { isStillCurrent: () => false })).toEqual({
-			agentInvoked: false,
-			output: [],
-		});
-
-		const result = await commands.submit(input, { isStillCurrent: () => true });
+		const result = await commands.submit(input);
 		expect(result).toMatchObject({ agentInvoked: false, failed: true });
 		expect(result.output.join("\n")).toContain("unavailable");
 		expect(result.output.join("\n")).toContain(input);
@@ -487,13 +479,8 @@ describe("SDK slash commands", () => {
 			...options,
 			sessionManager: SessionManager.create(cwd, sessionDir),
 		});
-		let confirmations = 0;
-		const commands = await createSessionCommands(session, {
-			confirmTeamExit: async () => {
-				confirmations++;
-				return false;
-			},
-		});
+		const confirmTeamExit = mock(() => false);
+		const commands = await createSessionCommands(session, { confirmTeamExit });
 		const ordinaryTools = session.getActiveToolNames().sort();
 		expect(ordinaryTools).toContain("bash");
 		expect((await commands.submit("/team")).agentInvoked).toBe(false);
@@ -502,7 +489,7 @@ describe("SDK slash commands", () => {
 		expect((await commands.submit("/team")).agentInvoked).toBe(false);
 		expect(session.getVibeModeState()).toBeUndefined();
 		expect(session.getActiveToolNames().sort()).toEqual(ordinaryTools);
-		expect(confirmations).toBe(0);
+		expect(confirmTeamExit).not.toHaveBeenCalled();
 
 		const task = "Inspect the project entrypoint.";
 		const input = `/team ${task}`;
@@ -531,11 +518,6 @@ describe("SDK slash commands", () => {
 		);
 		await session.sessionManager.ensureOnDisk();
 		const teamFile = session.sessionFile!;
-		expect(session.sessionManager.buildSessionContext()).toMatchObject({
-			mode: "vibe",
-			modeData: { workModeId: "team" },
-		});
-
 		const ordinary = SessionManager.create(cwd, sessionDir);
 		await ordinary.ensureOnDisk();
 		const ordinaryFile = ordinary.getSessionFile()!;
@@ -584,11 +566,6 @@ describe("SDK slash commands", () => {
 				return { session, calls, ordinaryTools: session.getActiveToolNames().toSorted() };
 			}),
 		);
-		for (const { session } of [a1, a2]) {
-			expect(session.sessionId).toBe(sharedSessionId);
-			expect(session.sessionManager.getSessionFile()).toBeUndefined();
-		}
-
 		type Work = { job: AsyncJob; screens: () => VibeScreenSnapshot[] };
 
 		async function startWork({ session }: typeof a1): Promise<Work> {

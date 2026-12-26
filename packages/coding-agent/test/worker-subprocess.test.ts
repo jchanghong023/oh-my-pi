@@ -182,21 +182,13 @@ describe("malformed worker IPC frame does not terminate the parent", () => {
 });
 
 describe("worker stdout frame dispatch", () => {
-	function pipedStdout(): {
-		stdout: ReadableStream<Uint8Array>;
-		controller: ReadableStreamDefaultController<Uint8Array>;
-	} {
+	function stdoutWorker() {
 		let controller!: ReadableStreamDefaultController<Uint8Array>;
 		const stdout = new ReadableStream<Uint8Array>({
 			start(c) {
 				controller = c;
 			},
 		});
-		return { stdout, controller };
-	}
-
-	it("delivers later frames after unterminated raw output and a throwing frame handler", async () => {
-		const { stdout, controller } = pipedStdout();
 		fakeWorkerSpawn(stdout);
 		const sub = createWorkerSubprocess<FakeWorkerOutbound>({
 			spawnCommand,
@@ -204,6 +196,11 @@ describe("worker stdout frame dispatch", () => {
 			exitLabel: "stdout subprocess",
 			stdoutFrames: true,
 		});
+		return { sub, controller };
+	}
+
+	it("delivers later frames after unterminated raw output and a throwing frame handler", async () => {
+		const { sub, controller } = stdoutWorker();
 		const received: string[] = [];
 		const bothFrames = Promise.withResolvers<void>();
 		// Subscribed first so every frame reaches it before the collecting handler.
@@ -225,14 +222,7 @@ describe("worker stdout frame dispatch", () => {
 	});
 
 	it("resolves stdoutDrained only after the last queued frame reaches the handlers", async () => {
-		const { stdout, controller } = pipedStdout();
-		fakeWorkerSpawn(stdout);
-		const sub = createWorkerSubprocess<FakeWorkerOutbound>({
-			spawnCommand,
-			env: {},
-			exitLabel: "stdout subprocess",
-			stdoutFrames: true,
-		});
+		const { sub, controller } = stdoutWorker();
 		const received: string[] = [];
 		sub.inbound.add(message => received.push(message.id));
 		const atDrain = sub.stdoutDrained.then(() => [...received]);
@@ -244,14 +234,7 @@ describe("worker stdout frame dispatch", () => {
 	});
 
 	it("surfaces an unrecoverable stdout read error to the error handlers", async () => {
-		const { stdout, controller } = pipedStdout();
-		fakeWorkerSpawn(stdout);
-		const sub = createWorkerSubprocess<FakeWorkerOutbound>({
-			spawnCommand,
-			env: {},
-			exitLabel: "stdout subprocess",
-			stdoutFrames: true,
-		});
+		const { sub, controller } = stdoutWorker();
 		const error = firstWorkerError(sub);
 		controller.error(new Error("pipe exploded"));
 		const err = await error;
@@ -273,14 +256,7 @@ describe("worker stdout frame dispatch", () => {
 	});
 
 	it("preserves a frame whose UTF-8 bytes straddle reads", async () => {
-		const { stdout, controller } = pipedStdout();
-		fakeWorkerSpawn(stdout);
-		const sub = createWorkerSubprocess<FakeWorkerOutbound>({
-			spawnCommand,
-			env: {},
-			exitLabel: "stdout subprocess",
-			stdoutFrames: true,
-		});
+		const { sub, controller } = stdoutWorker();
 		const got = Promise.withResolvers<string>();
 		sub.inbound.add(message => got.resolve(message.id));
 		const bytes = new TextEncoder().encode(encodeWorkerStdoutFrame({ type: "pong", id: "€" }));

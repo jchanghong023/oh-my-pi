@@ -1121,44 +1121,23 @@ describe("InteractiveMode goal mode integration", () => {
 			expect(goalFromModeData(session.sessionManager.buildSessionContext().modeData)?.origin).toBeUndefined();
 		});
 
-		it("does not suppress the next continuation after a text-only autopilot turn", async () => {
+		it.each([
+			{ evidence: "text-only responses", usesTool: false },
+			{ evidence: "identical tool results", usesTool: true },
+		])("does not suppress autopilot continuations after repeated $evidence", async ({ usesTool }) => {
 			await initMode();
+			if (usesTool) await session.setActiveToolsByName(["todo"]);
 			await startAutopilotGoal();
-			installStream("still working");
+			if (usesTool) {
+				session.setTodoPhases([
+					{ name: "Verification", tasks: [{ content: "Run focused checks", status: "completed" }] },
+				]);
+			}
+			installStream("still working", usesTool);
 
-			const first = await runContinuation({ delayMs: AUTOPILOT_DELAY, preserveDetails: true });
-			expect(first.details).toMatchObject({ autopilotContinuation: true });
-			await runContinuation({ delayMs: AUTOPILOT_DELAY, preserveDetails: true });
-			await runContinuation({ delayMs: AUTOPILOT_DELAY, preserveDetails: true });
-		});
-
-		it("does not suppress autopilot continuations when consecutive turns repeat identical tool evidence", async () => {
-			await initMode();
-			await session.setActiveToolsByName(["todo"]);
-			await startAutopilotGoal();
-			session.setTodoPhases([
-				{ name: "Verification", tasks: [{ content: "Run focused checks", status: "completed" }] },
-			]);
-			installStream("checking complete", true);
-
-			await runContinuation({ delayMs: AUTOPILOT_DELAY, preserveDetails: true });
-			await runContinuation({ delayMs: AUTOPILOT_DELAY, preserveDetails: true });
-			const third = await runContinuation({ delayMs: AUTOPILOT_DELAY, preserveDetails: true });
-			expect(third.customType).toBe("goal-continuation");
-		});
-
-		it("waits the full 10 seconds before dispatching an autopilot continuation", async () => {
-			await startAutopilotGoal();
-			vi.useFakeTimers();
-			const waiter = await armInputWaiter();
-
-			vi.advanceTimersByTime(AUTOPILOT_DELAY - 1);
-			await waitForMicrotasks();
-			expect(waiter.input()).toBeUndefined();
-
-			vi.advanceTimersByTime(1);
-			await waitForMicrotasks();
-			expect(waiter.input()).toMatchObject({ customType: "goal-continuation" });
+			for (let turn = 0; turn < 3; turn++) {
+				await runContinuation({ delayMs: AUTOPILOT_DELAY, preserveDetails: true });
+			}
 		});
 
 		it("cancels a pending autopilot continuation even if the user deletes the draft", async () => {
@@ -1233,10 +1212,16 @@ describe("InteractiveMode goal mode integration", () => {
 			await startAutopilotGoal();
 			installStream("still working");
 
-			const waiter = await fireContinuation(undefined, AUTOPILOT_DELAY);
+			vi.useFakeTimers();
+			const waiter = await armInputWaiter();
+			vi.advanceTimersByTime(AUTOPILOT_DELAY - 1);
+			await waitForMicrotasks();
+			expect(waiter.input()).toBeUndefined();
+			vi.advanceTimersByTime(1);
+			await waitForMicrotasks();
 			vi.useRealTimers();
 			const input = waiter.input();
-			if (!input) throw new Error("expected autopilot continuation input");
+			if (input?.customType !== "goal-continuation") throw new Error("expected autopilot continuation input");
 			await submitInteractiveInput(mode, session, input);
 			await session.waitForIdle();
 
@@ -1260,9 +1245,6 @@ describe("InteractiveMode goal mode integration", () => {
 			// The prompt-bubble face (reaction-carrying, not the generic custom card) is what a
 			// real user message gets; a hidden ordinary continuation draws nothing.
 			expect(messageFace(record, faceEnv())?.reaction).toBeDefined();
-			expect(
-				messageFace({ role: "user", content: "hello", timestamp: record.timestamp }, faceEnv())?.reaction,
-			).toBeDefined();
 
 			// The same visible bubble can still be copied, but does not advertise
 			// history actions that require a persisted human prompt.

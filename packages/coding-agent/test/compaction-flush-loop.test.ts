@@ -177,110 +177,45 @@ describe("flushCompactionQueue loop parking", () => {
 		expect(getLoopPrompt()).toBe("plain body");
 	});
 
-	test("returns an admitted first prompt to the editor when the session is lost", async () => {
+	test.each([
+		{ state: "admitted", restoreFirst: true },
+		{ state: "delivered", restoreFirst: false },
+		{ state: "streaming", restoreFirst: false },
+	])("restores unsent drafts on a session switch with the first prompt $state", async ({ state, restoreFirst }) => {
 		const queued: CompactionQueuedMessage[] = [
 			{ text: "first draft", mode: "followUp", richText: ["first draft"] },
 			{ text: "second draft", mode: "followUp" },
 		];
 		const { ctx, flush } = makeCtx(queued, undefined, "forward");
-		let transitioning = false;
-		let admitted = false;
 		const finish = Promise.withResolvers<boolean>();
-		Object.defineProperty(ctx.session, "isSessionTransitioning", {
-			configurable: true,
-			get: () => transitioning,
-		});
-		ctx.session.prompt = mock(async (_text: string, options?: { onPromptAdmitted?: () => void }) => {
-			options?.onPromptAdmitted?.();
-			admitted = true;
-			transitioning = true;
-			return finish.promise;
-		}) as unknown as typeof ctx.session.prompt;
-		const returned: CompactionQueuedMessage[] = [];
-		Object.assign(ctx, {
-			restoreCompactionQueueToEditor: mock((_status?: string, detached?: readonly CompactionQueuedMessage[]) => {
-				returned.push(...(detached ?? ctx.compactionQueuedMessages));
-			}),
-		});
-
-		await flush();
-		expect(admitted).toBe(true);
-		expect(returned).toEqual(queued);
-		finish.resolve(false);
-		await tick();
-	});
-
-	test("does not return a first prompt already delivered in the lost session", async () => {
-		const queued: CompactionQueuedMessage[] = [
-			{ text: "delivered first", mode: "followUp" },
-			{ text: "still queued", mode: "followUp" },
-		];
-		const { ctx, flush } = makeCtx(queued, undefined, "forward");
-		let transitioning = false;
-		const finish = Promise.withResolvers<boolean>();
-		const delivered = { role: "user", content: "delivered first", timestamp: 1 } as AgentMessage;
+		const delivered = { role: "user", content: "first draft", timestamp: 1 } as AgentMessage;
 		const withdraw = mock(() => false);
-		Object.defineProperty(ctx.session, "isSessionTransitioning", {
-			configurable: true,
-			get: () => transitioning,
-		});
-		Object.assign(ctx.session, { withdrawUndeliveredQueuedMessages: withdraw });
+		let admitted = false;
+		Object.defineProperty(ctx.session, "isSessionTransitioning", { get: () => admitted });
+		if (state === "delivered") Object.assign(ctx.session, { withdrawUndeliveredQueuedMessages: withdraw });
+		if (state === "streaming") Object.assign(ctx.session, { agent: { state: { isStreaming: true } } });
 		ctx.session.prompt = mock(
 			async (
 				_text: string,
 				options?: { onPromptQueued?: (messages: readonly AgentMessage[]) => void; onPromptAdmitted?: () => void },
 			) => {
-				options?.onPromptQueued?.([delivered]);
+				if (state === "delivered") options?.onPromptQueued?.([delivered]);
 				options?.onPromptAdmitted?.();
-				transitioning = true;
+				admitted = true;
 				return finish.promise;
 			},
 		) as unknown as typeof ctx.session.prompt;
 		const returned: CompactionQueuedMessage[] = [];
 		Object.assign(ctx, {
-			restoreCompactionQueueToEditor: mock((_status?: string, detached?: readonly CompactionQueuedMessage[]) => {
+			restoreCompactionQueueToEditor(_status?: string, detached?: readonly CompactionQueuedMessage[]) {
 				returned.push(...(detached ?? ctx.compactionQueuedMessages));
-			}),
+			},
 		});
-
 		await flush();
-		expect(withdraw).toHaveBeenCalledWith([delivered]);
-		expect(returned).toEqual([queued[1]]);
-		finish.resolve(true);
-		await tick();
-	});
-
-	test("does not return a directly admitted first prompt whose turn is streaming", async () => {
-		const queued: CompactionQueuedMessage[] = [
-			{ text: "running first", mode: "followUp" },
-			{ text: "still queued", mode: "followUp" },
-		];
-		const { ctx, flush } = makeCtx(queued, undefined, "forward");
-		let transitioning = false;
-		const finish = Promise.withResolvers<boolean>();
-		Object.defineProperty(ctx.session, "isSessionTransitioning", {
-			configurable: true,
-			get: () => transitioning,
-		});
-		Object.defineProperty(ctx.session, "agent", {
-			configurable: true,
-			value: { state: { isStreaming: true } },
-		});
-		ctx.session.prompt = mock(async (_text: string, options?: { onPromptAdmitted?: () => void }) => {
-			options?.onPromptAdmitted?.();
-			transitioning = true;
-			return finish.promise;
-		}) as unknown as typeof ctx.session.prompt;
-		const returned: CompactionQueuedMessage[] = [];
-		Object.assign(ctx, {
-			restoreCompactionQueueToEditor: mock((_status?: string, detached?: readonly CompactionQueuedMessage[]) => {
-				returned.push(...(detached ?? ctx.compactionQueuedMessages));
-			}),
-		});
-
-		await flush();
-		expect(returned).toEqual([queued[1]]);
-		finish.resolve(true);
+		expect(admitted).toBe(true);
+		if (state === "delivered") expect(withdraw).toHaveBeenCalledWith([delivered]);
+		expect(returned).toEqual(restoreFirst ? queued : [queued[1]]);
+		finish.resolve(!restoreFirst);
 		await tick();
 	});
 

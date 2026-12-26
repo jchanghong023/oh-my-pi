@@ -339,27 +339,7 @@ describe("RPC goal command", () => {
 		return (await rpc.getState()).sessionId;
 	}
 
-	test("a switch_session that fails before commit leaves the stopped continuation turn counted once", async () => {
-		const rpc = await start({ continuation: true, script: "slow-idle", persist: true, memory: "mnemopi" });
-		const sessionBefore = await stallContinuationTurn(rpc);
-		// Another saved session. The switch fails while rebuilding the target prompt, before it commits and before
-		// it retires the outgoing session's background work, so the stopped turn ends normally and counts once.
-		const target = path.join(directory!, "goaltest-prompt-fails.jsonl");
-		const header = { type: "session", version: 3, id: crypto.randomUUID(), timestamp: new Date().toISOString() };
-		await Bun.write(target, `${JSON.stringify({ ...header, cwd: await fs.realpath(directory!) })}\n`);
-		await untilSettled(rpc, "Failed switch", async () => {
-			expect(await rejectionOf(rpc.switchSession({ sessionPath: target }))).toMatchObject({
-				message: expect.stringContaining("goaltest: the system prompt rebuild failed"),
-			});
-		});
-		expect((await rpc.getState()).sessionId).toBe(sessionBefore);
-		expect(await continuationCount(rpc)).toBe(1);
-		// A turn nobody prompted is not a goal turn, so it starts the loop again, as after any no-progress stop.
-		await untilSettled(rpc, "Unprompted turn", () => rpc.promptAndWait("/goaltest-wake"));
-		expect(await continuationCount(rpc)).toBe(2);
-	}, 30_000);
-
-	test("a switch_session that fails before commit does not run its hook turn", async () => {
+	test("a switch_session that fails before commit counts the stopped continuation once without running its hook turn", async () => {
 		const rpc = await start({ continuation: true, script: "slow-idle", persist: true, memory: "mnemopi" });
 		const sessionBefore = await stallContinuationTurn(rpc);
 		await rpc.promptAndWait("/goaltest-hook-turn");

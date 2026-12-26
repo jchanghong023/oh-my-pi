@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -223,7 +223,7 @@ describe("/reload re-reads prompt files", () => {
 		const unrelated = await sub("1-Other", "Loop-A");
 		const otherRoot = await start({ agentRegistry, agentId: "Main", promptFiles });
 		const otherChild = await sub("2-OtherChild", "Main", otherRoot.sessionId);
-		for (const session of [main, child, grandchild, unrelated, otherRoot, otherChild]) await session.foldHead();
+		for (const session of [main, child, grandchild, unrelated, otherChild]) await session.foldHead();
 		await Bun.write(file, "TREE v2");
 		expect(await main.reloadSubagents()).toEqual({ reloaded: 2, changed: 2, failed: [] });
 		expect(child.systemPrompt[0]).toBe("TREE v2");

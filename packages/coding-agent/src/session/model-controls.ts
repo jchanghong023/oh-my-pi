@@ -19,7 +19,6 @@ import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/model
 import { logger } from "@oh-my-pi/pi-utils";
 import { classifyDifficulty } from "../auto-thinking/classifier";
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import { isJchFree, JCH_FREE_AUTH_ERROR } from "../config/jch-free";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	disabledProviderIds,
@@ -291,7 +290,7 @@ export class ModelControls {
 		},
 	): Promise<{ switched: boolean }> {
 		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
-			throw new Error(isJchFree(model) ? JCH_FREE_AUTH_ERROR : `No API key for ${model.provider}/${model.id}`);
+			throw new Error(`No API key for ${model.provider}/${model.id}`);
 		}
 
 		const targetModel = await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
@@ -335,7 +334,7 @@ export class ModelControls {
 		isCurrent?: () => boolean,
 	): Promise<boolean> {
 		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
-			throw new Error(isJchFree(model) ? JCH_FREE_AUTH_ERROR : `No API key for ${model.provider}/${model.id}`);
+			throw new Error(`No API key for ${model.provider}/${model.id}`);
 		}
 
 		// A caller that loaded the metadata ahead of time (auto-prewalk, while its judge ran) skips the second probe.
@@ -485,10 +484,6 @@ export class ModelControls {
 		const result: Array<{ model: Model; thinkingLevel?: ThinkingLevel }> = [];
 
 		for (const scoped of this.scopedModels) {
-			if (isJchFree(scoped.model)) {
-				if (this.#host.modelRegistry.hasConfiguredAuth(scoped.model)) result.push(scoped);
-				continue;
-			}
 			const provider = scoped.model.provider;
 			let apiKey: string | undefined;
 			if (apiKeysByProvider.has(provider)) {
@@ -532,15 +527,10 @@ export class ModelControls {
 	}
 
 	async #cycleAvailableModel(direction: "forward" | "backward"): Promise<ModelCycleResult | undefined> {
-		const { modelRegistry } = this.#host;
-		const currentModel = this.#model;
-		const availableModels = modelRegistry
-			.getAvailable()
-			.filter(
-				model => !isJchFree(model) || modelsAreEqual(model, currentModel) || modelRegistry.hasConfiguredAuth(model),
-			);
+		const availableModels = this.#host.modelRegistry.getAvailable();
 		if (availableModels.length <= 1) return undefined;
 
+		const currentModel = this.#model;
 		let currentIndex = availableModels.findIndex(m => modelsAreEqual(m, currentModel));
 
 		if (currentIndex === -1) currentIndex = 0;
@@ -548,7 +538,8 @@ export class ModelControls {
 		const nextIndex = direction === "forward" ? (currentIndex + 1) % len : (currentIndex - 1 + len) % len;
 		const nextModel = availableModels[nextIndex];
 
-		if (!isJchFree(nextModel) && !(await modelRegistry.getApiKey(nextModel, this.#host.sessionId()))) {
+		const apiKey = await this.#host.modelRegistry.getApiKey(nextModel, this.#host.sessionId());
+		if (!apiKey) {
 			throw new Error(`No API key for ${nextModel.provider}/${nextModel.id}`);
 		}
 
@@ -565,7 +556,7 @@ export class ModelControls {
 	}
 
 	/**
-	 * Get available models and virtual selectors, filtered by `enabledModels` when configured.
+	 * Get all available models with valid API keys, filtered by `enabledModels` when configured.
 	 * `roleLookup` resolves role aliases in the patterns (default: the current roles).
 	 * See {@link filterAvailableModelsByEnabledPatterns} for supported pattern forms and limitations.
 	 */

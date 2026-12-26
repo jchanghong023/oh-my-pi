@@ -146,68 +146,46 @@ describe("--session-id", () => {
 		expect(await fsp.readdir(sessionDir).catch(() => [])).toEqual(before);
 	});
 
+	function closeDraftDuringScan(storage: FileSessionStorage, save: boolean) {
+		const file = path.join(sessionDir, `draft_${ID}.jsonl`);
+		const release = storage.claimSession(ID, file);
+		if (!release) throw new Error("expected to claim the draft");
+		const listFilesSync = storage.listFilesSync.bind(storage);
+		const scan = spyOn(storage, "listFilesSync").mockImplementationOnce((dir, pattern) => {
+			const files = listFilesSync(dir, pattern);
+			if (save) storage.writeTextSync(file, `${JSON.stringify({ type: "session", id: ID, cwd })}\n`);
+			release();
+			return files;
+		});
+		return () => {
+			scan.mockRestore();
+			release();
+		};
+	}
+
 	it("refuses to reuse an id whose owner saves and closes during discovery", async () => {
 		const storage = new FileSessionStorage();
 		const manager = SessionManager.create(cwd, sessionDir, storage);
 		opened.push(manager);
-		const file = path.join(sessionDir, `draft_${ID}.jsonl`);
-		const release = storage.claimSession(ID, file);
-		if (!release) throw new Error("expected to claim the other session");
-		const listFilesSync = storage.listFilesSync.bind(storage);
-		const scan = spyOn(storage, "listFilesSync").mockImplementationOnce((dir, pattern) => {
-			const files = listFilesSync(dir, pattern);
-			storage.writeTextSync(file, `${JSON.stringify({ type: "session", id: ID, cwd })}\n`);
-			release();
-			return files;
-		});
+		const restore = closeDraftDuringScan(storage, true);
 		try {
 			await expect(manager.assertSessionIdAvailable(ID)).rejects.toThrow(taken);
 		} finally {
-			scan.mockRestore();
-			release();
+			restore();
 		}
 	});
 
-	it("resumes an allowed session written and closed while its directory is scanned", async () => {
-		const id = "019ea530-5e55-7000-8000-00000000b001";
+	it.each([
+		{ save: true, expected: "resume" },
+		{ save: false, expected: "create" },
+	])("resolves to $expected when a draft closes during discovery (saved: $save)", async ({ save, expected }) => {
 		await fsp.mkdir(sessionDir, { recursive: true });
 		const storage = new FileSessionStorage();
-		const file = path.join(sessionDir, `draft_${id}.jsonl`);
-		const release = storage.claimSession(id, file);
-		if (!release) throw new Error("expected to claim the draft");
-		const listFilesSync = storage.listFilesSync.bind(storage);
-		const scan = spyOn(storage, "listFilesSync").mockImplementationOnce((dir, pattern) => {
-			const files = listFilesSync(dir, pattern);
-			storage.writeTextSync(file, `${JSON.stringify({ type: "session", id, cwd })}\n`);
-			release();
-			return files;
-		});
+		const restore = closeDraftDuringScan(storage, save);
 		try {
-			await expect(resolveExplicitSessionId(id, { sessionDir, resume: "local" }, storage)).resolves.toBe("resume");
+			await expect(resolveExplicitSessionId(ID, { sessionDir, resume: "local" }, storage)).resolves.toBe(expected);
 		} finally {
-			scan.mockRestore();
-			release();
-		}
-	});
-
-	it("creates under an id whose draft claim is released without saving", async () => {
-		const id = "019ea530-5e55-7000-8000-00000000b002";
-		await fsp.mkdir(sessionDir, { recursive: true });
-		const storage = new FileSessionStorage();
-		const file = path.join(sessionDir, `draft_${id}.jsonl`);
-		const release = storage.claimSession(id, file);
-		if (!release) throw new Error("expected to claim the draft");
-		const listFilesSync = storage.listFilesSync.bind(storage);
-		const scan = spyOn(storage, "listFilesSync").mockImplementationOnce((dir, pattern) => {
-			const files = listFilesSync(dir, pattern);
-			release();
-			return files;
-		});
-		try {
-			await expect(resolveExplicitSessionId(id, { sessionDir, resume: "local" }, storage)).resolves.toBe("create");
-		} finally {
-			scan.mockRestore();
-			release();
+			restore();
 		}
 	});
 

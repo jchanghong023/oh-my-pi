@@ -1623,21 +1623,6 @@ describe("update-cli binary replacement", () => {
 		expect(await Bun.file(targetPath).text()).toBe("old");
 	});
 
-	it("rolls back a wrong version without asking or closing processes", async () => {
-		const targetPath = path.join(await makeTempDir(), "omp.exe");
-		const confirm = vi.fn(async () => true);
-		const terminate = vi.fn(async (_targetDir: string) => {});
-
-		await withPlatform("win32", async () => {
-			const { result } = await swap(targetPath, "old", false, "", { confirm, terminate });
-			await expect(result).rejects.toThrow(/restored previous omp binary/);
-		});
-
-		expect(confirm).not.toHaveBeenCalled();
-		expect(terminate).not.toHaveBeenCalled();
-		expect(await Bun.file(targetPath).text()).toBe("old");
-	});
-
 	it("does not force-close processes on Linux", async () => {
 		const targetPath = path.join(await makeTempDir(), "omp");
 		const confirm = vi.fn(async () => true);

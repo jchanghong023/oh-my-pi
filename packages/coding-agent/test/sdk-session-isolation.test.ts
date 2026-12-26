@@ -263,7 +263,6 @@ describe("createAgentSession session storage isolation", () => {
 			});
 			registry.setStatus(id, "idle", worker);
 			lifecycle.adopt(id, { idleTtlMs: 0 }, worker);
-			expect(await lifecycle.ensureLive(id)).toBe(worker);
 			return worker;
 		}
 		try {

@@ -8,7 +8,6 @@ import { findReplyCli, sendReply } from "../src/welink/yellow-reply";
 afterEach(() => vi.restoreAllMocks());
 
 it("bypasses npm batch launchers and preserves multiline WeLink replies as one literal argument", async () => {
-	const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
 	await using tmp = await TempDir.create();
 	const npm = tmp.path();
 	const bin = path.join(npm, "node_modules", "@welink", "welink-cli");
@@ -35,14 +34,8 @@ it("bypasses npm batch launchers and preserves multiline WeLink replies as one l
 	const node = path.join(npm, "node.exe");
 	await Bun.write(node, "node");
 	await fs.chmod(node, 0o755);
-	const command = findReplyCli(searchPath);
-	expect(command).toEqual([node, wrapper]);
-	if (!command) throw new Error("missing wrapper");
-	expect(await sendReply([process.execPath, ...command.slice(1)], {}, "123", "hi & 100%", () => true)).toBeUndefined();
-	expect(debug).toHaveBeenCalledWith(
-		"WeLink send-to-group exited successfully",
-		expect.objectContaining({ resultCode: "0", exitCode: 0 }),
-	);
+	expect(findReplyCli(searchPath)).toEqual([node, wrapper]);
+	expect(await sendReply([process.execPath, wrapper], {}, "123", "hi & 100%", () => true)).toBeUndefined();
 });
 
 it("accepts long WeLink successes but stops on a long rejection despite exit zero, without logging receipt data", async () => {

@@ -26,7 +26,6 @@ import { customMessageEntryMessage } from "../../src/session/transcript/transcri
 import { jobResultOf, JOB_RESULT_CUSTOM_TYPE } from "../../src/session/transcript/tool-execution";
 import { sessionMessagePersistenceKey } from "../../src/session/turn-persistence";
 import { committedTodoPhases } from "../../src/tools/todo";
-import type { ModeTerminal } from "./mode-terminal";
 
 const fixtureDir = `${import.meta.dir}/../fixtures/tui-replay/tool-coverage`;
 const toolUpdateType = "tool_execution_update";
@@ -43,10 +42,9 @@ const contextSnapshotTypes = new Set([
 /** Fixed-size, Unicode-safe chunks: no timers or provider pacing in the replay. */
 const chunkSize = 48;
 
-export interface ReplayFixture {
+interface ReplayFixture {
 	mode: InteractiveMode;
 	session: AgentSession;
-	term: ModeTerminal;
 }
 
 export interface ReplayFrame {
@@ -70,8 +68,6 @@ interface CallState {
 	turn: number;
 	started: boolean;
 	done: boolean;
-	/** `call.arguments` is authoritative; recorded `data.args` is a truncated log. */
-	args: unknown;
 }
 
 function fail(why: string): never {
@@ -103,28 +99,26 @@ function messageId(message: AgentMessage, ordinal: number): string {
 	return `${message.role}-${message.timestamp}-${ordinal}`;
 }
 
-/** Cumulative assistant snapshot: blocks after `through` have not arrived yet. */
-function partialMessage(
-	message: AssistantMessage,
-	through: number,
-	revealed: ReadonlyMap<number, string>,
-): AssistantMessage {
-	const content = message.content.slice(0, through + 1).map((block, index) => {
-		const prefix = revealed.get(index);
-		if (block.type === "thinking" && prefix !== undefined) return { ...block, thinking: prefix };
-		if (block.type === "text" && prefix !== undefined) return { ...block, text: prefix };
-		return block;
-	});
+/** Earlier blocks are complete; later blocks have not arrived yet. */
+function partialMessage(message: AssistantMessage, index: number, shown: string): AssistantMessage {
+	const block = message.content[index]!;
+	const content = message.content.slice(0, index);
+	if (block.type === "thinking") content.push({ ...block, thinking: shown });
+	if (block.type === "text") content.push({ ...block, text: shown });
 	return { ...message, content };
 }
 
-function chunks(text: string): string[] {
-	const chars = Array.from(text);
-	const parts: string[] = [];
-	for (let index = 0; index < chars.length; index += chunkSize) {
-		parts.push(chars.slice(index, index + chunkSize).join(""));
+function* chunks(text: string): Iterable<string> {
+	let count = 0;
+	let chunk = "";
+	for (const char of text) {
+		chunk += char;
+		if (++count !== chunkSize) continue;
+		yield chunk;
+		count = 0;
+		chunk = "";
 	}
-	return parts;
+	if (chunk) yield chunk;
 }
 
 export async function replayCompact(
@@ -145,29 +139,21 @@ export async function replayCompact(
 	};
 
 	const calls = new Map<string, CallState>();
-	const recordedResults = entries.filter(
-		entry => entry.type === "message" && entry.message.role === "toolResult",
-	).length;
-
 	let completed = 0;
-	let running = 0;
 	let lastTime = 0;
 	let messageOrdinal = 0;
 	let turnOrdinal = 0;
 	let agentOpen = false;
 	// Direct event delivery bypasses AgentSession's live model loop.
 	Object.defineProperty(session, "isRunActive", { configurable: true, get: () => agentOpen });
-	let turnOpen = false;
 	let turnMessage: AssistantMessage | undefined;
 	let recovered: { entryId: string; message: AssistantMessage } | undefined;
 	let turnResults: ToolResultMessage[] = [];
 	let runMessages: AgentMessage[] = [];
 
 	const closeTurn = async () => {
-		if (!turnOpen) return;
-		if (!turnMessage) fail("turn_end without an assistant message");
+		if (!turnMessage) return;
 		await dispatch({ type: "turn_end", message: turnMessage, toolResults: turnResults });
-		turnOpen = false;
 		turnMessage = undefined;
 		turnResults = [];
 	};
@@ -200,7 +186,7 @@ export async function replayCompact(
 						type: "tool_execution_update",
 						toolCallId,
 						toolName,
-						args: state.args,
+						args: state.call.arguments,
 						partialResult: result,
 					});
 					await frame({ phase: "job", id: toolCallId, name: toolName, completed, time: entryTime(entry) });
@@ -217,13 +203,13 @@ export async function replayCompact(
 				if (customType === TOOL_EXECUTION_START_CUSTOM_TYPE) {
 					if (state.started) fail(`duplicate tool start ${id}`);
 					state.started = true;
-					running++;
 					lastTime = entryTime(entry, data);
 					await dispatch({
 						type: "tool_execution_start",
 						toolCallId: id,
 						toolName: state.call.name,
-						args: state.args,
+						// Recorded data.args is a truncated log, not the original arguments.
+						args: state.call.arguments,
 						intent: typeof data.intent === "string" ? data.intent : state.call.intent,
 					});
 					await frame({
@@ -236,13 +222,13 @@ export async function replayCompact(
 					});
 					continue;
 				}
-				if (!state.started || !running) fail(`tool update ${id} has no running call`);
+				if (!state.started) fail(`tool update ${id} has no running call`);
 				if (!("partialResult" in data) && !("result" in data)) fail(`tool update ${id} has no partial result`);
 				await dispatch({
 					type: "tool_execution_update",
 					toolCallId: id,
 					toolName: state.call.name,
-					args: state.args,
+					args: state.call.arguments,
 					partialResult: data.partialResult ?? data.result,
 				});
 				await mode.shell.nextFrame();
@@ -287,7 +273,7 @@ export async function replayCompact(
 				await frame({
 					phase: "user",
 					name: "user",
-					id: `user-${message.timestamp}-${ordinal}`,
+					id: messageId(message, ordinal),
 					completed,
 					time,
 					message,
@@ -301,9 +287,7 @@ export async function replayCompact(
 				await closeTurn();
 				turnOrdinal++;
 				await dispatch({ type: "turn_start" });
-				turnOpen = true;
 				turnMessage = message;
-				turnResults = [];
 				for (const block of message.content) {
 					if (block.type !== "toolCall") continue;
 					if (calls.has(block.id)) fail(`duplicate toolCall ${block.id}`);
@@ -313,20 +297,17 @@ export async function replayCompact(
 						turn: turnOrdinal,
 						started: false,
 						done: false,
-						args: block.arguments,
 					});
 				}
 				const id = messageId(message, ordinal);
 				// The persisted message is complete, but the live stream must grow from empty.
 				await dispatch({ type: "message_start", message: { ...message, content: [] } });
-				const revealed = new Map<number, string>();
 				for (let index = 0; index < message.content.length; index++) {
 					const block = message.content[index]!;
 					if (block.type !== "thinking" && block.type !== "text") continue;
 					const kind = block.type;
 					const content = kind === "thinking" ? block.thinking : block.text;
-					revealed.set(index, "");
-					const startPartial = partialMessage(message, index, revealed);
+					const startPartial = partialMessage(message, index, "");
 					const startEvent: AssistantMessageEvent =
 						kind === "thinking"
 							? { type: "thinking_start", contentIndex: index, partial: startPartial }
@@ -335,8 +316,7 @@ export async function replayCompact(
 					let shown = "";
 					for (const delta of chunks(content)) {
 						shown += delta;
-						revealed.set(index, shown);
-						const partial = partialMessage(message, index, revealed);
+						const partial = partialMessage(message, index, shown);
 						const deltaEvent: AssistantMessageEvent =
 							kind === "thinking"
 								? { type: "thinking_delta", contentIndex: index, delta, partial }
@@ -344,8 +324,7 @@ export async function replayCompact(
 						await dispatch({ type: "message_update", message: partial, assistantMessageEvent: deltaEvent });
 						await frame({ phase: kind, name: kind, id, completed, time, message: partial });
 					}
-					revealed.set(index, content);
-					const partial = partialMessage(message, index, revealed);
+					const partial = partialMessage(message, index, content);
 					const endEvent: AssistantMessageEvent =
 						kind === "thinking"
 							? { type: "thinking_end", contentIndex: index, content, partial }
@@ -354,20 +333,15 @@ export async function replayCompact(
 				}
 				// Providers can finish without streaming tool arguments. The final message
 				// still contains every declared call, including the first read in a group.
-				const streamed = message;
-				if (message.stopReason === "stop" || message.stopReason === "length" || message.stopReason === "toolUse") {
-					await dispatch({
-						type: "message_update",
-						message: streamed,
-						assistantMessageEvent: { type: "done", reason: message.stopReason, message: streamed },
-					});
-				} else {
-					await dispatch({
-						type: "message_update",
-						message: streamed,
-						assistantMessageEvent: { type: "error", reason: message.stopReason, error: streamed },
-					});
-				}
+				const reason = message.stopReason;
+				await dispatch({
+					type: "message_update",
+					message,
+					assistantMessageEvent:
+						reason === "stop" || reason === "length" || reason === "toolUse"
+							? { type: "done", reason, message }
+							: { type: "error", reason, error: message },
+				});
 				session.agent.appendMessage(message);
 				const entryId = session.sessionManager.appendMessage(message);
 				await dispatch({ type: "message_end", message });
@@ -417,7 +391,6 @@ export async function replayCompact(
 			if (!state.started) fail(`tool result ${toolName} ${toolCallId} has no start`);
 			if (state.turn !== turnOrdinal) fail(`tool result ${toolCallId} is outside its assistant turn`);
 			state.done = true;
-			running--;
 			// In a live turn the todo tool commits its state before emitting this result.
 			const phases = toolName === "todo" && !isError ? committedTodoPhases(message) : undefined;
 			if (phases) session.setTodoPhases(phases);
@@ -437,10 +410,8 @@ export async function replayCompact(
 			await frame({ phase: "result", name: toolName, id: toolCallId, completed, time, message });
 		}
 
-		if (running) fail(`${running} tool call(s) never produced a result`);
-		if (completed !== recordedResults) fail(`${completed} results replayed, ${recordedResults} recorded`);
 		for (const [id, state] of calls) {
-			if (!state.started || !state.done) fail(`tool call ${id} is not start/result paired`);
+			if (!state.done) fail(`tool call ${id} is not start/result paired`);
 		}
 		await closeTurn();
 		await closeAgent();

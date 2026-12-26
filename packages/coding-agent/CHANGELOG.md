@@ -37,9 +37,6 @@
 
 - New tabs open in Tern when available and enabled, even with Chrome Relay or a browser endpoint configured. Explicit browser choices and attached tabs still take precedence.
 - In regular and intranet sessions, OMP can select `jch-web-api` for website data queries and API analysis without a slash command. `/skill:jch-web-api` remains available, including in manual-only `--pi` mode.
-- OpenCode Go 订阅用户可选择 `jch/free`，优先使用预计最快的免费聊天模型，同一模型按原有账号策略尝试后仍失败时自动换模型。
-- 调试日志可查看 `jch/free` 每次选用的模型、耗时、失败和切换原因，以及换账号重试时的匿名凭据编号。
-- `omp updatefree` 手动测速并保存免费模型排名，支持 `--runs N`；不后台测速，不改模型白名单。
 
 - Linux 内网版每 5 分钟检查一次共享程序，替换后提醒重启，文件暂不可用时提醒暂勿退出。
 
@@ -136,6 +133,7 @@
 
 ### Fixed
 
+- Tern 主会话的 `tok/s` 现在计入正在输出的子代理，主代理等待时也会更新；单独查看子代理仍只显示自身速度。
 - `--pi` 手动调用技能后可读取该技能的附属文件；恢复需求模式的查证工作者时仍按本次启动的只读知识库权限运行。
  - `--max-context` 下，回答达到输出上限或查完资料只写出多行标题时自动接着回答，无需手动发送“继续”。
 - `--max-context` 自动压缩改用其他方式成功后不再误裁剪下一次请求；持续重试中遇到新错误时仍可按配置切换模型。
@@ -143,8 +141,6 @@
 - Write errors identify the target path when it is a directory, including when a batch fails after earlier writes.
 - Live Bash progress no longer resends an unchanged frame after a stale revision read.
 - 打包应用嵌入 SDK 时不再误启动宿主程序；可复用已有 OMP 后台服务，服务不可用时文件追踪不再让命令等待 10 秒。
-- `jch/free` 可查看实际模型的上下文用量，切换模型时说明原因；长对话先利用更大的免费窗口，再按设置压缩。固定子代理和 `completion()` 复用 Go 登录，不转用付费备用模型；免费资格过期时重新核对。
-- `jch/free` now checks the official Go catalog before using verified bundled free models when no cache exists. `omp updatefree` reports catalog save failures, and restarting no longer restores the superseded list.
 - A session disposed while MCP servers are still being discovered no longer starts those servers afterward.
 - 同一进程中的多个 SDK 会话新建同名子代理时自动分配数字后缀，不再因重名启动失败，也不影响原代理的追问。
 - WeLink 在等待退出确认时暂停群消息轮询；拒绝或取消退出后继续处理期间的群消息，确认退出后停止轮询。

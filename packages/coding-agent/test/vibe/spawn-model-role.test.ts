@@ -36,6 +36,27 @@ async function spawnAndCaptureOptions(cli: VibeCli, settings: Settings, name?: s
 	return captured.promise;
 }
 
+async function writeWorkerTranscript(parentFile: string, cwd: string, id: string, agent: string) {
+	const timestamp = new Date().toISOString();
+	const records = [
+		{ type: "session", version: CURRENT_SESSION_VERSION, id, cwd, timestamp, parentSession: parentFile },
+		{
+			type: "session_init",
+			id: "init",
+			parentId: null,
+			timestamp,
+			systemPrompt: [],
+			task: "Inspect the project",
+			tools: ["read"],
+			agent,
+		},
+	];
+	await Bun.write(
+		path.join(parentFile.slice(0, -6), `${id}.jsonl`),
+		`${records.map(entry => JSON.stringify(entry)).join("\n")}\n`,
+	);
+}
+
 describe("vibe worker spawn options", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -206,31 +227,7 @@ describe("vibe worker spawn options", () => {
 			await fs.mkdir(artifacts, { recursive: true });
 			const id = "TeamWorker";
 			const childSessionFile = `${id}.jsonl`;
-			await Bun.write(
-				path.join(artifacts, childSessionFile),
-				[
-					{
-						type: "session",
-						version: CURRENT_SESSION_VERSION,
-						id,
-						cwd: temp.path(),
-						timestamp: new Date().toISOString(),
-						parentSession: parentFile,
-					},
-					{
-						type: "session_init",
-						id: "init",
-						parentId: null,
-						timestamp: new Date().toISOString(),
-						systemPrompt: [],
-						task: "Work",
-						tools: ["read"],
-						agent: "task",
-					},
-				]
-					.map(entry => JSON.stringify(entry))
-					.join("\n") + "\n",
-			);
+			await writeWorkerTranscript(parentFile, temp.path(), id, "task");
 			const base = { version: 1, ownerId: MAIN_AGENT_ID, parentSessionId: manager.getSessionId() };
 			manager.appendCustomEntry(VIBE_LIFECYCLE_CUSTOM_TYPE, {
 				...base,
@@ -301,8 +298,7 @@ describe("vibe worker spawn options", () => {
 		try {
 			await manager.ensureOnDisk();
 			const parentFile = manager.getSessionFile()!;
-			const artifacts = parentFile.slice(0, -6);
-			await fs.mkdir(artifacts, { recursive: true });
+			await fs.mkdir(parentFile.slice(0, -6), { recursive: true });
 			const base = { version: 1, ownerId: MAIN_AGENT_ID, parentSessionId: manager.getSessionId() };
 			const fixtures = [
 				{ id: "TeamReviewer", cli: "reviewer", agent: "reviewer" },
@@ -327,31 +323,7 @@ describe("vibe worker spawn options", () => {
 					id: fixture.id,
 					turn: 1,
 				});
-				await Bun.write(
-					path.join(artifacts, childSessionFile),
-					[
-						{
-							type: "session",
-							version: CURRENT_SESSION_VERSION,
-							id: fixture.id,
-							cwd: temp.path(),
-							timestamp: new Date().toISOString(),
-							parentSession: parentFile,
-						},
-						{
-							type: "session_init",
-							id: "init",
-							parentId: null,
-							timestamp: new Date().toISOString(),
-							systemPrompt: [],
-							task: "Review",
-							tools: ["read"],
-							agent: fixture.agent,
-						},
-					]
-						.map(entry => JSON.stringify(entry))
-						.join("\n") + "\n",
-				);
+				await writeWorkerTranscript(parentFile, temp.path(), fixture.id, fixture.agent);
 			}
 			const parent = vibeParent(jobs, {
 				sessionManager: manager,

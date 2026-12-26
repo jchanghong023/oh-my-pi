@@ -28,7 +28,6 @@ import { isEnoent, logger, prompt, toError, untilAborted } from "@oh-my-pi/pi-ut
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { extractTextContent } from "../commit/utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import { isJchFree } from "../config/jch-free";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	expandRoleAlias,
@@ -140,10 +139,9 @@ function formatImageBlock(localUrl: string, description: string): string {
  * Offline mode (`models.offline`) keeps every candidate on the active model's provider.
  */
 function resolveVisionModel(deps: DescribeAttachedImagesDeps): Model<Api> | undefined {
-	const candidates = cfgOffline.get(deps.settings)
+	const available = cfgOffline.get(deps.settings)
 		? deps.modelRegistry.getAvailableForProviders(new Set([deps.activeModel.provider]))
 		: deps.modelRegistry.getAvailable();
-	const available = candidates.filter(model => !isJchFree(model));
 	if (available.length === 0) return undefined;
 	const preferences = getModelMatchPreferences(deps.settings);
 	const resolvePattern = (pattern: string | undefined): Model<Api> | undefined => {

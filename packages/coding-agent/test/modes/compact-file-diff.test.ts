@@ -621,8 +621,8 @@ describe("CompactFileDiff live rendering", () => {
 		const diff = makeDiff(() => 4, [], [], undefined, focus);
 		deliver(diff, editEvent("focus", path.resolve("focus.ts")));
 		focus.node = new UiNode("input", { text: "", cursor: 0 });
-		expect(diff.toggle()).toBe(true);
-		expect(diff.expanded()).toBe(true);
+		diff.toggle();
+		expect(text(diff)).toContain("focus.ts · 1/1");
 	});
 
 	it.each(["bash", "eval"] as const)(

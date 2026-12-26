@@ -696,8 +696,20 @@ describe("AgentSession scheduled prompts", () => {
 	});
 
 	it.each([
-		["text", (session: AgentSession, text: string) => session.takeQueuedMessage(text, "followUp")?.text === text],
-		["identity", (session: AgentSession) => session.withdrawQueuedMessage(session.agent.peekFollowUpQueue().at(-1)!)],
+		[
+			"text",
+			(session: AgentSession, text: string) => expect(session.takeQueuedMessage(text, "followUp")?.text).toBe(text),
+		],
+		[
+			"identity",
+			(session: AgentSession) =>
+				expect(session.withdrawQueuedMessage(session.agent.peekFollowUpQueue().at(-1)!)).toBe(true),
+		],
+		[
+			"clearQueue",
+			(session: AgentSession, text: string) =>
+				expect(session.clearQueue().followUp.map(message => message.text)).toEqual([text]),
+		],
 	] as const)("retires a queued schedule taken back by %s", async (_, withdraw) => {
 		const time = manualClock();
 		const parked = parkResponse("interrupted task");
@@ -713,37 +725,7 @@ describe("AgentSession scheduled prompts", () => {
 			const scheduled = await queueDueSchedule(session, time, text);
 			expect(session.scheduledPrompts.prompts.map(prompt => prompt.id)).toEqual([scheduled.id]);
 
-			expect(withdraw(session, text)).toBe(true);
-			expect(session.scheduledPrompts.prompts).toEqual([]);
-
-			parked.release();
-			await running;
-			await session.waitForRunEnd();
-			await time.advance(BUSY_RETRY_MS);
-			expect(session.getQueuedMessages().followUp).toEqual([]);
-			expect(mock.calls).toHaveLength(1);
-		} finally {
-			parked.release();
-			session.scheduledPrompts.stop();
-		}
-	});
-
-	it("retires a queued schedule taken back with a plain clearQueue", async () => {
-		const time = manualClock();
-		const parked = parkResponse("interrupted task");
-		const { session, mock } = createTestSession({
-			config: { scheduledPromptClock: time.clock },
-			responses: [parked.respond],
-		});
-		onDispose(parked.release);
-		const running = session.prompt("previous task");
-		try {
-			await parked.entered;
-			const text = "clear me back";
-			const scheduled = await queueDueSchedule(session, time, text);
-			expect(session.scheduledPrompts.prompts.map(prompt => prompt.id)).toEqual([scheduled.id]);
-
-			expect(session.clearQueue().followUp.map(message => message.text)).toEqual([text]);
+			withdraw(session, text);
 			expect(session.scheduledPrompts.prompts).toEqual([]);
 
 			parked.release();

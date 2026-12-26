@@ -10,16 +10,6 @@ import { useModeHarness } from "../helpers/tcodingagen19";
 describe("persisted Vibe mode restoration", () => {
 	const h = useModeHarness({ session: () => ({ createVibeTools: () => [] }) });
 
-	it("clears a retired /proposal session instead of activating ordinary /vibe", async () => {
-		const manager = h.session.sessionManager;
-		manager.appendModeChange("vibe", { workModeId: "proposal" });
-
-		await h.mode.init({ suppressWelcomeIntro: true });
-
-		expect(h.session.getVibeModeState()).toBeUndefined();
-		expect(manager.buildSessionContext().mode).toBe("none");
-	});
-
 	it("does not activate a new mode before the unsupported mode's exit is durable", async () => {
 		const { mode, session } = h;
 		const manager = session.sessionManager;
@@ -37,10 +27,10 @@ describe("persisted Vibe mode restoration", () => {
 		expect(session.getVibeModeState()).toEqual({ enabled: true, workModeId: "team" });
 	});
 
-	it("retires persisted workers even across branches before another mode can reuse them", async () => {
+	it("retires /proposal and its workers across branches before another mode can reuse them", async () => {
 		const { mode, session } = h;
 		const manager = session.sessionManager;
-		const retiredMode = manager.appendModeChange("vibe", { workModeId: "unknown-legacy-work-mode" });
+		const retiredMode = manager.appendModeChange("vibe", { workModeId: "proposal" });
 		await manager.ensureOnDisk();
 		const parentFile = manager.getSessionFile()!;
 		const workerIds = ["retired-off-branch-worker", "retired-on-branch-worker"];

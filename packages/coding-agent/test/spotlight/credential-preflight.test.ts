@@ -7,6 +7,7 @@ import { AuthStorage, SqliteAuthCredentialStore } from "../../src/session/auth-s
 import { spotlightSessionAccess } from "../../src/spotlight/access";
 import { SPOTLIGHT_CLOUD_ORIGIN, SpotlightClient, spotlightAccess } from "../../src/spotlight/client";
 import { peekStencilAuth } from "../../src/stencil/credential";
+import { saveEnv } from "../helpers/t-coding-agen-41";
 
 const CLOUD_ISSUER = "https://auth.stencil.so";
 const CLOUD_SPOTLIGHT_URL = `${SPOTLIGHT_CLOUD_ORIGIN}/v1/spotlight`;
@@ -73,20 +74,44 @@ describe("Spotlight Cloud credential preflight", () => {
 		}
 	});
 
-	test("the request skips a refused first Cloud login and uses the later account", async () => {
-		const refused = jwt(CLOUD_ISSUER, "refused-account");
-		const usable = jwt(CLOUD_ISSUER, "usable-account");
-		const auth = await storageWith([refused, usable]);
+	async function withLogins(tokens: string[], run: (auth: AuthStorage, storage: AgentStorageApi) => Promise<void>) {
+		const auth = await storageWith(tokens);
 		const cache = new Map<string, string>();
 		const storage = {
 			getCache: (key: string) => cache.get(key) ?? null,
 			setCache: (key: string, value: string) => void cache.set(key, value),
 		} as unknown as AgentStorageApi;
-		const savedKey = Bun.env.STENCIL_CLOUD_API_KEY;
-		const savedIssuer = Bun.env.STENCIL_AUTH_URL;
+		const restore = saveEnv(["STENCIL_CLOUD_API_KEY", "STENCIL_AUTH_URL"]);
 		delete Bun.env.STENCIL_CLOUD_API_KEY;
 		delete Bun.env.STENCIL_AUTH_URL;
 		try {
+			await run(auth, storage);
+		} finally {
+			restore();
+			auth.close();
+		}
+	}
+
+	async function rank(auth: AuthStorage, storage: AgentStorageApi) {
+		const seen: string[] = [];
+		const client = new SpotlightClient({
+			url: CLOUD_SPOTLIGHT_URL,
+			timeoutMs: 1_000,
+			credentialStorage: auth,
+			storage,
+			fetch: (async (_input: string | URL | Request, init?: RequestInit) => {
+				seen.push(new Headers(init?.headers).get("authorization") ?? "");
+				return Response.json({ answers: { q: { scores: [1] } }, usage: { input_tokens: 1 } });
+			}) as unknown as typeof fetch,
+		});
+		await client.rank({ state: {}, source: "test", items: ["line"], questions: { q: "probe" } });
+		return seen;
+	}
+
+	test("the request skips a refused first Cloud login and uses the later account", async () => {
+		const refused = jwt(CLOUD_ISSUER, "refused-account");
+		const usable = jwt(CLOUD_ISSUER, "usable-account");
+		await withLogins([refused, usable], async (auth, storage) => {
 			// Record the first login's refusal at the same endpoint and in the same verdict cache the request uses.
 			await new SpotlightClient({
 				url: CLOUD_SPOTLIGHT_URL,
@@ -99,46 +124,18 @@ describe("Spotlight Cloud credential preflight", () => {
 						{ status: 403 },
 					)) as unknown as typeof fetch,
 			}).probeAccess();
-			const seen: string[] = [];
-			const client = new SpotlightClient({
-				url: CLOUD_SPOTLIGHT_URL,
-				timeoutMs: 1_000,
-				credentialStorage: auth,
-				storage,
-				fetch: (async (_input: string | URL | Request, init?: RequestInit) => {
-					seen.push(new Headers(init?.headers).get("authorization") ?? "");
-					return Response.json({ answers: { q: { scores: [1] } }, usage: { input_tokens: 1 } });
-				}) as unknown as typeof fetch,
-			});
-			await client.rank({ state: {}, source: "test", items: ["line"], questions: { q: "probe" } });
-			expect(seen).toEqual([`Bearer ${usable}`]);
-		} finally {
-			if (savedKey === undefined) delete Bun.env.STENCIL_CLOUD_API_KEY;
-			else Bun.env.STENCIL_CLOUD_API_KEY = savedKey;
-			if (savedIssuer === undefined) delete Bun.env.STENCIL_AUTH_URL;
-			else Bun.env.STENCIL_AUTH_URL = savedIssuer;
-			auth.close();
-		}
+			expect(await rank(auth, storage)).toEqual([`Bearer ${usable}`]);
+		});
 	});
 
 	test("a later granted account does not reorder the stored login order", async () => {
 		const unresolved = jwt(CLOUD_ISSUER, "unresolved-account");
 		const grantedToken = jwt(CLOUD_ISSUER, "granted-account");
-		const auth = await storageWith([unresolved, grantedToken]);
-		const cache = new Map<string, string>();
-		const storage = {
-			getCache: (key: string) => cache.get(key) ?? null,
-			setCache: (key: string, value: string) => void cache.set(key, value),
-		} as unknown as AgentStorageApi;
-		const settings = Settings.isolated(
-			{ "spotlight.experiment.enabled": true, "spotlight.url": CLOUD_SPOTLIGHT_URL },
-			{ storage },
-		);
-		const savedKey = Bun.env.STENCIL_CLOUD_API_KEY;
-		const savedIssuer = Bun.env.STENCIL_AUTH_URL;
-		delete Bun.env.STENCIL_CLOUD_API_KEY;
-		delete Bun.env.STENCIL_AUTH_URL;
-		try {
+		await withLogins([unresolved, grantedToken], async (auth, storage) => {
+			const settings = Settings.isolated(
+				{ "spotlight.experiment.enabled": true, "spotlight.url": CLOUD_SPOTLIGHT_URL },
+				{ storage },
+			);
 			// Only the later login is known to work; the first has no verdict yet.
 			await new SpotlightClient({
 				url: CLOUD_SPOTLIGHT_URL,
@@ -150,47 +147,19 @@ describe("Spotlight Cloud credential preflight", () => {
 			expect(spotlightAccess(CLOUD_SPOTLIGHT_URL, grantedToken, storage)).toBe("granted");
 			// The preflight reports the first login's open verdict, not the later grant.
 			expect(spotlightSessionAccess(settings, auth, "anthropic", {})).toBe("unknown");
-			const seen: string[] = [];
-			const client = new SpotlightClient({
-				url: CLOUD_SPOTLIGHT_URL,
-				timeoutMs: 1_000,
-				credentialStorage: auth,
-				storage,
-				fetch: (async (_input: string | URL | Request, init?: RequestInit) => {
-					seen.push(new Headers(init?.headers).get("authorization") ?? "");
-					return Response.json({ answers: { q: { scores: [1] } }, usage: { input_tokens: 1 } });
-				}) as unknown as typeof fetch,
-			});
-			await client.rank({ state: {}, source: "test", items: ["line"], questions: { q: "probe" } });
 			// Both the request and the preflight keep the earlier account: a later grant does not jump the queue.
-			expect(seen).toEqual([`Bearer ${unresolved}`]);
-		} finally {
-			if (savedKey === undefined) delete Bun.env.STENCIL_CLOUD_API_KEY;
-			else Bun.env.STENCIL_CLOUD_API_KEY = savedKey;
-			if (savedIssuer === undefined) delete Bun.env.STENCIL_AUTH_URL;
-			else Bun.env.STENCIL_AUTH_URL = savedIssuer;
-			auth.close();
-		}
+			expect(await rank(auth, storage)).toEqual([`Bearer ${unresolved}`]);
+		});
 	});
 
 	test("a 402 for the first Cloud login lets the next access check try a later account", async () => {
 		const refused = jwt(CLOUD_ISSUER, "refused-account");
 		const usable = jwt(CLOUD_ISSUER, "usable-account");
-		const auth = await storageWith([refused, usable]);
-		const cache = new Map<string, string>();
-		const storage = {
-			getCache: (key: string) => cache.get(key) ?? null,
-			setCache: (key: string, value: string) => void cache.set(key, value),
-		} as unknown as AgentStorageApi;
-		const settings = Settings.isolated(
-			{ "spotlight.experiment.enabled": true, "spotlight.url": CLOUD_SPOTLIGHT_URL },
-			{ storage },
-		);
-		const savedKey = Bun.env.STENCIL_CLOUD_API_KEY;
-		const savedIssuer = Bun.env.STENCIL_AUTH_URL;
-		delete Bun.env.STENCIL_CLOUD_API_KEY;
-		delete Bun.env.STENCIL_AUTH_URL;
-		try {
+		await withLogins([refused, usable], async (auth, storage) => {
+			const settings = Settings.isolated(
+				{ "spotlight.experiment.enabled": true, "spotlight.url": CLOUD_SPOTLIGHT_URL },
+				{ storage },
+			);
 			const denied = new SpotlightClient({
 				url: CLOUD_SPOTLIGHT_URL,
 				timeoutMs: 1_000,
@@ -218,12 +187,6 @@ describe("Spotlight Cloud credential preflight", () => {
 			});
 			await granted.probeAccess();
 			expect(spotlightSessionAccess(settings, auth, "anthropic", {})).toBe("granted");
-		} finally {
-			if (savedKey === undefined) delete Bun.env.STENCIL_CLOUD_API_KEY;
-			else Bun.env.STENCIL_CLOUD_API_KEY = savedKey;
-			if (savedIssuer === undefined) delete Bun.env.STENCIL_AUTH_URL;
-			else Bun.env.STENCIL_AUTH_URL = savedIssuer;
-			auth.close();
-		}
+		});
 	});
 });

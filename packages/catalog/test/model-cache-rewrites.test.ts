@@ -1,5 +1,5 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it, spyOn, setDefaultTimeout } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -27,9 +27,6 @@ const TTL_MS = 24 * 60 * 60 * 1000;
 const P = "rewrite-test";
 const COLUMNS =
 	"provider_id, version, materialization_policy, updated_at, authoritative, static_fingerprint, header_omitted_model_ids, unrestorable_header_model_ids, header_restore_version";
-
-// Rewrites every bundled provider's rows into one SQLite file; 16 parallel workers on Windows make 5s flaky.
-setDefaultTimeout(30_000);
 
 function spec(id: string, provider = P): ModelSpec<"openai-completions"> {
 	return {
@@ -528,8 +525,8 @@ it("opens the persistent model cache when the shared-memory database cannot be c
 	const map = spyOn(dirs, "intranetFallbackPath").mockImplementation(file => (file === logical ? dbPath : undefined));
 	try {
 		using _pin = retainModelCacheConnection(logical);
-		expect(write(1000, ["fallback"], true, P, logical)).not.toBe("failed");
-		expect(payloadRow(dbPath, P)?.updated_at).toBe(1000);
+		write(1000, ["fallback"], true, P, logical);
+		expect(readModelCache(P, TTL_MS, () => 1500, dbPath)?.models[0]?.id).toBe("fallback");
 		expect(readModelCache(P, TTL_MS, () => 1500, logical)?.models[0]?.id).toBe("fallback");
 		expect(await fs.readFile(blocked, "utf8")).toBe("not a directory");
 	} finally {

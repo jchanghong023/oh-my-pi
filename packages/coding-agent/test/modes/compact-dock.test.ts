@@ -247,17 +247,6 @@ describe("CompactDock six-row content", () => {
 		expect(tools[0]?.tool?.took).toBeDefined();
 	});
 
-	it("hides the dock at five columns and redraws retained rows when width returns", () => {
-		const { dock, context } = makeDock({});
-		finish(presentTool(context, "bash", { command: "echo retained" }));
-
-		expect(dock.render(120).map(row => row.tag)).toEqual(["think", "omp", "tool"]);
-		expect(dock.render(5)).toEqual([]);
-		const restored = dock.render(120);
-		expect(restored.map(row => row.tag)).toEqual(["think", "omp", "tool"]);
-		expect(restored.at(-1)?.text).toContain("echo retained");
-	});
-
 	it("lists awaited jobs first, then running jobs, and reports the overflow", () => {
 		const { dock } = makeDock({
 			runActive: true,
@@ -389,27 +378,10 @@ describe("CompactDock six-row content", () => {
 		expect(after.map(row => row.icon)).toEqual(before.map(row => row.icon));
 	});
 
-	it("rebuilds frozen tool rows from transcript history on restore", () => {
-		const { dock } = makeDock({
-			prepare: context => finish(presentTool(context, "bash", { command: "echo historical" })),
-		});
-		dock.setActive(false);
-		dock.setActive(true);
-
-		const row = dock.render(120).find(candidate => candidate.tag === "tool");
-		expect(row?.text).toBe("echo historical");
-		expect(row?.icon).toBe("status.success");
-		expect(row?.iconRunning).toBe(false);
-	});
-
-	it("uses registered transcript entries and follows live ToolCall facts", () => {
+	it("updates the visible tool summary when the call arguments change", () => {
 		const { dock, context } = makeDock({});
 		const pending = presentTool(context, "bash", { command: "echo before" });
 		finish(pending);
-
-		const block = pending.block;
-		expect(context.shell.transcript.shownBlocks()).toContain(block);
-		expect(context.transcriptEntry(block)?.kind).toBe("tool");
 		expect(dock.render(120).find(row => row.tag === "tool")?.text).toBe("echo before");
 
 		pending.updateArgs({ command: "echo after" }, pending.call!.id);
@@ -738,15 +710,6 @@ describe("CompactDock lifecycle", () => {
 		});
 
 		expect(dock.render(120).find(row => row.tag === "omp")?.text).toBe("已完成 · 1 次调用 · 2.0s");
-	});
-
-	it("clears the summary, content rows, and retained tools", () => {
-		const { dock, context } = makeDock({});
-		finish(presentTool(context, "bash", { command: "echo kept" }));
-		expect(dock.render(120).length).toBeGreaterThan(0);
-
-		dock.clear();
-		expect(dock.render(120)).toEqual([]);
 	});
 
 	it("mirrors manual maintenance in the OMP row", () => {

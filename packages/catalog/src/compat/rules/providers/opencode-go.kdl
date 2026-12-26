@@ -5,7 +5,6 @@ provider "opencode-go" {
 	env "OPENCODE_API_KEY"
 	dynamic-models-authoritative #true
 	// Official Go catalog, 2026-12-17: zero text and cache rates, monthly_usage=null.
-	// Only for bundled fallback; a live catalog or saved snapshot supersedes this list.
 	models "beam-contributor" "iceman-contributor-free" "subq-savant-1.4-free" {
 		pricing-status "free"
 	}

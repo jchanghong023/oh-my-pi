@@ -3,14 +3,11 @@ import * as path from "node:path";
 import type { Api, AssistantMessage, Model, RawSseEvent } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import { Effort } from "@oh-my-pi/pi-ai";
-import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { cfgRetryFallbackChains, cfgRetryMaxRetries } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 import { cfgOffline } from "../../src/config/auxiliary-model-policy";
-import * as freeCandidates from "../../src/config/free-candidates";
-import { JCH_FREE_MODEL } from "../../src/config/jch-free";
 import type { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { RawSseDebugBuffer } from "../../src/debug/raw-sse-buffer";
@@ -823,94 +820,6 @@ describe("runEvalCompletion", () => {
 		} finally {
 			vi.useRealTimers();
 		}
-	});
-});
-
-describe("runEvalCompletion jch/free", () => {
-	it.each([undefined, "@fastrole", "m1"])("routes the selected free model (%s) to OpenCode Go", async model => {
-		const go = makeModel("opencode-go", "test-free", { cost: JCH_FREE_MODEL.cost });
-		vi.spyOn(freeCandidates, "getFreeCandidates").mockResolvedValue({
-			models: [go],
-			refreshed: true,
-			discoveryFailed: false,
-		});
-		const paid = mockCompletions(0);
-		const stream = vi.spyOn(ai, "streamSimple").mockImplementation(() => {
-			const stream = new AssistantMessageEventStream();
-			stream.push({
-				type: "done",
-				reason: "toolUse",
-				message: {
-					...assistant({ stopReason: "toolUse", toolCall: { name: "respond", arguments: { answer: 42 } } }),
-					provider: go.provider,
-					model: go.id,
-				},
-			});
-			return stream;
-		});
-		const sessionManager = SessionManager.inMemory();
-		const session = {
-			...makeSession({
-				available: [JCH_FREE_MODEL, DEFAULT],
-				activeModel: "jch/free",
-				chains: { default: ["p/default"], fastrole: ["p/default"] },
-				apiKey: null,
-			}),
-			sessionManager,
-		};
-		session.settings.setModelRole("fastrole", "jch/free");
-		session.getSessionAgents = () => [taggedAgent("m1", "jch/free")];
-		session.modelRegistry!.hasConfiguredAuth = () => true;
-
-		const result = await runEvalCompletionAndWait(
-			{ prompt: "q", ...(model && { model }), schema: { type: "object" } },
-			{ session },
-		);
-
-		expect(JSON.parse(result.text)).toEqual({ answer: 42 });
-		expect(result.details.model).toBe("opencode-go/test-free");
-		expect(stream.mock.calls.map(([model]) => model)).toEqual([go]);
-		expect(stream.mock.calls[0]?.[2]?.toolChoice).toEqual({ type: "tool", name: "respond" });
-		expect(paid).not.toHaveBeenCalled();
-		expect(sessionManager.getEntries().filter(entry => entry.type === "model_usage")).toMatchObject([
-			{ purpose: "completion", provider: go.provider, model: go.id },
-		]);
-	});
-
-	it("does not resume the paid retry chain after a free fallback is exhausted", async () => {
-		vi.spyOn(freeCandidates, "getFreeCandidates").mockResolvedValue({
-			models: [],
-			refreshed: true,
-			discoveryFailed: false,
-		});
-		const paid = mockCompletions(1);
-		const session = makeSession({
-			available: [SMOL, JCH_FREE_MODEL, DEFAULT],
-			chains: { smol: ["jch/free", "p/default"], "jch/free": ["p/default"] },
-		});
-		session.modelRegistry!.hasConfiguredAuth = () => true;
-
-		const { snapshot, attempts } = await waitWithAttempts({ prompt: "q", model: "smol" }, session);
-
-		expect(snapshot?.error).toContain("jch/free: 没有可用的 OpenCode Go 免费模型");
-		expect(attempts?.map(({ model, outcome }) => [model, outcome])).toEqual([
-			["p/smol", "failed"],
-			["jch/free", "failed"],
-		]);
-		expect(calledIds(paid)).toEqual(["smol"]);
-	});
-
-	it("asks for the Go login without using a configured paid fallback", async () => {
-		const paid = mockCompletions(0);
-		const session = makeSession({
-			available: [JCH_FREE_MODEL, DEFAULT],
-			activeModel: "jch/free",
-			chains: { default: ["p/default"] },
-		});
-		session.modelRegistry!.hasConfiguredAuth = () => false;
-
-		await expect(complete(session, { model: "default" })).rejects.toThrow("omp login opencode-go");
-		expect(paid).not.toHaveBeenCalled();
 	});
 });
 

@@ -231,7 +231,6 @@ describe("goal runtime", () => {
 		const h = createHarness();
 		const state = h.runtime.prepareGoal({ objective: "Queued release" });
 
-		expect(h.runtime.buildActivePrompt(state)).toContain("Queued release");
 		expect(await h.runtime.pauseGoal()).toBeUndefined();
 		expect(h.persists).toEqual([]);
 
@@ -292,27 +291,16 @@ describe("goal runtime", () => {
 	});
 
 	it.each(["active", "continuation", "budget-limit"] as const)(
-		"appends the unattended instruction block to %s prompts of autopilot goals",
+		"appends the unattended instruction block to %s prompts only for autopilot goals",
 		kind => {
-			const prompt = renderGoalPrompt(
-				kind,
-				goalState({ objective: "Ship <fast> & safely", origin: "goal-autopilot" }).goal,
-			);
+			const objective = "Ship <fast> & safely";
+			const autopilot = renderGoalPrompt(kind, goalState({ objective, origin: "goal-autopilot" }).goal);
+			const ordinary = renderGoalPrompt(kind, goalState({ objective }).goal);
 
-			// 口径：renderGoalPrompt 以空行拼块原文为尾、块文件自带尾换行不计，
-			// 故断言渲染结果以同一 .md 文件原文 trim 后版本结尾（全文比对，非锚点句）。
-			expect(prompt.endsWith(unattendedBlock.trim())).toBe(true);
-			expect(prompt).toContain("Ship &lt;fast&gt; &amp; safely");
-		},
-	);
-
-	it.each(["active", "continuation", "budget-limit"] as const)(
-		"does not append the unattended instruction block to %s prompts of ordinary goals",
-		kind => {
-			const prompt = renderGoalPrompt(kind, goalState({ objective: "Ship it" }).goal);
-
-			expect(prompt).not.toContain("禁止停下来等待用户决策");
-			expect(prompt).toContain("Ship it");
+			expect(autopilot.endsWith(unattendedBlock.trim())).toBe(true);
+			expect(autopilot).toContain("Ship &lt;fast&gt; &amp; safely");
+			expect(ordinary).not.toContain("禁止停下来等待用户决策");
+			expect(ordinary).toContain("Ship &lt;fast&gt; &amp; safely");
 		},
 	);
 

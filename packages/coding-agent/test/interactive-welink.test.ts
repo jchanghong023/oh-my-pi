@@ -78,7 +78,7 @@ describe("WeLink main chat", () => {
 			authStorage.keys.setRuntime("anthropic", "test-key");
 		},
 	});
-	it("pauses while a close awaits confirmation and resumes after it is refused", async () => {
+	it("pauses while a close awaits confirmation, resumes on refusal, and stops on confirmation", async () => {
 		const mock = createMockModel({ responses: [{ content: ["still listening"] }] });
 		h.session.agent.streamFn = mock.stream;
 		const texts: string[] = [];
@@ -88,46 +88,34 @@ describe("WeLink main chat", () => {
 		await withEnv({ WELINK_DB_KEY: "test" }, () => startYellowChat(h.mode));
 		const entered = Promise.withResolvers<void>();
 		const close = Promise.withResolvers<boolean>();
-		vi.spyOn(h.session, "confirmClose").mockImplementation(async () => {
-			entered.resolve();
-			return close.promise;
-		});
+		vi.spyOn(h.session, "confirmClose")
+			.mockImplementationOnce(async () => {
+				entered.resolve();
+				return close.promise;
+			})
+			.mockResolvedValueOnce(true);
+		vi.spyOn(postmortem, "quit").mockResolvedValue(undefined);
 		const closing = h.mode.shutdown();
 		try {
 			await entered.promise;
 			texts.push("still listening");
-			// Let the one-second poll tick observe the pending close before it is refused.
+			// Let a real Bun.sleep-based poll tick observe the pending close before refusal.
 			await Bun.sleep(1500);
 			expect(mock.calls).toHaveLength(0);
-			expect(h.mode.yellowChat).toBeDefined();
 			close.resolve(false);
 			await closing;
-			expect(h.mode.yellowChat).toBeDefined();
 			await h.term.waitFor(() => mock.calls.length === 1, 6000);
 			expect(JSON.stringify(mock.calls[0].context.messages)).toContain("still listening");
+			await h.session.waitForRunEnd();
 		} finally {
 			close.resolve(false);
 			await closing;
 		}
-	}, 20000);
 
-	it("stops polling after a confirmed close", async () => {
-		const mock = createMockModel({ responses: [{ content: ["unexpected"] }] });
-		h.session.agent.streamFn = mock.stream;
-		const texts: string[] = [];
-		vi.spyOn(history, "clientPid").mockResolvedValue("123");
-		mockChatHistory(h.dir, texts);
-		await h.mode.init({ suppressWelcomeIntro: true });
-		await withEnv({ WELINK_DB_KEY: "test" }, () => startYellowChat(h.mode));
-		expect(h.mode.yellowChat).toBeDefined();
-		vi.spyOn(postmortem, "quit").mockResolvedValue(undefined);
-		vi.spyOn(h.session, "confirmClose").mockResolvedValue(true);
 		await h.mode.shutdown();
 		await h.term.waitFor(() => !h.mode.yellowChat, 3000);
-		texts.push("after close");
-		await Bun.sleep(1500);
-		expect(mock.calls).toHaveLength(0);
-	}, 15000);
+	}, 20000);
+
 	it("handles phone commands only during takeover and never submits them to the model", async () => {
 		const mock = createMockModel({ responses: [{ content: ["ordinary input"] }] });
 		h.session.agent.streamFn = mock.stream;

@@ -467,6 +467,8 @@ describe("InteractiveMode /task-goal", () => {
 							break;
 						case "goal clear":
 							await submit(h, "/task-goal clear");
+							expect(h.session.taskGoalState).toBeUndefined();
+							expect(reviews.calls[0]!.signal?.aborted).toBe(true);
 							break;
 						case "replacement":
 							await submit(h, "/task-goal set " + replacement);
@@ -507,6 +509,10 @@ describe("InteractiveMode /task-goal", () => {
 					}
 					await submit(h, "/goal-queue");
 					await waitForStatus(h, empty);
+					if (boundary === "goal clear") {
+						expect(h.session.taskGoalState).toBeUndefined();
+						expect(h.term.screen().join("\n")).not.toContain("目标已完成");
+					}
 					expect(primary.calls).toHaveLength(callsBeforeBoundary + (boundary === "replacement" ? 1 : 0));
 					if (boundary === "replacement") {
 						expect(callUserTexts(primary.calls.at(-1)!).at(-1)).toBe(replacement);
@@ -704,6 +710,12 @@ describe("InteractiveMode /task-goal", () => {
 			return { kind: "pass" };
 		});
 
+		const userEvents: string[] = [];
+		const unsubscribe = h.session.subscribe(event => {
+			if (event.type === "message_end" && event.message.role === "user") {
+				userEvents.push(messageText(event.message));
+			}
+		});
 		const setting = submit(h, "/task-goal set\n" + objective);
 		await started.promise;
 		expect(h.session.taskGoalState?.phase).toBe("executing");
@@ -735,10 +747,12 @@ describe("InteractiveMode /task-goal", () => {
 		const expectedContinuation = withUnattendedBlock(continuation);
 		expect(callUserTexts(primary.calls[1]!)).toContain(expectedContinuation);
 		expect(callUserTexts(primary.calls[1]!)).not.toContain(continuation);
-		expect(userTexts(h.session)).toContain(expectedContinuation);
+		expect(userTexts(h.session).filter(text => text === expectedContinuation)).toHaveLength(1);
 		expect(userTexts(h.session)).toContain(objective);
 
 		await waitForState(h, "complete");
+		unsubscribe();
+		expect(userEvents.filter(text => text === expectedContinuation)).toHaveLength(1);
 		await waitForStatus(h, "目标已完成");
 		expect(h.session.taskGoalState?.objective).toBe(objective);
 		expect(reviews.calls).toHaveLength(2);
@@ -1004,29 +1018,6 @@ describe("InteractiveMode /task-goal", () => {
 		expect(jsonl).not.toContain("First target.");
 		expect(jsonl).not.toContain("Second target.");
 		expect(persistedUserTexts(entries)).toContain("Do the routine work.");
-	});
-
-	it("clear during an in-flight review suppresses the late verdict", async () => {
-		const gate = Promise.withResolvers<void>();
-		const primary = immediatePrimary(h);
-		await open(h, VIBE_VARIANT);
-		const reviews = installReviews(async () => {
-			await gate.promise;
-			return { kind: "pass" };
-		});
-
-		await submit(h, "/task-goal set Keep the checks green.");
-		await waitForState(h, "checking");
-		await submit(h, "/task-goal clear");
-		expect(h.session.taskGoalState).toBeUndefined();
-		expect(reviews.calls[0]!.signal?.aborted).toBe(true);
-		gate.resolve();
-		// Let the late verdict land (or not) and the terminal go quiet before
-		// asserting it neither revived the goal nor completed it on screen.
-		await h.term.settle();
-		expect(h.session.taskGoalState).toBeUndefined();
-		expect(primary.calls).toHaveLength(1);
-		expect(h.term.screen().join("\n")).not.toContain("目标已完成");
 	});
 
 	it.each(VARIANTS)(

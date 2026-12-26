@@ -15,18 +15,12 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { TASK_GOAL_AUTHORIZATION, type TaskGoalVerdict } from "@oh-my-pi/pi-coding-agent/session/task-goal";
 import * as taskGoalReview from "@oh-my-pi/pi-coding-agent/session/task-goal-review";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import unattendedBlock from "../src/prompts/goals/goal-autopilot-unattended.md" with { type: "text" };
 import { initTheme } from "../src/ui/theme/service";
-
-/** 缺项续办的送达文本：监督文本后空行原样追加无人值守指令块。指令块锚点句用于“不含块”的负向断言。 */
-const BLOCK_ANCHOR = "禁止停下来等待用户决策";
-function withUnattendedBlock(text: string): string {
-	return text + "\n\n" + unattendedBlock;
-}
 import { assistantMessage, sonnet, stubTool, useSessionHarness } from "./helpers/agent-session-9";
 import { createModeTerminal } from "./helpers/mode-terminal";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
+const BLOCK_ANCHOR = "禁止停下来等待用户决策";
 const h = useSessionHarness();
 
 afterEach(() => {
@@ -345,32 +339,6 @@ describe("AgentSession task-goal lifecycle", () => {
 			expect(requests[1]?.join("\n")).not.toContain("STALE-CONTINUE-DELIVERY");
 		},
 	);
-
-	it("clear while a verdict is held removes the goal and never applies the old pass", async () => {
-		const held = Promise.withResolvers<TaskGoalVerdict | undefined>();
-		let reviews = 0;
-		spyReview(async () => {
-			reviews++;
-			if (reviews === 1) return held.promise;
-			return undefined;
-		});
-		const { session, mock } = h.create({
-			mock: { responses: [{ content: ["Done."] }] },
-			settings: { "compaction.enabled": false, "retry.enabled": false },
-		});
-		session.enableTaskGoal();
-		await session.setTaskGoal("A goal that will be cleared.");
-		await waitFor("the held acceptance", () => reviews === 1);
-
-		session.clearTaskGoal();
-		expect(session.taskGoalState).toBeUndefined();
-		held.resolve({ kind: "pass" });
-		await Bun.sleep(20);
-
-		expect(reviews).toBe(1);
-		expect(mock.calls).toHaveLength(1);
-		expect(session.taskGoalState).toBeUndefined();
-	});
 
 	it("replace while a verdict is held evaluates the replacement and never delivers the old continuation", async () => {
 		const held = Promise.withResolvers<TaskGoalVerdict | undefined>();
@@ -697,43 +665,6 @@ describe("AgentSession task-goal lifecycle", () => {
 		await session.waitForIdle();
 		await running.catch(() => {});
 		expect(review).not.toHaveBeenCalled();
-	});
-
-	it("delivers a concrete continue verdict as a real user message and starts the next turn with it", async () => {
-		const continueText = "Add the missing release notes and rerun the acceptance tests.";
-		let reviews = 0;
-		spyReview(async () => {
-			reviews++;
-			return reviews === 1 ? { kind: "continue", message: continueText } : undefined;
-		});
-		const userEvents: string[] = [];
-		const sessionManager = SessionManager.create(h.dir.path(), h.dir.path());
-		const { session, mock } = h.create({
-			sessionManager,
-			mock: { responses: [{ content: ["The release notes are still missing."] }, { content: ["Notes added."] }] },
-			settings: { "compaction.enabled": false, "retry.enabled": false },
-		});
-		session.subscribe(event => {
-			if (event.type === "message_end" && event.message.role === "user") userEvents.push(textOf(event.message));
-		});
-		session.enableTaskGoal();
-
-		await session.setTaskGoal("Publish the release with notes.");
-		await waitFor("the continuation request", () => mock.calls.length >= 2);
-		await session.waitForIdle();
-		await waitFor("the post-continuation review", () => reviews === 2);
-
-		const continuationUsers = (mock.calls[1]?.context.messages ?? [])
-			.filter(message => message.role === "user")
-			.map(message => textOf(message));
-		// 缺项续办逐字等于监督文本 + 空行 + 指令块原文（裸监督文本不再单独送达）。
-		const expected = withUnattendedBlock(continueText);
-		expect(continuationUsers).toContain(expected);
-		expect(continuationUsers).not.toContain(continueText);
-		expect(userEvents.filter(text => text === expected)).toHaveLength(1);
-		expect(userTexts(session.messages).filter(text => text === expected)).toHaveLength(1);
-		expect(await persistedUserTexts(sessionManager)).toEqual([expected]);
-		expect(reviews).toBe(2);
 	});
 
 	it("a resume abort does not pause the goal, but a genuine user interrupt still does", async () => {

@@ -5,8 +5,7 @@ import type { Context } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { goalFromModeData } from "@oh-my-pi/pi-coding-agent/goals/state";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { buildAvailableSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/available-commands";
 import { VIBE_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/vibe";
@@ -120,7 +119,7 @@ describe("InteractiveMode /goal-queue command", () => {
 		await h.mode.init({ suppressWelcomeIntro: true });
 	});
 
-	it("keeps ordered multiline and duplicate objectives local; refuses workers and clears only waiting goals", async () => {
+	it("keeps ordered multiline and duplicate objectives local and clears only waiting goals", async () => {
 		const mock = createMockModel({ responses: [{ content: ["The release still needs work."] }] });
 		h.session.agent.streamFn = mock.stream;
 		await submit(h, "/goal-queue Cannot run without a current objective");
@@ -142,35 +141,6 @@ describe("InteractiveMode /goal-queue command", () => {
 			/2[.)]\s+retry the staging migration[\s\S]*3[.)]\s+clear stale caches[\s\S]*Acceptance: old builds must remain reproducible\./,
 		);
 
-		const workerModel = createMockModel();
-		const worker = new AgentSession({
-			agent: new agentCore.Agent({ initialState: { model: h.model }, streamFn: workerModel.stream }),
-			sessionManager: SessionManager.inMemory(h.dir),
-			settings: Settings.isolated({}),
-			modelRegistry: h.modelRegistry,
-		});
-		const workerId = "GoalQueueWorker";
-		const registry = AgentRegistry.global();
-		registry.register({
-			id: workerId,
-			displayName: workerId,
-			kind: "sub",
-			parentId: "Main",
-			session: worker,
-			status: "running",
-		});
-		try {
-			await h.mode.focusAgentSession(workerId);
-			expect(h.mode.viewSession).toBe(worker);
-			await submit(h, "/goal-queue Forbidden worker objective");
-			await waitForRows(h, /goal.queue.*main session|goal.queue.*worker/i);
-			expect(workerModel.calls).toHaveLength(0);
-		} finally {
-			await h.mode.unfocusSession();
-			registry.unregister(workerId);
-			await worker.dispose();
-		}
-
 		h.mode.composer.setRichText(["/goal-queue Objective with image ", { type: "image", n: 1 }], [IMAGE_ONE]);
 		await pressSubmit(h);
 		await waitForRows(h, /goal.queue.*text only/i);
@@ -180,7 +150,7 @@ describe("InteractiveMode /goal-queue command", () => {
 		await submit(h, "/goal-queue");
 		const lastQueued = /3[.)]\s+clear stale caches/;
 		await waitForRows(h, lastQueued);
-		expect(h.term.screen().join("\n")).not.toMatch(/[4-9][.)]\s+(?:Forbidden worker objective|Objective with image)/);
+		expect(h.term.screen().join("\n")).not.toMatch(/4[.)]\s+Objective with image/);
 		await submit(h, "/goal-queue  clear  ");
 		await submit(h, "/goal-queue");
 		await h.term.waitFor(

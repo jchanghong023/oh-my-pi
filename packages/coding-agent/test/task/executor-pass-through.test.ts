@@ -15,7 +15,6 @@ import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
-import { JCH_FREE_MODEL } from "@oh-my-pi/pi-coding-agent/config/jch-free";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { parseAgentFields } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
@@ -560,29 +559,6 @@ describe("runSubprocess user-tagged model agents", () => {
 
 		expect(result.exitCode).toBe(0);
 		expect(forwarded?.model?.provider).toBe("anthropic");
-	});
-
-	it.each([true, false])("uses Go credentials for a jch/free pin (configured: %s)", async configured => {
-		const modelRegistry = fakeModelRegistry([JCH_FREE_MODEL, sol()], async model =>
-			model.provider === "jch" ? undefined : "test-key",
-		);
-		modelRegistry.hasConfiguredAuth = () => configured;
-		const { result, forwarded, spy } = await spawnWith({
-			agent: { ...taskAgent, name: "m1", model: ["jch/free"] },
-			pinnedModel: true,
-			parentActiveModelPattern: selectorOf(sol()),
-			modelRegistry,
-		});
-
-		if (configured) {
-			expect(result.exitCode).toBe(0);
-			expect(forwarded?.model).toBe(JCH_FREE_MODEL);
-		} else {
-			expect(result.exitCode).toBe(1);
-			expect(result.stderr).toContain("omp login opencode-go");
-			expect(result.stderr).not.toContain("/login jch");
-			expect(spy).not.toHaveBeenCalled();
-		}
 	});
 
 	it.each([

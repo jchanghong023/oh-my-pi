@@ -53,7 +53,6 @@ const TRANSPORT_FETCH = Symbol("omp.transportFetch");
 
 type TransportFetch = FetchImpl & {
 	[TRANSPORT_FETCH]?: {
-		model: Model<Api>;
 		source?: FetchImpl;
 		beforeDispatch?: () => void;
 		budget?: RequestBudget;
@@ -105,7 +104,7 @@ function limitHttpBody(send: FetchImpl, budget: RequestBudget): FetchImpl {
  * one ({@link deltaTunnelUrl}); budgeted turns skip this optional tunnel.
  *
  * Idempotent: the built fetch is stamped and returned as-is on later passes
- * for the same budget and route.
+ * for the same budget.
  * `streamSimple` re-enters `stream`, and `streamSimpleRequest` re-enters itself
  * on auth retries, so without the stamp each entry point would add another
  * layer (three PI_REQ_DEBUG dumps for one request).
@@ -121,18 +120,8 @@ export function transportFetch(
 	const previous = given?.[TRANSPORT_FETCH];
 	if (given && previous) {
 		budget ??= previous.budget;
-		if (
-			!budget ||
-			(previous.budget === budget &&
-				previous.model.provider === model.provider &&
-				previous.model.api === model.api &&
-				previous.model.baseUrl === model.baseUrl &&
-				previous.model.id === model.id)
-		) {
-			return given;
-		}
-		// Rebuild around the original fetch: a virtual model may route to a
-		// different endpoint, and a stale inner budget must not receive refusals.
+		if (previous.budget === budget) return given;
+		// Apply a replacement budget directly, without retaining the stale cap.
 		fetchImpl = previous.source;
 		beforeDispatch ??= previous.beforeDispatch;
 	}
@@ -198,7 +187,7 @@ export function transportFetch(
 	const result: TransportFetch = budget
 		? wrapFetchForRequestCompression(limitHttpBody(fetch, budget), model, undefined, budget)
 		: fetch;
-	result[TRANSPORT_FETCH] = { model, source: fetchImpl, beforeDispatch, budget };
+	result[TRANSPORT_FETCH] = { source: fetchImpl, beforeDispatch, budget };
 	return result;
 }
 

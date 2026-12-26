@@ -2265,10 +2265,11 @@ export class InteractiveMode implements InteractiveModeContext {
 				"session.move": dir => void this.handleMoveCommand(dir),
 				"dictation.toggle": () => void this.#toggleComposerDictation(),
 			},
-			rate: () =>
-				showRate() || (this.shell.native() && !cfgComposerTokenRate.isConfigured(settings))
-					? this.statusLine.composerRate()
-					: undefined,
+			rate: () => {
+				const native = this.shell.native();
+				if (!showRate() && (!native || cfgComposerTokenRate.isConfigured(settings))) return undefined;
+				return native ? this.statusLine.nativeComposerRate() : this.statusLine.composerRate();
+			},
 			providerIcon: showProviderIcon,
 			bar,
 		});
@@ -5062,7 +5063,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	#flushObserverUiSync(): void {
 		this.syncRunningSubagentBadge();
-		if (!this.collabGuest) this.statusLine.refreshTaskTokenRate();
+		if (!this.collabGuest) this.statusLine.refreshTaskTokenRate(this.shell.native());
 		// Only the pending-todo highlight reads subagent descriptions: repaint, but never re-sync HUD state
 		// (that would re-arm the auto-clear timer).
 		const descriptionsChanged = this.#getActiveSubagentDescriptions().join("\n") !== this.#todoHudSubagentKey;

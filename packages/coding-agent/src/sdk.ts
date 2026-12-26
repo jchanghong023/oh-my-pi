@@ -86,8 +86,6 @@ import { type OAuthAccountPools, SessionAccountPoolScope } from "./config/accoun
 import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mode";
 import { canUseCompanyModels, COMPANY_OFFLINE_ROLE_DEFAULTS, initializeModelLane } from "./config/company-models";
 import { COMPANY_PROVIDER_ID, companyModelCredentialError, usesCompanyModelLane } from "./config/company-provider";
-import { isJchFree } from "./config/jch-free";
-import { streamFreeModel } from "./session/free-router";
 import { streamBoundedRequest } from "./session/bounded-request";
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
 import { usableProviderRegistrations } from "./config/provider-trial";
@@ -2813,7 +2811,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// `auto` itself stays a session-only concept handled by AgentSession.
 	let effectiveThinkingLevel: ThinkingLevel | undefined = concreteThinkingLevel(thinkingLevel);
 	const prefetchCredentialUsage = (selected: Model, sessionId: string): void => {
-		if (isJchFree(selected)) return;
 		// Only warm the usage report; the request still owns credential eligibility and selection.
 		void logger
 			.time("prefetchCredentialUsage", () =>
@@ -2945,12 +2942,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let toolRepoContext = initialActiveRepoContext;
 
 	let agent: Agent;
-	const effectiveGetApiKey: AgentOptions["getApiKey"] = requestModel => {
-		if (isJchFree(requestModel)) return undefined;
-		return options.getApiKey
-			? options.getApiKey(requestModel)
-			: modelRegistry.resolver(requestModel, agent.sessionId);
-	};
+	const effectiveGetApiKey: AgentOptions["getApiKey"] = requestModel =>
+		options.getApiKey ? options.getApiKey(requestModel) : modelRegistry.resolver(requestModel, agent.sessionId);
 	let session!: AgentSession;
 	let hasSession = false;
 	let hasRegistered = false;
@@ -4098,8 +4091,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (
 					((modelFallbackEnabled && (hasUsageFallbackCandidate || usageSkips)) ||
 						usageReservePolicy === "fail-closed") &&
-					cfgRetryUsageAwareFallback.get(settings) &&
-					!isJchFree(primary.model)
+					cfgRetryUsageAwareFallback.get(settings)
 				) {
 					let usageHealth: ModelUsageHealth | undefined;
 					try {
@@ -4152,7 +4144,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					selectedExplicitThinkingLevel = true;
 				}
 				let authFallbackUsed = false;
-				if (options.modelPatternParentFallback && !isJchFree(primary.model)) {
+				if (options.modelPatternParentFallback) {
 					const primaryKey = await modelRegistry.getApiKey(primary.model);
 					if (primaryKey !== kNoAuth && !isAuthenticated(primaryKey)) {
 						const companyError = companyModelCredentialError(primary.model.provider);
@@ -4165,7 +4157,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						);
 						if (fallback.model) {
 							const fallbackKey = await modelRegistry.getApiKey(fallback.model);
-							if (isJchFree(fallback.model) || fallbackKey === kNoAuth || isAuthenticated(fallbackKey)) {
+							if (fallbackKey === kNoAuth || isAuthenticated(fallbackKey)) {
 								selectedModel = fallback.model;
 								selectedThinkingLevel = fallback.thinkingLevel;
 								selectedExplicitThinkingLevel = fallback.explicitThinkingLevel;
@@ -4174,7 +4166,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						}
 					}
 				}
-				if (!authFallbackUsed && options.modelPatternFallbackRole && !isJchFree(primary.model)) {
+				if (!authFallbackUsed && options.modelPatternFallbackRole) {
 					const primarySelector = formatModelSelectorValue(
 						formatModelStringWithRouting(primary.model),
 						primary.thinkingLevel,
@@ -5705,9 +5697,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		) => {
 			return async (context: Context, transformModel: Model, signal?: AbortSignal): Promise<Context> => {
 				// First, so the obfuscator also redacts secrets a description read off an image.
-				let transformed = isJchFree(transformModel)
-					? context
-					: await imageDescriptions.transform(context, transformModel, signal);
+				let transformed = await imageDescriptions.transform(context, transformModel, signal);
 				// Before the obfuscator, so it also redacts the source paths the dropped recordings' notes name.
 				transformed = clampProviderContextAudio(transformed, transformModel, cfgImagesEvictionStep.get(settings));
 				const systemPromptWithNotice = providerSystemPrompt(
@@ -5851,20 +5841,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (cfgOffline.get(settings) && streamModel.provider !== session?.model?.provider) {
 				return Promise.reject(new Error("Offline mode restricts model calls to the active session provider."));
 			}
-			if (!isJchFree(streamModel)) return dispatchModel(streamModel, context, streamOptions);
-			return streamFreeModel(streamModel, context, streamOptions ?? {}, {
-				registry: modelRegistry,
-				settings,
-				sessionId: providerSessionId,
-				dispatch: dispatchModel,
-				notify: message => session.emitNotice("warning", message, "jch/free"),
-				...(streamOptions?.cursorRole === "main" && {
-					previousModel: session.lastFreeModelId,
-					onSelect: (selected, candidates) => session.noteFreeSelection(selected, candidates),
-				}),
-			});
-		};
-		const dispatchModel: StreamFn = (streamModel, context, streamOptions) => {
 			const obfuscator = secrets.obfuscator?.obfuscates() ? secrets.obfuscator : undefined;
 			const secretWire =
 				obfuscator && !streamModel.requiresGlyphTokenization
@@ -6657,7 +6633,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			showsTitle: options.showsTitle === true && !isSubagentSession,
 		});
 		hasSession = true;
-		if (model && isJchFree(model)) await session.initializeFreeContext();
 		session.seedHeadSignature();
 		// The session now owns its cost gate; the interactive TUI starts compression after its first frame.
 		if (options.deferHintCompression !== true) session.startHintCompression();

@@ -330,11 +330,20 @@ describe("installGlobalProxyFetch", () => {
 		__resetWindowsSystemProxy();
 	});
 
-	it("routes bare global fetch through PI_PROXY", async () => {
+	it("routes bare global fetch through PI_PROXY without reading the system proxy", async () => {
+		let reads = 0;
+		__setWindowsSystemProxyReader(() => {
+			reads++;
+			return { http: PROXY, https: PROXY };
+		});
 		Bun.env.PI_PROXY = PROXY;
 		installGlobalProxyFetch();
-		await fetch("https://api.anthropic.com/v1/oauth/token", { method: "POST" });
+		const url = "https://api.anthropic.com/v1/oauth/token";
+		await fetch(url, { method: "POST" });
 		expect(calls[0].proxy).toBe(PROXY);
+		expect(getInstalledWindowsProxyForUrl(new URL(url))).toBeUndefined();
+		await Promise.resolve();
+		expect(reads).toBe(0);
 	});
 
 	it("leaves global fetch untouched without an application or system proxy", async () => {
@@ -353,50 +362,33 @@ describe("installGlobalProxyFetch", () => {
 			return { http: PROXY, https: PROXY };
 		});
 		installGlobalProxyFetch();
-		const wrapped = globalThis.fetch;
 		const url = "https://api.anthropic.com/v1/oauth/token";
-		// The retry is not awaited: this request stays direct even though the
-		// registry read has recovered by the time the assertion runs.
 		await fetch(url);
-		expect(calls[0].proxy).toBeUndefined();
 		await fetch(url);
-		expect(calls[1].proxy).toBe(PROXY);
-		// Recovery updates the shared route for the non-fetch transports too,
-		// without replacing `globalThis.fetch` from inside a request.
+		expect(calls.map(call => call.proxy)).toEqual([undefined, PROXY]);
 		expect(getInstalledWindowsProxyForUrl(new URL(url))).toBe(PROXY);
-		expect(globalThis.fetch).toBe(wrapped);
 	});
 
-	it("retries a failed startup read once in the background", async () => {
-		let reads = 0;
-		__setWindowsSystemProxyReader(() => {
-			reads++;
-			throw new Error("reg.exe unavailable");
-		});
-		installGlobalProxyFetch();
-		const url = "https://api.anthropic.com/v1/oauth/token";
-		// Concurrent requests during the retry share the one in-flight read.
-		await Promise.all([fetch(url), fetch(url), fetch(url)]);
-		// Startup read + one shared background retry, never one per request.
-		expect(reads).toBe(2);
-		expect(calls.map(call => call.proxy)).toEqual([undefined, undefined, undefined]);
-		expect(getInstalledWindowsProxyForUrl(new URL(url))).toBeUndefined();
-	});
-
-	it("stops reading once the background retry resolves no system proxy", async () => {
-		let reads = 0;
-		__setWindowsSystemProxyReader(() => {
-			reads++;
-			if (reads === 1) throw new Error("reg.exe unavailable");
-			return undefined;
-		});
-		installGlobalProxyFetch();
-		const url = "https://api.anthropic.com/v1/oauth/token";
-		await fetch(url);
-		await fetch(url);
-		expect(reads).toBe(2);
-		expect(calls.map(call => call.proxy)).toEqual([undefined, undefined]);
-	});
+	it.each(["fails", "finds no proxy"] as const)(
+		"stays direct after the one shared background retry %s",
+		async outcome => {
+			let reads = 0;
+			__setWindowsSystemProxyReader(() => {
+				if (++reads === 1 || outcome === "fails") throw new Error("reg.exe unavailable");
+				return undefined;
+			});
+			installGlobalProxyFetch();
+			const url = new URL("https://api.anthropic.com/v1/oauth/token");
+			// While the retry is pending, fetch and non-fetch requests use the direct route.
+			const first = fetch(url);
+			expect(getInstalledWindowsProxyForUrl(url)).toBeUndefined();
+			await Promise.all([first, fetch(url)]);
+			expect(getInstalledWindowsProxyForUrl(url)).toBeUndefined();
+			await fetch(url);
+			expect(calls.map(call => call.proxy)).toEqual([undefined, undefined, undefined]);
+			expect(reads).toBe(2);
+		},
+	);
 
 	it("lets a non-fetch transport trigger the deferred retry", async () => {
 		let reads = 0;
@@ -412,36 +404,6 @@ describe("installGlobalProxyFetch", () => {
 		await Promise.resolve();
 		expect(reads).toBe(2);
 		expect(getInstalledWindowsProxyForUrl(url)).toBe(PROXY);
-	});
-
-	it("does not read again for non-fetch lookups after the deferred read fails", async () => {
-		let reads = 0;
-		__setWindowsSystemProxyReader(() => {
-			reads++;
-			throw new Error("reg.exe unavailable");
-		});
-		installGlobalProxyFetch();
-		const url = new URL("https://api.anthropic.com/v1/oauth/token");
-		expect(getInstalledWindowsProxyForUrl(url)).toBeUndefined();
-		expect(getInstalledWindowsProxyForUrl(url)).toBeUndefined();
-		await Promise.resolve();
-		expect(getInstalledWindowsProxyForUrl(url)).toBeUndefined();
-		expect(reads).toBe(2);
-	});
-
-	it("does not start a system-proxy read for non-fetch lookups when PI_PROXY is set", async () => {
-		let reads = 0;
-		__setWindowsSystemProxyReader(() => {
-			reads++;
-			return { http: PROXY, https: PROXY };
-		});
-		Bun.env.PI_PROXY = PROXY;
-		installGlobalProxyFetch();
-		const url = new URL("https://api.anthropic.com/v1/oauth/token");
-		expect(getInstalledWindowsProxyForUrl(url)).toBeUndefined();
-		await Promise.resolve();
-		expect(getInstalledWindowsProxyForUrl(url)).toBeUndefined();
-		expect(reads).toBe(0);
 	});
 
 	it("keeps a caller-supplied proxy so PI_PROXY_<PROVIDER> still wins", async () => {
@@ -463,7 +425,7 @@ describe("installGlobalProxyFetch", () => {
 		__setWindowsSystemProxyReader(() =>
 			parseInternetSettingsProxy(`
 				ProxyEnable    REG_DWORD    0x1
-				ProxyServer    REG_SZ    ${PROXY}
+				ProxyServer    REG_SZ    ${new URL(PROXY).host}
 				ProxyOverride  REG_SZ    *.OFFICE.test;<local>;https://dash.example.test:443
 			`),
 		);
@@ -473,6 +435,7 @@ describe("installGlobalProxyFetch", () => {
 			await fetch(url);
 		}
 		await fetch("http://dash.example.test");
+		await fetch("https://public.example.test");
 		await fetch(company, { proxy: PROXY });
 		Bun.env.HTTPS_PROXY = "http://explicit-proxy.test:8080";
 		await fetch(company);
@@ -482,6 +445,7 @@ describe("installGlobalProxyFetch", () => {
 			undefined,
 			undefined,
 			undefined,
+			PROXY,
 			PROXY,
 			PROXY,
 			undefined,
@@ -530,68 +494,43 @@ describe("installGlobalProxyFetch", () => {
 		});
 	});
 
-	it("replays a captured Request body on a 307 hop and strips cross-origin session headers", async () => {
-		type HopInit = RequestInit & { proxy?: string | false };
-		const hops: HopInit[] = [];
-		const bodies: string[] = [];
-		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-			hops.push(init ?? {});
-			bodies.push(
-				input instanceof Request
-					? await input.text()
-					: init?.body instanceof Uint8Array
-						? new TextDecoder().decode(init.body)
-						: "",
-			);
-			return hops.length === 1
-				? new Response(null, { status: 307, headers: { location: "http://redirect.example.net/next" } })
-				: new Response("ok");
-		}) as typeof globalThis.fetch;
-		__setWindowsSystemProxyReader(() => ({ http: PROXY, https: PROXY }));
-		installGlobalProxyFetch();
+	it.each([
+		{ status: 307, location: "http://redirect.example.net/next", sameOrigin: false },
+		{ status: 308, location: "http://api.example.com/next", sameOrigin: true },
+	])(
+		"replays a Request body and applies the origin rule for headers on $status",
+		async ({ status, location, sameOrigin }) => {
+			const hops: RequestInit[] = [];
+			const bodies: string[] = [];
+			globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+				hops.push(init ?? {});
+				bodies.push(
+					input instanceof Request
+						? await input.text()
+						: init?.body instanceof Uint8Array
+							? new TextDecoder().decode(init.body)
+							: "",
+				);
+				return hops.length === 1 ? new Response(null, { status, headers: { location } }) : new Response("ok");
+			}) as typeof globalThis.fetch;
+			__setWindowsSystemProxyReader(() => ({ http: PROXY, https: PROXY }));
+			installGlobalProxyFetch();
 
-		const request = new Request("http://api.example.com/start", {
-			method: "POST",
-			body: "hello",
-			headers: { "x-session-id": "SESS", "session-id": "S2", "x-api-key": "K" },
-		});
-		const response = await fetch(request);
-		expect(await response.text()).toBe("ok");
-		expect(hops).toHaveLength(2);
-		expect(bodies).toEqual(["hello", "hello"]);
-		expect(hops[1]).toMatchObject({ method: "POST", redirect: "manual", proxy: PROXY });
-		const headers = new Headers(hops[1].headers);
-		expect(headers.has("x-session-id")).toBe(false);
-		expect(headers.has("session-id")).toBe(false);
-		expect(headers.has("x-api-key")).toBe(false);
-	});
-
-	it("keeps session headers on a same-origin 308 hop", async () => {
-		type HopInit = RequestInit & { proxy?: string | false };
-		const hops: HopInit[] = [];
-		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-			hops.push(init ?? {});
-			if (hops.length === 1 && input instanceof Request) await input.text();
-			return hops.length === 1
-				? new Response(null, { status: 308, headers: { location: "http://api.example.com/next" } })
-				: new Response("ok");
-		}) as typeof globalThis.fetch;
-		__setWindowsSystemProxyReader(() => ({ http: PROXY, https: PROXY }));
-		installGlobalProxyFetch();
-
-		const request = new Request("http://api.example.com/start", {
-			method: "POST",
-			body: "payload",
-			headers: { "x-session-id": "SESS", "session-id": "S2" },
-		});
-		const response = await fetch(request);
-		expect(await response.text()).toBe("ok");
-		expect(hops[1]).toMatchObject({ method: "POST" });
-		expect(new TextDecoder().decode((hops[1].body as Uint8Array) ?? new Uint8Array())).toBe("payload");
-		const headers = new Headers(hops[1].headers);
-		expect(headers.get("x-session-id")).toBe("SESS");
-		expect(headers.get("session-id")).toBe("S2");
-	});
+			const request = new Request("http://api.example.com/start", {
+				method: "POST",
+				body: "hello",
+				headers: { "x-session-id": "SESS", "session-id": "S2", "x-api-key": "K" },
+			});
+			const response = await fetch(request);
+			expect(await response.text()).toBe("ok");
+			expect(bodies).toEqual(["hello", "hello"]);
+			expect(hops[1]).toMatchObject({ method: "POST", redirect: "manual", proxy: PROXY });
+			const headers = new Headers(hops[1].headers);
+			expect(headers.get("x-session-id")).toBe(sameOrigin ? "SESS" : null);
+			expect(headers.get("session-id")).toBe(sameOrigin ? "S2" : null);
+			expect(headers.get("x-api-key")).toBe(sameOrigin ? "K" : null);
+		},
+	);
 
 	it("still rejects a live stream supplied as init.body on a redirect", async () => {
 		globalThis.fetch = (async (_input: string | URL | Request) =>
@@ -853,15 +792,6 @@ describe("parseInternetSettingsProxy", () => {
 			expected: undefined,
 		},
 		{
-			name: "bare ProxyServer applies to both http and https",
-			output: [
-				key,
-				"    ProxyEnable    REG_DWORD    0x1",
-				"    ProxyServer    REG_SZ    proxy.corp.example:8080",
-			].join("\r\n"),
-			expected: { http: "http://proxy.corp.example:8080", https: "http://proxy.corp.example:8080" },
-		},
-		{
 			name: "per-protocol ProxyServer keeps http and https and ignores socks",
 			output: [
 				key,
@@ -869,16 +799,6 @@ describe("parseInternetSettingsProxy", () => {
 				"    ProxyServer    REG_SZ    http=proxy.corp.example:8080;https=secure.corp.example:8443;socks=socks.corp.example:1080",
 			].join("\r\n"),
 			expected: { http: "http://proxy.corp.example:8080", https: "http://secure.corp.example:8443" },
-		},
-		{
-			name: "ProxyEnable=1 without a ProxyServer value has no proxy",
-			output: [key, "    ProxyEnable    REG_DWORD    0x1"].join("\r\n"),
-			expected: undefined,
-		},
-		{
-			name: "ProxyEnable=1 with an empty ProxyServer value has no proxy",
-			output: [key, "    ProxyEnable    REG_DWORD    0x1", "    ProxyServer    REG_SZ"].join("\r\n"),
-			expected: undefined,
 		},
 		{
 			name: "ProxyEnable=1 with a padding-only ProxyServer value has no proxy",

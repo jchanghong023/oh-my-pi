@@ -28,7 +28,6 @@ import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type Accessor, computed, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
-import { getGoProvider, isJchFree } from "../../config/jch-free";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
@@ -289,11 +288,21 @@ export class SessionStatusLine implements StatusLineModel {
 	});
 
 	/** The composer's live meter, independent of whether any status-bar segment changed. */
-	readonly composerRate = computed(() => {
+	readonly #composerMeter = computed(() => {
 		this.#revision();
 		this.#streamRevision();
 		this.#clock();
-		const rate = this.#session.tokenRate.rate();
+		return this.#session.tokenRate.rate();
+	});
+	readonly composerRate = computed(() => {
+		const rate = this.#composerMeter();
+		return rate === null ? undefined : Math.round(rate * 10) / 10;
+	});
+	/** Tern shows the rate in the composer even when the terminal's token_rate segment is absent. */
+	readonly nativeComposerRate = computed(() => {
+		this.#revision();
+		const own = this.#composerMeter();
+		const rate = this.#focusedAgentId ? own : this.#withWorkerRate(own, this.#modes());
 		return rate === null ? undefined : Math.round(rate * 10) / 10;
 	});
 	// Compaction boundaries depend on capacity, not on the growing token count.
@@ -368,8 +377,8 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#queueBump("tool");
 	}
 
-	refreshTaskTokenRate(): void {
-		if (!this.#modes.peek().vibe && !this.#focusedAgentId && this.#segments().includes("token_rate")) {
+	refreshTaskTokenRate(native = false): void {
+		if (!this.#focusedAgentId && (native || (!this.#modes.peek().vibe && this.#segments().includes("token_rate")))) {
 			this.#queueBump("tool");
 		}
 	}
@@ -791,14 +800,7 @@ export class SessionStatusLine implements StatusLineModel {
 					: "priority"
 				: undefined;
 
-		let displayed = model && statusModel(model);
-		if (model && displayed && isJchFree(model)) {
-			const reply = session.agent.state.streamMessage ?? session.state.messages.at(-1);
-			if (reply?.role === "assistant" && reply.provider === getGoProvider()) {
-				const label = `${model.provider}/${model.id} → ${reply.model}`;
-				displayed = { ...displayed, provider: undefined, id: label, name: label };
-			}
-		}
+		const displayed = model && statusModel(model);
 		return {
 			...(displayed ? { model: displayed } : {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
@@ -896,13 +898,25 @@ export class SessionStatusLine implements StatusLineModel {
 		return manager.getTreePosition?.();
 	}
 
+	readonly #workerRate = computed(() => {
+		this.#revision();
+		this.#streamRevision();
+		this.#toolRevision();
+		this.#clock();
+		const modes = this.#modes();
+		return modes.vibe ? modes.vibeWorkerTokenRate?.() : modes.taskWorkerTokenRate?.();
+	});
+
+	#withWorkerRate(own: number | null, modes: StatusModes): number | null {
+		const workers = this.#workerRate();
+		if (workers == null) return own;
+		return modes.vibe ? workers : (own ?? 0) + workers;
+	}
+
 	#tokensPerSecond(modes: StatusModes): number | null {
-		const vibe = modes.vibe ? modes.vibeWorkerTokenRate?.() : null;
-		if (vibe !== null && vibe !== undefined) return vibe;
 		const own = statusLineHost.calculateTokensPerSecond(this.#session.messages, this.#session.isStreaming === true);
-		if (modes.vibe || this.#focusedAgentId || !this.#segments().includes("token_rate")) return own;
-		const workers = modes.taskWorkerTokenRate?.();
-		return workers == null ? own : (own ?? 0) + workers;
+		if (!modes.vibe && (this.#focusedAgentId || !this.#segments().includes("token_rate"))) return own;
+		return this.#withWorkerRate(own, modes);
 	}
 
 	// ─── VCS ────────────────────────────────────────────────────────────────

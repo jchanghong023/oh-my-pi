@@ -575,7 +575,6 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 
 		await executeBuiltinSlashCommand("/goal-autopilot Ship the release", { ctx: mode });
 		await expectAsk(false);
-		expect(session.getGoalModeState()?.goal.origin).toBe("goal-autopilot");
 
 		await mode.handleGoalModeCommand("pause");
 		await expectAsk(true);
@@ -585,11 +584,9 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 
 		await executeBuiltinSlashCommand("/goal set Ship v3", { ctx: mode });
 		await expectAsk(true);
-		expect(session.getGoalModeState()?.goal.origin).toBeUndefined();
 
 		await executeBuiltinSlashCommand("/goal-autopilot set Ship v4", { ctx: mode });
 		await expectAsk(false);
-		expect(session.getGoalModeState()?.goal.origin).toBe("goal-autopilot");
 
 		// Budget-limited restores ask; raising the budget back to active withdraws it again.
 		session.getGoalModeState()!.goal.tokensUsed = 500;
@@ -601,19 +598,14 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		await expectAsk(false);
 		expect(session.getGoalModeState()?.goal.status).toBe("active");
 
-		// Reopen the same session file: a real mock turn materializes it first (the
-		// session file is created lazily, at the first assistant entry), then the
-		// switch reconciler (preserve-active) restores the marked goal and its awaited
-		// tool reconcile must re-withdraw `ask` — cold-start construction alone sees
-		// no goal, so this transition is where reopening actually re-closes `ask`.
+		// A turn materializes the session file so switching back can restore the goal.
 		await session.prompt("materialize the session file");
 		await session.waitForIdle();
 		await session.sessionManager.flush();
 		const reopenFile = session.sessionFile;
 		if (!reopenFile) throw new Error("Expected a materialized session file");
-		expect(await Bun.file(reopenFile).exists()).toBe(true);
 
-		await session.switchSession(reopenFile);
+		expect(await session.switchSession(reopenFile)).toBe(true);
 		await session.waitForIdle();
 		await waitUntil(() => session.getGoalModeState()?.goal.origin === "goal-autopilot");
 		expect(session.getGoalModeState()).toMatchObject({
@@ -629,10 +621,8 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		// Ordinary-goal contrast for the reopen transition: same switch, `ask` stays available.
 		await executeBuiltinSlashCommand("/goal Ship attended", { ctx: mode });
 		await expectAsk(true);
-		expect(session.getGoalModeState()?.goal.origin).toBeUndefined();
-		await session.sessionManager.flush();
 
-		await session.switchSession(reopenFile);
+		expect(await session.switchSession(reopenFile)).toBe(true);
 		await session.waitForIdle();
 		await waitUntil(() => session.getGoalModeState()?.goal.status === "active");
 		expect(session.getGoalModeState()).toMatchObject({

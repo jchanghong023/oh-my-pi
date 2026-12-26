@@ -135,6 +135,24 @@ describe("InteractiveMode vibe mode toggle", () => {
 		return finished.promise;
 	}
 
+	async function submitModeTask({ mode, session }: Fixture, command: WorkModeId, task: string): Promise<void> {
+		const pending = mode.getUserInput();
+		await submitCommand(`/${command} ${task}`, mode);
+		expect(mode.onInputCallback).toBeUndefined();
+		const input = await pending;
+		expect(input.text).toBe(task);
+		expect(mode.markPendingSubmissionStarted(input)).toBe(true);
+		try {
+			await session.prompt(input.text, {
+				images: input.images,
+				streamingBehavior: input.streamingBehavior ?? "followUp",
+			});
+		} finally {
+			mode.finishPendingSubmission(input);
+		}
+		await session.waitForIdle();
+	}
+
 	/** Another session over stub `tools` (built-in: `builtIns`), with its own mode. */
 	function openMode(tools: string[], builtIns = tools, config: Partial<AgentSessionConfig> = {}): Fixture {
 		const session = new AgentSession({
@@ -1008,18 +1026,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 		try {
 			await mode.init({ suppressWelcomeIntro: true });
 			expect(session.getActiveToolNames().toSorted()).toEqual(piTools);
-			const pending = mode.getUserInput();
-			await submitCommand(`/requirements ${task}`, mode);
-			expect(mode.onInputCallback).toBeUndefined();
-			const input = await pending;
-			expect(input.text).toBe(task);
-			expect(mode.markPendingSubmissionStarted(input)).toBe(true);
-			try {
-				await session.prompt(input.text, { streamingBehavior: input.streamingBehavior ?? "followUp" });
-			} finally {
-				mode.finishPendingSubmission(input);
-			}
-			await session.waitForIdle();
+			await submitModeTask(fixture, "requirements", task);
 			expect(calls).toHaveLength(1);
 			expect(calls[0]!.tools.toSorted()).toEqual(piRequirementsTools);
 			const submitted = calls[0]!.messages.filter(message => message.role === "user");
@@ -1271,25 +1278,10 @@ describe("InteractiveMode vibe mode toggle", () => {
 	);
 
 	it.each(workModes)("sends the optional /$command task exactly once", async ({ command, extraTools }) => {
-		const { mode, session } = h;
-		await mode.init({ suppressWelcomeIntro: true });
+		await h.mode.init({ suppressWelcomeIntro: true });
 		const { calls } = scriptStream();
 		const task = "Explore how access requests should work";
-		const pending = mode.getUserInput();
-		await submitCommand(`/${command} ${task}`);
-		expect(mode.onInputCallback).toBeUndefined();
-		const input = await pending;
-		expect(input.text).toBe(task);
-		expect(mode.markPendingSubmissionStarted(input)).toBe(true);
-		try {
-			await session.prompt(input.text, {
-				images: input.images,
-				streamingBehavior: input.streamingBehavior ?? "followUp",
-			});
-		} finally {
-			mode.finishPendingSubmission(input);
-		}
-		await session.waitForIdle();
+		await submitModeTask(h, command, task);
 
 		expect(calls).toHaveLength(1);
 		const [call] = calls;

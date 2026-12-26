@@ -322,12 +322,11 @@ describe("auth-gateway /v1/spotlight", () => {
 	});
 
 	it.each([
-		{ issuer: "https://auth.stencil.so", runtimeKey: false, status: 200 },
-		{ issuer: "https://auth.stencil.so", runtimeKey: true, status: 200 },
-		{ issuer: "https://issuer.example.test", runtimeKey: true, status: 401 },
+		{ issuer: "https://auth.stencil.so", status: 200 },
+		{ issuer: "https://issuer.example.test", status: 401 },
 	])(
-		"serves an account-bound client with OAuth from $issuer only if it is Stencil Cloud (runtime key: $runtimeKey)",
-		async ({ issuer, runtimeKey, status }) => {
+		"serves an account-bound client with OAuth from $issuer only if it is Stencil Cloud",
+		async ({ issuer, status }) => {
 			await withEnv(
 				{
 					STENCIL_AUTH_URL: undefined,
@@ -338,7 +337,6 @@ describe("auth-gateway /v1/spotlight", () => {
 				async () => {
 					const accountId = "spotlight-fixture";
 					const harness = await boot({
-						keys: runtimeKey ? { stencil: "private-gateway-key" } : {},
 						clients: [{ ...client(["stencil/*"]), accounts: { stencil: [`account:${accountId}`] } }],
 					});
 					const payload = Buffer.from(JSON.stringify({ iss: issuer })).toString("base64url");

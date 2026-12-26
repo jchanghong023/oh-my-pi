@@ -9,7 +9,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { type ArtifactManagerApi, writeArtifact } from "../../session/artifacts";
 import { type ProjectPathMove, remapMovePath } from "../../session/move-control";
 import { ProjectMoveWriter } from "../../session/project-move-writer";
-import type { AgentStorageApi, FreeModelPerf, ModelPerfSample, ModelPerfStats } from "../../session/agent-storage";
+import type { AgentStorageApi, ModelPerfSample, ModelPerfStats } from "../../session/agent-storage";
 import { admitThroughGate, type CostCapRefusal, type CostGateApi, meterThroughGate } from "../../session/cost-gate";
 import { EventBus } from "../../utils/event-bus";
 import { type RemoteObject, remoteClass, type RpcMethod } from "../rpc";
@@ -66,10 +66,6 @@ export type AgentStorageProtocol = {
 		void
 	>;
 	getModelPerf: RpcMethod<[], Map<string, ModelPerfStats>>;
-	getFreeModelPerf: RpcMethod<[modelKeys: readonly string[]], Map<string, FreeModelPerf>>;
-	recordFreeModelSuccess: RpcMethod<[modelKey: string, sample: ModelPerfSample], void>;
-	getFreeCooldowns: RpcMethod<[], Map<string, number>>;
-	setFreeCooldown: RpcMethod<[id: string, until: number], void>;
 	claimNotice: RpcMethod<[key: string, expiresAtMs: number], boolean>;
 };
 
@@ -280,10 +276,6 @@ export class RemoteAgentStorage
 		setCache: "notify",
 		recordModelPerf: "call",
 		getModelPerf: "callSync",
-		getFreeModelPerf: "callSync",
-		recordFreeModelSuccess: "notify",
-		getFreeCooldowns: "callSync",
-		setFreeCooldown: "notify",
 		claimNotice: "callSync",
 	})
 	implements AgentStorageApi

@@ -231,10 +231,6 @@ export const ttsrHelp = {
 
 export const updateHelp = { description: "Check for and install updates" } satisfies CommandMetadata;
 
-export const updatefreeHelp = {
-	description: "Refresh the jch/free ranking by benchmarking eligible free OpenCode Go chat models",
-} satisfies CommandMetadata;
-
 export const usageHelp = {
 	description: "Show provider usage limits for every authenticated account",
 } satisfies CommandMetadata;

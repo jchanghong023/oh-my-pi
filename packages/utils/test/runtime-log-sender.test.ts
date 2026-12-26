@@ -46,13 +46,11 @@ async function run(script: string, offline = false) {
 	}
 }
 
-test("startup never sends even with a live connection; disconnect discards pending records", async () => {
+test("startup diagnostics stay local even when a sender is already installed", async () => {
 	const { batches, notices, pid } = await run(`
 		logger.setRuntimeLogSender(send);
 		logger.debug('ignored'); logger.info('ignored'); logger.warn('ignored'); logger.error('startup');
 		logger.startRuntimeLogging();
-		logger.info('old'); logger.setRuntimeLogSender(undefined); logger.error('offline');
-		logger.setRuntimeLogSender(send);
 		logger.withContext({sessionId:'s'},()=>logger.info('one', {pid:0}));
 		logger.warn('two'); logger.error('three');`);
 	expect(notices).toEqual(["startup"]);

@@ -119,7 +119,6 @@ import {
 	normalizeSuppressedSelector,
 	resolveModelOverrideWithAliases,
 } from "./custom-models";
-import { getGoProvider, isJchFree, JCH_FREE_AUTH_ERROR, JCH_FREE_MODEL, JCH_FREE_PROVIDER } from "./jch-free";
 import {
 	createConfigHeaderResolver,
 	invalidateAllCommandConfigs,
@@ -2257,10 +2256,6 @@ export class ModelRegistry {
 		);
 	}
 
-	#includesJchFree(): boolean {
-		return !isCompanyOffline() && !isCompanyLaneActive();
-	}
-
 	/** Valid company snapshot, or undefined when the lane is inactive/uninitialized/invalid. */
 	#companyConfig(): Readonly<CompanyConfig> | undefined {
 		try {
@@ -2304,12 +2299,6 @@ export class ModelRegistry {
 	/** Provider rows synthesized at runtime instead of read from the bundled catalog. */
 	#runtimeLaneModels(providerFilter?: ReadonlySet<string>): Model<Api>[] {
 		const rows: Model<Api>[] = [];
-		if (
-			this.#includesJchFree() &&
-			(!providerFilter || this.#providerFilterIncludes(providerFilter, JCH_FREE_PROVIDER))
-		) {
-			rows.push(JCH_FREE_MODEL);
-		}
 		if (this.#localCompanyEligibility() === true) {
 			const company = getCompanyChatModels();
 			if (
@@ -2335,7 +2324,6 @@ export class ModelRegistry {
 		const providers = new Set<string>(getBundledProviders());
 		if (this.#includesAscend()) providers.add(ASCEND_PROVIDER_ID);
 		if (this.#localCompanyEligibility() === true) providers.add(COMPANY_PROVIDER_ID);
-		if (this.#includesJchFree()) providers.add(JCH_FREE_PROVIDER);
 		for (const provider of this.#pendingStandardCacheProviders) providers.add(provider);
 		for (const provider of this.#cachedStandardModelsByProvider.keys()) providers.add(provider);
 		for (const model of this.#cachedDiscoverableModels) providers.add(model.provider);
@@ -5472,15 +5460,6 @@ export class ModelRegistry {
 		return provider => {
 			let available = byProvider.get(provider);
 			if (available === undefined) {
-				// The virtual selector is listed before login. Only real Go requests resolve keys.
-				if (provider === JCH_FREE_PROVIDER) {
-					available =
-						this.#includesJchFree() &&
-						!disabledProviders.has(provider) &&
-						!disabledProviders.has(getGoProvider());
-					byProvider.set(provider, available);
-					return available;
-				}
 				// A provider whose only credential is a keyless-fallback marker
 				// (empty paste at an optional-key login, e.g. `vllm-local`) is
 				// configured-but-keyless: `hasAuth` no longer counts it, but its
@@ -5626,10 +5605,7 @@ export class ModelRegistry {
 		const isAvailable = this.#createProviderAvailabilityCheck();
 		const otherAvailable = new Set<string>();
 		for (const other of this.#knownStaticProviders()) {
-			const lower = other.toLowerCase();
-			// The virtual jch/free entry is listed before login but never competes for
-			// a default role or a bare-ID/alias lookup, so it cannot force a full hydration.
-			if (lower === provider || lower === JCH_FREE_PROVIDER || !isAvailable(other)) continue;
+			if (other.toLowerCase() === provider || !isAvailable(other)) continue;
 			if (getBundledModelSlice(other).some(model => modelKind(model) === "chat")) {
 				return `conservative:available-roster:${other}`;
 			}
@@ -5702,10 +5678,7 @@ export class ModelRegistry {
 		if (this.#hasFullSnapshot) return "conservative:full-snapshot";
 		if (hasRuntimeProviderRules()) return "conservative:runtime-provider-rules";
 		const isAvailable = this.#createProviderAvailabilityCheck();
-		const competes = (other: string) => {
-			const lower = other.toLowerCase();
-			return lower !== provider && lower !== JCH_FREE_PROVIDER && isAvailable(other);
-		};
+		const competes = (other: string) => other.toLowerCase() !== provider && isAvailable(other);
 		for (const rows of [
 			this.#customModelOverlays,
 			this.#runtimeModelOverlays,
@@ -5723,7 +5696,6 @@ export class ModelRegistry {
 				if (!isAvailable(other)) return `conservative:provider-spelling:${other}`;
 				continue;
 			}
-			if (other.toLowerCase() === JCH_FREE_PROVIDER) continue;
 			if (!isAvailable(other)) continue;
 			// Reviewed renames, Cursor's synthesized families and per-model
 			// overrides can contribute spellings beyond those on the input rows.
@@ -5798,9 +5770,8 @@ export class ModelRegistry {
 
 	/**
 	 * Get available models of one catalog kind.
-	 * This is a fast auth check that doesn't refresh OAuth tokens. Virtual
-	 * selectors are visible before login. The default is chat-only; pass
-	 * `"all"` to include authenticated and keyless runners.
+	 * This is a fast auth check that doesn't refresh OAuth tokens. The default
+	 * is chat-only; pass `"all"` to include authenticated and keyless runners.
 	 */
 	getAvailable(kind: ModelKind | "all" = "chat"): Model<Api>[] {
 		if (this.#mirrorFullSnapshotPending) this.#ensureFullSnapshot();
@@ -5829,15 +5800,6 @@ export class ModelRegistry {
 	 * ignores that alias so SuperGrok is not auto-selected from a paid key.
 	 */
 	hasConfiguredAuth(model: Model<Api>): boolean {
-		if (isJchFree(model)) {
-			const provider = getGoProvider();
-			return (
-				!this.#isProviderDisabled(model.provider) &&
-				!this.#isProviderDisabled(provider) &&
-				(this.#customProviderApiKeys.has(provider) ||
-					this.authStorage.keys.source(provider, { env: "aliases" }) !== undefined)
-			);
-		}
 		const localCompany = model.provider === COMPANY_PROVIDER_ID ? this.#localCompanyEligibility() : undefined;
 		if (localCompany !== undefined) return localCompany;
 		const keyConfig = this.#customProviderApiKeys.get(model.provider);
@@ -5969,14 +5931,11 @@ export class ModelRegistry {
 
 	/** Whether settings disable `provider`, or its fork runtime lane is absent (gateway company uses broker auth). */
 	#isProviderDisabled(provider: string): boolean {
-		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
 		if (provider === ASCEND_PROVIDER_ID && !this.#includesAscend()) return true;
-		if (provider === JCH_FREE_PROVIDER && (!this.#includesJchFree() || disabledProviders.has(getGoProvider())))
-			return true;
 		// `undefined` means a gateway registry: its broker catalog/auth decides,
 		// so an absent client-side company lane must not deny the provider.
 		if (provider === COMPANY_PROVIDER_ID && this.#localCompanyEligibility() === false) return true;
-		return disabledProviders.has(provider);
+		return getDisabledProviderIdsFromSettings(this.#settings).has(provider);
 	}
 
 	/**
@@ -6052,8 +6011,9 @@ export class ModelRegistry {
 		sessionId?: string,
 		options?: { signal?: AbortSignal },
 	): Promise<string | undefined> {
-		// Disabled and virtual providers never receive an outbound credential.
-		if (model.provider === JCH_FREE_PROVIDER || this.#isProviderDisabled(model.provider)) return undefined;
+		// A disabled provider gets no credential, so no request reaches it however
+		// its model was obtained.
+		if (this.#isProviderDisabled(model.provider)) return undefined;
 		if (model.provider === COMPANY_PROVIDER_ID) {
 			const localCompany = this.#localCompanyEligibility();
 			if (localCompany !== undefined) {
@@ -6073,14 +6033,6 @@ export class ModelRegistry {
 
 	/** Resolve request authentication through the historical Pi extension facade. */
 	async getApiKeyAndHeaders(model: Model<Api>): Promise<ResolvedRequestAuth> {
-		if (isJchFree(model)) {
-			return {
-				ok: false,
-				error: this.hasConfiguredAuth(model)
-					? "Use the OpenCode Go free router to send requests with jch/free."
-					: JCH_FREE_AUTH_ERROR,
-			};
-		}
 		try {
 			const apiKey = await this.getApiKey(model);
 			if (apiKey === undefined) {
@@ -6129,7 +6081,7 @@ export class ModelRegistry {
 		sessionId?: string,
 		options?: AuthApiKeyOptions,
 	): Promise<ResolvedApiKey | undefined> {
-		if (provider === JCH_FREE_PROVIDER || this.#isProviderDisabled(provider)) return undefined;
+		if (this.#isProviderDisabled(provider)) return undefined;
 		if (provider === COMPANY_PROVIDER_ID) {
 			const localCompany = this.#localCompanyEligibility();
 			if (localCompany !== undefined) {

@@ -27,7 +27,7 @@ describe.skipIf(process.platform !== "win32")("replaceFileAtomically vanished de
 		for (const dir of dirs.splice(0)) await fs.rm(dir, { recursive: true, force: true });
 	});
 
-	it("publishes once when the destination vanished before the move-aside", async () => {
+	async function denyReplacement(remove: "target" | "staged") {
 		const tempPath = await stagedFile("replacement");
 		const targetPath = path.join(path.dirname(tempPath), "target.txt");
 		await fs.writeFile(targetPath, "original");
@@ -37,12 +37,16 @@ describe.skipIf(process.platform !== "win32")("replaceFileAtomically vanished de
 			calls.push([String(source), String(target)]);
 			if (calls.length === 1) throw fsError("injected replacement denial", "EPERM");
 			if (calls.length === 2) {
-				await fs.rm(targetPath, { force: true });
+				await fs.rm(remove === "target" ? targetPath : tempPath, { force: true });
 				throw fsError("destination vanished", "ENOENT");
 			}
 			await realRename(source, target);
 		});
+		return { tempPath, targetPath, calls };
+	}
 
+	it("publishes once when the destination vanished before the move-aside", async () => {
+		const { tempPath, targetPath, calls } = await denyReplacement("target");
 		await replaceFileAtomically(tempPath, targetPath);
 
 		expect(calls).toHaveLength(3);
@@ -53,23 +57,7 @@ describe.skipIf(process.platform !== "win32")("replaceFileAtomically vanished de
 	});
 
 	it("preserves the real ENOENT when publishing finds the staged source missing", async () => {
-		const tempPath = await stagedFile("replacement");
-		const targetPath = path.join(path.dirname(tempPath), "target.txt");
-		await fs.writeFile(targetPath, "original");
-		const realRename = fsNode.promises.rename.bind(fsNode.promises);
-		const calls: Array<[string, string]> = [];
-		vi.spyOn(fsNode.promises, "rename").mockImplementation(async (source, target) => {
-			calls.push([String(source), String(target)]);
-			if (calls.length === 1) throw fsError("injected replacement denial", "EPERM");
-			if (calls.length === 2) {
-				// The destination vanished, and the staged source disappears before
-				// the single publish attempt. The rename then fails for real.
-				await fs.rm(tempPath, { force: true });
-				throw fsError("destination vanished", "ENOENT");
-			}
-			await realRename(source, target);
-		});
-
+		const { tempPath, targetPath, calls } = await denyReplacement("staged");
 		let error: NodeJS.ErrnoException | undefined;
 		try {
 			await replaceFileAtomically(tempPath, targetPath);

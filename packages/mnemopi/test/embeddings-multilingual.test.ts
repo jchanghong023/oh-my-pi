@@ -12,7 +12,6 @@ it("resolves known embedding dimensions and lets an explicit dimension override 
 
 const chatGateway = "https://chat-gateway.example/v1";
 it.each([
-	{ url: undefined, chatUrl: undefined, localViaApi: false },
 	{ url: undefined, chatUrl: chatGateway, localViaApi: false },
 	{ url: "https://embeddings.example/v1", chatUrl: undefined, localViaApi: true },
 	{ url: "https://openrouter.ai/api/v1", chatUrl: chatGateway, localViaApi: false },
@@ -25,6 +24,4 @@ it.each([
 	expect(isApiModel("openai/custom-embedding")).toBe(true);
 	expect(isApiModel("my-org/text-embedding-custom")).toBe(true);
 	expect(isApiModel("BAAI/bge-small-en-v1.5")).toBe(localViaApi);
-	expect(isApiModel("jina-embeddings-v5-omni-nano")).toBe(localViaApi);
-	expect(isApiModel("some/random-model")).toBe(localViaApi);
 });

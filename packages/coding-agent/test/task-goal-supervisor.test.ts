@@ -8,26 +8,10 @@ import {
 	type TaskGoalVerdict,
 } from "@oh-my-pi/pi-coding-agent/session/task-goal";
 
-type Deferred<T> = {
-	promise: Promise<T>;
-	resolve: (value: T) => void;
-	reject: (reason?: unknown) => void;
-};
-
-function deferred<T>(): Deferred<T> {
-	let resolve!: (value: T) => void;
-	let reject!: (reason?: unknown) => void;
-	const promise = new Promise<T>((res, rej) => {
-		resolve = res;
-		reject = rej;
-	});
-	return { promise, resolve, reject };
-}
-
 interface CheckCall {
 	state: TaskGoalState;
 	signal: AbortSignal;
-	result: Deferred<TaskGoalVerdict | undefined>;
+	result: PromiseWithResolvers<TaskGoalVerdict | undefined>;
 }
 
 interface SendCall {
@@ -39,7 +23,6 @@ interface SupervisorHarness {
 	supervisor: TaskGoalSupervisor;
 	checks: CheckCall[];
 	sends: SendCall[];
-	deliver: (text: string, isStillCurrent: () => boolean) => Promise<void>;
 }
 
 function createHarness(options?: {
@@ -48,27 +31,21 @@ function createHarness(options?: {
 }): SupervisorHarness {
 	const checks: CheckCall[] = [];
 	const sends: SendCall[] = [];
-	const harness: SupervisorHarness = {
-		checks,
-		sends,
-		deliver:
+	const supervisor = new TaskGoalSupervisor({
+		isIdle: options?.isIdle ?? (() => true),
+		check: (state, signal) => {
+			const result = Promise.withResolvers<TaskGoalVerdict | undefined>();
+			checks.push({ state, signal, result });
+			return result.promise;
+		},
+		send:
 			options?.deliver ??
 			(async (text, isStillCurrent) => {
 				sends.push({ text, isStillCurrent });
 			}),
-		supervisor: undefined as unknown as TaskGoalSupervisor,
-	};
-	harness.supervisor = new TaskGoalSupervisor({
-		isIdle: options?.isIdle ?? (() => true),
-		check: (state, signal) => {
-			const result = deferred<TaskGoalVerdict | undefined>();
-			checks.push({ state, signal, result });
-			return result.promise;
-		},
-		send: (text, isStillCurrent) => harness.deliver(text, isStillCurrent),
 		onChange: () => {},
 	});
-	return harness;
+	return { checks, sends, supervisor };
 }
 
 async function flush(): Promise<void> {
@@ -104,21 +81,6 @@ function stateOf(harness: SupervisorHarness): TaskGoalState {
 	if (!state) throw new Error("Expected a goal state");
 	return state;
 }
-
-describe("TaskGoalSupervisor attachment", () => {
-	it("keeps the exact objective in this supervisor only", () => {
-		const harness = createHarness();
-		const objective = "改造会话监督\n验收 1：首次真正结束后验收\n验收 2：保留目标原文";
-		const version = harness.supervisor.set(objective);
-		expect(harness.supervisor.state).toEqual({ version, objective, phase: "executing" });
-
-		const fresh = createHarness();
-		fresh.supervisor.attach();
-		expect(fresh.supervisor.state).toBeUndefined();
-		expect(fresh.checks).toHaveLength(0);
-		expect(fresh.sends).toHaveLength(0);
-	});
-});
 
 describe("TaskGoalSupervisor single acceptance", () => {
 	it("completes immediately on the first valid pass and never checks again", async () => {
@@ -260,30 +222,22 @@ describe("TaskGoalSupervisor continuations", () => {
 	});
 
 	it("guards a held continuation send against a run that started after the verdict", async () => {
-		let heldSend: Deferred<void> | undefined;
-		let guard: (() => boolean) | undefined;
-		const sends: SendCall[] = [];
+		const heldSend = Promise.withResolvers<void>();
+		const sendStarted = Promise.withResolvers<() => boolean>();
 		const harness = createHarness({
-			deliver: (text, isStillCurrent) => {
-				sends.push({ text, isStillCurrent });
-				guard = isStillCurrent;
-				heldSend = deferred<void>();
+			deliver: (_text, isStillCurrent) => {
+				sendStarted.resolve(isStillCurrent);
 				return heldSend.promise;
 			},
 		});
 		harness.supervisor.set("发送竞态");
 		await startRun(harness);
-		const check = harness.checks[0];
-		if (!check) throw new Error("Expected a check");
-		check.result.resolve({ kind: "continue", message: "请继续补齐。" });
-		await flush();
-		expect(sends).toHaveLength(1);
-		expect(sends[0].text).toBe("请继续补齐。\n\n" + unattendedBlock);
-		expect(guard?.()).toBe(true);
+		await resolveCheck(harness, 0, { kind: "continue", message: "请继续补齐。" });
+		const isStillCurrent = await sendStarted.promise;
+		expect(isStillCurrent()).toBe(true);
 
 		harness.supervisor.onPrimaryStart();
-		expect(guard?.()).toBe(false);
-		if (!heldSend) throw new Error("Expected a held send");
+		expect(isStillCurrent()).toBe(false);
 		heldSend.resolve();
 		await flush();
 		expect(stateOf(harness).phase).toBe("executing");

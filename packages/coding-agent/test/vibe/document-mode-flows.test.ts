@@ -107,45 +107,7 @@ it("reads local business notes and saves requirements without host confirmation"
 	await expect(fs.access(path.join(cwd, "openspec"))).rejects.toHaveProperty("code", "ENOENT");
 }, 15_000);
 
-it("places fresh requirements guidance before both a direct and a queued interview response", async () => {
-	await using kit = new LeanSessionKit("@pi-document-flows-", { keys: ["openai"] });
-	await using cleanup = new AsyncDisposableStack();
-	const { mode, session } = await openDocumentMode(kit, cleanup);
-	await mode.handleVibeModeCommand(undefined, undefined, "requirements");
-	const opening = "Explore which rows a CSV export should include.";
-	const followUp = "The export should include only visible rows.";
-	const started = Promise.withResolvers<void>();
-	const release = Promise.withResolvers<void>();
-	const model = createMockModel({
-		responses: [
-			async () => {
-				started.resolve();
-				await release.promise;
-				return { content: ["Which subset should the export include?"] };
-			},
-			{ content: ["Confirmed."] },
-		],
-	});
-	session.agent.streamFn = model.stream;
-	const first = session.prompt(opening);
-	try {
-		await started.promise;
-		expect(await session.followUp(followUp, undefined, { reportAdmission: true })).toBe(true);
-	} finally {
-		release.resolve();
-		await first;
-	}
-	await session.waitForIdle();
-
-	expect(model.calls).toHaveLength(2);
-	const initial = JSON.stringify(model.calls[0]!.context.messages);
-	expect(initial).toMatch(/\*\*Q2\*\*[\s\S]*Explore which rows/);
-	const queued = JSON.stringify(model.calls[1]!.context.messages);
-	expect(queued).toMatch(/Which subset should the export include\?[\s\S]*\*\*Q2\*\*[\s\S]*The export should include/);
-	expect(queued.split(followUp)).toHaveLength(2);
-}, 10_000);
-
-it("injects document mode guidance once for a queued batch", async () => {
+it("puts Requirements guidance before the initial input and once before a queued batch", async () => {
 	await using kit = new LeanSessionKit("@pi-document-flows-", { keys: ["openai"] });
 	await using cleanup = new AsyncDisposableStack();
 	const { mode, session } = await openDocumentMode(kit, cleanup);
@@ -178,18 +140,20 @@ it("injects document mode guidance once for a queued batch", async () => {
 	await session.waitForIdle();
 
 	expect(model.calls).toHaveLength(2);
-	const marker = "把每个问题写成";
-	const occurrences = (index: number) => JSON.stringify(model.calls[index]!.context.messages).split(marker).length - 1;
-	expect(occurrences(0)).toBeGreaterThan(0);
-	expect(occurrences(1)).toBe(occurrences(0) + 1);
+	const initial = JSON.stringify(model.calls[0]!.context.messages);
+	expect(initial).toMatch(/\*\*Q2\*\*[\s\S]*The export should include only visible rows/);
+
 	const queued = JSON.stringify(model.calls[1]!.context.messages);
-	expect(queued).toContain("It should also show archived rows.");
-	expect(queued).toContain("Sort by updated time.");
+	expect(queued).toMatch(/Next round\.[\s\S]*\*\*Q2\*\*[\s\S]*It should also show archived rows/);
+	const marker = "把每个问题写成";
+	expect(queued.split(marker)).toHaveLength(initial.split(marker).length + 1);
+	for (const answer of ["It should also show archived rows.", "Sort by updated time."]) {
+		expect(queued.split(answer)).toHaveLength(2);
+	}
 }, 10_000);
 
-// The provider script supplies the split, numbering, approval decisions and review request.
-// This verifies the mode's real tools and dispatch, not whether a model follows the prompt.
-it("saves and maintains solution SRs, then returns an explicitly requested review without rewriting them", async () => {
+// Test native tool and result delivery, not how a model chooses to split or number SRs.
+it("writes a solution draft and returns a reviewer finding without rewriting the files", async () => {
 	await using kit = new LeanSessionKit("@pi-solution-flows-", { keys: ["openai"] });
 	await using cleanup = new AsyncDisposableStack();
 	const root = kit.dir.path();
@@ -219,55 +183,19 @@ it("saves and maintains solution SRs, then returns an explicitly requested revie
 	expect(source.isError, text(source)).toBe(false);
 	expect(text(source)).toContain("Operators export only visible rows.");
 
+	const draft = `${ir}/SR-001/design.md`;
+	const body = "# Use the existing visible-row filter for the export query\n";
 	await prompt(
 		session,
-		"Check the solution before we have saved one.",
-		"Save the solution before requesting a review.",
+		"Save the approved solution draft.",
+		call("save-draft", "write", { path: `../${draft}`, content: body }),
 	);
-	await prompt(session, "I agree with the split, but do not save yet.", "No files saved.");
-	expect(await fs.readdir(path.join(root, ir))).toEqual(["requirements.md"]);
+	const saved = result(session, "save-draft");
+	expect(saved.isError, text(saved)).toBe(false);
+	expect(await fs.readFile(path.join(root, draft), "utf8")).toBe(body);
 	expect(reviewer).not.toHaveBeenCalled();
 
-	const files = ["proposal.md", "design.md", "tasks.md", "test-plan.md", "spec.md"];
-	const sr = (id: string, title: string) =>
-		Object.fromEntries(files.map(file => [`${id}/${file}`, `# ${title} (${file})\n`]));
-	const manifest = "sr-dependencies.json";
-	const expected: Record<string, string> = { "requirements.md": requirements };
-	const checkSaved = async () => {
-		for (const [file, body] of Object.entries(expected)) {
-			expect(await fs.readFile(path.join(root, ir, file), "utf8"), file).toBe(body);
-		}
-	};
-	const save = async (phase: string, user: string, changes: Record<string, string>) => {
-		const writes = Object.entries(changes).map(([file, content], index) =>
-			call(`${phase}-${index}`, "write", { path: `../${ir}/${file}`, content }),
-		);
-		await prompt(session, user, ...writes);
-		for (const { id } of writes) {
-			const saved = result(session, id);
-			expect(saved.isError, text(saved)).toBe(false);
-		}
-		Object.assign(expected, changes);
-		await checkSaved();
-		expect(reviewer).not.toHaveBeenCalled();
-	};
-
-	await save("save-first", `Save the five SR-001 drafts and dependency list under ${ir}.`, {
-		...sr("SR-001", "Export visible rows"),
-		[manifest]: '{"SR-001":[]}\n',
-	});
-	await save("append", `Add the approved SR-002 drafts under ${ir}, with SR-001 as its only prerequisite.`, {
-		...sr("SR-002", "Report export status"),
-		[manifest]: '{"SR-001":[],"SR-002":["SR-001"]}\n',
-	});
-	await save("update", `Update only the approved ${ir}/SR-001/design.md.`, {
-		"SR-001/design.md": "# Use the existing visible-row filter for the export query\n",
-	});
-
-	const assignment = [
-		"Review coverage and acceptance criteria in the saved files:",
-		...Object.keys(expected).map(file => `../${ir}/${file}`),
-	].join("\n");
+	const assignment = `Review coverage and acceptance criteria in ../${ir}/requirements.md and ../${draft}.`;
 	session.agent.streamFn = createMockModel({
 		responses: [
 			{ content: [call("review", "vibe_spawn", { cli: "reviewer", prompt: assignment })] },
@@ -289,5 +217,6 @@ it("saves and maintains solution SRs, then returns an explicitly requested revie
 	expect(reviewer).toHaveBeenCalledWith(
 		expect.objectContaining({ agent: expect.objectContaining({ name: "reviewer" }), assignment }),
 	);
-	await checkSaved();
+	expect(await fs.readFile(path.join(root, ir, "requirements.md"), "utf8")).toBe(requirements);
+	expect(await fs.readFile(path.join(root, draft), "utf8")).toBe(body);
 }, 15_000);

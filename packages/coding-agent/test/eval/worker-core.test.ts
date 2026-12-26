@@ -458,19 +458,28 @@ process.exit(0);
 });
 
 describe("oversized worker protocol frames", () => {
-	const tooLarge = (frameType: string, id: string | undefined, runId: string) =>
-		new WorkerStdoutFrameTooLargeError({ frameType, frameId: id, runId, chars: 70_000_000, limit: 64 * 1024 * 1024 });
-
-	it("replaces an oversized result with a small failure and keeps processing later runs", async () => {
-		let failedOnce = false;
-		const harness = createWorkerHarness({
+	function failFirstFrame(type: "result" | "tool-call" | "text") {
+		let failed = false;
+		return createWorkerHarness({
 			onSend(message) {
-				if (!failedOnce && message.type === "result" && message.runId === "big-result") {
-					failedOnce = true;
-					throw tooLarge("result", undefined, message.runId);
-				}
+				if (failed || message.type !== type) return;
+				if (message.type === "result" && message.runId !== "big-result") return;
+				if (message.type === "tool-call" && message.name !== "read") return;
+				if (message.type === "text" && !message.chunk.includes("huge-output")) return;
+				failed = true;
+				throw new WorkerStdoutFrameTooLargeError({
+					frameType: type,
+					frameId: message.type === "tool-call" ? message.id : undefined,
+					runId: message.runId,
+					chars: 70_000_000,
+					limit: 64 * 1024 * 1024,
+				});
 			},
 		});
+	}
+
+	it("replaces an oversized result with a small failure and keeps processing later runs", async () => {
+		const harness = failFirstFrame("result");
 		try {
 			expect((await harness.init(snap("oversized-result-init"))).type).toBe("ready");
 			const failure = await harness.run("big-result", "1 + 1;", snap("oversized-result-init"));
@@ -484,15 +493,7 @@ describe("oversized worker protocol frames", () => {
 	});
 
 	it("fails an oversized tool call and its run, then serves a later run", async () => {
-		let failedOnce = false;
-		const harness = createWorkerHarness({
-			onSend(message) {
-				if (!failedOnce && message.type === "tool-call" && message.name === "read") {
-					failedOnce = true;
-					throw tooLarge("tool-call", message.id, message.runId);
-				}
-			},
-		});
+		const harness = failFirstFrame("tool-call");
 		try {
 			expect((await harness.init(snap("oversized-tool-init"))).type).toBe("ready");
 			const notice = harness.waitFor(
@@ -515,15 +516,7 @@ describe("oversized worker protocol frames", () => {
 	});
 
 	it("fails a run whose output frame is too large, then serves a later run", async () => {
-		let failedOnce = false;
-		const harness = createWorkerHarness({
-			onSend(message) {
-				if (!failedOnce && message.type === "text" && message.chunk.includes("huge-output")) {
-					failedOnce = true;
-					throw tooLarge("text", undefined, message.runId);
-				}
-			},
-		});
+		const harness = failFirstFrame("text");
 		try {
 			expect((await harness.init(snap("oversized-text-init"))).type).toBe("ready");
 			const failure = await harness.run(
@@ -546,15 +539,7 @@ describe("oversized worker protocol frames", () => {
 	});
 
 	it("fails a kernel tool call whose output frame is too large, then serves a later call", async () => {
-		let failedOnce = false;
-		const harness = createWorkerHarness({
-			onSend(message) {
-				if (!failedOnce && message.type === "text" && message.chunk.includes("huge-output")) {
-					failedOnce = true;
-					throw tooLarge("text", undefined, message.runId);
-				}
-			},
-		});
+		const harness = failFirstFrame("text");
 		try {
 			expect((await harness.init(snap("oversized-tool-output-init"))).type).toBe("ready");
 			const define = await harness.run(
@@ -578,15 +563,7 @@ describe("oversized worker protocol frames", () => {
 	});
 
 	it("lets a cell catch an oversized tool call, continue, and keep its variables", async () => {
-		let failedOnce = false;
-		const harness = createWorkerHarness({
-			onSend(message) {
-				if (!failedOnce && message.type === "tool-call" && message.name === "read") {
-					failedOnce = true;
-					throw tooLarge("tool-call", message.id, message.runId);
-				}
-			},
-		});
+		const harness = failFirstFrame("tool-call");
 		try {
 			expect((await harness.init(snap("oversized-caught-init"))).type).toBe("ready");
 			const caught = harness.waitFor(

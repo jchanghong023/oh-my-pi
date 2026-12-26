@@ -82,10 +82,7 @@ describe("read URL answered by a bot wall", () => {
 				? new Response(readerBody)
 				: new Response("unavailable", { status: 503 });
 		});
-		const previousOffline = process.env.OMP_OFFLINE;
-		if (intranet) process.env.OMP_OFFLINE = "1";
-		else delete process.env.OMP_OFFLINE;
-		try {
+		return withEnv({ OMP_OFFLINE: intranet ? "1" : undefined }, async () => {
 			const result = await new ReadTool(makeSession(transport, settings)).execute("call", {
 				path: `${origin}/post${raw ? ":raw" : ""}`,
 			});
@@ -97,10 +94,7 @@ describe("read URL answered by a bot wall", () => {
 				text,
 				remoteCalls,
 			};
-		} finally {
-			if (previousOffline === undefined) delete process.env.OMP_OFFLINE;
-			else process.env.OMP_OFFLINE = previousOffline;
-		}
+		});
 	}
 
 	// The post's old URL redirects to its canonical one, which serves the challenge.
@@ -304,12 +298,38 @@ describe("read URL browser fallback", () => {
 		expect(notes.some(note => note.startsWith("Failed to fetch URL"))).toBe(false);
 	});
 
-	it("renders an intranet page in the browser when browser.enabled is true and skips remote readers", async () => {
+	async function readPrivatePage(browserEnabled: boolean) {
 		using server = Bun.serve({
 			port: 0,
 			fetch: () => new Response("intranet sign-in required", { status: 401 }),
 		});
 		const origin = `http://127.0.0.1:${server.port}`;
+		const remoteCalls: string[] = [];
+		const realFetch = globalThis.fetch;
+		spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch((input, init) => {
+				const url = new URL(input instanceof Request ? input.url : String(input));
+				if (url.origin === origin) return realFetch(input, init);
+				remoteCalls.push(url.href);
+				return new Response("unavailable", { status: 503 });
+			}),
+		);
+		const settings = Settings.isolated({
+			"fetch.enabled": true,
+			"providers.fetch": "jina",
+			"providers.webKeyless": true,
+			"browser.enabled": browserEnabled,
+		});
+
+		const url = `${origin}/private`;
+		const result = await withEnv({ OMP_OFFLINE: "1" }, () =>
+			new ReadTool(makeSession(undefined, settings)).execute("call", { path: url }),
+		);
+		expect(remoteCalls).toEqual([]);
+		return { result, url };
+	}
+
+	it("renders an intranet page in the browser when browser.enabled is true and skips remote readers", async () => {
 		const article = "Intranet calibrations must be verified before each measurement run.";
 		const rendered = `<html><body><article><h1>Intranet calibration</h1><p>${article.repeat(4)}</p></article></body></html>`;
 		const browse = spyOn(browseModule, "browse").mockImplementation(async url => ({
@@ -318,70 +338,20 @@ describe("read URL browser fallback", () => {
 			headers: [{ name: "content-type", value: "text/html; charset=utf-8" }],
 			body: Buffer.from(rendered),
 		}));
-		const remoteCalls: string[] = [];
-		const realFetch = globalThis.fetch;
-		spyOn(globalThis, "fetch").mockImplementation(
-			asGlobalFetch((input, init) => {
-				const url = new URL(input instanceof Request ? input.url : String(input));
-				if (url.origin === origin) return realFetch(input, init);
-				remoteCalls.push(url.href);
-				return new Response("unavailable", { status: 503 });
-			}),
-		);
-		const settings = Settings.isolated({
-			"fetch.enabled": true,
-			"providers.fetch": "jina",
-			"providers.webKeyless": true,
-			"browser.enabled": true,
-		});
+		const { result, url } = await readPrivatePage(true);
+		const text = result.content.find(block => block.type === "text")?.text ?? "";
 
-		await withEnv({ OMP_OFFLINE: "1" }, async () => {
-			const result = await new ReadTool(makeSession(undefined, settings)).execute("call", {
-				path: `${origin}/private`,
-			});
-			const text = result.content.find(block => block.type === "text")?.text ?? "";
-
-			expect(browse).toHaveBeenCalledTimes(1);
-			expect(browse.mock.calls[0]?.[0]).toBe(`${origin}/private`);
-			expect(result.details?.notes).toContain("Rendered in a headless browser");
-			expect(text).toContain(article);
-			expect(remoteCalls).toEqual([]);
-		});
+		expect(browse).toHaveBeenCalledTimes(1);
+		expect(browse.mock.calls[0]?.[0]).toBe(url);
+		expect(result.details?.notes).toContain("Rendered in a headless browser");
+		expect(text).toContain(article);
 	});
 
 	it("keeps an intranet refusal local without a browser when browser.enabled is false", async () => {
-		using server = Bun.serve({
-			port: 0,
-			fetch: () => new Response("intranet sign-in required", { status: 401 }),
-		});
-		const origin = `http://127.0.0.1:${server.port}`;
 		const browse = spyOn(browseModule, "browse").mockResolvedValue({ status: 0, url: "", headers: [] });
-		const remoteCalls: string[] = [];
-		const realFetch = globalThis.fetch;
-		spyOn(globalThis, "fetch").mockImplementation(
-			asGlobalFetch((input, init) => {
-				const url = new URL(input instanceof Request ? input.url : String(input));
-				if (url.origin === origin) return realFetch(input, init);
-				remoteCalls.push(url.href);
-				return new Response("unavailable", { status: 503 });
-			}),
-		);
-		const settings = Settings.isolated({
-			"fetch.enabled": true,
-			"providers.fetch": "jina",
-			"providers.webKeyless": true,
-			"browser.enabled": false,
-		});
-
-		await withEnv({ OMP_OFFLINE: "1" }, async () => {
-			const result = await new ReadTool(makeSession(undefined, settings)).execute("call", {
-				path: `${origin}/private`,
-			});
-
-			expect(browse).not.toHaveBeenCalled();
-			expect(result.details?.method).toBe("failed");
-			expect(result.details?.notes?.join(" ")).toContain("401");
-			expect(remoteCalls).toEqual([]);
-		});
+		const { result } = await readPrivatePage(false);
+		expect(browse).not.toHaveBeenCalled();
+		expect(result.details?.method).toBe("failed");
+		expect(result.details?.notes?.join(" ")).toContain("401");
 	});
 });

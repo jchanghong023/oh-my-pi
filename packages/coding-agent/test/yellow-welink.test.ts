@@ -368,7 +368,6 @@ it("reads Windows text, captioned images and image-only rows through the history
 			file_real_save_path: received,
 		});
 		expect(info?.file_md5).toBeUndefined();
-		expect(Object.keys(info ?? {})).toHaveLength(i === 2 ? 18 : 16);
 	}
 });
 

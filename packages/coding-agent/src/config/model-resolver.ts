@@ -56,7 +56,6 @@ import {
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { COMPANY_PROVIDER_ID, companyModelCredentialError, getCompanyConfigError } from "./company-provider";
-import { isJchFree } from "./jch-free";
 import { isAuthenticated, kNoAuth, type ModelRegistry } from "./model-registry";
 import {
 	DEFAULT_MODEL_ROLE_ALIAS,
@@ -538,14 +537,13 @@ function revisionSuffixMatch(pool: ModelPool, id: string): Model<Api> | undefine
 	return cache.byId.get(id);
 }
 
-/** Partition resolver candidates; the bare-id index only includes directly addressable ids. */
+/** Partition resolver candidates without changing the order of duplicates in any bucket. */
 export function groupModelCandidates(
 	models: readonly Model<Api>[],
 	field: "id" | "provider",
 ): Map<string, Model<Api>[]> {
 	const groups = new Map<string, Model<Api>[]>();
 	for (const model of models) {
-		if (field === "id" && isJchFree(model)) continue;
 		const key = model[field].toLowerCase();
 		const bucket = groups.get(key);
 		if (bucket) bucket.push(model);
@@ -996,9 +994,6 @@ function matchPartialModel(
 		let haveAlias = false;
 		let newestDateId: string | undefined;
 		for (const model of availableModels) {
-			// The virtual entry must be selected by its qualified identity, not by an
-			// unrelated substring (e.g. the "free" in an existing role fallback).
-			if (isJchFree(model)) continue;
 			const keys = lowerModelKeys(model);
 			if (!keys.id.includes(lowerPattern) && !keys.name?.includes(lowerPattern)) continue;
 			if (isAlias(model.id)) {
@@ -2045,8 +2040,7 @@ export function resolveRoutedModelSelector(
 /**
  * Resolve a saved session model selector (`provider/id`, optionally with an
  * upstream route and thinking suffix) to a registered chat-transport model
- * (`chat` or `tiny`) whose provider is enabled and has credentials configured,
- * or the virtual free selector, which checks its Go login when used.
+ * (`chat` or `tiny`) whose provider is enabled and has credentials configured.
  * Startup resume and runtime session switches share this lookup, so both restore
  * the same models.
  *
@@ -2063,7 +2057,7 @@ export function resolveSessionModelSelector(
 	// mapOptionsForApi throws on its api at the session's next turn.
 	const kind = modelKind(resolved.model);
 	if (kind !== "chat" && kind !== "tiny") return undefined;
-	return isJchFree(resolved.model) || modelRegistry.hasConfiguredAuth(resolved.model) ? resolved : undefined;
+	return modelRegistry.hasConfiguredAuth(resolved.model) ? resolved : undefined;
 }
 
 /**
@@ -2159,9 +2153,7 @@ export async function resolveModelOverrideWithAuthFallback(
 		const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
 		if (fallback.model) return { ...fallback, authFallbackUsed: true };
 	}
-	// The router handles Go authentication at dispatch; never substitute the parent
-	// (potentially a paid model) when the configured selection is jch/free.
-	if (!primary.model || isJchFree(primary.model) || !parentActiveModelPattern) {
+	if (!primary.model || !parentActiveModelPattern) {
 		return { ...primary, authFallbackUsed: false };
 	}
 
@@ -2176,7 +2168,6 @@ export async function resolveModelOverrideWithAuthFallback(
 	for (const pattern of usablePatterns) {
 		const candidate = resolveModelOverride([pattern], lookupRegistry, settings);
 		if (!candidate.model || modelsAreEqual(candidate.model, primary.model)) continue;
-		if (isJchFree(candidate.model)) return { ...candidate, authFallbackUsed: false };
 		const candidateKey = await modelRegistry.getApiKey(candidate.model, sessionId);
 		if (candidateKey === kNoAuth || isAuthenticated(candidateKey)) {
 			return { ...candidate, authFallbackUsed: false };
@@ -2193,11 +2184,9 @@ export async function resolveModelOverrideWithAuthFallback(
 	if (modelsAreEqual(fallback.model, primary.model)) {
 		return { ...primary, authFallbackUsed: false };
 	}
-	if (!isJchFree(fallback.model)) {
-		const fallbackKey = await modelRegistry.getApiKey(fallback.model, sessionId);
-		if (fallbackKey !== kNoAuth && !isAuthenticated(fallbackKey)) {
-			return { ...primary, authFallbackUsed: false };
-		}
+	const fallbackKey = await modelRegistry.getApiKey(fallback.model, sessionId);
+	if (fallbackKey !== kNoAuth && !isAuthenticated(fallbackKey)) {
+		return { ...primary, authFallbackUsed: false };
 	}
 
 	return { ...fallback, authFallbackUsed: true, warning: primary.warning ?? fallback.warning };
@@ -2465,7 +2454,7 @@ function findExactCliModel(
 	// (isProviderLockedCrossMatch); it stays provider-locked and fails instead.
 	const lower = selector.toLowerCase();
 	const isFlatMatch = (model: Model<Api>) =>
-		!isJchFree(model) && (model.id.toLowerCase() === lower || formatModelString(model).toLowerCase() === lower);
+		model.id.toLowerCase() === lower || formatModelString(model).toLowerCase() === lower;
 	const preferred = availableModels.filter(m => isFlatMatch(m) && !isProviderLockedCrossMatch(selector, m));
 	if (preferred.length > 0) return pickPreferredModel(preferred, buildPreferenceContext(availableModels, preferences));
 	// The unauthenticated catalog fallback is a weak match: a bare id like

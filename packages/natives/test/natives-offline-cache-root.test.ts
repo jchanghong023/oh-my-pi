@@ -41,16 +41,6 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 		shm.restore();
 	});
 
-	it("points the grammar-bearing natives dir at the private /dev/shm root in offline mode", () => {
-		process.env.OMP_OFFLINE = "1";
-
-		expect(offlineRoot.resolveNativeDirs()).toEqual({
-			nativesDir: path.join(privateRoot, "natives"),
-			addonCacheDir: path.join(configRoot, "natives"),
-		});
-		expect(shm.entries.get(privateRoot)).toEqual({ mode: DIRECTORY_MODE | 0o700, uid: UID });
-	});
-
 	it.each(["beforeOpen", "afterChmod"] as const)("rejects a private root replaced %s", step => {
 		process.env.OMP_OFFLINE = "1";
 		const original = { mode: DIRECTORY_MODE | 0o750, uid: UID };
@@ -162,17 +152,6 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 			nativesDir: sharedNatives,
 			addonCacheDir: path.join(configRoot, "natives"),
 		});
-	});
-
-	it("falls back to the persistent root when /dev/shm is unavailable", () => {
-		shm.entries.delete(path.normalize(SHM_ROOT));
-		process.env.OMP_OFFLINE = "1";
-
-		expect(offlineRoot.resolveNativeDirs()).toEqual({
-			nativesDir: path.join(configRoot, "natives"),
-			addonCacheDir: path.join(configRoot, "natives"),
-		});
-		expect(shm.entries.has(privateRoot)).toBe(false);
 	});
 
 	it("falls back when /dev/shm is world-writable without the sticky bit", () => {

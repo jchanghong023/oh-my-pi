@@ -19,8 +19,11 @@ describe("Settings model role clears", () => {
 		state = undefined;
 	});
 
-	it("never resurrects an installed process default over an explicit runtime null", () => {
-		const settings = Settings.isolated({ modelRoles: { smol: null } });
+	it.each([
+		{ scope: "role", modelRoles: { smol: null } },
+		{ scope: "whole map", modelRoles: null },
+	])("does not restore a process default over a runtime null ($scope)", ({ modelRoles }) => {
+		const settings = Settings.isolated({ modelRoles });
 		const dispose = settings.installModelRoleDefaults({ smol: "proc/default" });
 		try {
 			expect(settings.getModelRole("smol")).toBeUndefined();
@@ -44,17 +47,6 @@ describe("Settings model role clears", () => {
 		try {
 			settings.clearProjectModelRole("smol");
 			expect(settings.getModelRole("smol")).toBeUndefined();
-		} finally {
-			dispose();
-		}
-	});
-
-	it("keeps a whole-map modelRoles non-record cleared", () => {
-		const settings = Settings.isolated({ modelRoles: null });
-		const dispose = settings.installModelRoleDefaults({ smol: "proc/default" });
-		try {
-			expect(settings.getModelRole("smol")).toBeUndefined();
-			expect(Object.hasOwn(settings.getModelRoles(), "smol")).toBe(false);
 		} finally {
 			dispose();
 		}

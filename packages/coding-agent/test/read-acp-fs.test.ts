@@ -81,9 +81,9 @@ describe("read tool ACP fs routing", () => {
 		}
 	});
 
-	it("retries a failing bridge read only once before falling back to disk", async () => {
+	it.each(["", ":1-2,4-5"])("tries the bridge once before reading fallback.txt%s from disk", async selector => {
 		const filePath = tmpDir.join("fallback.txt");
-		await Bun.write(filePath, "disk one\ndisk two\ndisk three\n");
+		await Bun.write(filePath, "disk one\ntwo\nthree\nfour\ndisk five\n");
 		let bridgeCalls = 0;
 		const bridge: ClientBridge = {
 			capabilities: { readTextFile: true },
@@ -95,35 +95,14 @@ describe("read tool ACP fs routing", () => {
 		const session = createSession(tmpDir.path(), bridge);
 		const tool = new ReadTool(session);
 
-		const result = await tool.execute("call-fallback", { path: filePath });
+		const result = await tool.execute("call-fallback", { path: filePath + selector });
 		const text = textOutput(result);
 
 		expect(bridgeCalls).toBe(1);
 		expect(text).toContain("disk one");
-		expect(text).toContain("disk three");
-	});
-
-	it("retries a failing multi-range bridge read only once before falling back to disk", async () => {
-		const filePath = tmpDir.join("fallback-multi.txt");
-		await Bun.write(filePath, "one\ntwo\nthree\nfour\nfive\n");
-		let bridgeCalls = 0;
-		const bridge: ClientBridge = {
-			capabilities: { readTextFile: true },
-			readTextFile: async () => {
-				bridgeCalls++;
-				throw new Error("bridge unavailable");
-			},
-		};
-		const session = createSession(tmpDir.path(), bridge);
-		const tool = new ReadTool(session);
-
-		const result = await tool.execute("call-fallback-multi", { path: `${filePath}:1-2,4-5` });
-		const text = textOutput(result);
-
-		expect(bridgeCalls).toBe(1);
-		expect(text).toContain("one");
-		expect(text).toContain("five");
-		expect(text).not.toContain("three");
+		expect(text).toContain("disk five");
+		if (selector) expect(text).not.toContain("three");
+		else expect(text).toContain("three");
 	});
 
 	it("applies requested line ranges to bridge content exactly once", async () => {

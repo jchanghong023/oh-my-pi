@@ -1287,7 +1287,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(session.sessionFile).toBe(previousFile);
 		expect(session.messages).toEqual([]);
 		await expect(session.switchSession(target, { keepModel: true })).resolves.toBe(true);
-		await expect(session.reload()).resolves.toBeUndefined();
+		await session.reload();
 		expect(modelKey(session.model)).toBe(SONNET);
 	});
 

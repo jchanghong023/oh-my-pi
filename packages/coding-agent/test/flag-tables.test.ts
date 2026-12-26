@@ -259,26 +259,31 @@ describe("--pi", () => {
 		expect([parsed.noSkills, parsed.noRules, parsed.noContextFiles]).toEqual([undefined, undefined, undefined]);
 	});
 
-	it("keeps an explicit system prompt or template regardless of order", () => {
-		for (const combined of [
-			["--system-prompt", "custom", "--pi"],
-			["--pi", "--system-prompt", "custom"],
+	it.each([
+		["--system-prompt", "custom", "custom", undefined],
+		["--system-prompt-template", "/tmp/template.md", undefined, "/tmp/template.md"],
+	] as const)("keeps %s in either order", (flag, value, prompt, template) => {
+		for (const args of [
+			[flag, value, "--pi"],
+			["--pi", flag, value],
 		]) {
-			const parsed = parseArgs(combined);
-			expect(parsed.systemPrompt).toBe("custom");
-			expect(parsed.systemPromptTemplate).toBeUndefined();
-		}
-		for (const combined of [
-			["--system-prompt-template", "/tmp/template.md", "--pi"],
-			["--pi", "--system-prompt-template", "/tmp/template.md"],
-		]) {
-			const parsed = parseArgs(combined);
-			expect(parsed.systemPrompt).toBeUndefined();
-			expect(parsed.systemPromptTemplate).toBe("/tmp/template.md");
+			const parsed = parseArgs(args);
+			expect(parsed.systemPrompt).toBe(prompt);
+			expect(parsed.systemPromptTemplate).toBe(template);
 		}
 	});
 
-	it("rejects tool-surface, plan-yolo, and structured-output overrides but accepts prompt and append overrides", () => {
+	it("appends to the PI prompt in either order", () => {
+		const append = ["--append-system-prompt", "extra"];
+		for (const args of [
+			[...append, "--pi"],
+			["--pi", ...append],
+		]) {
+			expect(parseArgs(args).appendSystemPrompt).toBe("extra");
+		}
+	});
+
+	it("rejects tool-surface, plan-yolo, and structured-output overrides", () => {
 		for (const override of [
 			["--no-tools"],
 			["--tools"],
@@ -291,17 +296,6 @@ describe("--pi", () => {
 				["--pi", ...override],
 			]) {
 				expect(() => parseArgs(combined)).toThrow(CliUsageError);
-			}
-		}
-		for (const override of [
-			["--append-system-prompt", "extra"],
-			["--system-prompt", "custom"],
-		]) {
-			for (const combined of [
-				[...override, "--pi"],
-				["--pi", ...override],
-			]) {
-				expect(() => parseArgs(combined)).not.toThrow();
 			}
 		}
 	});
