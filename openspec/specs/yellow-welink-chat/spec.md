@@ -1,8 +1,10 @@
+# yellow-welink-chat Specification
+
 ## Purpose
 
 用户离开电脑后，可通过个人 WeLink 群继续操作 Windows 上的 OMP 主会话。接管期间，用户能在长任务执行中看到主模型的普通回复并随时追问，不必等全部任务结束。
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: 显式启用本地双向聊天
 OMP MUST 仅在 Windows 11 x64 交互会话显式传入无值开关 `--yellow-welink` 时启用双向聊天，保持现有 TUI 布局。

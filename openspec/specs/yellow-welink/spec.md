@@ -1,4 +1,10 @@
-## ADDED Requirements
+# yellow-welink Specification
+
+## Purpose
+
+规定 Windows 11 x64 上如何把 redomp 群中的新消息及可用附件合批，单向转发到公司内网，并支持后台运行、查询、停止和恢复未确认批次。
+
+## Requirements
 
 ### Requirement: 黄区命令隔离
 OMP MUST 仅为 Windows 11 x64 提供黄区转发，命令只支持 start、stop、status，不启动模型或内网收件器。

@@ -1,4 +1,10 @@
-## ADDED Requirements
+# welink Specification
+
+## Purpose
+
+规定公司内网交互会话如何显式启用 WeLink 收件，经 GreenTrans 领取、保存和去重，并将消息及支持的附件投递给主会话。
+
+## Requirements
 
 ### Requirement: 内网显式启用
 OMP MUST 仅在 OMP_OFFLINE=1 且显式传入 --welink 的交互会话启用收件，在底部显示 WeLink，退出停止收件。
