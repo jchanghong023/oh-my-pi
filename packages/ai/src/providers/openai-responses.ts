@@ -1065,7 +1065,8 @@ const streamOpenAIResponsesOnce = (
 							signal: requestSignal,
 							chain: isOpenAIResponsesWebSocketChainEnabled(options, model) && !lease.chainDisabled,
 							supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
-							onSseEvent: rawSseObserver,
+							// WebSocket frames already carry the raw event, including outbound request size.
+							onSseEvent: onSseEvent ? event => onSseEvent(event, model) : undefined,
 							onChainResult: accepted => lease.recordChainResult(accepted),
 							onSend: input => {
 								sentInput = input;

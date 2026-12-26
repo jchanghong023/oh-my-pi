@@ -1,5 +1,5 @@
 import type { IncomingMessage } from "node:http";
-import type { RawSseEvent } from "../types";
+import type { RawSseEvent, WebSocketRequestInfo } from "../types";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
 import { notifyRawSseEvent } from "../utils/sse-debug";
 import {
@@ -48,7 +48,11 @@ export interface ResponsesWebSocketTimeouts {
 
 /** `more` are frames the peer must receive right after `send`, before anything else. */
 export type ResponsesWebSocketExchange =
-	| { send: Record<string, unknown>; more?: readonly Record<string, unknown>[] }
+	| {
+			send: Record<string, unknown>;
+			more?: readonly Record<string, unknown>[];
+			diagnostics?: { webSocketRequest?: WebSocketRequestInfo };
+	  }
 	| { receive: true };
 
 /**
@@ -135,13 +139,16 @@ function notifyFrame(
 	frame: Record<string, unknown>,
 	payload: string,
 	direction: "←" | "→",
+	webSocketRequest?: WebSocketRequestInfo,
 ): void {
 	if (!observer) return;
 	const type = typeof frame.type === "string" ? frame.type : null;
 	const raw = [`: ws ${direction} ${type ?? "(untyped)"}`];
 	if (type) raw.push(`event: ${type}`);
 	raw.push(`data: ${payload}`);
-	notifyRawSseEvent(observer, { event: type, data: payload, raw });
+	const event: RawSseEvent = { event: type, data: payload, raw };
+	if (webSocketRequest) event.webSocketRequest = webSocketRequest;
+	notifyRawSseEvent(observer, event);
 }
 
 /** One physical socket, one reader, and no generation replay or provider policy. */
@@ -159,6 +166,7 @@ export class ResponsesWebSocketConnection {
 	#heartbeatInterval?: NodeJS.Timeout;
 	#removePongListener?: () => void;
 	#handshakeHeaders?: Headers;
+	#compression: WebSocketRequestInfo["compression"] = "unknown";
 	#debugResponseLog?: RequestDebugResponseLog;
 	#lastInboundAt = 0;
 	#lastPingAt = 0;
@@ -170,6 +178,10 @@ export class ResponsesWebSocketConnection {
 
 	get handshakeHeaders(): Headers | undefined {
 		return this.#handshakeHeaders;
+	}
+
+	get compression(): WebSocketRequestInfo["compression"] {
+		return this.#compression;
 	}
 
 	get closedError(): ResponsesWebSocketTransportError | undefined {
@@ -296,6 +308,12 @@ export class ResponsesWebSocketConnection {
 				try {
 					this.#lastInboundAt = Date.now();
 					this.#handshakeHeaders = extractWebSocketHandshakeHeaders(socket, event) ?? this.#handshakeHeaders;
+					const extensions = this.#handshakeHeaders?.get("sec-websocket-extensions") ?? socket.extensions;
+					if (extensions != null || this.#handshakeHeaders) {
+						this.#compression = /(?:^|,)\s*permessage-deflate\s*(?:;|,|$)/i.test(extensions ?? "")
+							? "permessage-deflate"
+							: "none";
+					}
 					this.#startHeartbeat(socket);
 					if (this.#handshakeHeaders) this.#options.onHandshakeHeaders?.(this.#handshakeHeaders);
 					this.#clearConnect?.();
@@ -468,7 +486,8 @@ export class ResponsesWebSocketConnection {
 				this.#debugResponseLog = debugSession
 					? await debugSession.openResponseLog("WebSocket 101 Switching Protocols", this.#handshakeHeaders)
 					: undefined;
-				this.sendControl(exchange.send);
+				const request = this.sendControl(exchange.send);
+				if (exchange.diagnostics) exchange.diagnostics.webSocketRequest = request;
 				if (exchange.more) for (const frame of exchange.more) this.sendControl(frame);
 			}
 			let sawFirstEvent = false;
@@ -555,12 +574,16 @@ export class ResponsesWebSocketConnection {
 		}
 	}
 
-	sendControl(frame: Record<string, unknown>): void {
+	sendControl(frame: Record<string, unknown>): WebSocketRequestInfo | undefined {
 		let payload: string | Uint8Array;
+		let request: WebSocketRequestInfo | undefined;
 		if (this.#options.codec) payload = this.#options.codec.encode(frame);
 		else {
 			payload = JSON.stringify(frame);
-			notifyFrame(this.#streamObserver, frame, payload, "→");
+			if (frame.type === "response.create") {
+				request = { bytes: Buffer.byteLength(payload), compression: this.#compression };
+			}
+			notifyFrame(this.#streamObserver, frame, payload, "→", request);
 		}
 		const socket = this.#socket;
 		if (!socket || socket.readyState !== WebSocket.OPEN || this.#closedError) {
@@ -570,6 +593,7 @@ export class ResponsesWebSocketConnection {
 		}
 		try {
 			socket.send(payload);
+			return request;
 		} catch (error) {
 			throw new ResponsesWebSocketTransportError(
 				"send",

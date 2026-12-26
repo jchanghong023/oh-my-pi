@@ -594,7 +594,16 @@ export interface ProviderResponseMetadata {
 	credentialId?: number;
 }
 
+export interface WebSocketRequestInfo {
+	/** UTF-8 message size before WebSocket compression and framing. */
+	readonly bytes: number;
+	/** Extension negotiated for the connection, not proof that this frame was compressed. */
+	readonly compression: "permessage-deflate" | "none" | "unknown";
+}
+
 export interface RawSseEvent {
+	/** Only on an outbound WebSocket generation request. */
+	webSocketRequest?: WebSocketRequestInfo;
 	/** ID of the HTTP response that carried this frame, when the transport exposes it. */
 	requestId?: string;
 	event: string | null;

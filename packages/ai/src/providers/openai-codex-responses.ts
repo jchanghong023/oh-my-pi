@@ -49,6 +49,7 @@ import type {
 	ToolResultMessage,
 	Usage,
 	UserMessage,
+	WebSocketRequestInfo,
 } from "../types";
 import { getPremiumServiceTierRequests, parseServiceTier, serviceTierOffersByAccount } from "../types";
 import {
@@ -414,6 +415,7 @@ export interface OpenAICodexTurnRequestDiagnostics extends RequestCompressionDia
 	inputItemTypes: string[];
 	firstInputItemType?: string;
 	inputJsonBytes: number;
+	webSocketRequest?: WebSocketRequestInfo;
 	promptCacheKey?: string;
 	toolsHash?: string;
 	optionsHash: string;
@@ -2049,7 +2051,12 @@ async function openCodexWebSocketTransport(
 				? requestContext.transformedBody.input
 				: [...chainCarriedInput, ...(websocketRequest.input ?? [])];
 		}
-		recordCodexTurnRequestDiagnostics(websocketState, websocketRequest, "websocket", canAppendBeforeRequest);
+		const diagnostics = recordCodexTurnRequestDiagnostics(
+			websocketState,
+			websocketRequest,
+			"websocket",
+			canAppendBeforeRequest,
+		);
 		const requestBodyForState = cloneJsonTree(requestContext.transformedBody);
 		// `onPayload` may rewrite the outgoing frame (e.g. drop `stream_options` or
 		// change `service_tier`); recorded state must reflect what was actually
@@ -2081,7 +2088,7 @@ async function openCodexWebSocketTransport(
 		const notification = websocketConnection.notifyHandshake(options?.onResponse, model);
 		if (notification) await notification;
 		const eventStream = websocketConnection.streamRequest(
-			{ send: withCodexRoutingFieldsFirst(websocketRequest) },
+			{ send: withCodexRoutingFieldsFirst(websocketRequest), diagnostics },
 			timeouts,
 			requestSetup.requestSignal,
 			onSseEvent,
@@ -4063,7 +4070,7 @@ interface CodexWebSocketRequestTimeouts {
 
 /** What {@link CodexWebSocketConnection.streamRequest} puts on the wire before reading a response. */
 type CodexWebSocketExchange =
-	| { send: Record<string, unknown> }
+	| { send: Record<string, unknown>; diagnostics?: OpenAICodexTurnRequestDiagnostics }
 	/** Read the successor the server creates from accepted steering; nothing is sent. */
 	| { attachSteerIds: readonly string[] };
 
@@ -4133,6 +4140,10 @@ class CodexWebSocketConnection {
 				},
 			},
 		});
+	}
+
+	get compression(): WebSocketRequestInfo["compression"] {
+		return this.#channel.compression;
 	}
 
 	isOpen(): boolean {

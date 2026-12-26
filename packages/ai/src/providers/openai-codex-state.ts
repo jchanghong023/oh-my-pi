@@ -1,5 +1,5 @@
 import { CODEX_BASE_URL } from "@oh-my-pi/pi-catalog/wire/codex";
-import type { CodexCompactionContext, Model, ProviderSessionState } from "../types";
+import type { CodexCompactionContext, Model, ProviderSessionState, WebSocketRequestInfo } from "../types";
 import type {
 	CodexProviderSessionState,
 	CodexTransport,
@@ -125,6 +125,7 @@ export interface OpenAICodexTransportDetails {
 	lastTransport?: CodexTransport;
 	websocketDisabled: boolean;
 	websocketConnected: boolean;
+	websocketCompression?: WebSocketRequestInfo["compression"];
 	fallbackCount: number;
 	canAppend: boolean;
 	prewarmed: boolean;
@@ -197,6 +198,7 @@ export function getOpenAICodexTransportDetails(
 		lastTransport: state?.lastTransport,
 		websocketDisabled: state?.disableWebsocket ?? false,
 		websocketConnected: state?.connection?.isOpen() ?? false,
+		websocketCompression: state?.connection?.compression,
 		fallbackCount: state?.fallbackCount ?? 0,
 		canAppend: state?.canAppend ?? false,
 		prewarmed: state?.prewarmed ?? false,

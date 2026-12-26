@@ -4,7 +4,14 @@ import {
 	getOpenAICodexWebSocketDebugStats,
 	type OpenAICodexTransportDetails,
 } from "./providers/openai-codex-state";
-import type { Api, Model, Provider, ProviderResponseMetadata, ProviderSessionState } from "./types";
+import type {
+	Api,
+	Model,
+	Provider,
+	ProviderResponseMetadata,
+	ProviderSessionState,
+	WebSocketRequestInfo,
+} from "./types";
 
 export interface ProviderDetailField {
 	label: string;
@@ -29,6 +36,7 @@ export interface ProviderDetailsContext {
 	credentialSource?: string;
 	preferWebsockets?: boolean;
 	lastTransport?: "http" | "sse" | "websocket";
+	webSocketRequest?: WebSocketRequestInfo;
 	requestBody?: ProviderResponseMetadata["requestBody"];
 	providerSessionState?: Map<string, ProviderSessionState>;
 }
@@ -46,16 +54,21 @@ export function getProviderDetails(context: ProviderDetailsContext): ProviderDet
 	}
 
 	let transport: string = context.lastTransport ?? "none";
-	let compression = context.requestBody?.encoding ?? "none";
+	let compression = transport === "websocket" ? "unknown" : (context.requestBody?.encoding ?? "none");
+	let webSocketRequest = context.webSocketRequest;
 	let bodySize = "none";
 	if (context.model.api === "openai-codex-responses") {
 		const model = context.model as Model<"openai-codex-responses">;
 		const codexDetails = getOpenAICodexTransportDetails(model, context);
 		if (codexDetails.lastTransport) transport = formatCodexTransport(codexDetails);
+		if (transport === "websocket" || (transport === "none" && codexDetails.websocketConnected)) {
+			compression = codexDetails.websocketCompression ?? "unknown";
+		}
 		fields.push({ label: "WebSocket", value: formatCodexWebSocket(codexDetails) });
 		fields.push({ label: "Reuse", value: formatCodexReuse(codexDetails, context.sessionId) });
 		const request = getOpenAICodexWebSocketDebugStats(model, context)?.lastTurn?.request;
 		if (request?.transport === "websocket") {
+			webSocketRequest ??= request.webSocketRequest;
 			fields.push({ label: "Last request", value: request.previousResponseIdPresent ? "incremental" : "full" });
 		} else if (request?.compression !== undefined) {
 			const c = request.compression;
@@ -63,8 +76,13 @@ export function getProviderDetails(context: ProviderDetailsContext): ProviderDet
 			if (c) bodySize = `${(c.originalBytes / 1024).toFixed(1)} → ${(c.compressedBytes / 1024).toFixed(1)} KiB`;
 		}
 	}
+	if (webSocketRequest) {
+		transport = "websocket";
+		compression = webSocketRequest.compression;
+		bodySize = formatBytes(webSocketRequest.bytes);
+	}
 	fields.push({ label: "Transport", value: transport }, { label: "Compression", value: compression });
-	const body = context.requestBody;
+	const body = transport === "websocket" ? undefined : context.requestBody;
 	if (body) {
 		fields.push(
 			{

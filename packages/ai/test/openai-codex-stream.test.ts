@@ -31,7 +31,7 @@ import type {
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { formatBytes, isRecord } from "@oh-my-pi/pi-utils";
 import { withEnv } from "./helpers";
 import {
 	CHATGPT_BACKEND,
@@ -236,6 +236,7 @@ describe("openai-codex streaming", () => {
 		let upgrades = 0;
 		let requests = 0;
 		const upgradeHeaders = { "x-request-id": "req_upgrade", "x-codex-primary-used-percent": "43" };
+		const perMessageDeflate = opening === "prewarmed";
 		await using server = Bun.serve<undefined>({
 			hostname: "127.0.0.1",
 			port: 0,
@@ -247,6 +248,7 @@ describe("openai-codex streaming", () => {
 				return new Response("Expected a WebSocket upgrade", { status: 400 });
 			},
 			websocket: {
+				perMessageDeflate,
 				message(socket) {
 					order.push("request");
 					for (const event of codexResponseEvents({ text: "Hello", responseId: `resp_${++requests}` })) {
@@ -280,6 +282,10 @@ describe("openai-codex streaming", () => {
 		);
 		expect(upgrades).toBe(1);
 		expect(order).toEqual(["observer", "request", "request"]);
+		expect(getProviderDetails({ model, ...options }).fields).toContainEqual({
+			label: "Compression",
+			value: perMessageDeflate ? "permessage-deflate" : "none",
+		});
 	});
 
 	it("falls back to SSE after one rejected upgrade while a response observer inspects it", async () => {
@@ -2173,7 +2179,22 @@ describe("openai-codex streaming", () => {
 			systemPrompt: ["You are a helpful assistant.", "Use concise answers."],
 			messages: [{ role: "user", content: "First question", timestamp: Date.now() }],
 		};
-		const { context: secondContext } = await runTurns(model, options, [firstContext, "Second question"]);
+		const firstReply = await runCodex(model, firstContext, options);
+		const checkSize = (index: number) => {
+			const bytes = Buffer.byteLength(JSON.stringify(ws.requests[index]));
+			expect(getOpenAICodexWebSocketDebugStats(model, options)?.lastTurn?.request.webSocketRequest).toEqual({
+				bytes,
+				compression: "unknown",
+			});
+			expect(getProviderDetails({ model, ...options }).fields).toContainEqual({
+				label: "Body size",
+				value: formatBytes(bytes),
+			});
+		};
+		checkSize(0);
+		const secondContext = nextTurn(firstContext, firstReply, "Second question 中文");
+		await runCodex(model, secondContext, options);
+		checkSize(1);
 		expect(getProviderDetails({ model, ...options }).fields).toContainEqual({
 			label: "Last request",
 			value: "incremental",

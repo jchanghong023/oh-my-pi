@@ -135,6 +135,23 @@ describe("RequestMonitor.finish", () => {
 });
 
 describe("RequestMonitor.mirror", () => {
+	it("reports a reused socket's request size without a handshake and drops it on HTTP fallback", () => {
+		const { trace, hooks } = begin();
+		const mirror = new RequestMonitor();
+		hooks.onSseEvent?.({
+			...frame("response.create"),
+			webSocketRequest: { bytes: 812, compression: "permessage-deflate" },
+		});
+		hooks.onSseEvent?.(frame("response.in_progress"));
+		mirror.mirror(trace.capture(), vi.fn());
+		expect(mirror.last?.webSocketRequest).toEqual({ bytes: 812, compression: "permessage-deflate" });
+		expect(mirror.last?.response).toBeUndefined();
+
+		void hooks.onResponse?.({ status: 200, headers: {}, requestBody: { uploadBytes: 237 } });
+		mirror.mirror(trace.capture(), vi.fn());
+		expect(mirror.last?.webSocketRequest).toBeUndefined();
+		expect(mirror.last?.response?.requestBody?.uploadBytes).toBe(237);
+	});
 	it("follows a remote trace: begins on a new id, syncs its facts, and ends on its final state", () => {
 		setSystemTime(new Date(T));
 		const home = new RequestMonitor();

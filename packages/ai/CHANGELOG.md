@@ -6,6 +6,10 @@
 - Local model authentication now uses the default profile’s saved logins across profiles. Usage caches and rate limits remain profile-specific.
 - Removed the auth gateway's unused embedded-host credential resolver and assistant tool-turn retention options (`credentials.resolve`/`resolver`, `preserveAssistantToolTurns`); embedders that set them must migrate.
 
+### Added
+
+- Codex and OpenAI Responses now report negotiated WebSocket compression and the UTF-8 payload size before compression for each generation request, including incremental requests.
+
 ### Changed
 
 - HTTP requests that use Zstd now use level 22 to reduce upload size at the cost of more CPU time.

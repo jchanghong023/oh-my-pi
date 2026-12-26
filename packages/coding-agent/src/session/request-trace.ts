@@ -21,6 +21,7 @@ import type {
 	ProviderRetry,
 	RawSseEvent,
 	SimpleStreamOptions,
+	WebSocketRequestInfo,
 } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 
@@ -64,6 +65,7 @@ export interface RequestTraceState extends RequestTraceIdentity {
 	readonly startedAt: number;
 	readonly retries: readonly ProviderRetry[];
 	readonly response: RequestResponse | undefined;
+	readonly webSocketRequest?: WebSocketRequestInfo;
 	readonly firstFrameAt: number | undefined;
 	readonly lastFrameAt: number | undefined;
 	readonly lastPingAt: number | undefined;
@@ -100,6 +102,8 @@ export class RequestTrace {
 	/** Retries the provider made on its own, oldest first. */
 	readonly retries: ProviderRetry[] = [];
 	#response: RequestResponse | undefined;
+	/** Per request, not per handshake: a reused socket receives no new response headers. */
+	webSocketRequest?: WebSocketRequestInfo;
 	#firstFrameAt: number | undefined;
 	#lastFrameAt: number | undefined;
 	#lastPingAt: number | undefined;
@@ -291,6 +295,7 @@ export class RequestTrace {
 			startedAt: this.startedAt,
 			retries: [...this.retries],
 			response: this.#response,
+			webSocketRequest: this.webSocketRequest,
 			firstFrameAt: this.#firstFrameAt,
 			lastFrameAt: this.#lastFrameAt,
 			lastPingAt: this.#lastPingAt,
@@ -309,6 +314,7 @@ export class RequestTrace {
 	/** Replace every fact with a state captured on the request's own thread (mirrors only). */
 	sync(state: RequestTraceState): void {
 		this.#response = state.response;
+		this.webSocketRequest = state.webSocketRequest;
 		this.#firstFrameAt = state.firstFrameAt;
 		this.#lastFrameAt = state.lastFrameAt;
 		this.#lastPingAt = state.lastPingAt;
@@ -333,6 +339,7 @@ export class RequestTrace {
 			const key = name.toLowerCase();
 			if (key !== "set-cookie") headers[key] = response.headers[name]!;
 		}
+		this.webSocketRequest = undefined;
 		this.#response = {
 			at: Date.now(),
 			status: response.status,
@@ -347,6 +354,7 @@ export class RequestTrace {
 	#recordFrame(event: RawSseEvent): void {
 		if (this.#endedAt !== undefined) return;
 		const now = Date.now();
+		if (event.webSocketRequest) this.webSocketRequest = event.webSocketRequest;
 		this.#chars += event.data.length;
 		// Anthropic's `ping` events and SSE keep-alive comments hold the socket open without data.
 		if (event.event === "ping" || event.comment !== undefined) {
@@ -374,6 +382,7 @@ export class RequestTrace {
 		if (since !== undefined) this.#longestGapMs = Math.max(this.#longestGapMs, retry.at - since);
 		this.retries.push(retry);
 		this.#response = undefined;
+		this.webSocketRequest = undefined;
 		this.#firstFrameAt = undefined;
 		this.#lastFrameAt = undefined;
 		this.#lastPingAt = undefined;

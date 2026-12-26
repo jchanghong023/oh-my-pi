@@ -696,12 +696,14 @@ export class CommandController {
 		} else {
 			const authMode = resolveProviderAuthMode(session.modelRegistry.authStorage, model.provider);
 			const credentialSource = session.modelRegistry.authStorage.keys.describe(model.provider, stats.sessionId);
-			const trace = session.requests.last;
-			const response = trace?.provider === model.provider && trace.model === model.id ? trace.response : undefined;
+			const last = session.requests.last;
+			const trace = last?.provider === model.provider && last.model === model.id ? last : undefined;
+			const response = trace?.response;
 			const providerDetails = getProviderDetails({
 				model,
 				sessionId: session.sessionId,
 				requestBody: response?.requestBody,
+				webSocketRequest: trace?.webSocketRequest,
 				lastTransport:
 					response?.transport === "http" && response.headers["content-type"]?.startsWith("text/event-stream")
 						? "sse"

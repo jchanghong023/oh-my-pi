@@ -312,12 +312,14 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		const f = endpoint(script("TURN 1", "TURN 2"));
 		const responses: ProviderResponseMetadata[] = [];
 		const observed: string[] = [];
+		const sizes: number[] = [];
 		const options: OpenAIResponsesOptions = {
 			headers: { "X-Test-Header": "preserved", "OpenAI-Organization": "test-org" },
 			onResponse: response => {
 				responses.push(response);
 			},
 			onSseEvent: event => {
+				if (event.webSocketRequest) sizes.push(event.webSocketRequest.bytes);
 				if (event.event) observed.push(event.event);
 				if (event.event === "response.output_text.delta") throw new Error("Diagnostic observer failed");
 			},
@@ -325,6 +327,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		for (const turn of [1, 2])
 			expect(await f.run(options)).toMatchObject({ ...textResult(`TURN ${turn}`), usage: { input: 5, output: 3 } });
 		expect(observed.filter(event => event === "response.output_text.delta")).toHaveLength(2);
+		expect(sizes).toEqual(f.requests.map(({ body }) => Buffer.byteLength(JSON.stringify(body))));
 		expect(responses.map(response => response.metadata)).toEqual([{ transport: "websocket", phase: "handshake" }]);
 		expect(responses[0]?.requestId).toBeUndefined();
 		const upgrade = f.upgrades[0];
