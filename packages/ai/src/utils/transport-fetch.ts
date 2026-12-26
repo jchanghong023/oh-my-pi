@@ -1,7 +1,6 @@
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { stencilCloudTunnelUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
-import { NonRetryableFetchError, resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
-import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
+import { resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
 import { ConfigurationError } from "../error";
 import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
@@ -50,33 +49,7 @@ function deltaTunnelUrl(model: Model<Api>): string | undefined {
 /** Stamped on a fetch already built by {@link transportFetch}. */
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
 
-type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true | number };
-
-export const REQUEST_SIZE_EXCEEDED = "--max-context: HTTP request body exceeds";
-
-/** Below provider compression, including any retry without compression. */
-function limitHttpBody(send: FetchImpl, limit: number): TransportFetch {
-	const bounded: TransportFetch = async (input, init) => {
-		const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
-		signal?.throwIfAborted();
-		const body = init?.body;
-		let bytes: number;
-		if (typeof body === "string") bytes = Buffer.byteLength(body);
-		else if (ArrayBuffer.isView(body) || body instanceof ArrayBuffer) bytes = body.byteLength;
-		else if (body instanceof Blob) bytes = body.size;
-		else if (body != null || (input instanceof Request && input.body)) {
-			// Preserve the exact encoding, including multipart boundaries, without consuming a stream twice.
-			const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
-			const data = await readBoundedBody(request, limit, { signal: request.signal });
-			if (!data?.truncated) return send(request, { ...init, headers: request.headers, body: data?.bytes });
-			throw new NonRetryableFetchError(`${REQUEST_SIZE_EXCEEDED} ${limit} bytes`);
-		} else return send(input, init);
-		if (bytes > limit) throw new NonRetryableFetchError(`${REQUEST_SIZE_EXCEEDED} ${limit} bytes (${bytes} bytes)`);
-		return send(input, init);
-	};
-	if (send.preconnect) bounded.preconnect = send.preconnect;
-	return bounded;
-}
+type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
 
 /**
  * The one fetch every inference request goes through. Per call it applies, in
@@ -103,16 +76,9 @@ export function transportFetch(
 	fetchImpl: FetchImpl | undefined,
 	beforeDispatch?: () => void,
 	deltaTunnel?: { sessionId?: string },
-	maxRequestBytes?: number,
 ): FetchImpl {
 	const given = fetchImpl as TransportFetch | undefined;
-	const existing = given?.[TRANSPORT_FETCH];
-	if (given && existing) {
-		if (maxRequestBytes === undefined || (existing !== true && existing <= maxRequestBytes)) return given;
-		const bounded = limitHttpBody(given, maxRequestBytes);
-		bounded[TRANSPORT_FETCH] = maxRequestBytes;
-		return bounded;
-	}
+	if (given?.[TRANSPORT_FETCH]) return given;
 	const direct =
 		given ??
 		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
@@ -124,7 +90,7 @@ export function transportFetch(
 	const tunnelUrl = deltaTunnel ? deltaTunnelUrl(model) : undefined;
 	const base =
 		deltaTunnel && tunnelUrl
-			? lazyTunnelFetch(maxRequestBytes === undefined ? direct : limitHttpBody(direct, maxRequestBytes), {
+			? lazyTunnelFetch(direct, {
 					url: tunnelUrl,
 					sessionId: deltaTunnel.sessionId,
 					lane: model.transport === "pi-native" ? model.provider : undefined,
@@ -163,9 +129,8 @@ export function transportFetch(
 		return result;
 	};
 	if (base.preconnect) fetch.preconnect = base.preconnect;
-	const result = !tunnelUrl && maxRequestBytes !== undefined ? limitHttpBody(fetch, maxRequestBytes) : fetch;
-	result[TRANSPORT_FETCH] = maxRequestBytes ?? true;
-	return result;
+	fetch[TRANSPORT_FETCH] = true;
+	return fetch;
 }
 
 const dispatchOrigins = new Map<string, string>();
@@ -206,14 +171,12 @@ export function resetDispatchOriginsForTesting(): void {
 export function withTransportFetch<T extends { fetch?: FetchImpl; deltaTunnel?: boolean; sessionId?: string }>(
 	model: Model<Api>,
 	options: T,
-	maxRequestBytes?: number,
 ): T {
 	const fetch = transportFetch(
 		model,
 		options.fetch,
 		undefined,
 		options.deltaTunnel === true ? { sessionId: options.sessionId } : undefined,
-		maxRequestBytes,
 	);
 	return fetch === options.fetch ? options : { ...options, fetch };
 }

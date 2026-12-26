@@ -73,7 +73,6 @@ import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { resolveCacheAffinitySessionId } from "@oh-my-pi/pi-ai/utils";
-import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
 import {
@@ -5241,9 +5240,6 @@ export class SessionMaintenance {
 	): SummaryOptions {
 		return {
 			metadata: this.#host.agent.metadataForProvider(candidate.provider),
-			...(this.#host.settings.maxContext && {
-				fetch: transportFetch(candidate, undefined, undefined, undefined, this.#host.settings.maxContext),
-			}),
 			convertToLlm,
 			buildProviderContext: (summarized, retained, signal, model) =>
 				this.#host.buildLiveProviderContext(summarized, retained, signal, model),

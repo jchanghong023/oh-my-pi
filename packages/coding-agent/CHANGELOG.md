@@ -29,9 +29,9 @@
 
 ### Added
 
-- 启用 `--max-context` 时，单张内嵌图片首次编码上限为 100,000 字节。仅当本地检查发现 HTTP 请求体超限时，重试上限才依次降至 50,000、25,000、12,500 字节，成功后恢复。缩图不改原文件或本地历史。
+- 启用 `--max-context` 时，每张发给模型的内嵌图片编码后小于 50,000 字节，缩图不改原文件或本地历史。
 - `/session` 显示最近一次模型 HTTP 请求的原始正文大小和上传正文大小，或 WebSocket 协商的压缩方式和压缩前的全量或增量消息大小。无法确认 WebSocket 压缩方式时显示 `unknown`。
-- `--max-context 30k` 将本次主、子会话的上下文限制在 30000 token 以内，单次模型 HTTP 请求体限制在 30000 字节以内，超限时先在本地缩减再试。提醒模型分批读取文件。任务中途自动生成文字摘要或交接文档后，优先在剩余空间内保留本轮用户要求。模型服务报错时自动缩减请求并等待恢复，可随时停止；可单独使用或与 `--pi` 组合。
+- `--max-context 30k` 将本次主、子会话的上下文限制在 30000 token 以内，并提醒模型分批读取文件。任务中途自动生成文字摘要或交接文档后，优先在剩余空间内保留本轮用户要求。模型服务报错时自动缩减请求并等待恢复，可随时停止；可单独使用或与 `--pi` 组合。
 - 未设置 `OMP_OFFLINE` 时，主会话当天首次实际发送消息后，OMP 异步向固定内网 CodeAgent 中心上报本人登录工号、软件名称和版本，用于累计使用天数；不上传对话，实名汇总仅在中心本机可见。设置 `OMP_OFFLINE`（包括 `0` 或空值）即停用统计，单独传 `--offline` 不影响统计。
 
 - New tabs open in Tern when available and enabled, even with Chrome Relay or a browser endpoint configured. Explicit browser choices and attached tabs still take precedence.

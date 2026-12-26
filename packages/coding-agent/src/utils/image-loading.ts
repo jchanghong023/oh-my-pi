@@ -74,35 +74,25 @@ function modelBoundaryImageCacheKey(image: ImageContent, resize: ImageResizeOpti
 }
 
 /** Per-image wire limit for --max-context. Include the data URL prefix and round down to whole base64 groups. */
-export const IMAGE_WIRE_LIMIT = 100_000;
+export const IMAGE_WIRE_LIMIT = 50_000;
+const MAX_IMAGE_BYTES = Math.floor((IMAGE_WIRE_LIMIT - 1 - "data:image/jpeg;base64,".length) / 4) * 3;
 
-export async function fitBoundedImage(
-	image: ImageContent,
-	model: Model,
-	limit = IMAGE_WIRE_LIMIT,
-): Promise<ImageContent> {
-	if (image.data.length + `data:${image.mimeType};base64,`.length < limit) return image;
+export async function fitBoundedImage(image: ImageContent, model: Model): Promise<ImageContent> {
+	if (image.data.length + `data:${image.mimeType};base64,`.length < IMAGE_WIRE_LIMIT) return image;
 
 	const excludeWebP = modelLacksWebpSupport(model);
-	const key = `bounded:${limit}:${excludeWebP}:${modelBoundaryImageCacheKey(image, undefined)}`;
+	const key = `bounded:${excludeWebP}:${modelBoundaryImageCacheKey(image, undefined)}`;
 	let payload = modelBoundaryImageCache.get(key);
 	if (!payload) {
-		const maxBytes = Math.floor((limit - 1 - "data:image/jpeg;base64,".length) / 4) * 3;
-		const resized = await resizeImage(image, { maxBytes, excludeWebP: excludeWebP || undefined });
+		const resized = await resizeImage(image, { maxBytes: MAX_IMAGE_BYTES, excludeWebP: excludeWebP || undefined });
 		// resizeImage is best-effort: it can return an oversized candidate or the original.
 		const fitted =
-			resized.buffer.length <= maxBytes
+			resized.buffer.length <= MAX_IMAGE_BYTES
 				? resized
-				: (
-						await fitImage(image, {
-							maxSide: limit === IMAGE_WIRE_LIMIT ? 320 : 128,
-							minSide: limit === IMAGE_WIRE_LIMIT ? 200 : 1,
-							maxBytes,
-						})
-					).image;
+				: (await fitImage(image, { maxSide: 320, minSide: 200, maxBytes: MAX_IMAGE_BYTES })).image;
 		payload = { data: fitted.data, mimeType: fitted.mimeType };
-		if (payload.data.length + `data:${payload.mimeType};base64,`.length >= limit) {
-			throw new Error(`--max-context: encoded image must be smaller than ${limit} bytes`);
+		if (payload.data.length + `data:${payload.mimeType};base64,`.length >= IMAGE_WIRE_LIMIT) {
+			throw new Error(`--max-context: encoded image must be smaller than ${IMAGE_WIRE_LIMIT} bytes`);
 		}
 		modelBoundaryImageCache.set(key, payload);
 	}

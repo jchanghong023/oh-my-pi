@@ -15,7 +15,6 @@
 import { fitOutputTokensToContextWindow, type StreamFn, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import { type Model, providerHasInFlightLimit, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
-import { withTransportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { serverSideFallbackModels } from "@oh-my-pi/pi-catalog/compat/server-side-fallback";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
@@ -260,8 +259,7 @@ export function createSettingsAwareStreamFn(
 			...(slowModeHooks !== undefined ? { anthropicSlowMode: slowModeHooks } : {}),
 		};
 		if (settings.maxContext) {
-			const bounded = withTransportFetch(model, merged, settings.maxContext);
-			return fitBoundedContextImages(context, model).then(fitted => base(model, fitted, bounded));
+			return fitBoundedContextImages(context, model).then(fitted => base(model, fitted, merged));
 		}
 		return base(model, context, merged);
 	};

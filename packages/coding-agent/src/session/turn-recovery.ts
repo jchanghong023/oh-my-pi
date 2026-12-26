@@ -23,7 +23,6 @@ import { calculateRateLimitBackoffMs, isBillingCapUsageLimit, parseRateLimitReas
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
-import { REQUEST_SIZE_EXCEEDED } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
@@ -1129,8 +1128,7 @@ export class TurnRecovery {
 				!message.errorStatus &&
 				!AIError.retriable(id) &&
 				!extractHttpStatusFromError({ message: message.errorMessage }) &&
-				!message.errorMessage?.includes(NO_CONTEXT_ROOM) &&
-				!message.errorMessage?.includes(REQUEST_SIZE_EXCEEDED))
+				!message.errorMessage?.includes(NO_CONTEXT_ROOM))
 		)
 			return false;
 		return this.#handleRetryableError(message, { continuous: { reportOnly } });
@@ -3538,15 +3536,10 @@ export class TurnRecovery {
 		if (options?.continuous && this.limit) {
 			this.limit.lastFailure = this.#failureKey(message, id);
 			const attempt = ++this.limit.failures;
-			const oversized = errorMessage.includes(REQUEST_SIZE_EXCEEDED);
-			if (oversized) this.limit.imageSizeRetries++;
-			const delayMs =
-				oversized && attempt === 1
-					? 0
-					: Math.max(
-							this.#parseRetryAfterMsFromError(errorMessage) ?? 0,
-							Math.ceil(calculateRetryBackoffDelayMs(Math.max(1, retrySettings.baseDelayMs), attempt)),
-						);
+			const delayMs = Math.max(
+				this.#parseRetryAfterMsFromError(errorMessage) ?? 0,
+				Math.ceil(calculateRetryBackoffDelayMs(Math.max(1, retrySettings.baseDelayMs), attempt)),
+			);
 			const preserveFailedTurn =
 				this.#host.agent.state.messages[lastContextIndex(this.#host.agent.state.messages)]?.role === "toolResult";
 			const partial =

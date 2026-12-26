@@ -118,7 +118,7 @@ describe("--max-context image requests", () => {
 			const urls = JSON.stringify(body).match(/data:image\/[^"]+/g);
 			expect(urls).toHaveLength(2);
 			expect(urls?.[1]).toBe(`data:image/png;base64,${png}`);
-			expect(urls![0]!.length).toBeLessThan(100_000);
+			expect(urls![0]!.length).toBeLessThan(50_000);
 			const decoded = Buffer.from(urls![0]!.split(",")[1]!, "base64");
 			expect((await new Bun.Image(decoded).metadata()).width).toBe(600);
 		}
@@ -126,10 +126,10 @@ describe("--max-context image requests", () => {
 	});
 
 	test("caps native history and computer screenshots at the exact wire boundary without modifying originals", async () => {
-		const data = Buffer.alloc(74_983);
+		const data = Buffer.alloc(37_483);
 		data.set(bytes);
 		const reference = `data:image/png;base64,${data.toBase64().replace(/=+$/, "")}`;
-		expect(reference.length).toBe(100_000);
+		expect(reference.length).toBe(50_000);
 		const screenshot: ToolResultMessage = {
 			...tool([plain]),
 			providerMetadata: {
@@ -142,7 +142,7 @@ describe("--max-context image requests", () => {
 		const fitted = await fitBoundedContextImages(context, model);
 		const urls = JSON.stringify(fitted).match(/data:image\/[^"]+/g);
 		expect(urls).toHaveLength(2);
-		for (const url of urls!) expect(url.length).toBeLessThan(100_000);
+		for (const url of urls!) expect(url.length).toBeLessThan(50_000);
 		expect(JSON.stringify(context)).toContain(reference);
 	});
 });

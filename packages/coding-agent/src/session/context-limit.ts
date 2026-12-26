@@ -9,13 +9,10 @@ import type { Context, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-
 import reminder from "../prompts/system/context-limit.md" with { type: "text" };
 
 export const NO_CONTEXT_ROOM = "--max-context: not enough room for instructions, tools and a reply";
-export const kImageSizeRetries = Symbol("imageSizeRetries");
-const MAX_IMAGE_REDUCTIONS = 3;
 
 /** One session, not one model. Only the wire projection is shortened. */
 export class ContextLimit {
 	failures = 0;
-	imageSizeRetries = 0;
 	lastFailure?: string;
 	compactionFailed = false;
 
@@ -23,18 +20,11 @@ export class ContextLimit {
 
 	reset(): void {
 		this.failures = 0;
-		this.imageSizeRetries = 0;
 		this.lastFailure = undefined;
 		this.compactionFailed = false;
 	}
 
-	fit(
-		model: Model,
-		context: Context,
-		options: SimpleStreamOptions,
-		tokenizer: Tokenizer,
-		main: boolean,
-	): Context & { [kImageSizeRetries]?: number } {
+	fit(model: Model, context: Context, options: SimpleStreamOptions, tokenizer: Tokenizer, main: boolean): Context {
 		const window = Math.min(this.ceiling, model.contextWindow || this.ceiling);
 		// Local counts don't include every provider's chat template or tokenizer differences.
 		const headway = Math.max(OUTPUT_FIT_HEADWAY_TOKENS, Math.ceil(window * 0.05));
@@ -51,18 +41,6 @@ export class ContextLimit {
 			for (const message of messages) {
 				if (message.role === "developer") fixed += tokenizer.countMessage(message) + MESSAGE_FRAMING_TOKENS;
 			}
-			// A clipped user message becomes text-only. Protect it while trying smaller images,
-			// then resume normal clipping if even the smallest encoding cannot fit.
-			const latest = messages.at(-1);
-			if (
-				this.imageSizeRetries &&
-				this.imageSizeRetries <= MAX_IMAGE_REDUCTIONS &&
-				latest?.role === "user" &&
-				Array.isArray(latest.content) &&
-				latest.content.some(part => part.type === "image")
-			) {
-				fixed += tokenizer.countMessage(latest) + MESSAGE_FRAMING_TOKENS;
-			}
 			const history = Math.min(size, budget) - fixed;
 			budget = Math.min(budget, fixed + Math.max(512, Math.floor(history / divisor)));
 		}
@@ -77,9 +55,7 @@ export class ContextLimit {
 		if (input + reserve > room) throw new Error(NO_CONTEXT_ROOM);
 		const output = Math.min(room - input, requested);
 		options.maxTokens = Math.max(reserve, Math.floor(output / divisor));
-		return main && this.imageSizeRetries
-			? { ...context, [kImageSizeRetries]: Math.min(this.imageSizeRetries, MAX_IMAGE_REDUCTIONS) }
-			: context;
+		return context;
 	}
 }
 

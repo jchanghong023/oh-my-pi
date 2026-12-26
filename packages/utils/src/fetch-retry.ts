@@ -453,7 +453,6 @@ export async function fetchWithRetry(
 			response = await fetchImpl(requestUrl, init);
 		} catch (error) {
 			if (signal?.aborted) throw new Error("Request was aborted");
-			if (error instanceof NonRetryableFetchError) throw error;
 			const wrapped = wrapNetworkError(error);
 			if (attempt + 1 >= maxAttempts) throw wrapped;
 			const delayMs = resolveDefaultDelay(defaultDelayMs, attempt, maxDelayMs);
@@ -506,9 +505,6 @@ async function waitForRetry(delayMs: number, signal: AbortSignal | undefined): P
 		throw error;
 	}
 }
-
-/** Local dispatch refusal: repeating the same request cannot succeed. */
-export class NonRetryableFetchError extends Error {}
 
 function wrapNetworkError(error: unknown): Error {
 	if (error instanceof Error) {
