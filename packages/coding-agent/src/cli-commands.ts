@@ -310,11 +310,6 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.skillHelp,
 	},
 	{
-		name: "openwiki",
-		load: () => import("./commands/openwiki").then(m => m.default),
-		help: commandHelp.openwikiHelp,
-	},
-	{
 		name: "superpowers",
 		load: loadSuperpowersCommand,
 		help: commandHelp.superpowersHelp,

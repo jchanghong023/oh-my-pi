@@ -10,7 +10,6 @@ import { embeddedRelayExtensionFiles } from "./embed-relay-extension";
 import { embedTermDrawNative } from "./embed-termdraw-native";
 import { createJsonParsePlugin } from "./json-parse-plugin";
 import { createLegacyPiVirtualModulePlugin } from "./legacy-pi-virtual-module";
-import { embeddedOpenWikiViewerFiles } from "./embed-openwiki-viewer-assets";
 import { brandWindowsExecutable, type WindowsBranding } from "./windows-branding";
 
 /** Native runtime dependencies always resolved from the on-demand install instead of embedded into compiled binaries. */
@@ -72,14 +71,13 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			entrypoints: [options.entrypoint],
 			root: options.repoRoot,
 			external: options.aot
-				? [...COMPILED_EXTERNAL_DEPENDENCIES, "canvas", "proxy-agent", "yauzl"]
+				? [...COMPILED_EXTERNAL_DEPENDENCIES, "proxy-agent", "yauzl"]
 				: [...COMPILED_EXTERNAL_DEPENDENCIES],
 			// AOT type-checks the vendored OpenSpec source too; its compiler settings differ from the CLI's.
 			...(options.aot ? { tsconfig: path.join(options.repoRoot, "tsconfig.aot.json") } : {}),
 			files: {
 				...(options.native ? await embeddedAddonFiles(options.native) : {}),
 				...(await embeddedRelayExtensionFiles()),
-				...(await embeddedOpenWikiViewerFiles()),
 				...(await embeddedBundledWorkflowFiles()),
 			},
 			define: {

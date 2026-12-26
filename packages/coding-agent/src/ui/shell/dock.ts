@@ -44,7 +44,7 @@ export type DockSlot =
 	| "jobs"
 	| "attachments"
 	| "editorGap"
-	/** Compact mode's activity; also holds the turn diff natively. */
+	/** Compact activity in the text terminal. */
 	| "compact"
 	| "widgetsAbove"
 	/** The tool-approval prompt: no dock position of its own, the composer's column leads with it. */
@@ -99,7 +99,6 @@ export const NATIVE_DOCK: readonly DockSlot[] = [
 	"status",
 	"jobs",
 	"tray",
-	"compact",
 	"composer",
 	"widgetsBelow",
 ];

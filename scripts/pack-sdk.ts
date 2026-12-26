@@ -80,7 +80,6 @@ async function pack(out: string): Promise<void> {
 			"docs",
 			"python/robomp/web/package.json",
 			"vendor/developer-test-agent",
-			"vendor/openwiki",
 			"vendor/openspec",
 			"vendor/superpowers",
 		)

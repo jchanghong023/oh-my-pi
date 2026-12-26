@@ -24,7 +24,6 @@
 - SDK `advertiseVibeTools` is now `{ workModeId }` instead of a boolean.
 - Removed the `omp openspec` subcommand. OpenSpec skills now call the built-in `openspec` tool directly by default, even when Bash is disabled. Use `/skill:openspec-propose` in a session to draft a change.
 - Windows 安装脚本和 `omp update` 在替换前发现安装目录内有 OMP 在运行时，先询问是否强制结束这些进程；确认后才结束并替换，拒绝或无法交互时保留原安装。
-- OpenWiki replaces the repository Wiki tools. Use the bundled `/skill:openwiki` to generate, update, resume, or query the current project's Wiki through JavaScript Eval, and `omp openwiki visualize` to browse or export it locally.
 - `/goal-autopilot` keeps the same command and parameters as `/goal`: autopilot goals relax idle auto-continuation (stalls and all-blocked todos no longer block it, with a 10-second delay before resuming), show continuation messages visibly and deliver them to the model as user-role messages while keeping their internal automatic marking, attach the fixed unattended instruction block to every goal prompt, and disable `ask` while active (restored after pause, completion, deletion, or budget restriction); automatic approvals, automatic form answers, and the completion review gate remain removed.
 
 ### Added
@@ -194,7 +193,6 @@
 
 - Compact mode now reports elapsed time through response completion, keeps wrapped Chinese thoughts readable, and prioritizes filenames and intent over long directories.
 - When the Windows installer's forced process termination makes no progress across several checks, it stops retrying, lists the remaining processes, and offers manual handling followed by a retry check or exit.
-- OpenWiki reads ordinary in-repository file links that are not excluded by ignore rules while still refusing ignored or escaping paths.
 - Slash-command completions for conflicting work modes now show which active mode blocks them instead of showing “off”.
 - The license notices list `zod` in the correct dependency group.
 - Usage lines survive transcript rebuilds and view switches without losing or mixing turns' data.
@@ -203,7 +201,6 @@
 - Subagent conversations show shared instructions and submitted answers without expanding tools, and no longer report normal completion as an interruption.
 - After a failed history switch, `/task-goal` resumes checking new replies when you send another message.
 - Sending `/task-goal set` with Ctrl+Enter after removing audio preserves trailing whitespace.
-- OpenWiki now explains when approval needs an interactive session instead of reporting that you declined.
 - `omp install` and `omp plugin install` now honor the same certificate settings for remote plugins.
 - Compact mode shows the first file read immediately instead of waiting for another tool call.
 - Multi-step tasks no longer stop at an intermediate JSON report, and reviewers keep findings submitted before their final result.
@@ -212,7 +209,7 @@
 - If the first memory bank cannot embed a query, other banks can still recall by keyword.
 - With embeddings disabled, keyword recall no longer waits for a worker to compute unused query vectors.
 - Switching sessions during a queued drawing command restores the draft, and `/display` and `/loopn` refuse images without discarding them.
-- Step summaries survive the end of a turn, and compact Tern shows the completed turn's tool count and elapsed time.
+- Step summaries survive the end of a turn, and compact mode in text terminals shows the completed turn's tool count and elapsed time.
 - Narrow compact status bars stay on one line, and settings show legacy `hidden` as `Clean`.
 - Non-Bash intranet commands no longer wait for the Bash Modules initialization script.
 - `/vibe` now directs its independent verifier to use applicable project checks unless the user restricts them.
@@ -235,7 +232,6 @@
 - SDK sessions reload their own MCP servers and no longer queue skills whose submission expired while attachments were being prepared.
 - Requirements and solution mode use the session directory when there is no Git repository, and leaving those modes respects the current external thinking setting.
 - `render-system` shows the user-role instructions sent to the model. Linux deployment guidance stays on Linux, and welcome tips reflect your actual shortcuts.
-- OpenWiki refuses to use an outer working copy from a bare repository, refreshes each page from its own baseline, and reports when concurrent source changes leave an update unfinished.
 - Restricted document modes accept ordinary paths to authorized files, and compact previews show the final contents of successful writes even when a later write fails.
 - A failed standalone update with no previous binary retains the verified download and reports its path. Linux installation shows startup errors, and Windows installation recognizes existing PATH entries with a trailing slash.
 - Opening a temporary conversation in collaboration preserves extension data. Backup cleanup reports when it could not check the directory, and the default background service performs its normal startup maintenance.
@@ -406,7 +402,6 @@
 - Linux intranet Python Eval's managed fallback ignores stale Python and Conda environment variables.
 - Mnemopi respects environment flags when resolving memory and embedding configuration.
 - Cursor MCP calls now respect the active work mode's tool roster, so document modes cannot use an MCP frame to run a withheld tool. OpenSpec writes are likewise blocked in plan mode while reads and archive previews remain available.
-- OpenWiki no longer reads or lists files through in-repository aliases that bypass ignore rules or Claims isolation, reports dangling links as missing, and honors an explicit cell timeout.
 - On Windows, system programs used for registry lookup, PowerShell updates, and proxy discovery launch from the system directory instead of a same-named executable in the current directory.
 - Install scripts accept `n` or Enter to decline force-closing running OMP sessions, reuse that consent for retries in the same install directory, and remove an idle install lock on uninstall so an empty directory and its PATH entry can be cleaned up.
 - A failed attempt to start a new, forked, or branched session leaves the original session connected and usable.

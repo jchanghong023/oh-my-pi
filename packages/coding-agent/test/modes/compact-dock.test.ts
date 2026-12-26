@@ -15,10 +15,8 @@ import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import type { TspNode } from "@oh-my-pi/pi-wire";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
-import { nativeShell } from "../helpers/native-shell";
 import "../../src/ui/styles/dock/compact";
 import type { CompactRowTerm } from "../../src/ui/styles/dock/compact";
 import { initTheme } from "../../src/ui/theme/service";
@@ -721,41 +719,8 @@ describe("CompactDock branch replay", () => {
 });
 
 describe("CompactDock lifecycle", () => {
-	it("hides the native file preview when the run ends but keeps it available on demand", async () => {
-		const { dock, context } = makeDock({
-			runActive: true,
-			prepare: ctx => {
-				ctx.hyperlinks = () => false;
-			},
-			messages: [
-				{ role: "user", content: "Edit the parser", timestamp: 1000 },
-				{
-					role: "toolResult",
-					toolCallId: "edit-parser",
-					toolName: "edit",
-					content: [],
-					details: { path: "parser.ts", op: "update", diff: "@@ -1 +1 @@\n-old\n+NEW_PARSER_BODY\n" },
-					isError: false,
-					timestamp: 2000,
-				},
-			],
-		});
-		await using ui = await nativeShell(context.shell);
-		const screen = () => JSON.stringify(ui.surface().dock.map(node => ui.tree(node.id)));
-		expect(screen()).toContain("NEW_PARSER_BODY");
-
-		Object.assign(context.session, { isRunActive: false });
-		dock.observe({ type: "agent_end", messages: [{ ...assistant, content: [{ type: "text", text: "Done." }] }] });
-		expect(screen()).not.toContain("NEW_PARSER_BODY");
-		dock.toggleDetails();
-		expect(screen()).toContain("NEW_PARSER_BODY");
-		dock.toggleDetails();
-		expect(screen()).not.toContain("NEW_PARSER_BODY");
-	});
-
-	it("sends the successful turn's completion, call count and time to the Tern dock", async () => {
-		const { dock, context } = makeDock({});
-		await using ui = await nativeShell(context.shell);
+	it("summarizes a successful turn with its call count and elapsed time", () => {
+		const { dock } = makeDock({});
 		dock.observe({
 			type: "agent_end",
 			messages: [
@@ -772,8 +737,7 @@ describe("CompactDock lifecycle", () => {
 			],
 		});
 
-		const action = ui.children(ui.node("row", "0-omp")).find(node => node.id.endsWith("/detail"));
-		expect(action?.p.spans).toContainEqual(expect.objectContaining({ t: "已完成 · 1 次调用 · 2.0s" }));
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toBe("已完成 · 1 次调用 · 2.0s");
 	});
 
 	it("clears the summary, content rows, and retained tools", () => {
@@ -871,173 +835,6 @@ describe("CompactDock lifecycle", () => {
 		expect(row?.text).not.toContain("\u001b");
 		expect(row?.text).not.toContain("\n");
 		expect(row?.text).toContain("red line");
-	});
-
-	function walk(node: TspNode): TspNode[] {
-		return [node, ...(node.c ?? []).flatMap(walk)];
-	}
-
-	function nativeProps(node: TspNode | undefined): Record<string, unknown> {
-		return (node?.p ?? {}) as Record<string, unknown>;
-	}
-
-	function treeText(nodes: readonly TspNode[]): string[] {
-		return nodes.flatMap(node => {
-			const p = nativeProps(node);
-			if (typeof p.text === "string") return [p.text];
-			if (Array.isArray(p.spans)) return (p.spans as { t?: unknown }[]).map(span => String(span.t ?? ""));
-			return [];
-		});
-	}
-
-	it("draws native compact rows with Tern nodes instead of terminal tags and padding", async () => {
-		const { dock, context } = makeDock({});
-		finish(presentTool(context, "bash", { command: "echo native" }));
-		await using ui = await nativeShell(context.shell);
-		dock.invalidate();
-		await Promise.resolve();
-		const nodes = walk(ui.tree(ui.node("col", "native").id));
-		const roles = nodes.map(node => node.p?.role);
-		expect(roles).toContain("omp.compact.summary");
-		expect(roles).toContain("omp.compact.action");
-		expect(roles).toContain("omp.compact.row");
-		expect(roles).not.toContain("omp.compact.history.toggle");
-		const texts = treeText(nodes);
-		expect(texts).toContain("Inspecting the compact state.");
-		expect(texts).toContain("echo native");
-		expect(texts).not.toContain("think");
-		expect(texts).not.toContain("tool");
-		expect(texts).not.toContain("omp");
-		const icons = nodes.filter(node => node.k === "icon").map(node => nativeProps(node).name);
-		expect(icons).toContain("icon.omp");
-		expect(icons).toContain("status.success");
-		expect(nodes.some(node => node.k === "rows")).toBe(false);
-	});
-
-	it("makes the native compact stop control clickable without terminal key hint text", async () => {
-		const { dock, context } = makeDock({});
-		let interrupts = 0;
-		Object.assign(context, { interruptFromPointer: () => interrupts++ });
-		await using ui = await nativeShell(context.shell);
-		const spec = {
-			label: "Compacting context…",
-			startedAt: Date.now(),
-			variant: { kind: "compaction" as const },
-			interruptKey: "escape",
-		};
-		context.showWorking("compaction", spec);
-		context.hud.status.row.set({ kind: "working", spec });
-		dock.invalidate();
-		const nodes = walk(ui.tree(ui.node("col", "native").id));
-		const action = nodes.find(node => node.p?.role === "omp.compact.action");
-		expect(JSON.stringify(action)).toContain("正在压缩上下文");
-		expect(JSON.stringify(action)).not.toContain("取消");
-		const stop = nodes.find(node => node.p?.role === "omp.compact.stop");
-		expect(stop).toBeDefined();
-		expect(nativeProps(stop).actions).toEqual({ click: "interrupt" });
-		expect(walk(stop!).map(node => node.k)).toEqual(expect.arrayContaining(["kbd", "text"]));
-		ui.send({ ev: "action", sf: ui.sf, id: stop!.id, act: "interrupt" });
-		expect(interrupts).toBe(1);
-	});
-
-	it("renders native compact diffs as Tern cards and toggles them from the header", async () => {
-		const { context } = makeDock({
-			runActive: true,
-			prepare: ctx => {
-				ctx.hyperlinks = () => false;
-			},
-			messages: [
-				{ role: "user", content: "Edit the parser", timestamp: 1000 },
-				{
-					role: "toolResult",
-					toolCallId: "edit-parser",
-					toolName: "edit",
-					content: [],
-					details: { path: "parser.ts", op: "update", diff: "@@ -1 +1 @@\n-old\n+NEW_PARSER_BODY\n" },
-					isError: false,
-					timestamp: 2000,
-				},
-			],
-		});
-		await using ui = await nativeShell(context.shell);
-		const compact = () => walk(ui.tree(ui.node("col", "native").id));
-		const card = () => compact().find(node => node.p?.role === "omp.compact.diff.card");
-		expect(
-			compact().some(node => node.k === "diff" && String(nativeProps(node).text).includes("NEW_PARSER_BODY")),
-		).toBe(true);
-		expect(nativeProps(card()).collapsed).toBe(true);
-		expect(nativeProps(card()).preview).toBeUndefined();
-		const head = compact().find(node => node.p?.role === "omp.compact.diff.head");
-		expect(nativeProps(head).actions).toEqual({ click: "compact.diff.toggle" });
-		ui.send({ ev: "action", sf: ui.sf, id: head!.id, act: "compact.diff.toggle" });
-		expect(nativeProps(card()).collapsed).not.toBe(true);
-		const toggle = compact().find(node => node.p?.role === "omp.compact.diff.head");
-		ui.send({ ev: "action", sf: ui.sf, id: toggle!.id, act: "compact.diff.toggle" });
-		expect(nativeProps(card()).collapsed).toBe(true);
-	});
-
-	it("keeps native compact diff cards collapsed and height-bounded for multiple changed files", async () => {
-		const results = Array.from({ length: 5 }, (_, index) => ({
-			role: "toolResult",
-			toolCallId: `edit-${index}`,
-			toolName: "edit",
-			content: [],
-			details: {
-				path: `file-${index}.ts`,
-				op: "update",
-				diff: `@@ -1 +1 @@\n-old-${index}\n+new-${index}\n`,
-			},
-			isError: false,
-			timestamp: 2000 + index,
-		}));
-		const { context } = makeDock({
-			runActive: true,
-			prepare: ctx => {
-				ctx.hyperlinks = () => false;
-			},
-			messages: [{ role: "user", content: "Edit five files", timestamp: 1000 }, ...results],
-		});
-		await using ui = await nativeShell(context.shell);
-		const nodes = walk(ui.tree(ui.node("col", "native").id));
-		const diff = nodes.find(node => node.p?.role === "omp.compact.diff");
-		const cards = nodes.filter(node => node.p?.role === "omp.compact.diff.card");
-		expect(cards).toHaveLength(5);
-		for (const card of cards) {
-			expect(nativeProps(card).collapsed).toBe(true);
-			expect(nativeProps(card).preview).toBeUndefined();
-		}
-		const max = nativeProps(diff).max as { h?: string } | undefined;
-		const cappedRows = Number.parseInt(max?.h ?? "", 10);
-		expect(cappedRows).toBeGreaterThan(0);
-		expect(cappedRows).toBeLessThan(context.shell.size().rows);
-	});
-
-	it("draws native compact writes as Tern code cards without terminal canvas rows", async () => {
-		const { context } = makeDock({
-			runActive: true,
-			prepare: ctx => {
-				ctx.hyperlinks = () => false;
-			},
-			messages: [
-				{ role: "user", content: "Write a file", timestamp: 1000 },
-				{
-					role: "toolResult",
-					toolCallId: "write-native",
-					toolName: "write",
-					content: [],
-					details: { resolvedPath: "out.ts", filePreview: { content: "const native = true;\n" } },
-					isError: false,
-					timestamp: 2000,
-				},
-			],
-		});
-		await using ui = await nativeShell(context.shell);
-		const nodes = walk(ui.tree(ui.node("col", "native").id));
-		const card = nodes.find(node => node.p?.role === "omp.compact.diff.card");
-		expect(card).toBeDefined();
-		const code = walk(card!).find(node => node.k === "code");
-		expect(nativeProps(code).text).toBe("const native = true;\n");
-		expect(nodes.some(node => (node.k as string) === "canvas" || node.k === "rows")).toBe(false);
 	});
 });
 

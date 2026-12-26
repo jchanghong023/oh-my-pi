@@ -7,8 +7,7 @@
  * under the agent cache on first discovery; `/skill:<name>` and `skill://` then
  * read them through the ordinary filesystem skill paths.
  *
- * `jch-grill-me`,
- * `jch-run-csh-serial`, `jch-web-api`, and `openwiki` are manual-only via
+ * `jch-grill-me`, `jch-run-csh-serial`, and `jch-web-api` are manual-only via
  * their frontmatter; `jch-codebase-design` is listed to agents and subagents.
  */
 import * as fs from "node:fs/promises";
@@ -18,7 +17,6 @@ import { registerProvider } from "../capability";
 import { type Skill, type SkillFrontmatter, skillCapability } from "../capability/skill";
 import type { LoadContext, LoadResult } from "../capability/types";
 import webApiSkill from "../prompts/skills/jch-web-api/SKILL.md" with { type: "text" };
-import openWikiSkill from "../prompts/skills/openwiki/SKILL.md" with { type: "text" };
 import codebaseDesignDesignItTwice from "../spec-driven/vendor/resources/jch/skills/jch-codebase-design/DESIGN-IT-TWICE.md" with { type: "text" };
 import codebaseDesignDeepening from "../spec-driven/vendor/resources/jch/skills/jch-codebase-design/DEEPENING.md" with { type: "text" };
 import codebaseDesignLicense from "../spec-driven/vendor/resources/jch/skills/jch-codebase-design/LICENSE" with { type: "text" };
@@ -31,8 +29,7 @@ import { createSourceMeta } from "./helpers";
 export const BUNDLED_JCH_SKILL_PROVIDER = "bundled-jch";
 
 const DISPLAY_NAME = "JCH Skills";
-const DESCRIPTION =
-	"Bundled JCH design interview, deep-module design, serial C Shell execution, web API analysis, and OpenWiki skills";
+const DESCRIPTION = "Bundled JCH design interview, deep-module design, serial C Shell execution, and web API analysis";
 const PRIORITY = 1;
 
 interface BundledJchResource {
@@ -77,12 +74,6 @@ const SKILLS: readonly BundledJchSkill[] = [
 		directory: "jch-web-api",
 		markdown: webApiSkill,
 		resources: [{ path: "jch-web-api/SKILL.md", content: webApiSkill }],
-	},
-	{
-		name: "openwiki",
-		directory: "openwiki",
-		markdown: openWikiSkill,
-		resources: [{ path: "openwiki/SKILL.md", content: openWikiSkill }],
 	},
 ];
 

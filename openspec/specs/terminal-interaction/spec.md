@@ -24,7 +24,12 @@
 
 ### Requirement: 四种显示模式
 
-终端 MUST 提供四种可切换的显示模式，默认 `compact`，切换不改变当前对话或执行状态。
+普通文本终端 MUST 提供四种可切换的显示模式，默认 `compact`，切换不改变当前对话或执行状态。以下紧凑模式要求仅适用于普通文本终端。
+
+#### Scenario: Tern 原生界面不提供紧凑模式
+- **WHEN** 会话使用 Tern 原生界面
+- **THEN** 设置、命令补全和快捷键循环仅提供 `detailed`、`concise`、`clean` 三种显示模式；自动选择或已保存 `compact` 时使用 `detailed`，不改写已保存的偏好。显式请求 `/display compact` 时提示不支持，保持当前模式。
+- **AND** 仅继承 Tern 环境标记但未进入原生界面时，仍按普通文本终端处理。
 
 #### Scenario: 会话运行中切换显示
 - **WHEN** 用户用 `/display` 选择 `detailed`、`concise`、`clean` 或 `compact`，或按 `Ctrl+Shift+O` 循环切换
@@ -191,7 +196,7 @@ OMP 行 MUST 显示实际动作：执行工具、压缩上下文、重试、等�
 
 ### Requirement: 紧凑 OMP 动作与结果
 
-`compact` 的 OMP 行 MUST 承担原状态行的维护动作：压缩上下文和重试倒计时显示在 OMP 行，倒计时按秒更新；停止控件在 native MUST 可点击，在文本终端 MUST 显示键名。失败或中断的结果 MUST 显示在 OMP 行；中断发生在工具调用尾部且可重试时，结果行 MUST 显示重试键提示（`app.retry`）。
+`compact` 的 OMP 行 MUST 承担原状态行的维护动作：压缩上下文和重试倒计时显示在 OMP 行，倒计时按秒更新；停止控件 MUST 显示键名。失败或中断的结果 MUST 显示在 OMP 行；中断发生在工具调用尾部且可重试时，结果行 MUST 显示重试键提示（`app.retry`）。
 
 #### Scenario: 压缩、重试与停止
 - **WHEN** 自动或手动压缩、自动重试

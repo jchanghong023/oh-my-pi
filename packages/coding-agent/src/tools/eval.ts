@@ -7,7 +7,6 @@ import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { isRecord, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
-import { withTimeout } from "@oh-my-pi/pi-utils/async";
 import { deriveEvalJobSlug, raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
 import { LineJournal, runJobOutputs } from "../async/job-output";
 import { jsBackend, pythonBackend } from "../eval";
@@ -70,7 +69,6 @@ import { cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings"
 import { getPerCallModelAdvertisement } from "../task/model-approval";
 import { shapeToolResult } from "../spotlight";
 import { cfgToolsMaxTimeout } from "./settings";
-import { runOpenWikiCell, tryParseOpenWikiCell } from "../eval/openwiki-bridge";
 
 /** Language tokens the eval tool accepts, in stable display order. */
 type EvalLanguageToken = "py" | "js";
@@ -386,69 +384,6 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const params = evalSchema(input);
 		if (params instanceof type.errors) {
 			throw new ToolError(`Validation failed for tool "eval": ${params.summary}`);
-		}
-		const openWikiRequest = params.language === "js" ? tryParseOpenWikiCell(params.code) : undefined;
-		if (openWikiRequest && this.session) {
-			// Only an explicit `timeout` arms a deadline here. OpenWiki generations may legitimately
-			// outlive the ordinary cell default; omission keeps their existing unbounded behavior.
-			const requested = params.timeout;
-			const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
-			const timeoutSec =
-				requested === undefined || (requested === 0 && !(maxTimeout > 0))
-					? 0
-					: clampTimeout("eval", requested === 0 ? maxTimeout : requested, maxTimeout);
-			const notice =
-				requested !== undefined && requested !== timeoutSec
-					? formatTimeoutClampNotice(requested, timeoutSec)
-					: undefined;
-			if (notice) {
-				onUpdate?.({
-					content: [{ type: "text", text: notice }],
-					details: { language: "js" as const, languages: ["js" as const], notice },
-				});
-			}
-			signal?.throwIfAborted();
-			const deadline =
-				timeoutSec > 0
-					? {
-							controller: new AbortController(),
-							error: new ToolError(`OpenWiki operation timed out after ${timeoutSec}s.`),
-						}
-					: undefined;
-			const execution = runOpenWikiCell(openWikiRequest, {
-				session: this.session,
-				toolCallId,
-				signal:
-					deadline && signal
-						? AbortSignal.any([signal, deadline.controller.signal])
-						: (deadline?.controller.signal ?? signal),
-				context: ctx,
-			});
-			let output: string;
-			let status: "complete" | "error" = "complete";
-			try {
-				output = deadline
-					? await withTimeout(execution, timeoutSec * 1000, deadline.error, signal)
-					: await execution;
-			} catch (error) {
-				if (!deadline || error !== deadline.error) throw error;
-				// Bound the wait even if the scan is stalled, and cancel work that can observe the deadline.
-				deadline.controller.abort(deadline.error);
-				output = notice ? `${notice}\n\n${deadline.error.message}` : deadline.error.message;
-				status = "error";
-			}
-			const failure = status === "error" ? { isError: true } : undefined;
-			return {
-				content: [{ type: "text", text: output }],
-				details: {
-					language: "js",
-					languages: ["js"],
-					cells: [{ index: 0, code: params.code, output, status }],
-					...(notice ? { notice } : {}),
-					...failure,
-				},
-				...failure,
-			};
 		}
 		if (this.#proxyExecutor) return this.#proxyExecutor(params, signal);
 		const session = this.session;

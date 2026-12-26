@@ -89,7 +89,7 @@ export interface CompactDiffContext {
 		readonly agent: { readonly state: { readonly messages: readonly AgentMessage[] } };
 		readonly activeToolExecutionUpdates: InteractiveModeContext["viewSession"]["activeToolExecutionUpdates"];
 	};
-	readonly shell: Pick<InteractiveModeContext["shell"], "size" | "focused" | "native">;
+	readonly shell: Pick<InteractiveModeContext["shell"], "size" | "focused">;
 	readonly composer: Pick<InteractiveModeContext["composer"], "field" | "completing">;
 	/** Effective `tui.hyperlinks` (the setting, else the terminal capability). */
 	readonly hyperlinks: () => boolean;
@@ -137,21 +137,6 @@ function isSnapshotTool(name: string): boolean {
 	return name === "bash" || name === "eval";
 }
 
-/** One file change in a compact dock, as the Tern view draws it. */
-export interface CompactNativeDiff {
-	readonly key: string;
-	readonly title: string;
-	/** Raw file path, for the terminal's grammar choice. */
-	readonly path: string;
-	readonly displayPath: string;
-	readonly move?: string;
-	readonly added?: number;
-	readonly removed?: number;
-	readonly diff?: string;
-	readonly omitted: boolean;
-	readonly write?: { readonly content: string; readonly note?: string };
-}
-
 /**
  * Editor chrome: its rows can never be retired into terminal history. The turn's
  * diffs are live content: the latest edit batch uses the upstream edit cards
@@ -179,32 +164,6 @@ export class CompactFileDiff {
 		return this.#batch.length > 0;
 	}
 
-	/** File changes and stats for the native (Tern) compact view; never terminal rows. */
-	nativeChanges(): readonly CompactNativeDiff[] {
-		const cwd = this.ctx.viewSession.sessionManager.getCwd();
-		const expanded = this.expanded();
-		return this.#batch.map((change, index) => {
-			const origin = change.sourcePath ?? change.path;
-			const stats = change.diff && !change.diffOmitted ? diffStats(change.diff) : undefined;
-			return {
-				key: `${index}-${change.path}`,
-				title: change.write
-					? "Write"
-					: change.move && !change.diff && change.op !== "delete"
-						? "Move"
-						: operationTitle(change.op),
-				path: origin,
-				displayPath: compactDisplayPath(cwd, origin, expanded),
-				...(change.move ? { move: compactDisplayPath(cwd, change.move, expanded) } : {}),
-				...(stats ? { added: stats.added, removed: stats.removed } : {}),
-				...(change.diff && !change.diffOmitted ? { diff: change.diff } : {}),
-				omitted: change.diffOmitted === true,
-				...(change.write
-					? { write: { content: change.write.content, ...(change.write.note ? { note: change.write.note } : {}) } }
-					: {}),
-			};
-		});
-	}
 	#offset = 0;
 	#maxOffset = 0;
 	#page = 0;
@@ -704,12 +663,7 @@ export class CompactFileDiff {
 			this.close();
 			return true;
 		}
-		if (
-			this.#batch.length === 0 ||
-			this.ctx.shell.size().columns < 2 ||
-			this.availableRows(true) < (this.ctx.shell.native() ? 2 : 1)
-		)
-			return false;
+		if (this.#batch.length === 0 || this.ctx.shell.size().columns < 2 || this.availableRows(true) < 1) return false;
 		this.expanded.set(true);
 		this.#offset = 0;
 		this.onChange();
@@ -720,8 +674,7 @@ export class CompactFileDiff {
 		if (!this.expanded() || this.#batch.length === 0 || this.ctx.shell.focused() !== this.ctx.composer.field)
 			return false;
 		// A fitted-out terminal diff must leave navigation and dismissal to the visible UI.
-		if (this.ctx.composer.completing() || (this.#page === 0 && (key !== "escape" || !this.ctx.shell.native())))
-			return false;
+		if (this.ctx.composer.completing() || this.#page === 0) return false;
 		if (key === "escape") {
 			this.close();
 			return true;
@@ -845,19 +798,15 @@ export class CompactFileDiff {
 		}
 		// Keep the header and one detail or overflow row in short terminals.
 		// A space survives the terminal renderer's trimming of empty leading dock rows.
-		const gap =
-			!this.ctx.shell.native() && availableRows > 2 && (this.expanded() || availableRows > this.#batch.length)
-				? [" "]
-				: [];
+		const gap = availableRows > 2 && (this.expanded() || availableRows > this.#batch.length) ? [" "] : [];
 		const maxRows = availableRows - gap.length;
 		const bodyWidth = Math.max(1, width);
 		if (!this.expanded()) {
-			if (availableRows === 1 && !this.ctx.shell.native() && this.expandKey)
-				return [this.#summary(width, this.expandKey())];
+			if (availableRows === 1 && this.expandKey) return [this.#summary(width, this.expandKey())];
 			return [...gap, ...this.#previewRows(bodyWidth, maxRows)];
 		}
 		const rows: string[] = [];
-		const navigation = !this.ctx.shell.native() && availableRows > 1;
+		const navigation = availableRows > 1;
 		const starts: number[] = [];
 		const ends: number[] = [];
 		for (const change of this.#batch) {
@@ -963,7 +912,7 @@ export class CompactFileDiff {
 			remaining -= shownRows;
 		}
 		const header = rows.at(-1);
-		if (clipped && header && this.expandKey && !this.ctx.shell.native()) {
+		if (clipped && header && this.expandKey) {
 			// Use spare border cells only: never overwrite a long filename, its stats or the frame corner.
 			const hint = ` … ${this.expandKey()} 展开 `;
 			const end = width - 2;

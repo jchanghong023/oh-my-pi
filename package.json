@@ -7,8 +7,7 @@
 	"workspaces": {
 		"packages": [
 			"packages/*",
-			"vendor/openspec",
-			"vendor/openwiki"
+			"vendor/openspec"
 		],
 		"catalog": {
 			"@babel/generator": "^8.1.3",

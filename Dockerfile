@@ -70,7 +70,6 @@ COPY --parents \
     packages/*/package.json \
     packages/tsconfig.workspace.json \
     vendor/openspec/package.json \
-    vendor/openwiki/package.json \
     crates/*/Cargo.toml \
     /pi/
 
@@ -219,7 +218,6 @@ COPY --parents \
     packages/*/package.json \
     packages/tsconfig.workspace.json \
     vendor/openspec/package.json \
-    vendor/openwiki/package.json \
     /pi/
 
 RUN bun install --frozen-lockfile --ignore-scripts

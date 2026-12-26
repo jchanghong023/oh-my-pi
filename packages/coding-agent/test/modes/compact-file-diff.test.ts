@@ -38,7 +38,7 @@ function makeDiff(
 			agent: { state: { messages } },
 			activeToolExecutionUpdates: () => updates,
 		},
-		shell: { size: () => ({ columns: 80, rows: 30 }), focused: () => focus?.node ?? field, native: () => false },
+		shell: { size: () => ({ columns: 80, rows: 30 }), focused: () => focus?.node ?? field },
 		composer: { field, completing: () => false },
 		hyperlinks: () => true,
 	};

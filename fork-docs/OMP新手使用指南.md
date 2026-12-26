@@ -184,7 +184,6 @@ OMP 独立版已内置以下项目和插件。
 |---|---|---|
 | **OpenSpec** | 需求规格、任务清单、变更验证与归档，支持小改动的精简流程 | `/skill:openspec-propose` 起草变更 |
 | **Superpowers** | 头脑风暴、开发计划、测试驱动开发、系统排错和代码审查 | `/skill:brainstorming` 梳理思路 |
-| **OpenWiki** | 项目知识库生成、问答、增量更新和本地浏览 | `/skill:openwiki` 项目知识库 |
 | **Developer Test Agent（第三方插件）** | 为 Python、Java、C/C++ 和 Go 生成或修复单元测试，检查覆盖率和断言 | `/dt` 单元测试 |
 | **TermDraw** | 在终端绘制字符图并插入对话草稿 | `/termdraw` 字符画 |
 | **pi-sketch** | 中文离线画板，支持手绘、粘贴截图和标注 | `/sketch` 画板 |

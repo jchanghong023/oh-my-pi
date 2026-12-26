@@ -424,7 +424,6 @@ export class CompactDock {
 	#summary = "";
 	readonly #thinkingLines = new WeakMap<ThinkingContent, { source: string; proseOnly: boolean; line: string }>();
 	#outcome?: string;
-	#nativeActivityHeight = 0;
 	#groupSeq = 0;
 	#ompTimer?: NodeJS.Timeout;
 	#jobManager?: AsyncJobManagerApi;
@@ -441,7 +440,7 @@ export class CompactDock {
 		// Measure bottom-up. No slot reads the height of itself or anything above it.
 		const todo = ctx.hud.todo;
 		todo.rowBudget = computed(() => {
-			if (!this.#active() || ctx.shell.native()) return Infinity;
+			if (!this.#active()) return Infinity;
 			if (todo.expanded()) {
 				return Math.max(0, ctx.shell.size().rows - (ctx.shell.rowsBelow("todo") ?? 0));
 			}
@@ -464,7 +463,6 @@ export class CompactDock {
 		this.#diff = new CompactFileDiff(
 			ctx,
 			expanded => {
-				if (ctx.shell.native()) return expanded || this.#viewRunActive() ? this.#nativeDiffRows() : 0;
 				const available = terminalDiffRows();
 				if (expanded || ctx.statusLine.activityState().awaiting) return available;
 				const { rows } = ctx.shell.size();
@@ -480,7 +478,6 @@ export class CompactDock {
 		);
 		const repaint = mountCompactDock(
 			ctx.shell.dock,
-			ctx.shell.native,
 			this.#active,
 			() => ctx.shell.size().columns,
 			width => this.#activityRows(width),
@@ -492,25 +489,10 @@ export class CompactDock {
 				if (this.#historyPage() !== undefined)
 					return `工具 ${Math.min(this.#historyPage()!, this.#lastPage) + 1}/${this.#lastPage + 1} · PgUp/PgDn · Esc${marker}`;
 				const trailer = this.trailer();
-				if (ctx.shell.native()) return trailer;
 				if (trailer) return trailer + marker;
 				const key = ctx.keybindings.keysFor("app.tools.activity")[0];
 				const tools = key && this.#toolRows().frozen.length ? ` · ${keyLabel(currentTheme(), key)} 工具记录` : "";
 				return `紧凑${marker}${tools}`;
-			},
-			() => {
-				const maxRows = this.#nativeDiffRows();
-				return {
-					expanded: this.#diff.expanded(),
-					maxRows,
-					changes:
-						this.#diff.hasChanges() && (this.#diff.expanded() || this.#viewRunActive()) && maxRows > 0
-							? this.#diff.nativeChanges()
-							: [],
-				};
-			},
-			() => {
-				this.#diff.toggle();
 			},
 		);
 		this.invalidate = repaint;
@@ -612,7 +594,6 @@ export class CompactDock {
 		this.#reading.set(false);
 		this.#summary = "";
 		this.#outcome = undefined;
-		this.#nativeActivityHeight = 0;
 		this.#frozenTools = preserveBranchTools
 			? this.#frozenToolsOnBranch(new Map(this.#frozenTools.map(row => [row.id, row])))
 			: [];
@@ -635,26 +616,6 @@ export class CompactDock {
 	handleKey(key: string): boolean {
 		if (!this.#active.peek() || key === "up" || key === "down") return false;
 		const { shell, composer, hud, keybindings } = this.ctx;
-		if (shell.native()) {
-			if (keybindings.matchesId(key, "app.tools.activity")) return this.toggleHistory();
-			const history = this.#historyPage.peek();
-			if (history !== undefined) {
-				if (key === "escape") {
-					this.#historyPage.set(undefined);
-					this.invalidate();
-					return true;
-				}
-				const next = pageFor(key, history, this.#lastPage);
-				if (next !== undefined) {
-					if (next !== history) {
-						this.#historyPage.set(next);
-						this.invalidate();
-					}
-					return true;
-				}
-			}
-			return this.#diff.handleKey(key);
-		}
 		if (shell.focused() !== composer.field || composer.completing() || this.ctx.statusLine.activityState().awaiting)
 			return false;
 		const history = this.#historyPage.peek();
@@ -696,23 +657,6 @@ export class CompactDock {
 		if (!this.#active.peek()) return false;
 		this.#historyPage.set(undefined);
 		return this.#diff.toggle();
-	}
-
-	toggleHistory(): boolean {
-		if (!this.#active.peek()) return false;
-		this.#historyPage.set(this.#historyPage.peek() === undefined ? 0 : undefined);
-		this.invalidate();
-		return true;
-	}
-
-	pageHistory(delta: -1 | 1): boolean {
-		const page = this.#historyPage.peek();
-		if (page === undefined) return false;
-		const next = Math.max(0, Math.min(this.#lastPage, page + delta));
-		if (next === page) return false;
-		this.#historyPage.set(next);
-		this.invalidate();
-		return true;
 	}
 
 	#syncJobs(): void {
@@ -946,31 +890,20 @@ export class CompactDock {
 	}
 
 	#activityRows(width: number): readonly CompactRow[] {
-		if (this.ctx.displayMode !== "compact") {
-			this.#nativeActivityHeight = 0;
-			return [];
-		}
-		const isNative = this.ctx.shell.native();
-		// The terminal draws the upstream tool frame around these rows; native (Tern)
-		// has its own chrome and lays out full-width text itself.
-		const frame = isNative ? 0 : 4;
-		const inset = isNative ? 0 : Math.min(1, Math.max(0, width - 1));
-		const contentWidth = isNative ? 10_000 : width - inset - frame;
-		if (!isNative && contentWidth < 1) {
-			this.#nativeActivityHeight = 0;
-			return [];
-		}
+		if (this.ctx.displayMode !== "compact") return [];
+		const contentWidth = width - Math.min(1, Math.max(0, width - 1)) - 4;
+		if (contentWidth < 1) return [];
 		// The row painter prepends pad + status glyph + the block's widest tag and then
 		// truncates the whole row to the frame's inner width: budget the text below that
 		// lead so `truncate(cx.width)` never eats it (the `+N (/jobs)` marker included).
-		const textWidth = isNative ? 10_000 : Math.max(1, contentWidth - rowLead(width));
+		const textWidth = Math.max(1, contentWidth - rowLead(width));
 		const activity = this.ctx.statusLine.activityState();
 		const prompt = this.prompt() ?? (activity.awaiting ? "等待你回答" : undefined);
 		const rows: CompactRow[] = [];
 		const { shell } = this.ctx;
 		const height = shell.size().rows;
 		const cap = height >= 24 ? 6 : height >= 18 ? 4 : height >= 12 ? 3 : 2;
-		const below = frame ? shell.rowsBelow("compact") : undefined;
+		const below = shell.rowsBelow("compact");
 		const fixed = below === undefined ? 0 : below + (shell.rowsBelow("status", "compact") ?? 0);
 		const limit = below === undefined ? 6 : Math.min(cap, height - fixed - replyRows(height) - 2);
 		if (limit < 1) return [];
@@ -1008,10 +941,7 @@ export class CompactDock {
 				animated: activity.running && !prompt,
 			});
 		}
-		if (!completed && !this.#started && !maintenance && !prompt) {
-			this.#nativeActivityHeight = frame === 0 ? rows.length : 0;
-			return rows;
-		}
+		if (!completed && !this.#started && !maintenance && !prompt) return rows;
 		const slots = Math.min(completed ? Math.min(1, completed.calls) : 4, limit - rows.length - 1);
 		const currentJobs = this.#currentJobs();
 		const content = slots > 0 ? this.#contentRows(textWidth, slots, currentJobs) : [];
@@ -1047,7 +977,6 @@ export class CompactDock {
 			rows.push({ tag: "omp", text: clean(prompt), tone: "warning", detailTone: "text", animated: false });
 		} else rows.push(this.#ompRow(activity, maintenance, textWidth, content));
 		rows.push(...content);
-		this.#nativeActivityHeight = frame === 0 ? rows.length : 0;
 		return rows.map(row => fitRow(row, textWidth));
 	}
 
@@ -1078,8 +1007,7 @@ export class CompactDock {
 						? `正在压缩上下文 · ${elapsedLabel(maintenance.startedAt, now)}`
 						: clean(workingLabel(maintenance, now));
 			}
-			const isNative = this.ctx.shell.native();
-			if (interruptKey && !isNative) {
+			if (interruptKey) {
 				const key = interruptKey === "escape" ? "Esc" : keyLabel(currentTheme(), interruptKey);
 				const hint = `${key} 取消`;
 				text = withKey(text, visibleWidth(`${countdown}… ${hint}`) <= width ? hint : key, width);
@@ -1090,10 +1018,7 @@ export class CompactDock {
 				tone: maintenance.variant?.kind === "retry" ? "warning" : "accent",
 				detailTone: "muted",
 				animated: activity.running,
-				...(maintenance.interruptKey ? { action: "interrupt" as const } : {}),
-				...(isNative && interruptKey
-					? { interruptKey, interruptLabel: maintenance.variant?.kind === "retry" ? "取消" : "停止" }
-					: {}),
+				...(interruptKey ? { action: "interrupt" as const } : {}),
 			};
 		}
 		const wait = this.#asyncWait;
@@ -1365,7 +1290,7 @@ export class CompactDock {
 		const frozen: CompactToolRow[] = [];
 		const retained = new Map(this.#frozenTools.map(row => [row.id, row]));
 		const browsing = !Number.isFinite(limit);
-		const groupSuccesses = !browsing && !this.ctx.shell.native();
+		const groupSuccesses = !browsing;
 		let previous: CompactToolRow | undefined;
 		const fits = (status: TspCardStatus, at: number): boolean => {
 			if (isLiveTool(status)) return live.length < limit;
@@ -1622,11 +1547,5 @@ export class CompactDock {
 		}
 		for (const call of this.#calls.values()) if (call.started && !call.background) return { call, running };
 		return prepared ? { call: prepared, running } : undefined;
-	}
-
-	#nativeDiffRows(): number {
-		const { shell, composer } = this.ctx;
-		const draftLines = composer.text().split("\n", 8).length;
-		return Math.max(0, shell.size().rows - 8 - draftLines - this.#nativeActivityHeight);
 	}
 }
