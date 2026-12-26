@@ -8,6 +8,7 @@
 
 ### Added
 
+- `PI_REQ_DEBUG=1` HTTP request dumps now show the request body size in `bodyBytes`, after compression when used.
 - Codex and OpenAI Responses now report negotiated WebSocket compression and the UTF-8 payload size before compression for each generation request, including incremental requests.
 
 ### Changed

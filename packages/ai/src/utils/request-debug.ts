@@ -11,7 +11,11 @@ let nextSessionId = 1;
 
 type RequestBodyInit = NonNullable<RequestInit["body"]>;
 
-type RequestDebugBody = { body: unknown } | { bodyText: string } | { bodyBase64: string } | { bodyUnavailable: string };
+type RequestDebugBody =
+	| { body: unknown; bodyBytes: number }
+	| { bodyText: string; bodyBytes: number }
+	| { bodyBase64: string; bodyBytes: number }
+	| { bodyUnavailable: string };
 
 export type RequestDebugHeaders = Headers | Record<string, string | string[] | number | undefined | null> | undefined;
 
@@ -19,6 +23,7 @@ export interface RequestDebugPayload {
 	method: string;
 	url: string;
 	headers?: RequestDebugHeaders;
+	bodyBytes?: number;
 	body?: unknown;
 	bodyText?: string;
 	bodyBase64?: string;
@@ -64,6 +69,7 @@ export async function createRequestDebugSession(payload: RequestDebugPayload): P
 		url: payload.url,
 	};
 	const headers = redactHeaders(headersToRecord(payload.headers));
+	if (payload.bodyBytes !== undefined) requestDump.bodyBytes = payload.bodyBytes;
 	if (headers) requestDump.headers = headers;
 	if (payload.body !== undefined) requestDump.body = payload.body;
 	if (payload.bodyText !== undefined) requestDump.bodyText = payload.bodyText;
@@ -239,12 +245,12 @@ async function snapshotRequestBody(
 	init: RequestInit | undefined,
 	contentType: string | null,
 	contentEncoding: string | null,
-): Promise<RequestDebugBody | undefined> {
+): Promise<RequestDebugBody | { bodyBytes: 0 }> {
 	if (init?.body !== undefined && init.body !== null) return snapshotBodyInit(init.body, contentType, contentEncoding);
 	if (input instanceof Request && input.body) {
 		return snapshotBytes(new Uint8Array(await input.clone().arrayBuffer()), contentType, contentEncoding);
 	}
-	return undefined;
+	return { bodyBytes: 0 };
 }
 
 async function snapshotBodyInit(
@@ -253,7 +259,10 @@ async function snapshotBodyInit(
 	contentEncoding: string | null,
 ): Promise<RequestDebugBody> {
 	if (typeof body === "string") return snapshotText(body, contentType);
-	if (body instanceof URLSearchParams) return { bodyText: body.toString() };
+	if (body instanceof URLSearchParams) {
+		const bodyText = body.toString();
+		return { bodyText, bodyBytes: Buffer.byteLength(bodyText) };
+	}
 	if (body instanceof FormData) return { bodyUnavailable: "FormData" };
 	if (body instanceof Blob) {
 		return snapshotBytes(new Uint8Array(await body.arrayBuffer()), body.type || contentType, contentEncoding);
@@ -263,7 +272,8 @@ async function snapshotBodyInit(
 		return snapshotBytes(new Uint8Array(body.buffer, body.byteOffset, body.byteLength), contentType, contentEncoding);
 	}
 	if (body instanceof ReadableStream) return { bodyUnavailable: "ReadableStream" };
-	return { bodyText: String(body) };
+	const bodyText = String(body);
+	return { bodyText, bodyBytes: Buffer.byteLength(bodyText) };
 }
 
 function snapshotBytes(
@@ -274,21 +284,25 @@ function snapshotBytes(
 	try {
 		// Dump what the server decodes, not the compressed wire bytes; the
 		// recorded `content-encoding` header still shows how it was sent.
-		return snapshotText(utf8Decoder.decode(decodeRequestBodyBytes(bytes, contentEncoding)), contentType);
+		return snapshotText(
+			utf8Decoder.decode(decodeRequestBodyBytes(bytes, contentEncoding)),
+			contentType,
+			bytes.byteLength,
+		);
 	} catch {
-		return { bodyBase64: Buffer.from(bytes).toString("base64") };
+		return { bodyBase64: Buffer.from(bytes).toString("base64"), bodyBytes: bytes.byteLength };
 	}
 }
 
-function snapshotText(text: string, contentType: string | null): RequestDebugBody {
+function snapshotText(text: string, contentType: string | null, bodyBytes = Buffer.byteLength(text)): RequestDebugBody {
 	if (isJsonContentType(contentType) || looksLikeJson(text)) {
 		try {
-			return { body: JSON.parse(text) };
+			return { body: JSON.parse(text), bodyBytes };
 		} catch {
 			// Fall through to bodyText: malformed JSON is still useful as raw text.
 		}
 	}
-	return { bodyText: text };
+	return { bodyText: text, bodyBytes };
 }
 
 function isJsonContentType(contentType: string | null): boolean {

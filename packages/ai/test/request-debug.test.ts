@@ -142,14 +142,15 @@ describe("PI_REQ_DEBUG request/response recording", () => {
 					},
 				},
 			);
-		const body = { model: "debug-model", messages: [{ role: "user", content: "hi" }] };
+		const body = { model: "debug-model", messages: [{ role: "user", content: "你好" }] };
+		const payload = JSON.stringify(body, null, 2);
 		const response = await post(fetchImpl, "https://provider.test/v1/messages", {
 			headers: {
 				"content-type": "application/json",
 				authorization: "Bearer request-secret",
 				"x-goog-api-key": "goog-secret",
 			},
-			body: JSON.stringify(body),
+			body: payload,
 		});
 		expect(new Uint8Array(await response.arrayBuffer())).toEqual(responseBody);
 
@@ -158,6 +159,7 @@ describe("PI_REQ_DEBUG request/response recording", () => {
 			protocol: "http",
 			method: "POST",
 			url: "https://provider.test/v1/messages",
+			bodyBytes: enc.encode(payload).byteLength,
 			body,
 		});
 		expect(dump.request.headers).toMatchObject({
@@ -175,6 +177,23 @@ describe("PI_REQ_DEBUG request/response recording", () => {
 		}
 		expect(dump.body).toEqual(responseBody);
 		for (const secret of ["request-secret", "goog-secret", "cookie-secret"]) expect(dump.raw).not.toContain(secret);
+	});
+
+	it("reports compressed upload bytes while showing decoded JSON on rejection", async () => {
+		const body = { message: "你好".repeat(100) };
+		const compressed = Bun.zstdCompressSync(enc.encode(JSON.stringify(body)));
+		const response = await post(
+			async () => new Response("too large", { status: 413 }),
+			"https://provider.test/large",
+			{
+				headers: { "content-type": "application/json", "content-encoding": "zstd" },
+				body: compressed,
+			},
+		);
+		await response.text();
+		const dump = await latestDump();
+		expect(dump.request).toMatchObject({ body, bodyBytes: compressed.byteLength });
+		expect(dump.headers).toContain("HTTP 413");
 	});
 
 	it("redacts credential headers given as a record, as socket transports pass them", async () => {
