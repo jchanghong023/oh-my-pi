@@ -7,7 +7,7 @@ import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { contextHasImages } from "../blob-broker/context-images";
-import { getFreeCandidates, suppressFreeCandidate } from "../config/free-candidates";
+import { getFreeCandidates, getLocalFreeCandidates, suppressFreeCandidate } from "../config/free-candidates";
 import { JCH_FREE_AUTH_ERROR } from "../config/jch-free";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
@@ -82,12 +82,48 @@ export function freeOrder(models: Model[], context: Context, cooldowns: Map<stri
 		.sort((a, b) => Number((cooldowns.get(a.id) ?? 0) > now) - Number((cooldowns.get(b.id) ?? 0) > now));
 }
 
+/** Keep the selector virtual. Display the serving window, but try wider free models before summarizing. */
+export interface FreeContext {
+	active: Model;
+	maintenance: Model;
+}
+
+export function freeContext(virtual: Model, selected: Model, candidates: Model[], ceiling?: number): FreeContext {
+	const window = (model: Model) =>
+		ceiling === undefined ? model.contextWindow : Math.min(ceiling, model.contextWindow || ceiling);
+	const contextWindow = window(selected);
+	const active = virtual.contextWindow === contextWindow ? virtual : { ...virtual, contextWindow };
+	let largest = contextWindow;
+	for (const model of candidates) {
+		const size = window(model);
+		if (size && size > (largest ?? 0)) largest = size;
+	}
+	return { active, maintenance: largest === contextWindow ? active : { ...active, contextWindow: largest } };
+}
+
+/** Startup, resume and /model must not issue a discovery request. */
+export async function initialFreeContext(
+	virtual: Model,
+	registry: ModelRegistry,
+	settings: Settings,
+	previous: string | undefined,
+	tools: boolean,
+) {
+	const candidates = (await getLocalFreeCandidates(registry)).filter(model => !tools || model.supportsTools !== false);
+	const selected =
+		candidates.find(model => model.id === previous) ??
+		rankFreeModels(candidates, settings.getStorage()).find(model => model.contextWindow);
+	return selected && freeContext(virtual, selected, candidates, settings.maxContext);
+}
+
 interface RouteOptions {
 	registry: ModelRegistry;
 	settings: Settings;
 	sessionId: string;
 	dispatch: StreamFn;
 	notify: (message: string) => void;
+	previousModel?: string;
+	onSelect?: (model: Model, candidates: Model[]) => void;
 }
 
 export function streamFreeModel(
@@ -102,7 +138,7 @@ export function streamFreeModel(
 	const { signal } = options;
 	const failures = new Map<string, Failure>();
 	const attempted = new Set<string>();
-	let previous: string | undefined;
+	let previous = route.previousModel;
 
 	// One transport invocation owns the entire upstream credential rotation. A replacement
 	// stream's start event resets the agent loop's partial message, not the completed history.
@@ -166,11 +202,13 @@ export function streamFreeModel(
 		if (!registry.hasConfiguredAuth(virtual)) throw new Error(JCH_FREE_AUTH_ERROR);
 		let slow: Model | undefined;
 		let discoveryFailed = false;
+		let candidates: Model[] = [];
+		let switchReason: string | undefined;
 		async function tryModel(model: Model, timeout: number): Promise<boolean> {
 			signal?.throwIfAborted();
-			if (previous && previous !== model.id) {
-				notify(`${previous}：${failures.get(previous)?.reason}，切换至 ${model.id}`);
-			}
+			const reason = previous ? (failures.get(previous)?.reason ?? switchReason) : undefined;
+			if (previous && previous !== model.id) notify(`${previous}：${reason}，切换至 ${model.id}`);
+			route.onSelect?.(model, candidates);
 			attempted.add(model.id);
 			const started = performance.now();
 			const failure = await attempt(model, timeout, started);
@@ -178,7 +216,7 @@ export function streamFreeModel(
 				sessionId: route.sessionId,
 				model: model.id,
 				previousModel: previous,
-				switchReason: previous ? failures.get(previous)?.reason : undefined,
+				switchReason: previous !== model.id ? reason : undefined,
 				durationMs: Math.round(performance.now() - started),
 				outcome: failure?.reason ?? "success",
 			});
@@ -195,14 +233,27 @@ export function streamFreeModel(
 			discoveryFailed = batch.discoveryFailed;
 			if (discoveryFailed && !batch.models.length) break;
 			const ranked = rankFreeModels(batch.models, storage);
-			const candidates = freeOrder(ranked, context, getFreeCooldowns(storage), Date.now());
+			const cooldowns = getFreeCooldowns(storage);
+			const now = Date.now();
+			candidates = freeOrder(ranked, context, cooldowns, now);
+			if (previous && !attempted.size) {
+				const prior = ranked.find(model => model.id === previous);
+				switchReason = !prior
+					? "已不在免费候选中"
+					: !candidates.includes(prior)
+						? "不支持本次图片或工具"
+						: (cooldowns.get(previous) ?? 0) > now
+							? "暂时冷却中"
+							: "按预计耗时重新排序";
+			}
 			slow = candidates.find(m => failures.get(m.id)?.timeout);
 			for (const model of candidates) {
-				if (failures.has(model.id)) continue;
+				if (attempted.has(model.id)) continue;
 				if (overCapacity(model, context)) {
 					failures.set(model.id, { reason: "上下文过长", overflow: true });
 					continue;
 				}
+				failures.delete(model.id);
 				if (await tryModel(model, 30000)) return;
 				if (!slow && failures.get(model.id)?.timeout) slow = model;
 			}
@@ -215,7 +266,9 @@ export function streamFreeModel(
 				break;
 			}
 		}
-		const results = [...failures.values()];
+		// A successful refresh supersedes withdrawn and incompatible candidates for recovery,
+		// but their failures still belong in the final diagnostic.
+		const overflow = candidates.length > 0 && candidates.every(model => failures.get(model.id)?.overflow);
 		const attemptedFailures = Array.from(failures).flatMap(([id, failure]) => (attempted.has(id) ? [failure] : []));
 		if (
 			slow &&
@@ -232,8 +285,7 @@ export function streamFreeModel(
 			virtual,
 			`jch/free: 没有可用的 OpenCode Go 免费模型。${details.join("；")}`,
 		);
-		if (results.length && results.every(f => f.overflow))
-			error.errorId = AIError.create(AIError.Flag.ContextOverflow);
+		if (overflow) error.errorId = AIError.create(AIError.Flag.ContextOverflow);
 		outer.push({ type: "error", reason: "error", error });
 	}
 	void run().catch(error => {

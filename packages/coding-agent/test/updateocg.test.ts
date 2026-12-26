@@ -1,11 +1,20 @@
 import { expect, test } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { readFreeGoSnapshot } from "../src/config/free-candidates";
 
 const cli = path.resolve(import.meta.dir, "../src/cli.ts");
 const prices = (input: number, output: number) => ({ text: { input: { price: input }, output: { price: output } } });
+const gift = {
+	id: "gift",
+	name: "Gift",
+	type: "chat",
+	cost: prices(0, 0),
+	go: { monthly_usage: null },
+	api: { responses: { base_url: "https://opencode.ai/inference/go/openai/v1" } },
+};
 const data = [
-	{ id: "gift", name: "Gift", type: "chat", cost: prices(0, 0) },
+	gift,
 	{ id: "trial", name: "Trial", type: "chat", cost: prices(0, 0) },
 	{ id: "vector", name: "Vector", type: "embedding", cost: prices(0, 0) },
 	...Array.from({ length: 6 }, (_, i) => ({ id: `v${i}`, name: `Model ${i}`, type: "chat", cost: prices(1, i) })),
@@ -71,17 +80,23 @@ test("replaces only global Go entries and retains scoped rules and unrelated set
 	});
 });
 
-test("incomplete allowances and intranet mode fail without overwriting the previous list", async () => {
+test("incomplete allowances still revoke repriced free models without overwriting the whitelist", async () => {
 	await using dir = await TempDir.create();
 	const file = Bun.file(dir.join("agent", "config.yml"));
 	const original = "enabledModels: [opencode-go/old]\n";
 	await Bun.write(file, original);
+	const cache = Bun.file(dir.join("go-free-catalog.json"));
+	await Bun.write(cache, JSON.stringify({ version: 1, fetchedAt: Date.now(), data: [{ ...gift, id: "v0" }] }));
 	const incomplete = await run(dir, table.replace("Go: 5,000", "Go: ?"));
 	expect(incomplete.code).not.toBe(0);
 	expect(incomplete.err).toContain("额度");
 	expect(await file.text()).toBe(original);
+	const observed = await cache.json();
+	expect(readFreeGoSnapshot(observed, Date.now()).map(model => model.id)).toEqual([gift.id]);
+
 	const offline = await run(dir, table, true);
 	expect(offline.code).not.toBe(0);
 	expect(offline.err).toContain("内网");
 	expect(await file.text()).toBe(original);
+	expect(await cache.json()).toEqual(observed);
 });

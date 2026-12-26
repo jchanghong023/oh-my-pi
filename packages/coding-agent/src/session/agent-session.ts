@@ -188,7 +188,8 @@ import type { SessionAccountPoolScope } from "../config/account-pools";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { initializeModelLane } from "../config/company-models";
 import { companyModelCredentialError } from "../config/company-provider";
-import { isJchFree } from "../config/jch-free";
+import { getGoProvider, isJchFree } from "../config/jch-free";
+import { type FreeContext, freeContext, initialFreeContext } from "./free-router";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	disabledProviderIds,
@@ -1405,6 +1406,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#fallbackChainValidationDeferred = false;
 
 	readonly #models: ModelControls;
+	#freeContext?: FreeContext;
 	/** What a fresh transcript starts from with `modelRoleStorage: session` ({@link #restoreLaunchModelState}). */
 	readonly #launch: {
 		modelRoles: Record<string, unknown> | undefined;
@@ -3912,7 +3914,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: this.#sideStreamFn,
 			providerSessionState: this.#providerSessionState,
 			preferWebsockets: model => resolveWebsocketPreference(this.settings, model),
-			model: () => this.model,
+			model: () => this.#maintenanceModel,
 			thinkingLevel: () => this.thinkingLevel,
 			isDisposed: () => this.#isDisposed,
 			modelFallbackDisabled: () => this.#disableModelFallback,
@@ -10177,6 +10179,38 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Current model (may be undefined if not yet selected) */
 	get model(): Model | undefined {
 		return this.agent.state.model;
+	}
+
+	get #maintenanceModel(): Model | undefined {
+		const model = this.model;
+		return this.#freeContext && this.#freeContext.active === model ? this.#freeContext.maintenance : model;
+	}
+
+	get lastFreeModelId(): string | undefined {
+		const reply = this.#findLastAssistantMessage();
+		return reply?.provider === getGoProvider() ? reply.model : undefined;
+	}
+
+	async initializeFreeContext(): Promise<void> {
+		const model = this.model;
+		if (!model || !isJchFree(model)) return;
+		const context = await initialFreeContext(
+			model,
+			this.#modelRegistry,
+			this.settings,
+			this.lastFreeModelId,
+			this.state.tools.length > 0,
+		);
+		if (!context || this.#isDisposed || model !== this.model) return;
+		this.#freeContext = context;
+		this.agent.setModel(context.active);
+	}
+
+	noteFreeSelection(selected: Model, candidates: Model[]): void {
+		const model = this.model;
+		if (!model || !isJchFree(model) || this.#isDisposed) return;
+		this.#freeContext = freeContext(model, selected, candidates, this.settings.maxContext);
+		if (this.#freeContext.active !== model) this.agent.setModel(this.#freeContext.active);
 	}
 
 	/**
@@ -18159,7 +18193,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			await this.#modelRegistry.reapplyModelPolicies();
 			const currentModel = this.model;
-			if (!currentModel || this.#isDisposed) return;
+			if (!currentModel || this.#isDisposed || isJchFree(currentModel)) return;
 			const found = this.#modelRegistry.find(currentModel.provider, currentModel.id);
 			const updated =
 				found && this.#modelRegistry.fitContextWindow(withUpstreamPinOf(found, currentModel), this.settings);
@@ -18217,6 +18251,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		this.agent.setModel(model);
+		if (model && isJchFree(model)) await this.initializeFreeContext();
 		// Model mutations driven through ModelControls (explicit /model, prewalk
 		// hand-offs, retry-fallback, model cycling) funnel through this method,
 		// so this is the single point that notifies subscribers (ACP config
@@ -18819,7 +18854,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: persistent.replaySideTurn(context, context.messages.findIndex(isSideRequestStart), model, parent);
 		}
 		if (this.#recovery.limit) {
-			const fitted = this.#recovery.limit.fit(model, context, prepared, this.agent.tokenizer, isMain);
+			// The previous reply's smaller window must not clip history a wider free candidate can read.
+			const budgetModel = isMain && model === this.model ? (this.#maintenanceModel ?? model) : model;
+			const fitted = this.#recovery.limit.fit(budgetModel, context, prepared, this.agent.tokenizer, isMain);
 			if (isMain && fitted !== context) this.#prefixEpochGuard.reset();
 			context = fitted;
 		}
@@ -19622,7 +19659,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					switchingToDifferentSession ||
 					(currentModel !== undefined &&
 						(!routedModelsAreEqual(currentModel, targetModel) || currentModel.api !== targetModel.api));
-				if (shouldResetProviderState) {
+				if (shouldResetProviderState || isJchFree(targetModel)) {
 					await this.#setModelWithProviderSessionReset(targetModel, {
 						restoringSession: switchingToDifferentSession,
 						commit: true,
@@ -21875,6 +21912,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #rebindDiscoveredModel(current: Model): Promise<void> {
+		if (isJchFree(current)) return;
 		const found = this.#modelRegistry.find(current.provider, current.id);
 		const speedsChanged =
 			current.provider === "stencil" &&

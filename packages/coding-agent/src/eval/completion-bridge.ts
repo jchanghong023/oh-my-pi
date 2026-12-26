@@ -16,13 +16,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
-import { type Api, type AssistantMessage, Effort, type Model, type Tool } from "@oh-my-pi/pi-ai";
+import { type Api, type AssistantMessage, Effort, type Model, streamSimple, type Tool } from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel, getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { extractTextContent, extractToolCall, parseJsonPayload } from "../commit/utils";
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
+import { isJchFree } from "../config/jch-free";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import {
@@ -39,6 +40,8 @@ import {
 } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
+import { CostCapError } from "../session/cost-gate";
+import { streamFreeModel } from "../session/free-router";
 import { Semaphore } from "../task/parallel";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
@@ -225,8 +228,9 @@ function completionModelLookup(session: ToolSession, registry: ModelRegistry): M
  * applies when its owner fails. `seen` dedupes by model plus effective
  * reasoning; `expanded` bounds the walk to one visit per raw selector and
  * inherited effort, so the same model reached at another effort still walks
- * its own descendants. `allowMissingPrimary` lets the concrete primary
- * stand in when a role assignment is too unqualified to parse as a chain
+ * its own descendants. Reaching jch/free ends the chain: only the free router
+ * may choose additional models from that point. `allowMissingPrimary` lets the
+ * concrete primary stand in when a role assignment is too unqualified to parse as a chain
  * primary. `roleHint` is the tier, valid only for the root expansion:
  * nested candidates resolve their own exact/wildcard/role chain so a leaf
  * cannot jump back into the root tier chain and reorder its siblings.
@@ -240,14 +244,14 @@ function appendFallbackCandidates(
 	seen: Set<string>,
 	expanded: Set<string>,
 	out: CompletionCandidate[],
-): void {
+): boolean {
 	// Explicit primary effort seeds root inheritance; nested calls fold in
 	// each candidate's inherited effort.
 	const visit = parent ? `${selector}|${parent.disableReasoning ? "off" : (parent.reasoning ?? "inherit")}` : selector;
-	if (expanded.has(visit)) return;
+	if (expanded.has(visit)) return false;
 	expanded.add(visit);
 	const chainKey = resolveRetryFallbackChainKey(deps.context, selector, model, roleHint);
-	if (!chainKey) return;
+	if (!chainKey) return false;
 	for (const entry of findRetryFallbackCandidates(deps.context, chainKey, selector, model, {
 		allowMissingPrimary: true,
 	})) {
@@ -262,8 +266,14 @@ function appendFallbackCandidates(
 		if (seen.has(identity)) continue;
 		seen.add(identity);
 		out.push({ selector: entry.raw, model: candidate, ...reasoning });
-		appendFallbackCandidates(deps, entry.raw, candidate, reasoning, undefined, seen, expanded, out);
+		if (
+			isJchFree(candidate) ||
+			appendFallbackCandidates(deps, entry.raw, candidate, reasoning, undefined, seen, expanded, out)
+		) {
+			return true;
+		}
 	}
+	return false;
 }
 
 /**
@@ -362,9 +372,10 @@ function appendRetryFallbacks(
 	roleHint: string,
 	candidates: CompletionCandidate[],
 ): void {
+	const primary = candidates[0]!;
+	if (isJchFree(primary.model)) return;
 	const retry = cfgRetry.get(session.settings);
 	if (!retry.enabled || !retry.modelFallback) return;
-	const primary = candidates[0]!;
 	const level = primaryLevel === AUTO_THINKING ? undefined : primaryLevel;
 	const inheritPrimary = shouldDisableReasoning(level) || toReasoningEffort(level) !== undefined;
 
@@ -469,7 +480,8 @@ async function executeCompletion(
 				},
 			]
 		: undefined;
-	const telemetry = resolveTelemetry(session.getTelemetry?.(), session.getSessionId?.() ?? undefined);
+	const sessionId = session.getSessionId?.() ?? undefined;
+	const telemetry = resolveTelemetry(session.getTelemetry?.(), sessionId);
 	const systemPrompt = system ? [system] : ["You are a helpful assistant."];
 	// Each fallback that issues a model request consumes one retry attempt,
 	// mirroring session recovery. Keyless candidates are skipped without
@@ -477,6 +489,10 @@ async function executeCompletion(
 	const maxRetries = Math.max(0, cfgRetry.get(session.settings).maxRetries);
 	// One journal for the whole request: every fallback it sends is billed to the branch that asked.
 	const journal = journalCompletion(session.sessionManager, { purpose: "completion", role: journalRole });
+	const record = (message: AssistantMessage) => {
+		session.costGate?.record(message.usage.cost.total);
+		journal?.(message, prompt);
+	};
 	let response: AssistantMessage | undefined;
 	let model: Model<Api> | undefined;
 	let lastError: unknown;
@@ -496,10 +512,11 @@ async function executeCompletion(
 		};
 		attempts.push(attempt);
 		try {
-			// Forward the session id so session-sticky OAuth credentials
-			// resolve (see #5325); without it a usable fallback looks keyless.
-			const apiKey = await registry.getApiKey(model, session.getSessionId?.() ?? undefined, { signal });
-			if (!apiKey) {
+			signal.throwIfAborted();
+			const free = isJchFree(model);
+			// Free routing resolves Go credentials on the real model, not the virtual selector.
+			// For other models the session id preserves sticky OAuth selection (#5325).
+			if (!free && !(await registry.getApiKey(model, sessionId, { signal }))) {
 				attempt.outcome = "no-credentials";
 				lastError = new ToolError(
 					`completion() has no API key for ${formatModelString(model)}. Configure credentials for this provider or choose another model.`,
@@ -515,7 +532,7 @@ async function executeCompletion(
 					tools,
 				},
 				{
-					apiKey: registry.resolver(model, session.getSessionId?.() ?? undefined),
+					apiKey: free ? undefined : registry.resolver(model, sessionId),
 					signal,
 					reasoning: candidate.reasoning,
 					disableReasoning: candidate.disableReasoning,
@@ -528,10 +545,35 @@ async function executeCompletion(
 						session.rawSseDebugBuffer?.recordEvent(event, model);
 					},
 				},
-				{ telemetry, oneshotKind: "eval_completion" },
+				{
+					telemetry,
+					oneshotKind: "eval_completion",
+					completeImpl: free
+						? async (virtual, context, options) => {
+								const stream = streamFreeModel(virtual, context, options, {
+									registry,
+									settings: session.settings,
+									sessionId:
+										sessionId ?? session.sessionManager?.getSessionId?.() ?? `cmp-${Snowflake.next()}`,
+									dispatch: (actual, context, options) => {
+										const refusal = session.costGate?.check();
+										if (refusal) throw new CostCapError(refusal);
+										const stream = streamSimple(actual, context, options);
+										// Bill the real replies, including failed attempts the router replaces.
+										void stream.result().then(record, () => {});
+										return stream;
+									},
+									notify: message => logger.warn(`jch/free: ${message}`),
+								});
+								// Eval only exposes the final response; don't retain streamed deltas.
+								for await (const _event of stream) {
+								}
+								return stream.result();
+							}
+						: undefined,
+				},
 			);
-			session.costGate?.record(response.usage.cost.total);
-			journal?.(response, prompt);
+			if (!free) record(response);
 		} catch (error) {
 			failAttempt(attempt, error, signal);
 			lastError = error;
@@ -566,7 +608,11 @@ async function executeCompletion(
 	attempt.outcome = "succeeded";
 	return {
 		text: resultText,
-		details: { model: formatModelString(model), tier, structured: Boolean(schema) },
+		details: {
+			model: isJchFree(model) ? `${response.provider}/${response.model}` : formatModelString(model),
+			tier,
+			structured: Boolean(schema),
+		},
 	};
 }
 

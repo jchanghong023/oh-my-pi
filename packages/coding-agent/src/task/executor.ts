@@ -41,6 +41,7 @@ import {
 } from "../async";
 import type { Rule } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
+import { isJchFree, JCH_FREE_AUTH_ERROR } from "../config/jch-free";
 import { isAuthenticated, kNoAuth, ModelRegistry } from "../config/model-registry";
 import { formatModelSelectorValue } from "../config/model-selector";
 import { previewLine, shortenToolArgumentPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
@@ -6130,8 +6131,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						`${pinned}, which is not an available model: its provider may be signed out or disabled. ${refused}`,
 					);
 				}
-				// A host that resolves credentials itself is the only judge of them.
-				if (!options.getApiKey) {
+				if (isJchFree(model)) {
+					// The virtual model never has a key; its router uses the registry's Go credentials.
+					if (!modelRegistry.hasConfiguredAuth(model)) {
+						throw new Error(`${pinned}. ${JCH_FREE_AUTH_ERROR} ${refused}`);
+					}
+				} else if (!options.getApiKey) {
+					// For real models, a host that resolves credentials itself is the only judge of them.
 					const key = await awaitAbortable(modelRegistry.getApiKey(model, id));
 					if (key !== kNoAuth && !isAuthenticated(key)) {
 						throw new Error(

@@ -944,6 +944,7 @@ export class SessionMaintenance {
 				...settings,
 				methodOrder: ["soft"],
 				remoteEndpoint: undefined,
+				asyncEnabled: false,
 				idleEnabled: false,
 				experimentalContextManagement: false,
 			};
@@ -3913,7 +3914,7 @@ export class SessionMaintenance {
 	): Promise<void> {
 		const model = this.#model;
 		const cold = options?.isUserTurn ? this.#takeColdCompactionState(model) : undefined;
-		if (!model || isJchFree(model)) return;
+		if (!model) return;
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return;
 		const compactionSettings = this.#compactionSettings;
@@ -4078,15 +4079,7 @@ export class SessionMaintenance {
 		signal: AbortSignal | undefined,
 		context: AgentTurnEndContext | undefined,
 	): Promise<void> {
-		const modelAtBoundary = this.#model;
-		if (
-			signal?.aborted ||
-			this.#host.isDisposed() ||
-			this.isCompacting ||
-			(modelAtBoundary && isJchFree(modelAtBoundary))
-		) {
-			return;
-		}
+		if (signal?.aborted || this.#host.isDisposed() || this.isCompacting) return;
 
 		const ready = this.#readyCompaction;
 		if (ready && context) {
@@ -4331,11 +4324,11 @@ export class SessionMaintenance {
 		autoContinue = true,
 	): Promise<CompactionCheckResult> {
 		const activeModel = this.#model;
-		if (activeModel && isJchFree(activeModel)) {
-			if (assistantMessage.stopReason !== "error") {
-				if (assistantMessage.stopReason !== "aborted") this.#freeOverflowCompactionGeneration = undefined;
-				return COMPACTION_CHECK_NONE;
-			}
+		const freeRouter = activeModel && isJchFree(activeModel);
+		if (freeRouter && assistantMessage.stopReason !== "aborted" && assistantMessage.stopReason !== "error") {
+			this.#freeOverflowCompactionGeneration = undefined;
+		}
+		if (freeRouter && assistantMessage.stopReason === "error") {
 			if (assistantMessage.provider !== activeModel.provider || assistantMessage.model !== activeModel.id) {
 				return COMPACTION_CHECK_NONE;
 			}
@@ -4865,9 +4858,8 @@ export class SessionMaintenance {
 		// Stale-result pass runs every turn, before any threshold gating: it is
 		// cheap (bails when no candidate) and independent of the compaction
 		// setting.
-		const supersedeResult = this.#usesExperimentalContextManagement()
-			? undefined
-			: await this.#pruneStaleToolResults();
+		const supersedeResult =
+			freeRouter || this.#usesExperimentalContextManagement() ? undefined : await this.#pruneStaleToolResults();
 
 		const compactionSettings = this.#compactionSettings;
 		if (
@@ -7050,7 +7042,7 @@ export class SessionMaintenance {
 	): Promise<CompactionCheckResult> {
 		const activeModel = this.#model;
 		const freeRouter = activeModel !== undefined && isJchFree(activeModel);
-		if (freeRouter && reason !== "overflow") return COMPACTION_CHECK_NONE;
+		if (freeRouter && reason !== "overflow" && reason !== "threshold") return COMPACTION_CHECK_NONE;
 		const compactionSettings = this.#compactionSettings;
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
 		// automatic threshold rollover stays gated exactly as before.

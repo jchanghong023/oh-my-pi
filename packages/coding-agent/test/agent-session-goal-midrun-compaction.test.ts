@@ -4,6 +4,7 @@ import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-cor
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { JCH_FREE_MODEL } from "@oh-my-pi/pi-coding-agent/config/jch-free";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -248,6 +249,23 @@ describe("AgentSession mid-run threshold compaction", () => {
 
 		expect(compactSpy).toHaveBeenCalledTimes(compacts ? 1 : 0);
 		if (compacts) expect(nextContext()).toContain(SUMMARY);
+	});
+
+	it("compacts a free tool loop at the launch cap instead of waiting for a provider error", async () => {
+		const { session, nextContext } = createHarness(
+			{ "compaction.thresholdTokens": 0, "compaction.thresholdPercent": 80 },
+			{
+				configureAgent: agent => agent.setModel(JCH_FREE_MODEL),
+				wrapSettings: settings => {
+					settings.maxContext = 30_000;
+					return settings;
+				},
+			},
+		);
+		session.noteFreeSelection(model, [model]);
+		mockCompaction();
+		await session.prompt("work on the release");
+		expect(nextContext()).toContain(SUMMARY);
 	});
 
 	it.each(["user", "agent"] as const)(

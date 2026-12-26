@@ -5830,6 +5830,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				sessionId: providerSessionId,
 				dispatch: dispatchModel,
 				notify: message => session.emitNotice("warning", message, "jch/free"),
+				...(streamOptions?.cursorRole === "main" && {
+					previousModel: session.lastFreeModelId,
+					onSelect: (selected, candidates) => session.noteFreeSelection(selected, candidates),
+				}),
 			});
 		};
 		const dispatchModel: StreamFn = (streamModel, context, streamOptions) => {
@@ -6612,6 +6616,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			showsTitle: options.showsTitle === true && !isSubagentSession,
 		});
 		hasSession = true;
+		if (model && isJchFree(model)) await session.initializeFreeContext();
 		session.seedHeadSignature();
 		// The session now owns its cost gate; the interactive TUI starts compression after its first frame.
 		if (options.deferHintCompression !== true) session.startHintCompression();

@@ -1,7 +1,13 @@
 import { afterEach, expect, test, vi } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { getFreeCandidates, readFreeGoSnapshot, selectFreeGoModels } from "../src/config/free-candidates";
+import {
+	getFreeCandidates,
+	getLocalFreeCandidates,
+	readFreeGoSnapshot,
+	selectFreeGoModels,
+	suppressFreeCandidate,
+} from "../src/config/free-candidates";
 import * as atomic from "../src/utils/atomic-file";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
@@ -49,16 +55,60 @@ async function withCatalog(run: (file: string) => Promise<void>) {
 	}
 }
 
-test("cold start consults Go once, then reuses the published catalog without another request", async () => {
+test("concurrent cold starts share the published catalog without another request", async () => {
 	await withCatalog(async () => {
-		const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ data: [freeChat] }));
-		const first = await getFreeCandidates(registry, "initial");
-		expect(first.models.map(model => model.id)).toEqual([freeChat.id]);
-		expect(first.refreshed).toBe(true);
+		const fetch = vi
+			.spyOn(globalThis, "fetch")
+			.mockRejectedValue(new Error("unexpected directory request"))
+			.mockResolvedValueOnce(Response.json({ data: [freeChat] }));
+		const results = await Promise.all([
+			getFreeCandidates(registry, "initial"),
+			getFreeCandidates(registry, "initial"),
+		]);
+		for (const result of results) expect(result.models.map(model => model.id)).toEqual([freeChat.id]);
+		expect(results.filter(result => result.refreshed)).toHaveLength(1);
 		const cached = await getFreeCandidates(registry, "initial");
 		expect(cached.models.map(model => model.id)).toEqual([freeChat.id]);
 		expect(cached.refreshed).toBe(false);
 		expect(fetch).toHaveBeenCalledTimes(1);
+	});
+});
+
+test("expired eligibility refreshes on demand and keeps only the last reliable list if offline", async () => {
+	await withCatalog(async file => {
+		const fetchedAt = Date.now() - 60 * 60_000;
+		await Bun.write(file, JSON.stringify({ version: 1, fetchedAt, data: [freeChat] }));
+		const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
+
+		const fallback = await getFreeCandidates(registry, "initial");
+		expect(fallback.models.map(model => model.id)).toEqual([freeChat.id]);
+		expect(fallback).toMatchObject({ refreshed: true, discoveryFailed: true });
+
+		fetch.mockResolvedValueOnce(Response.json({ data: [paid] }));
+		expect(await getFreeCandidates(registry, "initial")).toEqual({
+			models: [],
+			refreshed: true,
+			discoveryFailed: false,
+		});
+		expect(await getFreeCandidates(registry, "initial")).toEqual({
+			models: [],
+			refreshed: false,
+			discoveryFailed: false,
+		});
+		expect(fetch).toHaveBeenCalledTimes(2);
+	});
+});
+
+test("local capacity uses cached restrictions without asking the official catalog", async () => {
+	await withCatalog(async file => {
+		const fetchedAt = Date.now() - 60 * 60_000;
+		const withdrawn = { ...freeChat, id: "withdrawn" };
+		await Bun.write(file, JSON.stringify({ version: 1, fetchedAt, data: [freeChat, withdrawn] }));
+		suppressFreeCandidate(withdrawn.id);
+
+		const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected directory request"));
+		expect((await getLocalFreeCandidates(registry)).map(model => model.id)).toEqual([freeChat.id]);
+		expect(fetch).not.toHaveBeenCalled();
 	});
 });
 

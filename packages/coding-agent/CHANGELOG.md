@@ -145,6 +145,7 @@
 - Write errors identify the target path when it is a directory, including when a batch fails after earlier writes.
 - Live Bash progress no longer resends an unchanged frame after a stale revision read.
 - 打包应用嵌入 SDK 时不再误启动宿主程序；可复用已有 OMP 后台服务，服务不可用时文件追踪不再让命令等待 10 秒。
+- `jch/free` 可查看实际模型的上下文用量，切换模型时说明原因；长对话先利用更大的免费窗口，再按设置压缩。固定子代理和 `completion()` 复用 Go 登录，不转用付费备用模型；免费资格过期或运行 `omp updateocg` 时重新核对。
 - `jch/free` now checks the official Go catalog before using verified bundled free models when no cache exists. `omp updatefree` reports catalog save failures, and restarting no longer restores the superseded list.
 - A session disposed while MCP servers are still being discovered no longer starts those servers afterward.
 - 同一进程中的多个 SDK 会话新建同名子代理时自动分配数字后缀，不再因重名启动失败，也不影响原代理的追问。

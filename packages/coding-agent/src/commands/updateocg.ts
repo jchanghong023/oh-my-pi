@@ -1,7 +1,7 @@
 import { isCompanyOffline, isRecord } from "@oh-my-pi/pi-utils";
 import { Command } from "@oh-my-pi/pi-utils/cli";
 import { updateocgHelp } from "../cli/command-help";
-import { GO_CATALOG_URL, hasZeroGoTextPrice, readGoChatEntries } from "../config/free-candidates";
+import { hasZeroGoTextPrice, readGoChatEntries, refreshGoCatalog } from "../config/free-candidates";
 import { cfgEnabledModels } from "../config/model-settings";
 import { Settings } from "../config/settings";
 
@@ -63,12 +63,14 @@ export default class UpdateOcg extends Command {
 		await this.parse(UpdateOcg);
 		if (isCompanyOffline()) throw new Error("公司内网模式不支持更新 OpenCode Go 名单");
 		const signal = AbortSignal.timeout(15000);
-		const [catalog, page] = await Promise.all([
-			fetch(GO_CATALOG_URL, { signal }),
+		const [catalog, page] = await Promise.allSettled([
+			refreshGoCatalog(signal),
 			fetch("https://opencode.ai/console/go", { signal, headers: { Accept: "text/markdown" } }),
 		]);
-		if (!catalog.ok || !page.ok) throw new Error(`OpenCode Go 请求失败：目录 ${catalog.status}，套餐 ${page.status}`);
-		const choices = selectGoModels(await catalog.json(), await page.text());
+		if (catalog.status === "rejected") throw catalog.reason;
+		if (page.status === "rejected") throw page.reason;
+		if (!page.value.ok) throw new Error(`OpenCode Go 套餐请求失败：${page.value.status}`);
+		const choices = selectGoModels(catalog.value, await page.value.text());
 		const settings = await Settings.loadIsolated();
 		const current = settings.getGlobalSettings().enabledModels ?? [];
 		if (!Array.isArray(current)) throw new Error("enabledModels 必须是列表");
