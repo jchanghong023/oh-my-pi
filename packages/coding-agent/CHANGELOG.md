@@ -52,7 +52,6 @@
 - Added `omp --pi` for a shorter base prompt and a fixed tool set: `read`, `bash`, `edit`, `write`, `task`, `wait`, and `eval`. Project context, rules, and `APPEND_SYSTEM.md` still load, and custom prompt overrides still apply.
 - Added `allowReadOnlyMCP` for SDK hosts to accept explicitly supplied read-only MCP proxies in a restricted session.
 - Added `createSessionCommands()` for SDK hosts to complete and run session commands, invoke skills, and toggle `/team` with host-managed exit confirmation.
-- Added `session.promptSubagent()` for SDK hosts to message a subagent directly and keep chatting after its task finishes.
 - Added an opt-in `fast` OpenSpec workflow for small changes that need only a spec delta and task list. The default workflow is unchanged.
 - Added the manual `/skill:jch-run-csh-serial` skill for running intranet C Shell scripts step by step in `/team`, with normal C Shell startup, business-log verification, and retries from the affected step.
 - Company intranet mode discovers a built-in `knowledge` MCP server at `http://10.239.93.104:9333/mcp`.
@@ -133,6 +132,7 @@
 
 ### Fixed
 
+- `/maxconcurrency` 提高上限后，已排队的子代理可以立即占用新增名额，不必等待正在运行的任务结束。
 - Tern 主会话的 `tok/s` 现在计入正在输出的子代理，主代理等待时也会更新；单独查看子代理仍只显示自身速度。
 - `--pi` 手动调用技能后可读取该技能的附属文件；恢复需求模式的查证工作者时仍按本次启动的只读知识库权限运行。
  - `--max-context` 下，回答达到输出上限或查完资料只写出多行标题时自动接着回答，无需手动发送“继续”。

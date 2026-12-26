@@ -1018,6 +1018,6 @@ Windows 加载 OMP 原生模块时 MUST 只使用一组最多 4 个调度线程�
 - 症状：独立 SDK 会话同名新建时，后发任务可能在首次模型请求前报 `already owned by another session generation`。
 - 根因：会话分配与进程预留分离；查询已注册列表看不到在途启动。批量 Task 还会在分配前直接拒绝重名。
 - 本地修复：`task/output-manager.ts` 在新建时按候选名称调用现有原子预留，避开已登记及在途标识。Task、Vibe、结构化任务、扩展代理和克隆在发布名称前预留，按凭证交接与释放；同批重名也走分配器。精确身份操作不改名。
-- 验证：Windows 真实 SDK 与本地模型下，修复前 A、B 首轮请求数为 1、0，B 报所有权错误；修复后为 1、1，分别使用 `ChatWorker`、`ChatWorker-2`，各自沿原历史追问。十个已打开的父会话并发派发，十个请求同时在途，十个独立标识、十个归属；混合批量、Vibe 与 Task 竞争、启动异常释放均通过。`sdk-subagent-chat.test.ts`、`task/speculative-launch.test.ts`、`task/task-batch.test.ts` 覆盖回归。格式化与静态检查通过；24 个定向文件 448 项通过，另 1 项配置重载断言失败，绕过代理启动单独读取 `retry.modelFallback` 亦返回 `true`。
+- 验证：Windows 真实 SDK 与本地模型下，修复前 A、B 首轮请求数为 1、0，B 报所有权错误；修复后为 1、1，分别使用 `ChatWorker`、`ChatWorker-2`。十个已打开的父会话并发派发，十个请求同时在途，十个独立标识、十个归属；混合批量、Vibe 与 Task 竞争、启动异常释放均通过。`sdk-session-context.test.ts`、`task/speculative-launch.test.ts`、`task/task-batch.test.ts` 覆盖回归。格式化与静态检查通过；24 个定向文件 448 项通过，另 1 项配置重载断言失败，绕过代理启动单独读取 `retry.modelFallback` 亦返回 `true`。
 - 上游状态：本变更未提交上游。
 - 移除条件：上游覆盖共享注册表下的新建冲突、释放和身份隔离，移除本地差异后上述验收仍通过。

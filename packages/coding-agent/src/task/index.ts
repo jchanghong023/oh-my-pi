@@ -836,16 +836,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	readonly #blockedAgent: string | undefined;
 	/**
 	 * One semaphore per TaskTool instance (i.e. per session): bounds concurrent
-	 * subagents across parallel `task` calls within the session. Resized in
-	 * place from `task.maxConcurrency` before every acquire/release so a
-	 * mid-session settings change (UI toggle, `/settings`) applies to both new
-	 * spawns and work already parked in the semaphore queue.
+	 * subagents across parallel `task` calls within the session. Resized before
+	 * acquire/release and on `/maxconcurrency` changes while spawns are queued.
 	 */
 	#spawnSemaphore: Semaphore | undefined;
+	#unwatchSpawnLimit: (() => void) | undefined;
 	/** Whether a spawn result already carried the job-lifecycle reference. */
 	#lifecycleShown = false;
 	readonly #permit: SpawnPermit = {
-		acquire: signal => this.#getSpawnSemaphore().acquire(signal),
+		acquire: signal => this.#acquireSpawnPermit(signal),
 		release: () => this.#releaseSpawnSemaphore(),
 	};
 	/** Streamed calls' speculative launches, keyed by tool-call id until dispatch adopts or discards them. */
@@ -1100,6 +1099,21 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			return undefined;
 		}
 		return this.#launch({ toolCallId, params: spawn, index, launch, detached });
+	}
+
+	#acquireSpawnPermit(signal: AbortSignal): Promise<void> {
+		const semaphore = this.#getSpawnSemaphore();
+		const permit = semaphore.acquire(signal);
+		const jobs = this.session.asyncJobManager;
+		if (!jobs || !semaphore.hasWaiters) return permit;
+		this.#unwatchSpawnLimit ??= jobs.onJobsChanged(() => {
+			this.#getSpawnSemaphore();
+		});
+		return permit.finally(() => {
+			if (semaphore.hasWaiters) return;
+			this.#unwatchSpawnLimit?.();
+			this.#unwatchSpawnLimit = undefined;
+		});
 	}
 
 	#getSpawnSemaphore(): Semaphore {

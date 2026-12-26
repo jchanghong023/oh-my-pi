@@ -41,7 +41,6 @@ import { getBundledAgent } from "../task/agents";
 import { isCompletionProbeEnabled } from "../task/completion-probe";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess, softRequestBudgetFor } from "../task/executor";
 import { type AgentLaunch, AgentOutputManager, allocateLaunch } from "../task/output-manager";
-import { isReadOnlyAgent } from "../task/read-only-policy";
 import { spawnRootSessionId } from "../task/root-session";
 import { type AgentDefinition } from "../task/types";
 import { type AgentProgress, oneLineLabel, type SingleResult } from "../task/task-details";
@@ -557,21 +556,6 @@ export class VibeSessionRegistry {
 		if (agentTranscriptStorage(ref) !== record.sessionStorage) return undefined;
 		if (record.childSessionFile && ref.sessionFile !== record.childSessionFile) return undefined;
 		return ref;
-	}
-
-	/** Resolve only an interactive worker recorded under this exact active parent scope. */
-	getChatWorker(scope: VibeOwnerScope, parentSessionKey: string, id: string): AgentRef | undefined {
-		const record = this.#records.get(scopeKey(scope, id));
-		if (
-			!record ||
-			!matchesScope(record, scope) ||
-			record.parentSessionKey !== parentSessionKey ||
-			record.state === "dead" ||
-			isReadOnlyAgent(record.agent)
-		) {
-			return undefined;
-		}
-		return this.#registeredAgent(record);
 	}
 
 	#listIds(scope: VibeOwnerScope): string[] {

@@ -319,7 +319,6 @@ import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
 import { SessionSecrets } from "../secrets/session-secrets";
 import { hasLiveOwnedService } from "../launch/services";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
-import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import {
 	type AgentRef,
 	AgentRegistry,
@@ -1329,7 +1328,6 @@ interface SdkTeamLifecycle {
 	beforeSwitch(): Promise<void>;
 	afterSwitch(): Promise<void>;
 	dispose(): Promise<void>;
-	getChatWorker(id: string): AgentRef | undefined;
 }
 
 /** A staged UI teardown from {@link AgentSession.onBeforeSessionSwitchHooks}: settled once, by `commit` or `rollback`. */
@@ -12332,56 +12330,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#admitSubmission(() => this.#prompt(text, options), {
 			taskGoalOwn: options?.taskGoalDelivery === true,
 		});
-	}
-
-	/** Send user input to an owned subagent, reviving its parked session when available. Replies stay on the subagent event stream. */
-	async promptSubagent(subagentId: string, text: string): Promise<boolean> {
-		if (this.#collabReplica) throw new CollabReplicaTurnError();
-		if (!text.trim()) throw new Error("Subagent message must not be blank.");
-		if (this.#agentKind !== "main" || this.#isDisposed || this.isSessionTransitioning) {
-			throw new Error("Subagent chat requires an active top-level session.");
-		}
-
-		const generation = this.#sessionGeneration;
-		const rootId = this.getSpawnRootSessionId();
-		const teamWorker = this.#sdkTeamLifecycle?.getChatWorker(subagentId);
-		const registry = teamWorker ? AgentRegistry.global() : this.#agentRegistry;
-		const ref = teamWorker ?? registry?.get(subagentId);
-		if (
-			!registry ||
-			!rootId ||
-			ref?.kind !== "sub" ||
-			(!teamWorker && ref.history?.rootSessionId !== rootId) ||
-			ref.history?.readOnly ||
-			ref.status === "aborted"
-		) {
-			throw new Error(`Subagent not available in this session: ${subagentId}`);
-		}
-
-		const lifecycle = teamWorker ? AgentLifecycleManager.global() : this.#evalToolSession?.agentLifecycle?.();
-		const owner = lifecycle?.manages(registry) ? lifecycle : undefined;
-		// An unadopted parked record would require the process-wide cold reviver.
-		if (!ref.session && !(ref.status === "parked" && owner?.has(subagentId, ref))) {
-			throw new Error(`Subagent not available in this session: ${subagentId}`);
-		}
-		const child = owner ? await owner.ensureLive(subagentId) : ref.session;
-		if (this.#collabReplica) throw new CollabReplicaTurnError();
-		if (this.#isDisposed || this.isSessionTransitioning || this.#sessionGeneration !== generation) {
-			throw new Error("Session changed before the subagent message could be sent.");
-		}
-
-		const current = teamWorker ? this.#sdkTeamLifecycle?.getChatWorker(subagentId) : registry.get(subagentId);
-		if (
-			!child ||
-			current?.status === "aborted" ||
-			current !== ref ||
-			current.session !== child ||
-			(!teamWorker && current.history?.rootSessionId !== rootId) ||
-			current.history?.readOnly
-		) {
-			throw new Error(`Subagent not available in this session: ${subagentId}`);
-		}
-		return child.prompt(text, { streamingBehavior: "steer", throwOnDrop: true });
 	}
 
 	/**

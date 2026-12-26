@@ -229,7 +229,7 @@ describe("AgentSession.newSession boundary", () => {
 		const entryId = sessionManager.appendMessage({ role: "user", content: "branch point", timestamp: 2 });
 		agent.replaceMessages(sessionManager.buildSessionContext().messages);
 		await sessionManager.flush();
-		session.setSdkTeamLifecycle({ ...lifecycle, getChatWorker: () => undefined, dispose: async () => {} });
+		session.setSdkTeamLifecycle({ ...lifecycle, dispose: async () => {} });
 		return { agent, session, sessionManager, entryId, previousId: sessionManager.getSessionId() };
 	}
 
@@ -322,7 +322,6 @@ describe("AgentSession.newSession boundary", () => {
 			afterSwitch: async () => {
 				teamTransitions.push("restore");
 			},
-			getChatWorker: () => undefined,
 			dispose: async () => {},
 		});
 		const previousId = sessionManager.getSessionId();

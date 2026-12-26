@@ -186,10 +186,6 @@ function attachTeamLifecycle(session: AgentSession): TeamLifecycle {
 		beforeSwitch,
 		afterSwitch: restore,
 		dispose: suspend,
-		getChatWorker: id =>
-			active && active.scope.parentSessionId === session.sessionManager.getSessionId()
-				? registry.getChatWorker(active.scope, session.instanceKey, id)
-				: undefined,
 	});
 	return { restore, toggle };
 }
