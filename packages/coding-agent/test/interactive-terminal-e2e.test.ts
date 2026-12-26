@@ -13,9 +13,13 @@ import { insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
 import * as piUtils from "@oh-my-pi/pi-utils";
+import { getSettingDef } from "../src/config/settings-defs";
+import { createSettingsHost } from "../src/config/settings-ui";
 import { reportTextView } from "../src/modes/controllers/command-views";
+import { buildTuiBuiltinSlashCommands, executeBuiltinSlashCommand } from "../src/slash-commands/builtin-registry";
 import { ZERO_USAGE } from "./helpers/agent-session-9";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { pressKey } from "./helpers/mode-terminal";
 import { nativeShell } from "./helpers/native-shell";
 import { interactiveFixture } from "./helpers/ucodingagen25";
 import { withEnv } from "./helpers/Ucodingagen4";
@@ -57,10 +61,7 @@ describe("Tern startup display", () => {
 		});
 	}
 
-	it.each([
-		["auto", "detailed"],
-		["compact", "compact"],
-	] as const)("opens a native surface with %s configured and shows %s", async (preference, expected) => {
+	it.each(["auto", "compact"] as const)("shows full tool cards in Tern with %s configured", async preference => {
 		const { mode, session, term } = fixture;
 		if (preference !== "auto") cfgDisplayToolActivity.set(session.settings, preference);
 		seedToolResult();
@@ -77,19 +78,33 @@ describe("Tern startup display", () => {
 		await mode.renderInitialMessages();
 		const bashVisible = () =>
 			ui.surface("inline")?.main.some(node => node.p.role === "omp.tool.bash" && node.p.hidden !== true);
-		expect(mode.displayMode).toBe(expected);
+		expect(mode.displayMode).toBe("detailed");
 		expect(ui.surface("inline")?.role).toBe("omp.session");
-		expect(bashVisible()).toBe(expected === "detailed");
+		expect(bashVisible()).toBe(true);
+		expect(cfgDisplayToolActivity.get(session.settings)).toBe(preference);
+		if (preference === "compact") return;
 
-		if (preference === "auto") {
-			expect(cfgDisplayToolActivity.isConfigured(session.settings)).toBe(false);
-			mode.setToolActivity("compact");
-			await Promise.resolve();
-			expect(bashVisible()).toBe(false);
-			cfgDisplayToolActivity.unset(session.settings);
-			await Promise.resolve();
-			expect(bashVisible()).toBe(true);
-		}
+		const menu = getSettingDef(createSettingsHost().entries, cfgDisplayToolActivity.id);
+		expect(menu?.type === "submenu" && menu.options.map(option => option.value)).toEqual([
+			"auto",
+			"detailed",
+			"concise",
+			"clean",
+		]);
+		const runtime = { ctx: mode, draftDetached: true };
+		const display = buildTuiBuiltinSlashCommands(runtime).find(command => command.name === "display");
+		expect((await display?.getArgumentCompletions?.("c"))?.map(item => item.label)).toEqual(["concise", "clean"]);
+		await executeBuiltinSlashCommand("/display compact", runtime);
+		expect(cfgDisplayToolActivity.isConfigured(session.settings)).toBe(false);
+		expect(mode.displayMode).toBe("detailed");
+		await executeBuiltinSlashCommand("/display clean", runtime);
+		expect(mode.displayMode).toBe("clean");
+		pressKey(mode.shell, "ctrl+shift+o");
+		expect(mode.displayMode).toBe("detailed");
+		await executeBuiltinSlashCommand("/display clean", runtime);
+		await executeBuiltinSlashCommand("/display", runtime);
+		expect(mode.displayMode).toBe("detailed");
+		expect(bashVisible()).toBe(true);
 	});
 
 	it("keeps compact mode if an inherited Tern marker gets no native reply", async () => {

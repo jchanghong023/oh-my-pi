@@ -1,6 +1,6 @@
 # Browser user sessions
 
-- Honor the user's chosen browser or attached tab. Otherwise reuse a relevant open tab; for a new one, prefer `app: "tern"` when Tern is available and enabled.
+- Honor the user's chosen browser or attached tab. Otherwise reuse a relevant open tab or call `browser.open({ name, url })` without `app`: enabled, available Tern comes first. NEVER require Chrome or its extension for Tern, even for signed-in sites.
 - Let sign-in redirects finish. Check the resulting page before asking the user to log in; stay in the authenticated session.
 - Relay and CDP actions operate on real user sessions.
 - `target` borrows the user's own tab or Tern block: NEVER navigate it (`url`, `goto`) without authorization.

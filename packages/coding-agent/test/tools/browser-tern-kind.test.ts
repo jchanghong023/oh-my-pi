@@ -61,9 +61,13 @@ it.each<[string, Partial<BrowserParams>, Record<string, unknown>, Record<string,
 	expect(await select(options, settings, env)).toMatchObject(expected);
 });
 
-it.each([pane, occupied])("honors configured transport regardless of pane ownership", async env => {
-	expect(await select({}, relay, env)).toMatchObject({ kind: "relay" });
-	expect(await select({}, cdp, env)).toMatchObject({ kind: "connected", cdpUrl });
+it("prefers an available Tern pane over configured browsers, unless Chrome is required", async () => {
+	expect(await select({}, { ...relay, ...cdp })).toEqual(tern);
+	expect(await select({}, cdp)).toEqual(tern);
+	expect(await select({ app: "relay" })).toMatchObject({ kind: "relay" });
+	expect(await select({}, {}, { ...pane, PI_BROWSER_RELAY: "only" })).toMatchObject({ kind: "relay" });
+	expect(await select({}, { ...disabled, ...relay })).toMatchObject({ kind: "relay" });
+	expect(await select({}, cdp, occupied)).toMatchObject({ kind: "connected", cdpUrl });
 });
 
 it("honors an explicit CDP URL and rejects app:tern outside Tern", async () => {

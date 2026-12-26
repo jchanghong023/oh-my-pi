@@ -4848,9 +4848,9 @@ export class InputController {
 		);
 	}
 
-	/** `app.tools.toggleVisibility`: detailed → concise → clean → compact → detailed. */
+	/** `app.tools.toggleVisibility` cycles the modes available on this surface. */
 	cycleToolActivity(): void {
-		this.ctx.setToolActivity(nextDisplayMode(this.ctx.displayMode));
+		this.ctx.setToolActivity(nextDisplayMode(this.ctx.displayMode, this.ctx.shell.native()));
 	}
 
 	setToolsExpanded(expanded: boolean): void {

@@ -7976,6 +7976,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * the preference. The conversation, pending tools and run state stay in place.
 	 */
 	setToolActivity(mode: DisplayMode): void {
+		if (mode === "compact" && this.shell.native()) {
+			this.showWarning("Tern 不支持紧凑模式，请使用 /display detailed、concise 或 clean。");
+			return;
+		}
 		const changed = this.syncDisplayMode(mode);
 		cfgDisplayToolActivity.set(this.settings, mode);
 		if (changed) this.shell.host?.replayHistory();

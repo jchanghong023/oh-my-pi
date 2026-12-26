@@ -1057,15 +1057,17 @@ export const cfgDisplayToolActivity = register({
 	},
 });
 
-/** Resolve Auto from the active renderer; legacy `hidden` reads as `clean`. */
+/** Tern displays stored compact preferences as detailed without rewriting them. */
 export function resolveDisplayMode(value: unknown, native = false): DisplayMode {
+	if (native && value === "compact") return "detailed";
 	if (isDisplayMode(value)) return value;
 	if (value === LEGACY_HIDDEN_MODE) return "clean";
 	return native ? "detailed" : "compact";
 }
 
-export function nextDisplayMode(mode: DisplayMode): DisplayMode {
-	return TOOL_ACTIVITY_MODES[(TOOL_ACTIVITY_MODES.indexOf(mode) + 1) % TOOL_ACTIVITY_MODES.length]!;
+export function nextDisplayMode(mode: DisplayMode, native: boolean): DisplayMode {
+	const next = TOOL_ACTIVITY_MODES[(TOOL_ACTIVITY_MODES.indexOf(mode) + 1) % TOOL_ACTIVITY_MODES.length];
+	return resolveDisplayMode(next, native);
 }
 
 /** The transcript projection shared by `clean` and `compact`; only compact mounts live activity. */

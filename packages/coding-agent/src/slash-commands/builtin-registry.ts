@@ -196,7 +196,11 @@ function materializeTuiBuiltinSlashCommand(
 	runtime?: TuiSlashCommandRuntime,
 ): TuiBuiltinSlashCommand {
 	const materialized: TuiBuiltinSlashCommand = { ...cmd };
-	const { subcommands, inlineHint } = cmd;
+	if (cmd.name === "display" && runtime?.ctx.shell?.native()) {
+		materialized.description = "Cycle detailed, concise, and clean display modes";
+		materialized.subcommands = cmd.subcommands?.filter(mode => mode.name !== "compact");
+	}
+	const { subcommands, inlineHint } = materialized;
 	// `/mcp`, `/effort`, and `/compact` narrow their declarative lists to live
 	// session state so the dropdown never offers a value the session cannot use.
 	if (subcommands && runtime && cmd.name === "mcp") {

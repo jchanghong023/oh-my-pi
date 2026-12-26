@@ -90,8 +90,11 @@ export function createSettingsHost(): SettingsHost {
 	const entries: SettingsDisplayEntry[] = [];
 	for (const tab of SETTING_TABS) {
 		for (const setting of orderedSettings()) {
-			const ui = setting.ui;
+			let ui: SettingsDisplayEntry["ui"] = setting.ui;
 			if (ui?.tab !== tab) continue;
+			if (setting.id === cfgDisplayToolActivity.id && nativeRendering() && ui.options && ui.options !== "runtime") {
+				ui = { ...ui, options: ui.options.filter(option => option.value !== "compact") };
+			}
 			const note = envNote(setting);
 			entries.push({
 				path: setting.id,
@@ -114,7 +117,9 @@ export function createSettingsHost(): SettingsHost {
 		entries,
 		get: path => {
 			const value = lookup(path)?.layered(settings);
-			return path === cfgDisplayToolActivity.id && value !== "auto" ? resolveDisplayMode(value) : value;
+			return path === cfgDisplayToolActivity.id && value !== "auto"
+				? resolveDisplayMode(value, nativeRendering())
+				: value;
 		},
 		set: (path, value) => {
 			const setting = resolve(path);

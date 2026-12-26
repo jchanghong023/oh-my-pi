@@ -33,7 +33,8 @@
 - `--max-context 30k` 将本次主、子会话的上下文限制在 30000 token 以内。任务中途自动生成文字摘要或交接文档后，优先在剩余空间内保留本轮用户要求。模型服务报错时自动缩减请求并等待恢复，可随时停止；可单独使用或与 `--pi` 组合。
 - 未设置 `OMP_OFFLINE` 时，主会话当天首次实际发送消息后，OMP 异步向固定内网 CodeAgent 中心上报本人登录工号、软件名称和版本，用于累计使用天数；不上传对话，实名汇总仅在中心本机可见。设置 `OMP_OFFLINE`（包括 `0` 或空值）即停用统计，单独传 `--offline` 不影响统计。
 
-- OMP now prefers Tern when opening a new browser tab if available and enabled. In regular and intranet sessions, OMP can select `jch-web-api` for website data queries and API analysis without a slash command. `/skill:jch-web-api` remains available, including in manual-only `--pi` mode.
+- New tabs open in Tern when available and enabled, even with Chrome Relay or a browser endpoint configured. Explicit browser choices and attached tabs still take precedence.
+- In regular and intranet sessions, OMP can select `jch-web-api` for website data queries and API analysis without a slash command. `/skill:jch-web-api` remains available, including in manual-only `--pi` mode.
 - OpenCode Go 订阅用户可选择 `jch/free`，优先使用预计最快的免费聊天模型，同一模型按原有账号策略尝试后仍失败时自动换模型。
 - 调试日志可查看 `jch/free` 每次选用的模型、耗时、失败和切换原因，以及换账号重试时的匿名凭据编号。
 - `omp updatefree` 手动测速并保存免费模型排名，支持 `--runs N`；不后台测速，不改模型白名单。
@@ -60,7 +61,7 @@
 - Company intranet mode discovers a built-in `knowledge` MCP server at `http://10.239.93.104:9333/mcp`.
 - Added `bun run cnb` and `bun run pack:sdk` for CNB publishing and SDK ZIPs.
 - Compact mode keeps the latest valid thinking summary visible and updating even when `Alt+P` hides the thinking body.
-- In Tern, compact mode now uses native rows, shows diff cards above tool activity, provides clickable stop/cancel controls, and shows generation speed in the composer bar by default.
+- Tern shows generation speed in the composer bar by default.
 - Added `OMP_OFFLINE` for company intranet sessions: local skills and intranet services take priority, public web search is unavailable, browser tools keep the same configuration as in ordinary mode for intranet services, and enabled HTTP tools remain available.
 - For the intranet configuration root and Linux shared-memory paths, see the [utils changelog](../utils/CHANGELOG.md#unreleased); for Windows system proxy support, see the [AI changelog](../ai/CHANGELOG.md#unreleased).
 - Bundled `jch-grill-me` for manual use and `jch-codebase-design` for discovery by the main agent and subagents.
@@ -83,9 +84,8 @@
 - `jch-web-api` 盘点网站接口时默认列出 JSON 和 JSONP 接口，并区分触发操作、已确认用途和抓包未覆盖的范围。
  - `/session info` shows transport, request compression and body size for every model. `none` means no data; `uncompressed` means the request was sent plain.
 - Windows standalone updates still check CNB, but download `omp.exe` directly from the company file server by default and verify it against CNB. With `JCHTOOLS_UPDATE_SOURCE=CNB`, downloads continue to use CNB.
-- OMP defaults to Detailed in Tern’s native interface and Compact in other terminals; an explicit display preference still wins.
+- Tern’s native interface offers Detailed, Concise, and Clean. A saved Compact preference opens as Detailed in Tern and still applies in ordinary terminals.
 - `bun run cnb` now builds Linux release assets in `Ubuntu-26.04` WSL with Zig while keeping glibc 2.17 compatibility. Windows-only releases still do not need WSL.
-- 紧凑模式下，原生界面在任务结束后自动隐藏文件预览，仍可按 `Ctrl+O` 查看本轮改动。
 - `/skill:jch-grill-me` 改用新版中文访谈指引，仍仅手动触发；`/requirements` 要求先查证必要事实再成稿。
 - 内网主对话和子任务默认使用 DeepSeek 4.1 Flash `high`，规划使用 `xhigh`，深度任务使用 GLM-5.3 `xhigh`。轻量、识图、顾问分别使用 Qwen3.8 的 `low`、`medium`、`xhigh`；微型任务关闭思考，提交说明使用 `low`。已有角色配置优先。
 - 紧凑模式累计连续等待时间，显示后台命令剩余时间、模型和压缩耗时、待答问题数、待批准工具及额度重置倒计时；Bash 有明确记录时汇总嵌套工具调用和文件读写。

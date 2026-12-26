@@ -131,6 +131,13 @@ describe("browser prelude relay guidance", () => {
 		}
 	});
 
+	it("keeps a /tan clone on Tern without directing it to the enabled Chrome relay", async () => {
+		Object.assign(process.env, { TERN_PANE_SOCKET: "/tmp/tern.sock", TERN_PANE: "1" });
+		const session = sessionWith({ "browser.relay": true }, 0);
+		expect((await resolveBrowserKind({ action: "open" }, session)).kind).toBe("tern");
+		expect(createBrowserPrelude(session).guidance).toBe(createBrowserPrelude(sessionWith()).guidance);
+	});
+
 	it('names the browser app: "auto" falls through to', async () => {
 		const cases: {
 			settings: Record<string, unknown>;
@@ -144,12 +151,6 @@ describe("browser prelude relay guidance", () => {
 				env: {},
 				kind: "connected",
 				says: "open in the browser at `browser.cdpUrl` (http://127.0.0.1:9333/?token=%5Bredacted%5D) instead",
-			},
-			{
-				settings: {},
-				env: { TERN_PANE_SOCKET: "/tmp/tern.sock", TERN_PANE: "1" },
-				kind: "tern",
-				says: "omp's own Tern picture-in-picture instead",
 			},
 			{
 				settings: {},
@@ -209,12 +210,6 @@ describe("resolveBrowserKind in a subagent", () => {
 				})
 			).kind,
 		).toBe("headless");
-	});
-
-	it("leaves a /tan clone (task depth 0) on its parent's defaults, which its copied prompt describes", async () => {
-		expect((await resolveBrowserKind({ action: "open" }, subagent({ "browser.relay": true }, 0), pane)).kind).toBe(
-			"relay",
-		);
 	});
 
 	it("still opens the user's Chrome or Tern when the open asks", async () => {
