@@ -2,9 +2,11 @@ import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as natives from "@oh-my-pi/pi-natives";
+import * as offlineRoot from "@oh-my-pi/pi-natives/offline-root";
 import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import { installGrammar } from "@oh-my-pi/pi-coding-agent/utils/grammars";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { DIRECTORY_MODE, mockSharedMemory, UID } from "../../../utils/test/helpers/offline-cache";
 
 const RELEASE = "grammars-test";
 // The wasm magic + version header, then random bytes.
@@ -110,6 +112,41 @@ describe("wasm grammar install", () => {
 		} finally {
 			lookup.mockRestore();
 			redirect.mockRestore();
+		}
+	});
+
+	it("restores a verified grammar from a read-only startup cache without contacting the mirror", async () => {
+		using temp = TempDir.createSync("omp-grammar-startup-reuse-");
+		const root = temp.join("shared");
+		const primary = path.join(root, "natives", "grammars");
+		const stored = grammarInfo("stored.wasm", WASM_SHA256);
+		const tampered = grammarInfo("tampered.wasm", WASM_SHA256);
+		await Bun.write(path.join(primary, stored.file), WASM);
+		const badWasm = new Uint8Array(WASM.length);
+		await Bun.write(path.join(primary, tampered.file), badWasm);
+		const restoreDirs = dirs.__saveDirsForTests();
+		const shm = mockSharedMemory();
+		const trustedRoot = spyOn(offlineRoot, "resolveCacheRoot").mockReturnValue(root);
+		try {
+			shm.entries.set(path.dirname(primary), { mode: DIRECTORY_MODE | 0o700, uid: UID });
+			shm.entries.set(primary, { mode: DIRECTORY_MODE | 0o500, uid: UID });
+			process.env.OMP_OFFLINE = "1";
+			process.env.OMP_CONFIG_ROOT = temp.join("personal");
+			dirs.__resetDirsFromEnvForTests();
+			const persistent = temp.join("personal", "natives", "grammars");
+			expect(dirs.getNativeGrammarsDir()).toBe(persistent);
+			requests.length = 0;
+			expect(await installGrammar(stored)).toBe(true);
+			expect(await Bun.file(path.join(persistent, stored.file)).bytes()).toEqual(WASM);
+			expect(requests).toEqual([]);
+
+			expect(await installGrammar(tampered)).toBe(true);
+			expect(await Bun.file(path.join(persistent, tampered.file)).bytes()).toEqual(WASM);
+			expect(requests).toEqual([`/${RELEASE}/${tampered.file}.zst`]);
+		} finally {
+			trustedRoot.mockRestore();
+			shm.restore();
+			restoreDirs();
 		}
 	});
 

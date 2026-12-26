@@ -331,6 +331,7 @@ export interface RecoveryCompactionResult {
 	continuationScheduled: boolean;
 	automaticContinuationBlocked?: boolean;
 	historyRewritten?: boolean;
+	cancelled?: boolean;
 }
 
 type RequestBodyReadTimeoutRecovery = "not-applicable" | "handled-retry" | "handled-terminal";
@@ -1103,6 +1104,7 @@ export class TurnRecovery {
 		if (
 			!this.limit ||
 			message.errorMessage?.includes(REQUEST_SIZE_EXCEEDED) ||
+			message.errorMessage === NO_CONTEXT_ROOM ||
 			this.#retryCancelRequested ||
 			this.#host.streamingEditAbortTriggered() ||
 			isSchemaEnforcementFailure(message)
@@ -1120,8 +1122,7 @@ export class TurnRecovery {
 			(!message[kUsageLimitRequestProvider] &&
 				!message.errorStatus &&
 				!AIError.retriable(id) &&
-				!extractHttpStatusFromError({ message: message.errorMessage }) &&
-				!message.errorMessage?.includes(NO_CONTEXT_ROOM))
+				!extractHttpStatusFromError({ message: message.errorMessage }))
 		)
 			return false;
 		return this.#handleRetryableError(message, { continuous: { reportOnly } });
@@ -3451,7 +3452,11 @@ export class TurnRecovery {
 	 * @returns true if retry was initiated, false if max retries exceeded or disabled
 	 */
 	async #handleRetryableError(message: AssistantMessage, options?: RetryPolicyOptions): Promise<boolean> {
-		if (this.limit && message.errorMessage?.includes(REQUEST_SIZE_EXCEEDED)) return false;
+		if (
+			this.limit &&
+			(message.errorMessage === NO_CONTEXT_ROOM || message.errorMessage?.includes(REQUEST_SIZE_EXCEEDED))
+		)
+			return false;
 		try {
 			return await this.#applyRetryPolicy(message, options);
 		} catch (error) {

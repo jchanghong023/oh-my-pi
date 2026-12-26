@@ -23,7 +23,7 @@ import {
 	toError,
 	withTimeout,
 } from "@oh-my-pi/pi-utils";
-import { type RuntimeLogSource, runtimeLogSource } from "@oh-my-pi/pi-utils/dirs";
+import { hashPath, type RegisteredLogSession, type RuntimeLogSource, runtimeLogSource } from "@oh-my-pi/pi-utils/dirs";
 import { getDotenvProjectDir } from "@oh-my-pi/pi-utils/dotenv-pin";
 import { canSpawnOmpWorkers, resolveCliEntryCmd, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
@@ -34,6 +34,7 @@ import {
 	DAEMON_DEFAULT_DIR_ENV,
 	DAEMON_DIR_ENV,
 	DAEMON_PROTOCOL_VERSION,
+	DAEMON_REGISTERED_LOG_SESSIONS_CAP,
 	DAEMON_RUNTIME_LOGS_CAP,
 	DAEMON_RUNTIME_LOGS_MAX_FRAME_BYTES,
 	DAEMON_RUNTIME_LOGS_PREFIX,
@@ -841,18 +842,49 @@ class DaemonConnection implements DaemonClient {
 			if (conn.closed || link.welcome.caps[DAEMON_RUNTIME_LOGS_CAP] !== DAEMON_RUNTIME_LOGS_VERSION) {
 				logger.setRuntimeLogSender(undefined);
 			} else {
-				let congested = false;
+				let congested: number | undefined;
+				const priority = { debug: 0, info: 0, warn: 1, error: 2 };
+				const registeredSessions = link.welcome.caps[DAEMON_REGISTERED_LOG_SESSIONS_CAP] === 1;
+				let lastSession: { file: string; token: RegisteredLogSession } | undefined;
 				logger.setRuntimeLogSender(records => {
-					if (congested || conn.closed) return;
-					const frame = DAEMON_RUNTIME_LOGS_PREFIX + JSON.stringify(records);
+					if (conn.closed) return;
+					const file =
+						logSource?.offline && records.some(record => record.level === "error")
+							? logger.getRuntimeLogSessionFile()
+							: undefined;
+					if (file && !registeredSessions) {
+						// This daemon cannot prove the correct volume. Do not silently send to its default path.
+						logger.reportStorageFailure();
+						records = records.filter(record => record.level !== "error");
+						if (!records.length) return;
+					}
+					let highest = 0;
+					for (const { level } of records) highest = Math.max(highest, priority[level]);
+					const previous = congested;
+					if (previous !== undefined) {
+						if (highest <= previous) return;
+						records = records.filter(({ level }) => priority[level] > previous);
+					}
+					let body: typeof records | { records: typeof records; session: RegisteredLogSession } = records;
+					if (file && registeredSessions) {
+						if (lastSession?.file !== file) {
+							lastSession = {
+								file,
+								token: { key: hashPath(file), digest: Bun.CryptoHasher.hash("sha256", file, "hex") },
+							};
+						}
+						body = { records, session: lastSession.token };
+					}
+					const frame = DAEMON_RUNTIME_LOGS_PREFIX + JSON.stringify(body);
 					if (Buffer.byteLength(frame) + 1 > DAEMON_RUNTIME_LOGS_MAX_FRAME_BYTES) return;
-					// The native queue accepted this frame before reporting its high-water mark.
-					// Drop subsequent batches while it drains; no application-side retry queue.
-					if (!conn.send(frame)) {
-						congested = true;
+					// `send` accepts the frame before reporting the native high-water mark.
+					// While blocked, reserve at most one frame per higher priority, no retries.
+					if (conn.send(frame)) return;
+					congested = highest;
+					if (previous === undefined) {
 						void conn.drained().then(
 							() => {
-								congested = false;
+								congested = undefined;
 							},
 							() => {
 								/* A closed link stays blocked until the next handshake. */

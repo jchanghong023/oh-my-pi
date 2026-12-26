@@ -147,6 +147,8 @@ omp completions fish > ~/.config/fish/completions/omp.fish
 | `/maxconcurrency` | 查看或临时设置当前会话的子代理并发上限（1～100），`/maxconcurrency reset` 恢复配置值。调到 32 以上时，当前会话共享的后台任务额度同步提高。 |
 | `tui.titleState` | 普通模式默认 `true`，公司内网模式默认 `false`。 |
 | `advisor.immuneTurns` | 顾问冷却默认 **10** 步（主智能体步数），不是上游的 3 步。冷却期间，一般问题不会打断主智能体，阻断级问题仍可打断。 |
+| `secrets.enabled` | 默认 `off`：粘贴到提示里的密码或密钥可能以明文发出。要遮蔽粘贴时检测到的密钥，在 `/settings` 中把 **Hide Secrets** 设为 `auto` 或 `on`。 |
+| `lsp.enabled` | 默认 `false`。要借助语言服务器查找定义或重命名符号等，在 `/settings` 中开启 **LSP**。 |
 
 ## 每个工具，都 _调校到极致_。
 

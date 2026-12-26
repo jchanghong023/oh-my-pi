@@ -24,6 +24,7 @@ import {
 	getEnvApiKey,
 	getOAuthProviders,
 	isLoginListed,
+	isProfileLocalCredential,
 	isSameOAuthAccount,
 	listProvidersWithEnvKey,
 	matchesReplacementCredential,
@@ -46,6 +47,7 @@ import {
 	APP_NAME,
 	getAgentDbPath,
 	getConfigRootDir,
+	getProfileCredentialDbPath,
 	getProjectDir,
 	logger,
 	postmortem,
@@ -241,7 +243,14 @@ async function runServe(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	await untilShutdownSignal(shutdown, stopped.promise);
 }
 
+function assertBrokerProvider(provider: string, action: "login" | "logout"): void {
+	if (providerDeviceBound(provider)) {
+		throw new Error(`'${provider}' credentials stay on this machine. Use /${action} in ${APP_NAME} instead.`);
+	}
+}
+
 async function runLogin(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
+	if (flags.provider) assertBrokerProvider(flags.provider, "login");
 	if (flags.via && !flags.provider) {
 		throw new Error("Usage: omp auth-broker login <provider> --via=user@host (provider required for remote login)");
 	}
@@ -254,6 +263,7 @@ async function runLogin(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	applyUnpausedProviders(settings);
 	await loadBrokerExtensionProviders(settings, flags);
 	const providers = getOAuthProviders();
+	const brokerProviders = providers.filter(p => !providerDeviceBound(p.storeCredentialsAs ?? p.id));
 	// One interface for picker + login prompts; closed before `--via` hands
 	// stdin to ssh.
 	const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -263,16 +273,18 @@ async function runLogin(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 			flags.provider ??
 			(await pickOAuthProvider(
 				rl,
-				providers.filter(p => isLoginListed(p)),
+				brokerProviders.filter(p => isLoginListed(p)),
 			));
-		if (!providers.some(p => p.id === providerArg)) {
+		const provider = providers.find(p => p.id === providerArg);
+		if (!provider) {
 			throw new Error(
-				`Unknown OAuth provider '${providerArg}'. Known: ${providers
+				`Unknown OAuth provider '${providerArg}'. Known: ${brokerProviders
 					.map(p => p.id)
 					.sort()
 					.join(", ")}`,
 			);
 		}
+		assertBrokerProvider(provider.storeCredentialsAs ?? provider.id, "login");
 		if (!flags.via) {
 			await runLocalLogin(rl, providerArg);
 			return;
@@ -348,10 +360,11 @@ async function runRemoteLogin(provider: string, via: string, dryRun: boolean, no
 
 async function runLogout(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	let providerArg = flags.provider;
+	if (providerArg) assertBrokerProvider(providerArg, "logout");
 	const store = await SqliteAuthCredentialStore.open(getAgentDbPath());
 	try {
 		if (!providerArg) {
-			const stored = store.listProviders();
+			const stored = store.listProviders().filter(provider => !providerDeviceBound(provider));
 			if (stored.length === 0) {
 				process.stdout.write("No credentials stored.\n");
 				return;
@@ -374,7 +387,9 @@ async function runList(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	const settings = await resolveEffectiveSettings();
 	applyUnpausedProviders(settings);
 	await loadBrokerExtensionProviders(settings, flags);
-	const providers = getOAuthProviders().filter(p => isLoginListed(p));
+	const providers = getOAuthProviders().filter(
+		p => !providerDeviceBound(p.storeCredentialsAs ?? p.id) && isLoginListed(p),
+	);
 	if (flags.json) {
 		process.stdout.write(`${JSON.stringify(providers.map(p => ({ id: p.id, name: p.name })))}\n`);
 		return;
@@ -671,11 +686,10 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 	const skipped: MigrateSkip[] = [];
 
 	// 1. Local SQLite rows.
-	const localDbPath = getAgentDbPath();
-	const localStore = await SqliteAuthCredentialStore.open(localDbPath);
+	const localStore = await SqliteAuthCredentialStore.open(getProfileCredentialDbPath());
 	const plannedApiKeyProviders = new Set<string>();
 	try {
-		for (const row of localStore.listAuthCredentials()) {
+		for (const row of localStore.listAuthCredentials(undefined, provider => !isProfileLocalCredential(provider))) {
 			// Skip placeholder sentinels that pi-ai treats as "authenticated via
 			// out-of-band mechanism" (Bedrock/Vertex `<authenticated>`). They
 			// aren't real keys and uploading them would store garbage on the
@@ -695,7 +709,7 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 					source: "local-sqlite",
 					provider: row.provider,
 					identity,
-					reason: "login is bound to this machine's key and never leaves it",
+					reason: "login is kept on this machine and never uploaded to a broker",
 				});
 				continue;
 			}
@@ -736,6 +750,7 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 	// 2. Env-var API keys (opt-in).
 	if (flags.includeEnv === true) {
 		for (const provider of listProvidersWithEnvKey()) {
+			if (providerDeviceBound(provider) || isProfileLocalCredential(provider)) continue;
 			const envValue = getEnvApiKey(provider);
 			if (!envValue) continue;
 			if (envValue === "<authenticated>") continue; // Bedrock/Vertex sentinels — not literal keys.

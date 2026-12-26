@@ -5,9 +5,11 @@ import { type Api, type Context, Effort, type ImageContent, type Model } from "@
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { formatModelStringWithRouting, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resolveScopedModels, toSessionScopedModels } from "@oh-my-pi/pi-coding-agent/main";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -231,6 +233,35 @@ describe("AgentSession model persistence", () => {
 		expect(modelValue(result!.model)).not.toBe(defaultValue);
 		expect(modelValue(created.session.model!)).toBe(modelValue(result!.model));
 		expect(created.settings.getModelRole("default")).toBe(defaultValue);
+	});
+
+	it("cycles between CodeAgent and the other --models entry while the employee ID is saved", async () => {
+		const auth = await AuthStorage.create(":memory:");
+		try {
+			auth.keys.setRuntime("anthropic", "test-key");
+			await auth.credentials.set("codeagent", { type: "api_key", key: "001Ab-example", source: "login" });
+			const settings = Settings.isolated();
+			const registry = new ModelRegistry(auth, tempDir.join("models.yml"), { settings });
+			const codeAgent = "codeagent/deepseek-v4.1-flash-1017";
+			const args = parseArgs(["--models", `${S45},${codeAgent}`]);
+			const scoped = await resolveScopedModels(args, registry, settings);
+			const created = createSession({ modelRegistry: registry });
+			created.session.setScopedModels(toSessionScopedModels(scoped, settings));
+
+			for (const expected of [codeAgent, S45]) {
+				const result = await created.session.cycleModel();
+				expect(result).toMatchObject({ isScoped: true });
+				expect(modelValue(created.session.model!)).toBe(expected);
+			}
+
+			await auth.credentials.remove("codeagent");
+			expect(await created.session.cycleModel()).toBeUndefined();
+			expect(modelValue(created.session.model!)).toBe(S45);
+		} finally {
+			await session?.dispose();
+			session = undefined;
+			auth.close();
+		}
 	});
 
 	it("cycles from a pinned free model using its unpinned scope slot", async () => {

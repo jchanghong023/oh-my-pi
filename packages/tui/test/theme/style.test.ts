@@ -150,6 +150,23 @@ describe("style tokens", () => {
 });
 
 describe("symbols", () => {
+	it("uses compatible intranet glyphs only when no preset is explicitly chosen", () => {
+		const previous = Bun.env.OMP_OFFLINE;
+		Bun.env.OMP_OFFLINE = "1";
+		try {
+			const json = builtinThemes().dark!;
+			expect(createTheme(json).symbols.icon("extension")).toBe("⊞");
+			expect(createTheme(json, { symbolPreset: "unicode" }).symbols.icon("extension")).toBe("🧩");
+			expect(createTheme({ ...json, symbols: { preset: "unicode" } }).symbols.icon("extension")).toBe("🧩");
+			expect(
+				createTheme({ ...json, symbols: { overrides: { "cmd.extension": "+" } } }).symbols.icon("extension"),
+			).toBe("+");
+		} finally {
+			if (previous === undefined) delete Bun.env.OMP_OFFLINE;
+			else Bun.env.OMP_OFFLINE = previous;
+		}
+	});
+
 	it("resolves icons by key, icon name and slash-command name", () => {
 		const { symbols } = dark;
 		expect(symbols.icon("status.success")).toBe("✓");

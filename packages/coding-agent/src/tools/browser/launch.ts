@@ -6,6 +6,7 @@ import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import {
 	$which,
 	compareVersions,
+	getManagedChromiumDir,
 	getPuppeteerDir,
 	isEnoent,
 	isRecord,
@@ -17,6 +18,7 @@ import {
 	withTimeout,
 } from "@oh-my-pi/pi-utils";
 import type * as BrowsersNs from "@oh-my-pi/pi-utils/browsers";
+import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import { chromeUserAgent } from "@oh-my-pi/pi-utils/headers";
 import type { BunFile } from "bun";
 import type {
@@ -248,38 +250,48 @@ async function importPuppeteerWithSafeCwd(safeDir: string): Promise<typeof Puppe
 	return loaded!;
 }
 
-let puppeteerModule: typeof Puppeteer | undefined;
-let puppeteerLoadPromise: Promise<typeof Puppeteer> | undefined;
-async function loadPuppeteerImport(safeDir: string, prepareSafeDir: boolean): Promise<typeof Puppeteer> {
-	if (puppeteerCwdFailed) throw puppeteerCwdFailure;
-	let loading = puppeteerLoadPromise;
-	if (!loading) {
-		loading = (async () => {
-			if (prepareSafeDir) await Bun.write(path.join(safeDir, "package.json"), "{}");
-			return importPuppeteerWithSafeCwd(safeDir);
-		})();
-		puppeteerLoadPromise = loading;
-	}
-	try {
-		return await loading;
-	} finally {
-		if (puppeteerLoadPromise === loading) puppeteerLoadPromise = undefined;
-	}
+interface PuppeteerRuntime {
+	module: typeof Puppeteer;
+	safeDir: string;
+}
+
+let puppeteerRuntime: Promise<PuppeteerRuntime> | undefined;
+let puppeteerImport: Promise<typeof Puppeteer> | undefined;
+
+function loadPuppeteerImport(safeDir: string): Promise<typeof Puppeteer> {
+	if (puppeteerCwdFailed) return Promise.reject(puppeteerCwdFailure);
+	// Inline tab workers can share the host realm, including the temporary cwd override.
+	return (puppeteerImport ??= importPuppeteerWithSafeCwd(safeDir).catch(error => {
+		puppeteerImport = undefined;
+		throw error;
+	}));
+}
+
+/** Initialize once; send workers the exact directory prepared by the host. */
+function loadPuppeteerRuntime(): Promise<PuppeteerRuntime> {
+	return (puppeteerRuntime ??= (async () => {
+		if (puppeteerCwdFailed) throw puppeteerCwdFailure;
+		const safeDir = await withCacheFallback(getPuppeteerDir(), async dir => {
+			await Bun.write(path.join(dir, "package.json"), "{}");
+			return dir;
+		});
+		return { module: await loadPuppeteerImport(safeDir), safeDir };
+	})().catch(error => {
+		puppeteerRuntime = undefined;
+		throw error;
+	}));
 }
 
 export async function loadPuppeteer(): Promise<typeof Puppeteer> {
-	if (puppeteerModule) return puppeteerModule;
-	const loaded = await loadPuppeteerImport(getPuppeteerDir(), true);
-	puppeteerModule = loaded;
-	return loaded;
+	return (await loadPuppeteerRuntime()).module;
 }
 
-let puppeteerModuleWorker: typeof Puppeteer | undefined;
-export async function loadPuppeteerInWorker(safeDir: string): Promise<typeof Puppeteer> {
-	if (puppeteerModuleWorker) return puppeteerModuleWorker;
-	const loaded = await loadPuppeteerImport(safeDir, false);
-	puppeteerModuleWorker = loaded;
-	return loaded;
+export async function getPuppeteerSafeDir(): Promise<string> {
+	return (await loadPuppeteerRuntime()).safeDir;
+}
+
+export function loadPuppeteerInWorker(safeDir: string): Promise<typeof Puppeteer> {
+	return loadPuppeteerImport(safeDir);
 }
 
 /** Normalize transport event rejections before they cross browser or worker boundaries. */
@@ -396,7 +408,7 @@ async function loadBrowsers(): Promise<typeof BrowsersNs> {
  * preference and fall back to Chrome for Testing, except where Chrome for
  * Testing ships no build (linux/arm64): there a missing system Chromium is a
  * tool error naming what to install. The managed browser is
- * cached under ~/.omp/puppeteer (getPuppeteerDir). Returns undefined when
+ * cached under the persistent ~/.omp/puppeteer directory. Returns undefined when
  * platform detection fails (puppeteer default resolution takes over).
  * Exported so real-browser tests can probe launchability and skip on hosts
  * missing Chrome's system libraries.
@@ -575,7 +587,7 @@ async function managedChromium(): Promise<ManagedChromium | undefined> {
 	const browsers = await loadBrowsers();
 	const platform = browsers.detectBrowserPlatform();
 	if (!platform) return undefined;
-	const cacheDir = getPuppeteerDir();
+	const cacheDir = getManagedChromiumDir();
 	const { PUPPETEER_REVISIONS } = await import("puppeteer-core/internal/revisions.js");
 	let entries: string[];
 	try {

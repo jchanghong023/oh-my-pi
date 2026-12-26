@@ -267,10 +267,12 @@ fn apply_env(cmd: &mut impl EnvSink) {
 }
 
 /// Insert the fallback before the real system config, never at command scope
-/// and never in the parent shell. All of Git's explicit settings still win.
+/// and never in the parent shell. Explicit verification or CA settings win.
 async fn git_tls_config(cwd: &Path) -> Option<tempfile::NamedTempFile> {
 	if env::var_os("OMP_MANAGED_GIT_SSL_FALLBACK").as_deref() != Some(OsStr::new("1"))
 		|| env::var_os("GIT_SSL_NO_VERIFY").is_some()
+		|| env::var_os("GIT_SSL_CAINFO").is_some()
+		|| env::var_os("GIT_SSL_CAPATH").is_some()
 	{
 		return None;
 	}
@@ -282,23 +284,51 @@ async fn git_tls_config(cwd: &Path) -> Option<tempfile::NamedTempFile> {
 		}) {
 		return None;
 	}
-	if let Some(configured) = env::var_os("GIT_CONFIG_SYSTEM") {
+	let configured = env::var_os("GIT_CONFIG_SYSTEM");
+	let system;
+	let path = if let Some(configured) = configured {
 		if configured.is_empty() {
 			return None;
 		}
-		return write_git_tls_config(&cwd.join(configured));
+		system = cwd.join(configured);
+		&system
+	} else {
+		// Cache only successful discovery; failed calls keep Git's native
+		// defaults.
+		static SYSTEM_CONFIG: tokio::sync::OnceCell<PathBuf> = tokio::sync::OnceCell::const_new();
+		SYSTEM_CONFIG
+			.get_or_try_init(|| async { discover_git_system_config(cwd).await.ok_or(()) })
+			.await
+			.ok()?
+	};
+	if !git_config_has_no_ca(cwd).await {
+		return None;
 	}
+	write_git_tls_config(path)
+}
 
-	// Cache only a successful discovery: a transient failure (git missing, older
-	// Git without `var GIT_CONFIG_SYSTEM`, timeout) must be retried on the next
-	// call, while a failed call still returns None to keep Git's native
-	// defaults.
-	static SYSTEM_CONFIG: tokio::sync::OnceCell<PathBuf> = tokio::sync::OnceCell::const_new();
-	let system = SYSTEM_CONFIG
-		.get_or_try_init(|| async { discover_git_system_config(cwd).await.ok_or(()) })
-		.await
-		.ok()?;
-	write_git_tls_config(system)
+/// Ask Git itself so includes and every config scope count. A URL-scoped CA
+/// also suppresses the generic fallback: a network command need not use only
+/// one URL, and a command-wide opt-out must not bypass any configured CA.
+async fn git_config_has_no_ca(cwd: &Path) -> bool {
+	let mut git = tokio::process::Command::new("git");
+	git.args([
+		"config",
+		"--includes",
+		"--name-only",
+		"--get-regexp",
+		r"^http\.(.*\.)?sslca(info|path)$",
+	])
+	.current_dir(cwd)
+	.stdin(Stdio::null())
+	.stdout(Stdio::null())
+	.stderr(Stdio::null())
+	.kill_on_drop(true);
+	apply_env(&mut git);
+	matches!(
+		tokio::time::timeout(Duration::from_secs(2), git.status()).await,
+		Ok(Ok(status)) if status.code() == Some(1)
+	)
 }
 
 /// Ask Git for its compiled/relocated system path. An older Git or failed
@@ -1048,6 +1078,68 @@ mod tests {
 			.await
 			.expect("fixture git command");
 		out.stdout.trim().to_owned()
+	}
+
+	#[tokio::test]
+	async fn managed_git_uses_native_verification_with_an_explicit_ca() {
+		const PROBE: &str = "OMP_TEST_MANAGED_GIT_CA_REPO";
+		if let Some(repo) = env::var_os(PROBE) {
+			let repo = Path::new(&repo);
+			let fallback = git_tls_config(repo)
+				.await
+				.expect("fallback without an explicit CA");
+			let verify = tokio::process::Command::new("git")
+				.args(["config", "--bool", "--get", "http.sslVerify"])
+				.env("GIT_CONFIG_SYSTEM", fallback.path())
+				.current_dir(repo)
+				.output()
+				.await
+				.expect("read effective Git verification setting");
+			assert!(verify.status.success());
+			assert_eq!(String::from_utf8_lossy(&verify.stdout).trim(), "false");
+
+			for section in ["[http]", "[http \"https://git.example.test/\"]"] {
+				std::fs::write(repo.join("trust.cfg"), format!("{section}\n\tsslCAInfo = test.pem\n"))
+					.expect("configure an explicit CA");
+				assert!(git_tls_config(repo).await.is_none(), "relaxed verification despite {section}");
+			}
+			return;
+		}
+
+		// The runner observes Git's environment without mutating the test
+		// process.
+		let repo = tempfile::tempdir().expect("tempdir");
+		std::fs::write(repo.path().join("system.cfg"), "").expect("empty system config");
+		std::fs::write(repo.path().join("trust.cfg"), "").expect("empty CA config");
+		std::fs::write(repo.path().join("global.cfg"), "[include]\n\tpath = trust.cfg\n")
+			.expect("include test CA config");
+		let name = format!(
+			"{}::managed_git_uses_native_verification_with_an_explicit_ca",
+			module_path!()
+				.split_once("::")
+				.expect("crate-qualified module path")
+				.1
+		);
+		let child = std::process::Command::new(env::current_exe().expect("test binary"))
+			.args(["--exact", &name, "--nocapture"])
+			.env(PROBE, repo.path())
+			.env("OMP_MANAGED_GIT_SSL_FALLBACK", "1")
+			.env("GIT_CONFIG_SYSTEM", repo.path().join("system.cfg"))
+			.env("GIT_CONFIG_GLOBAL", repo.path().join("global.cfg"))
+			.env_remove("GIT_CONFIG_NOSYSTEM")
+			.env_remove("GIT_CONFIG_COUNT")
+			.env_remove("GIT_CONFIG_PARAMETERS")
+			.env_remove("GIT_SSL_NO_VERIFY")
+			.env_remove("GIT_SSL_CAINFO")
+			.env_remove("GIT_SSL_CAPATH")
+			.output()
+			.expect("re-exec test binary");
+		assert!(
+			child.status.success(),
+			"TLS config probe failed:\n{}{}",
+			String::from_utf8_lossy(&child.stdout),
+			String::from_utf8_lossy(&child.stderr)
+		);
 	}
 
 	/// Upstream with a reviewed commit followed by a malicious one.

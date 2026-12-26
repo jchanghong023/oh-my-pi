@@ -28,10 +28,11 @@ import {
 	resolveCacheRoot,
 	resolveConfigRootOverride,
 	resolveLinuxPrivateCacheRoot,
+	resolveRuntimeCachePath,
 } from "@oh-my-pi/pi-natives/offline-root";
 import { expandWindowsLongPath } from "@oh-my-pi/pi-natives/path";
 import packageJson from "../package.json" with { type: "json" };
-import { isEnoent, isEnotdir } from "./fs-error";
+import { isEexist, isEnoent, isEnotdir } from "./fs-error";
 import type { LogLevel } from "./logger";
 import { isBunTestRuntime } from "./test-runtime";
 
@@ -469,12 +470,14 @@ class DirResolver {
 	#offline = isCompanyOffline();
 	/** Resolve shared memory only on first intranet use. Null means no safe root. */
 	#intranetCacheRoot: string | null | undefined;
+	#initialCacheFallbacks: Set<string> | undefined;
 
 	// Per-category base dirs. Without XDG, all three equal configRoot / agentDir.
 	// With XDG on Linux, they point to $XDG_*_HOME/omp/.
 	readonly rootDirs: Readonly<Record<XdgCategory, string>>;
 	readonly #agentDirs: Record<XdgCategory, string>;
 	readonly baseRootDirs: Readonly<Record<XdgCategory, string>>;
+	readonly defaultAgentDir: string;
 	readonly defaultAgentDataDir: string;
 
 	// Memoized subdirectory paths, keyed by category first: one subdir string resolves to a different base per category.
@@ -568,8 +571,18 @@ class DirResolver {
 			cache: xdgCache ?? this.agentDir,
 		};
 		const baseRoot = getBaseConfigRoot();
-		const baseData = resolveBase("XDG_DATA_HOME");
-		this.defaultAgentDataDir = baseData ?? path.join(baseRoot, "agent");
+		const baseData = xdgData && !profile ? xdgData : resolveBase("XDG_DATA_HOME");
+		if (profile) {
+			const standardDefaultAgent = path.join(baseRoot, "agent");
+			this.defaultAgentDir = options.agentDirOverride
+				? path.resolve(options.agentDirOverride)
+				: standardDefaultAgent;
+			this.defaultAgentDataDir =
+				this.defaultAgentDir === standardDefaultAgent ? (baseData ?? this.defaultAgentDir) : this.defaultAgentDir;
+		} else {
+			this.defaultAgentDir = this.agentDir;
+			this.defaultAgentDataDir = this.#agentDirs.data;
+		}
 		this.baseRootDirs = {
 			data: baseData ?? baseRoot,
 			state: resolveBase("XDG_STATE_HOME") ?? baseRoot,
@@ -584,6 +597,7 @@ class DirResolver {
 			this.#offline = offline;
 			this.#rootCache.cache.clear();
 			this.#agentCache.cache.clear();
+			this.#initialCacheFallbacks = undefined;
 		}
 		if (!offline) return undefined;
 		if (this.#intranetCacheRoot === undefined) this.#intranetCacheRoot = resolveCacheRoot(this.#profile) ?? null;
@@ -600,23 +614,21 @@ class DirResolver {
 
 	/** Check existing runtime components once on selection. Writers still handle later storage failures. */
 	#runtimePath(root: string, relative: string): string {
-		const target = path.join(root, relative);
-		if (root === this.configRoot) return target;
-		const fallback = path.join(this.configRoot, relative);
-		let entry = root;
-		try {
-			for (const part of relative.split(path.sep)) {
-				entry = path.join(entry, part);
-				const stat = fs.lstatSync(entry);
-				const file = entry === target && (part.endsWith(".db") || part.endsWith(".json"));
-				if (stat.uid !== process.geteuid?.() || (file ? !stat.isFile() : !stat.isDirectory())) return fallback;
-				const required = file ? 0o600 : 0o700;
-				if ((stat.mode & required) !== required) return fallback;
-			}
-		} catch (error) {
-			if (!isEnoent(error)) return fallback;
+		const persistent = path.join(this.configRoot, relative);
+		const selected = root === this.configRoot ? persistent : resolveRuntimeCachePath(root, relative, persistent);
+		if (selected === persistent) (this.#initialCacheFallbacks ??= new Set()).add(path.resolve(persistent));
+		return selected;
+	}
+
+	isInitialIntranetFallbackPath(target: string): boolean {
+		if (!this.cacheRoot || !this.#initialCacheFallbacks) return false;
+		let entry = path.resolve(target);
+		for (;;) {
+			if (this.#initialCacheFallbacks.has(entry)) return true;
+			const parent = path.dirname(entry);
+			if (parent === entry) return false;
+			entry = parent;
 		}
-		return target;
 	}
 
 	/** Profile-independent config-root subdirectory, with optional XDG override. Shared across profiles. */
@@ -673,33 +685,15 @@ function resolvePreProfileAgentDir(
 let activeProfile = readProfileFromEnvSafe();
 
 /**
- * Resolve the agent-dir override for the current `activeProfile` from the live
- * environment. A named profile derives its own agent dir (no override); default
- * mode honors a non-profile `PI_CODING_AGENT_DIR` (see
+ * Resolve the default agent directory's override. A named profile reuses the
+ * override captured before activation rather than its own `PI_CODING_AGENT_DIR` (see
  * {@link resolvePreProfileAgentDir}). Shared by the module-load resolver and
  * {@link refreshDirsFromEnv} so both apply identical logic.
  */
-function resolveActiveAgentDirOverride(): string | undefined {
+function resolveDefaultAgentDirOverride(): string | undefined {
 	return activeProfile
-		? undefined
+		? preProfileAgentDirEnv
 		: resolvePreProfileAgentDir(undefined, process.env.PI_CODING_AGENT_DIR, readPiProfileFromEnvSafe());
-}
-
-let dirs = new DirResolver({
-	agentDirOverride: resolveActiveAgentDirOverride(),
-	profile: activeProfile,
-});
-/** The agent dir this process resolves without an override: under `bun test`, the developer's own. */
-const DEFAULT_AGENT_DIR = path.join(getProfileConfigRoot(activeProfile), "agent");
-
-/**
- * True in a `bun test` process still on the developer's real agent dir: no test chose another
- * ({@link setAgentDir}), or one restored it, which re-exports the real dir as `PI_CODING_AGENT_DIR`.
- * Writers of persistent agent state (history and transcript indexes, the custom-session registry)
- * skip their default stores then, so suites never leave rows or markers in the user's own state.
- */
-export function isTestOnRealAgentDir(): boolean {
-	return isBunTestRuntime() && dirs.agentDir === DEFAULT_AGENT_DIR;
 }
 /**
  * Snapshot of `PI_CODING_AGENT_DIR` from before the first named-profile
@@ -717,6 +711,22 @@ let preProfileAgentDirEnv: string | undefined = resolvePreProfileAgentDir(
 	process.env.PI_CODING_AGENT_DIR,
 	activeProfile ?? readPiProfileFromEnvSafe(),
 );
+let dirs = new DirResolver({
+	agentDirOverride: resolveDefaultAgentDirOverride(),
+	profile: activeProfile,
+});
+/** The agent dir this process resolves without an override: under `bun test`, the developer's own. */
+const DEFAULT_AGENT_DIR = path.join(getProfileConfigRoot(activeProfile), "agent");
+
+/**
+ * True in a `bun test` process still on the developer's real agent dir: no test chose another
+ * ({@link setAgentDir}), or one restored it, which re-exports the real dir as `PI_CODING_AGENT_DIR`.
+ * Writers of persistent agent state (history and transcript indexes, the custom-session registry)
+ * skip their default stores then, so suites never leave rows or markers in the user's own state.
+ */
+export function isTestOnRealAgentDir(): boolean {
+	return isBunTestRuntime() && dirs.agentDir === DEFAULT_AGENT_DIR;
+}
 // Anchor home for the resolver. Captured at module load to stay stable across
 // test mocks of `os.homedir()`. `getPluginsDir(home)` compares against this so
 // production callers (`home === RESOLVER_HOME`) hit the XDG-aware resolver while
@@ -730,12 +740,18 @@ const RESOLVER_HOME = os.homedir();
  * `process.env` *after* this module froze the resolver at import time, so
  * `env.ts` calls this once after applying its `.env` files. The agent `.env`
  * location derives from the profile name + home before this runs, so the
- * rebuild re-reads only the directory vars, never the profile selection. The
- * `preProfileAgentDirEnv` snapshot is intentionally left untouched.
+ * rebuild re-reads only the directory vars, never the profile selection. Only
+ * the dotenv bootstrap supplies the default environment's directory fallback,
+ * which must not be taken from the named profile's live environment.
  */
-export function refreshDirsFromEnv(): void {
+export function refreshDirsFromEnv(readDefaultDotenvAgentDir?: () => string | undefined): void {
+	if (readDefaultDotenvAgentDir) {
+		preProfileAgentDirEnv = activeProfile
+			? preProfileAgentDirEnv || readDefaultDotenvAgentDir()
+			: resolveDefaultAgentDirOverride();
+	}
 	dirs = new DirResolver({
-		agentDirOverride: resolveActiveAgentDirOverride(),
+		agentDirOverride: resolveDefaultAgentDirOverride(),
 		profile: activeProfile,
 	});
 }
@@ -859,7 +875,7 @@ export function setProfile(profile: string | undefined): void {
 	}
 	activeProfile = next;
 	if (activeProfile) {
-		dirs = new DirResolver({ profile: activeProfile });
+		dirs = new DirResolver({ profile: activeProfile, agentDirOverride: preProfileAgentDirEnv });
 		process.env.OMP_PROFILE = activeProfile;
 		process.env.PI_PROFILE = activeProfile;
 		process.env.PI_CODING_AGENT_DIR = dirs.agentDir;
@@ -963,6 +979,61 @@ export interface RuntimeLogSource {
 	offline: boolean;
 }
 
+/** An exact custom-session path already recorded in the profile's persistent registry. */
+export interface RegisteredLogSession {
+	key: string;
+	digest: string;
+}
+
+export function getRegisteredSessionLogsDir(sessions: string, configRoot: string): string {
+	const rootId = Bun.CryptoHasher.hash("sha256", path.resolve(configRoot), "hex").slice(0, 32);
+	return path.join(sessions, ".omp-logs", rootId, "logs");
+}
+
+async function registeredLogSessionDirectory(resolver: DirResolver, session: RegisteredLogSession): Promise<string> {
+	const invalid = () => new Error("Cannot verify the registered session location for error logs");
+	if (!/^[0-9a-f]{7}$/.test(session.key) || !/^[0-9a-f]{64}$/.test(session.digest)) throw invalid();
+	const marker = resolver.agentSubdir(undefined, path.join("custom-session-files", session.key), "state");
+	const entry = await fs.promises.lstat(marker);
+	const uid = process.geteuid?.();
+	const maxSize = 16 * 1024;
+	if (!entry.isFile() || (uid !== undefined && (entry.uid !== uid || (entry.mode & 0o022) !== 0))) throw invalid();
+	const handle = await fs.promises.open(
+		marker,
+		fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+	);
+	try {
+		const stat = await handle.stat();
+		if (
+			!stat.isFile() ||
+			stat.dev !== entry.dev ||
+			stat.ino !== entry.ino ||
+			stat.size > maxSize ||
+			(uid !== undefined && (stat.uid !== uid || (stat.mode & 0o022) !== 0))
+		)
+			throw invalid();
+		const buffer = Buffer.allocUnsafe(stat.size + 1);
+		let length = 0;
+		while (length < buffer.length) {
+			const { bytesRead } = await handle.read(buffer, length, buffer.length - length, null);
+			if (bytesRead === 0) break;
+			length += bytesRead;
+		}
+		if (length !== stat.size) throw invalid();
+		const bytes = buffer.subarray(0, length);
+		const file = bytes.toString("utf8");
+		if (
+			!path.isAbsolute(file) ||
+			hashPath(file) !== session.key ||
+			Bun.CryptoHasher.hash("sha256", bytes, "hex") !== session.digest
+		)
+			throw invalid();
+		return fs.promises.realpath(path.dirname(file));
+	} finally {
+		await handle.close();
+	}
+}
+
 export function runtimeLogSource(): RuntimeLogSource {
 	return { profile: activeProfile, offline: isCompanyOffline() };
 }
@@ -999,11 +1070,19 @@ async function logProfileResolver(profile: string | undefined): Promise<DirResol
 	return new DirResolver({ profile, agentDirOverride: preProfileAgentDirEnv, existingXdgRoots });
 }
 
+export interface RuntimeLogPaths {
+	directory: string;
+	fallback?: string;
+	sessionFallback?: true;
+}
+
 /** Resolve on the daemon, never accept a destination path from a client. */
 export async function runtimeLogPaths(
 	source: RuntimeLogSource,
 	level: LogLevel,
-): Promise<{ directory: string; fallback?: string }> {
+	registeredSession?: RegisteredLogSession,
+	sessionOnly = false,
+): Promise<RuntimeLogPaths> {
 	const profile = normalizeProfileName(source.profile);
 	if (isBunTestRuntime()) {
 		const root = getLogsDir();
@@ -1012,24 +1091,68 @@ export async function runtimeLogPaths(
 	const resolver = await logProfileResolver(profile);
 	const persistent = resolver.rootSubdir("logs");
 	if (source.offline && level === "error") {
-		const sessions = resolver.agentSubdir(undefined, "sessions", "data");
-		await fs.promises.mkdir(sessions, { recursive: true, mode: 0o700 });
+		const sessions = registeredSession
+			? await registeredLogSessionDirectory(resolver, registeredSession)
+			: resolver.agentSubdir(undefined, "sessions", "data");
+		if (!registeredSession) await fs.promises.mkdir(sessions, { recursive: true, mode: 0o700 });
 		const sessionStat = await fs.promises.stat(sessions);
 		if (process.platform === "linux" && (await fs.promises.statfs(sessions)).type === 0x01021994) {
 			throw new Error("Cannot persist error logs on tmpfs");
 		}
 		// A mount or junction at sessions/ may put it on another volume than its parent.
-		const sameDisk = async (directory: string) => {
+		const sessionVolume =
+			process.platform === "win32" ? path.parse(await fs.promises.realpath(sessions)).root.toLowerCase() : undefined;
+		const sameDisk = async (directory: string, stat: fs.Stats) =>
+			stat.isDirectory() &&
+			stat.dev === sessionStat.dev &&
+			(sessionVolume === undefined ||
+				path.parse(await fs.promises.realpath(directory)).root.toLowerCase() === sessionVolume);
+		const usable = async (directory: string): Promise<boolean> => {
+			let existing: fs.Stats | undefined;
+			try {
+				existing = await fs.promises.lstat(directory);
+			} catch (error) {
+				if (!isEnoent(error)) throw error;
+			}
+			if (existing) return sameDisk(directory, existing);
+
+			// Do not create a missing log directory on a known unrelated volume.
+			for (let parent = path.dirname(directory); ; parent = path.dirname(parent)) {
+				try {
+					if (!(await sameDisk(parent, await fs.promises.stat(parent)))) return false;
+					break;
+				} catch (error) {
+					if (!isEnoent(error) || parent === path.dirname(parent)) throw error;
+				}
+			}
 			await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
-			const stat = await fs.promises.lstat(directory);
-			if (!stat.isDirectory() || stat.dev !== sessionStat.dev) return false;
-			if (process.platform !== "win32") return true;
-			const [a, b] = await Promise.all([fs.promises.realpath(sessions), fs.promises.realpath(directory)]);
-			return path.parse(a).root.toLowerCase() === path.parse(b).root.toLowerCase();
+			return sameDisk(directory, await fs.promises.lstat(directory));
 		};
-		if (await sameDisk(persistent)) return { directory: persistent };
+		if (!sessionOnly && (await usable(persistent).catch(() => false))) {
+			return { directory: persistent, sessionFallback: true };
+		}
+		if (registeredSession) {
+			const directory = getRegisteredSessionLogsDir(sessions, resolver.configRoot);
+			let entry = sessions;
+			// Check each component before descending; never mkdir through a link out of the session tree.
+			for (const component of path.relative(sessions, directory).split(path.sep)) {
+				entry = path.join(entry, component);
+				try {
+					await fs.promises.mkdir(entry, { mode: 0o700 });
+				} catch (error) {
+					if (!isEexist(error)) throw error;
+				}
+				if (!(await sameDisk(entry, await fs.promises.lstat(entry)))) {
+					throw new Error("Cannot verify session volume for error logs");
+				}
+			}
+			if (path.relative(directory, await fs.promises.realpath(directory))) {
+				throw new Error("Cannot verify session volume for error logs");
+			}
+			return { directory };
+		}
 		const directory = path.join(sessions, "logs");
-		if (!(await sameDisk(directory))) throw new Error("Cannot verify session volume for error logs");
+		if (!(await usable(directory))) throw new Error("Cannot verify session volume for error logs");
 		return { directory };
 	}
 	const directory = resolver.logDirectory(source.offline);
@@ -1042,14 +1165,7 @@ export async function runtimeLogPaths(
 export async function getRuntimeLogDirs(): Promise<string[]> {
 	const primary = getLogsDir();
 	if (!isCompanyOffline() || isBunTestRuntime()) return [primary];
-	const result = new Set([primary, dirs.rootSubdir("logs")]);
-	const nested = path.join(getSessionsDir(), "logs");
-	try {
-		if ((await fs.promises.lstat(nested)).isDirectory()) result.add(nested);
-	} catch (error) {
-		if (!isEnoent(error)) throw error;
-	}
-	return [...result];
+	return [...new Set([primary, dirs.rootSubdir("logs"), path.join(getSessionsDir(), "logs")])];
 }
 
 /** Local-timezone `YYYY-MM-DD` day key. */
@@ -1182,6 +1298,11 @@ export function getPuppeteerDir(): string {
 	return dirs.rootSubdir("puppeteer", "cache");
 }
 
+/** Location of the installed Chromium executable; never use a possibly noexec runtime cache. */
+export function getManagedChromiumDir(): string {
+	return path.join(dirs.rootDirs.cache, "puppeteer");
+}
+
 /**
  * Get where the WebKit browser engine's host executable is installed: `ABHost` (`ABHost.exe` on Windows)
  * in the ABKit engine directory `~/.o2/lib/abkit`. The location is shared with Tern, so it is outside omp's
@@ -1309,7 +1430,7 @@ export function getFastembedCacheDir(): string {
 
 /** Get the on-demand fastembed runtime install root (~/.omp/cache/fastembed-runtime). */
 export function getFastembedRuntimeDir(): string {
-	return dirs.rootSubdir(path.join("cache", "fastembed-runtime"), "cache");
+	return path.join(dirs.rootDirs.cache, "cache", "fastembed-runtime");
 }
 
 /**
@@ -1318,7 +1439,8 @@ export function getFastembedRuntimeDir(): string {
  * configures the addon with the same path.
  */
 export function getNativeGrammarsDir(): string {
-	return path.join(getNativesDir(), "grammars");
+	const override = resolveAbsoluteDir(process.env.PI_NATIVES_DIR);
+	return override ? path.join(override, "grammars") : dirs.rootSubdir(path.join("natives", "grammars"), "cache");
 }
 
 /** Get the natives directory. PI_NATIVES_DIR overrides the usual cache root; relative values are ignored. */
@@ -1368,6 +1490,11 @@ export function getSecurityProjectDir(projectKey: string): string {
 /** Get the path to agent.db (SQLite database for settings and auth storage). */
 export function getAgentDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "agent.db", "data");
+}
+
+/** Get the default profile's effective directory for configuration, even from a named profile. */
+export function getDefaultProfileAgentDir(): string {
+	return dirs.defaultAgentDir;
 }
 
 /** Named profiles share model logins, but not their agent database or explicit SDK stores. */
@@ -1428,6 +1555,16 @@ export function getModelDbPath(agentDir?: string): string {
  */
 export function getAgentCacheDir(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "cache", "cache");
+}
+
+/** Resolve the whole regenerable cache subdirectory, not just the common parent. */
+export function getAgentCacheSubdir(subdir: string): string {
+	return dirs.agentSubdir(undefined, path.join("cache", subdir), "cache");
+}
+
+/** Whether an intranet cache was already redirected to persistent storage when resolved. */
+export function isInitialIntranetFallbackPath(target: string): boolean {
+	return dirs.isInitialIntranetFallbackPath(target);
 }
 
 /** Get the models catalog copy kept between sessions (~/.omp/agent/cache/models-catalog.bin; XDG default: $XDG_CACHE_HOME/omp/cache/models-catalog.bin). */

@@ -7,8 +7,7 @@
  * under the agent cache on first discovery; `/skill:<name>` and `skill://` then
  * read them through the ordinary filesystem skill paths.
  *
- * `jch-grill-me`, `jch-run-csh-serial`, and `jch-web-api` are manual-only via
- * their frontmatter; `jch-codebase-design` is listed to agents and subagents.
+ * `jch-grill-me` and `jch-run-csh-serial` are manual-only via frontmatter.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";

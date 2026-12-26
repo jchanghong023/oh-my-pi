@@ -235,6 +235,52 @@ test("a queued compaction marks its target on the context gauge, dotting the sha
 	});
 });
 
+test("a compact footer keeps elapsed time beside a right-aligned job count under pressure", () => {
+	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "unicode" }));
+	const facts: StatusFacts = {
+		...corpusStatusFacts(),
+		cwd: "/work/projects/commerce/payment-services/payment-confirmation",
+		git: { branch: "feature/payment-confirmation", status: null, pr: null },
+		activeMs: 19_000,
+		subagents: 3,
+		jobs: 2,
+		jobGlance: {
+			title: "Payment verification",
+			headline: { text: "1,234 verified payment requests" },
+			blocks: [],
+			state: "live",
+			updatedAt: 0,
+		},
+	};
+	createRoot(dispose => {
+		try {
+			const columns = signal(160);
+			const { preview } = createStatusLine({
+				settings: () => ({}),
+				facts: () => facts,
+				placement: () => ({ bar: "full", gap: false, autocomplete: false }),
+				compactColumns: columns,
+			});
+			const bar = preview(undefined);
+			const rows = () => paintNode(env, bar, columns()).rows.map(row => Bun.stripANSI(row));
+			const job = `${env.theme().symbols.icon("job")} 2`;
+			const detail = facts.jobGlance!.headline!.text;
+			expect(rows()[0]).toContain(`${job} ${detail}`);
+			columns.set(100);
+			const narrow = rows();
+			expect(narrow).toHaveLength(1);
+			expect(narrow[0]).toContain("19.0s");
+			expect(narrow[0]).toContain("feature/payment-confirmation");
+			expect(narrow[0]?.trimEnd().endsWith(job)).toBe(true);
+			expect(Bun.stringWidth(narrow[0] ?? "")).toBe(100);
+			columns.set(120);
+			expect(rows()[0]).toContain(job);
+		} finally {
+			dispose();
+		}
+	});
+});
+
 test("the draft's mode takes the brand's place, or leads a bar without one; natively the brand stays", () => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "unicode" }));
 	const { symbols } = env.theme();

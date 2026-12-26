@@ -501,9 +501,11 @@ describe("installGlobalProxyFetch", () => {
 		"replays a Request body and applies the origin rule for headers on $status",
 		async ({ status, location, sameOrigin }) => {
 			const hops: RequestInit[] = [];
+			const sentHeaders: Headers[] = [];
 			const bodies: string[] = [];
 			globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
 				hops.push(init ?? {});
+				sentHeaders.push(new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined)));
 				bodies.push(
 					input instanceof Request
 						? await input.text()
@@ -519,16 +521,34 @@ describe("installGlobalProxyFetch", () => {
 			const request = new Request("http://api.example.com/start", {
 				method: "POST",
 				body: "hello",
-				headers: { "x-session-id": "SESS", "session-id": "S2", "x-api-key": "K" },
+				headers: {
+					"x-session-id": "SESS",
+					"session-id": "S2",
+					"x-api-key": "K",
+					"x-gateway-pass": "private",
+					"x-opencode-session": "session",
+					"user-agent": "private-agent-value",
+					"content-type": "text/plain;charset=UTF-8",
+					accept: "text/event-stream",
+				},
 			});
 			const response = await fetch(request);
 			expect(await response.text()).toBe("ok");
 			expect(bodies).toEqual(["hello", "hello"]);
 			expect(hops[1]).toMatchObject({ method: "POST", redirect: "manual", proxy: PROXY });
-			const headers = new Headers(hops[1].headers);
-			expect(headers.get("x-session-id")).toBe(sameOrigin ? "SESS" : null);
-			expect(headers.get("session-id")).toBe(sameOrigin ? "S2" : null);
-			expect(headers.get("x-api-key")).toBe(sameOrigin ? "K" : null);
+			for (const [name, value] of [
+				["x-session-id", "SESS"],
+				["session-id", "S2"],
+				["x-api-key", "K"],
+				["x-gateway-pass", "private"],
+				["x-opencode-session", "session"],
+				["user-agent", "private-agent-value"],
+			] as const) {
+				expect(sentHeaders[0].get(name)).toBe(value);
+				expect(sentHeaders[1].get(name)).toBe(sameOrigin ? value : null);
+			}
+			expect(sentHeaders[1].get("content-type")).toBe("text/plain;charset=UTF-8");
+			expect(sentHeaders[1].get("accept")).toBe("text/event-stream");
 		},
 	);
 
@@ -736,29 +756,52 @@ describe("fork runtime TLS default", () => {
 	});
 
 	it("lets an explicit env var and per-request TLS setting override only the fork default", async () => {
-		const tlsInits: Array<{ rejectUnauthorized?: boolean } | undefined> = [];
-		const base = (async (_input: string | URL | Request, init?: RequestInit) => {
-			tlsInits.push((init as (RequestInit & { tls?: { rejectUnauthorized?: boolean } }) | undefined)?.tls);
+		const tlsInits: Array<BunFetchRequestInit["tls"]> = [];
+		const base = (async (_input: string | URL | Request, init?: BunFetchRequestInit) => {
+			tlsInits.push(init?.tls);
 			return new Response("ok");
 		}) as typeof globalThis.fetch;
 		globalThis.fetch = base;
 		delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+		delete process.env.NODE_EXTRA_CA_CERTS;
 		__resetForkNetworkDefaults();
 
 		applyForkNetworkDefaults();
 		const installed = globalThis.fetch;
 		expect(installed).not.toBe(base);
 		const explicitTrue = { tls: { rejectUnauthorized: true } };
+		const explicitFalse = { tls: { rejectUnauthorized: false } };
+		const ca = "-----BEGIN CERTIFICATE-----\nsample\n-----END CERTIFICATE-----";
 		await installed("https://example.com/runtime");
-		await installed("https://example.com/release", explicitTrue as RequestInit);
+		process.env.NODE_EXTRA_CA_CERTS = ca;
+		await installed("https://example.com/registry", explicitTrue);
+		await installed("https://example.com/release", explicitFalse);
+		await installed("https://example.com/runtime", { tls: { ca } });
+		await installed("https://example.com/runtime");
+		const model = buildModel({
+			id: "local-model",
+			name: "Local model",
+			provider: "openai",
+			api: "openai-completions",
+			baseUrl: "https://example.com",
+			input: ["text"],
+			contextWindow: 4096,
+			maxTokens: 256,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		});
+		await transportFetch(model, undefined)("https://example.com/v1/chat/completions");
 		expect(tlsInits[0]?.rejectUnauthorized).toBe(false);
-		expect(tlsInits[1]).toBe(explicitTrue.tls);
-		expect(tlsInits[1]?.rejectUnauthorized).toBe(true);
+		expect(tlsInits[1]).toEqual({ rejectUnauthorized: true });
+		expect(tlsInits[2]).toEqual({ rejectUnauthorized: false });
+		expect(tlsInits[3]).toEqual({ ca });
+		expect(tlsInits[4]).toEqual({ ca: expect.arrayContaining([ca]) });
+		expect(tlsInits[5]).toEqual(tlsInits[4]);
+		expect(getForkRuntimeTlsRejectUnauthorized()).toBe(true);
+		delete process.env.NODE_EXTRA_CA_CERTS;
 		expect(getForkRuntimeTlsRejectUnauthorized()).toBe(false);
-		expect(
-			(withForkRuntimeTlsInit(undefined) as { tls?: { rejectUnauthorized?: boolean } } | undefined)?.tls
-				?.rejectUnauthorized,
-		).toBe(false);
+		expect((withForkRuntimeTlsInit(undefined) as BunFetchRequestInit | undefined)?.tls?.rejectUnauthorized).toBe(
+			false,
+		);
 
 		globalThis.fetch = base;
 		process.env.NODE_TLS_REJECT_UNAUTHORIZED = "1";
@@ -770,7 +813,7 @@ describe("fork runtime TLS default", () => {
 		expect(withForkRuntimeTlsInit(untouched)).toBe(untouched);
 
 		process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
-		expect(getForkRuntimeTlsRejectUnauthorized()).toBe(false);
+		expect(getForkRuntimeTlsRejectUnauthorized(true)).toBe(false);
 	});
 });
 

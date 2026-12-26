@@ -72,6 +72,7 @@ describe("pi-native parseRequest", () => {
 				apiKey: "should-be-stripped",
 				signal: {},
 				fetch: () => {},
+				beforePromptDispatch: true,
 				onPayload: () => {},
 				onResponse: () => {},
 				onSseEvent: () => {},

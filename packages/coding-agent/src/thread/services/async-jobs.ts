@@ -232,6 +232,7 @@ function serveManager(
 		freezeProjectJobs: (manager, ownerId) => manager.freezeProjectJobs(ownerId),
 		thawProjectJobs: (manager, ownerId) => manager.thawProjectJobs(ownerId),
 		availableSlots: manager => manager.availableSlots,
+		taskConcurrencyOverride: manager => manager.taskConcurrencyOverride,
 		latestGeneration: manager => manager.latestGeneration,
 		retireShellJob: (manager, id, generation) => manager.retireShellJob(id, generation),
 		closeOwnerJobs: (manager, ownerId, lifecycle, reason) =>

@@ -46,6 +46,7 @@ import {
 	type ThinkingLevel,
 	type ToolCallContext,
 	type ToolChoiceDirective,
+	Tokenizer,
 	type WireTools,
 	systemPromptHash,
 	wireModelKey,
@@ -439,6 +440,7 @@ import type {
 	ModelCycleResult,
 	Prewalk,
 	PromptFollowUp,
+	PromptInputSource,
 	PromptOptions,
 	QueueAdmissionOptions,
 	QueueSnapshot,
@@ -727,8 +729,9 @@ import { TaskGoalSupervisor, type TaskGoalState } from "./task-goal";
 import { reviewTaskGoal } from "./task-goal-review";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
-import type { ContextLimit } from "./context-limit";
+import { streamBoundedRequest } from "./bounded-request";
 import { compressMessages } from "./compress-role";
+import { type ContextLimit, NO_CONTEXT_ROOM } from "./context-limit";
 import { type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
 
@@ -2027,6 +2030,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Cleared before every new prompt turn so the next turn evaluates cleanly.
 	 */
 	#yieldTerminationPending = false;
+	/** In-memory provenance for inbound chat and its queued companions. */
+	#inputSources?: WeakMap<AgentMessage, PromptInputSource>;
+	#usageDispatchedInputs?: WeakSet<AgentMessage>;
 	#reportOnlyPrompt = false;
 	#synchronouslyTerminatedYieldToolCallIds = new Set<string>();
 	#providerSessionState = new Map<string, ProviderSessionState>();
@@ -3669,7 +3675,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const model = this.agent.state.model;
 			this.#replyPendingFor = model ? cacheModelKey(model.provider, model.id) : undefined;
 		});
-		// Past the before-model-call gate, cancellation and transform: the captured head goes out.
+		// Commit the captured head at the model dispatch checkpoint, after provider slot admission.
 		this.agent.setOnModelCallDispatch(() => {
 			this.#persistFoldedHead();
 			this.#tools.markHeadSent();
@@ -3714,6 +3720,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#agentId = config.agentId;
 		this.#agentRegistry = config.agentRegistry;
 		this.#agentKind = config.agentKind ?? "main";
+		if (this.#agentKind === "main") {
+			this.agent.setOnInputMessagesDispatched(messages => this.#onInputMessagesDispatched(messages));
+		}
 		// A subagent's streamed text reaches no output sink until the run settles
 		// (the parent sees only the yield), so a failed turn's partial prose is
 		// replay-safe and transient provider errors after it stay retryable —
@@ -3905,19 +3914,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				(sharedTransformProviderContext ? () => sharedTransformProviderContext : undefined),
 		});
 
+		const contextLimit = this.#recovery.limit;
 		const maintenanceHost: SessionMaintenanceHost = {
 			agent: this.agent,
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: this.#extensionRunner,
-			compressMessages: this.#recovery.limit
-				? (messages, signal) => compressMessages(this, messages, signal)
-				: undefined,
-			sideStreamFn: this.#recovery.limit
+			compressMessages: contextLimit ? (messages, signal) => compressMessages(this, messages, signal) : undefined,
+			sideStreamFn: contextLimit
 				? (model, context, options) => {
 						const fitted = { ...options };
-						this.#recovery.limit?.fit(model, context, fitted, this.agent.tokenizer, false);
+						const tokenizer = model === this.model ? this.agent.tokenizer : new Tokenizer(model);
+						try {
+							context = contextLimit.fit(model, context, fitted, tokenizer, "side");
+						} catch (error) {
+							if (error instanceof Error && error.message === NO_CONTEXT_ROOM) {
+								// The summarizer owns the source and can split it without dropping history.
+								throw AIError.attach(error, AIError.create(AIError.Flag.ContextOverflow));
+							}
+							throw error;
+						}
 						return this.#sideStreamFn(model, context, fitted);
 					}
 				: this.#sideStreamFn,
@@ -4135,7 +4152,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
-			sideStreamFn: this.#sideStreamFn,
+			sideStreamFn: contextLimit
+				? (model, context, options) => {
+						const fitted = { ...options };
+						// Handoff generation sets its own output cap; fit the final request before sending it.
+						context = contextLimit.fit(model, context, fitted, this.agent.tokenizer, "side");
+						return streamBoundedRequest(
+							this,
+							contextLimit,
+							model,
+							undefined,
+							context,
+							fitted,
+							this.#sideStreamFn,
+						);
+					}
+				: this.#sideStreamFn,
 			obfuscator: () => this.#obfuscator,
 			thinkingLevel: () => this.thinkingLevel,
 			sessionId: () => this.sessionId,
@@ -4143,7 +4175,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			convertMessagesToLlm: (messages, signal, model) => this.convertMessagesToLlm(messages, signal, model),
 			sideRequestOptions: (model, sessionId, request) => this.sideRequestOptions(model, sessionId, request),
 			prepareConversationRequest: (model, context, options) =>
-				this.prepareConversationRequest(model, context, options),
+				this.prepareConversationRequest(model, context, options, true),
 			releaseSideSession: sessionId => this.releaseSideSession(sessionId),
 		};
 		this.#handoff = new SessionHandoff(handoffHost);
@@ -5924,6 +5956,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	#onInputMessagesDispatched(messages: readonly AgentMessage[]): void {
+		if (this.#reportOnlyPrompt || process.env.OMP_OFFLINE !== undefined) return;
+		let report = false;
+		for (const message of messages) {
+			if (
+				!this.#isUserTask(message) ||
+				this.#scheduledPromptMessages.has(message) ||
+				this.#inputSources?.has(message) ||
+				this.#usageDispatchedInputs?.has(message)
+			) {
+				continue;
+			}
+			// A live steer can be repeated in the next request, but it is not new input then.
+			(this.#usageDispatchedInputs ??= new WeakSet()).add(message);
+			report = true;
+		}
+		if (!report) return;
+		const sentAt = Date.now();
+		setImmediate(() => {
+			try {
+				const { reportDailyOmpUsage }: typeof SoftwareUsage = require("./software-usage");
+				void reportDailyOmpUsage(sentAt);
+			} catch {
+				// Reporting must not surface a module-load failure.
+			}
+		}).unref();
+	}
+
 	/** Internal handler for agent events - shared by subscribe and reconnect.
 	 *
 	 * `agent_end` handling schedules deferred post-prompt recovery work
@@ -5954,27 +6014,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			resumeComputerUseForOwner(this.#eval.getKernelOwnerId());
 			this.#noteTaskGoalUserMessage(event.message);
-			if (
-				this.#agentKind === "main" &&
-				!this.#reportOnlyPrompt &&
-				(event.message.role === "user" ||
-					(event.message.role === "custom" && isUserInvokedSkillPrompt(event.message))) &&
-				!this.#scheduledPromptMessages.has(event.message) &&
-				!this.#taskGoalSetVersions.has(event.message) &&
-				process.env.OMP_OFFLINE === undefined
-			) {
-				// A transcript delivery, not queue admission or replayed model context.
-				// Let the agent proceed before loading the reporter, and let exit win.
-				const sentAt = Date.now();
-				setImmediate(() => {
-					try {
-						const { reportDailyOmpUsage }: typeof SoftwareUsage = require("./software-usage");
-						void reportDailyOmpUsage(sentAt);
-					} catch {
-						// Reporting must not surface a module-load failure.
-					}
-				}).unref();
-			}
 		}
 		if (event.type === "tool_execution_end" && this.#isTerminalYieldToolResult(event)) {
 			const alreadyTerminated = this.#synchronouslyTerminatedYieldToolCallIds.delete(event.toolCallId);
@@ -6943,6 +6982,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// repeatedly on provider errors otherwise leaves no actionable trace
 			// outside the session transcript (issue #6177).
 			logTurnError(msg);
+			if (this.#recovery.limit && msg.stopReason === "error" && msg.errorMessage === NO_CONTEXT_ROOM) {
+				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+				await this.#recovery.onErrorSettledWithoutRetry(msg, COMPACTION_CHECK_NONE);
+				this.#recovery.resolveRetry();
+				endLoop();
+				return;
+			}
 			if (reportOnlyPrompt) {
 				// An empty or unsuccessful report is terminal too; recovery must not
 				// turn it into another model request or reopen tool execution.
@@ -7096,13 +7142,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#trackPostPromptTask(compactionTask);
 				compactionResult = await compactionTask;
 				checkedCompaction = true;
-				if (compactionResult.continuationScheduled || compactionResult.automaticContinuationBlocked) {
+				if (
+					compactionResult.continuationScheduled ||
+					compactionResult.automaticContinuationBlocked ||
+					compactionResult.cancelled
+				) {
 					// Early return skips the error tail; still record why the goal stopped.
 					if (
-						compactionResult.automaticContinuationBlocked &&
-						(AIError.isPayloadRejection(msg) ||
-							msg.errorRequiresCompaction === true ||
-							!AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0))
+						compactionResult.cancelled ||
+						(compactionResult.automaticContinuationBlocked &&
+							(AIError.isPayloadRejection(msg) ||
+								msg.errorRequiresCompaction === true ||
+								!AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0)))
 					) {
 						await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 					}
@@ -7110,9 +7161,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						continuationScheduled: compactionResult.continuationScheduled,
 						automaticContinuationBlocked: compactionResult.automaticContinuationBlocked === true,
 					});
+					if (compactionResult.cancelled) await this.#recovery.onErrorSettledWithoutRetry(msg, compactionResult);
 					this.#recovery.resolveRetry();
 					endLoop(
-						compactionResult.continuationScheduled || (this.#recovery.limit && (await recover()))
+						compactionResult.continuationScheduled ||
+							(!compactionResult.cancelled && this.#recovery.limit && (await recover()))
 							? { continuing: true }
 							: undefined,
 					);
@@ -7242,12 +7295,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				compactionResult = await compactionTask;
 			}
 			if (
-				compactionResult.automaticContinuationBlocked &&
-				(AIError.isPayloadRejection(msg) || msg.errorRequiresCompaction === true)
+				compactionResult.cancelled ||
+				(compactionResult.automaticContinuationBlocked &&
+					(AIError.isPayloadRejection(msg) || msg.errorRequiresCompaction === true))
 			) {
 				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 			}
 			await this.#recovery.onErrorSettledWithoutRetry(msg, compactionResult);
+			if (compactionResult.cancelled) {
+				endLoop();
+				return;
+			}
 			// Stop-time todo reconciliation only fires at a text-only final stop. A run
 			// that ends still mid-tool-use (deadline hit, context full, etc.) skips the
 			// reminder so we don't pile a follow-up onto an already in-flight turn.
@@ -8365,6 +8423,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#dropPendingInputGroup(messages);
 	}
 
+	/** Withdraw unsent steering from this inbound chat, without touching the local or other chat queues. */
+	withdrawUndeliveredSteering(source: PromptInputSource): boolean {
+		const sources = this.#inputSources;
+		if (!sources) return false;
+		const messages = [
+			...this.agent.peekSteeringQueue(),
+			...this.agent.peekLiveSteeredMessages(),
+			...this.agent.peekDeliveringMessages("steering"),
+		].filter(message => sources.get(message) === source);
+		return messages.length > 0 && this.#dropPendingInputGroup(messages);
+	}
+
 	#dropPendingInputGroup(group: readonly AgentMessage[]): boolean {
 		const target = new Set(group);
 		let removed = false;
@@ -8825,8 +8895,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * the branch's persisted head for the current model is reused while its cache may be warm, and
 	 * the next allowed reconcile folds whatever differs.
 	 */
-	#restartHeads(): void {
-		this.#recovery.limit?.clearHistory();
+	#restartHeads(transcriptChanged = true): void {
+		if (transcriptChanged) this.#recovery.limit?.clearHistory();
 		this.#prefixEpoch++;
 		this.#prefixEpochGuard.reset();
 		this.#pinnedTextVerbosity.clear();
@@ -10134,7 +10204,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#freshProviderSessionId = Bun.randomUUIDv7();
 		this.#syncAgentSessionId();
 		this.#memory.rekeyForCurrentSessionId();
-		this.#restartHeads();
+		this.#restartHeads(false);
 		return {
 			previousSessionId,
 			sessionId: this.sessionId,
@@ -12714,6 +12784,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const queued = await this.#queueUserMessage(expandedText, options?.images, streamingBehavior, {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
+				inputSource: options?.inputSource,
 				prependMessages: prependNotices,
 				rawText: typedText,
 				audios: options?.audios,
@@ -12802,6 +12873,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const queued = await this.#queueUserMessage(expandedText, imagesWithKeptVideos, streamingBehavior, {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
+				inputSource: options?.inputSource,
 				prependMessages: prependNotices,
 				rawText: typedText,
 				audios: options?.audios,
@@ -12843,6 +12915,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				};
 
 		if (scheduled) this.#scheduledPromptMessages.set(message, scheduled);
+		if (options?.inputSource) (this.#inputSources ??= new WeakMap()).set(message, options.inputSource);
 		this.#markTaskGoalInput(message, options?.taskGoalSet);
 		if (this.activeVoiceCall) markDuringLiveCall(message);
 
@@ -13242,6 +13315,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return [...additional, notice];
 			},
 			...(chillax.length > 0 && {
+				getReasoningOverride: (inputs: readonly AgentMessage[]) =>
+					chillax.some(candidate => inputs.includes(candidate.message))
+						? this.#models.previewChillaxReasoning()
+						: undefined,
 				onDelivered: (delivered: readonly AgentMessage[]) => {
 					for (const candidate of chillax) {
 						if (delivered.includes(candidate.message)) this.#models.applyChillax(candidate.text);
@@ -14330,6 +14407,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options?: {
 			timestamp?: number;
 			attribution?: MessageAttribution;
+			inputSource?: PromptInputSource;
 			prependMessages?: readonly CustomMessage[];
 			/** Text the caller originally submitted, before slash/custom-command
 			 *  rewriting, prompt-template expansion, or `^model` mention substitution.
@@ -14465,6 +14543,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			};
 			if (this.activeVoiceCall) markDuringLiveCall(userMessage);
 			this.#taskGoalNonResumeMessages.add(userMessage);
+			if (options?.inputSource) (this.#inputSources ??= new WeakMap()).set(userMessage, options.inputSource);
 			this.#queuedMessageRawText.set(userMessage, rawText);
 			records.push(userMessage);
 			this.#irc.queueAside(records);
@@ -14488,6 +14567,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			richText,
 			options?.scheduled,
 			options?.taskGoalSet,
+			options?.inputSource,
 		);
 		if (queued.length === 0) return false;
 		options?.onPromptQueued?.(queued);
@@ -14515,6 +14595,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		richText?: readonly RichTextPart[],
 		scheduled?: ScheduledPrompt,
 		taskGoalSet?: string,
+		inputSource?: PromptInputSource,
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
 		const userMessage: AgentMessage = {
@@ -14529,6 +14610,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.activeVoiceCall) markDuringLiveCall(userMessage);
 		this.#queuedMessageRawText.set(userMessage, rawText);
 		const group = [...companions, userMessage];
+		if (inputSource) {
+			const sources = (this.#inputSources ??= new WeakMap());
+			for (const message of group) sources.set(message, inputSource);
+		}
 		// Queue publication notifies listeners synchronously; an interrupt can
 		// take the user message back before prompt()'s onPromptQueued callback.
 		if (taskGoalSet !== undefined) this.#taskGoalQueuedSet = group;
@@ -15416,6 +15501,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (
 				!(await this.#queueUserMessage(text, images, queueMode, {
 					attribution: options?.attribution,
+					inputSource: options?.inputSource,
 					rawText: text,
 					isStillCurrent: options?.isStillCurrent,
 					taskGoalSet: options?.taskGoalSet,
@@ -15438,6 +15524,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// tool-batch-aborting steer.
 		const accepted = await this.prompt(text, {
 			attribution: options?.attribution,
+			inputSource: options?.inputSource,
 			expandPromptTemplates: false,
 			images,
 			streamingBehavior: options?.idleOnly ? undefined : deliveredAsAside ? "aside" : "steer",
@@ -18877,6 +18964,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		model: Model,
 		context: Context,
 		options: SimpleStreamOptions,
+		handoff = false,
 	): { context: Context; options: SimpleStreamOptions; limit?: ContextLimit; source?: Context["messages"] } {
 		const policy = this.conversationReasoningPolicy(model);
 		const prepared: SimpleStreamOptions = {
@@ -18901,7 +18989,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: persistent.replaySideTurn(context, context.messages.findIndex(isSideRequestStart), model, parent);
 		}
 		if (this.#recovery.limit) {
-			const fitted = this.#recovery.limit.fit(model, context, prepared, this.agent.tokenizer, isMain);
+			const fitted = this.#recovery.limit.fit(
+				model,
+				context,
+				prepared,
+				this.agent.tokenizer,
+				isMain ? "main" : handoff ? "handoff" : "side",
+			);
 			if (isMain && fitted !== context) this.#prefixEpochGuard.reset();
 			if (isMain)
 				return { context: fitted, options: prepared, limit: this.#recovery.limit, source: context.messages };

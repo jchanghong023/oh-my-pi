@@ -30,16 +30,22 @@ async function runProbe(args: string[], marker: string, env: Record<string, stri
 			`process.stdout.write(${marker});`,
 		].join("\n"),
 	);
+	return spawnProfileCli([probe], cwd, env);
+}
+
+async function spawnProfileCli(args: string[], cwd: string, env: Record<string, string | undefined> = {}) {
 	const home = path.join(cwd, "home");
-	const proc = Bun.spawn([process.execPath, probe], {
-		cwd: repoRoot,
+	const proc = Bun.spawn([process.execPath, ...args], {
+		cwd,
 		stdout: "pipe",
 		stderr: "pipe",
 		env: {
 			...process.env,
 			HOME: home,
 			USERPROFILE: home,
+			OMP_CONFIG_ROOT: undefined,
 			PI_CONFIG_DIR: ".test-config",
+			PI_CONFIG_FILES: undefined,
 			PI_NO_TITLE: "1",
 			NO_COLOR: "1",
 			OMP_PROFILE: undefined,
@@ -194,6 +200,39 @@ describe("global --profile flag", () => {
 		expect(exit, stderr).toBe(0);
 		expect(stdout).toContain("SENTINEL=work");
 		expect(stdout).not.toContain("SENTINEL=default");
+	}, 30_000);
+
+	it("uses the selected profile's config overlay instead of the inherited profile's", async () => {
+		using root = TempDir.createSync("omp-profile-cli-overlays-");
+		const config = root.join("home", ".test-config", "profiles");
+		await Promise.all([
+			Bun.write(path.join(config, "personal", "agent", ".env"), "PI_CONFIG_FILES=personal.yml\n"),
+			Bun.write(path.join(config, "work", "agent", ".env"), "PI_CONFIG_FILES=work.yml\n"),
+			Bun.write(root.join("personal.yml"), "compaction:\n  enabled: true\n"),
+			Bun.write(root.join("work.yml"), "compaction:\n  enabled: false\n"),
+		]);
+		const [stdout, stderr, exit] = await spawnProfileCli(
+			[cliEntry, "--profile", "work", "config", "get", "compaction.enabled", "--json"],
+			root.path(),
+			{ OMP_PROFILE: "personal" },
+		);
+		expect(exit, stderr).toBe(0);
+		expect(JSON.parse(stdout)).toMatchObject({ key: "compaction.enabled", value: false });
+	}, 30_000);
+
+	it("reports the profile selection phase and correction without echoing an invalid name", async () => {
+		using root = TempDir.createSync("omp-profile-cli-diagnostic-");
+		const invalid = `private-pasted-text/${"a".repeat(500)}`;
+		const [stdout, stderr, exit] = await spawnProfileCli(
+			[cliEntry, "--profile", invalid, "config", "get", "compaction.enabled", "--json"],
+			root.path(),
+		);
+		expect(exit, stderr).toBe(1);
+		expect(stdout).toBe("");
+		expect(stderr.match(/Invalid OMP profile/g)).toHaveLength(1);
+		expect(stderr).toContain("Startup phase: profile selection");
+		expect(stderr).toContain('Use a name like "work"');
+		expect(stderr).not.toContain("private-pasted-text");
 	}, 30_000);
 
 	it("handles an invalid OMP_PROFILE at dispatch instead of crashing the module import", async () => {

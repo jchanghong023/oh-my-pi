@@ -1,5 +1,6 @@
 import { expect, mock, test } from "bun:test";
 import { AuthStorage, Effort, type Context, type FetchImpl, streamSimple } from "@oh-my-pi/pi-ai";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
@@ -29,14 +30,57 @@ test("CodeAgent saves a trimmed employee ID without calling the service", async 
 		await registry.refreshProvider(PROVIDER, "online");
 		const available = registry.getAvailableForProviders(providers);
 		expect(available.map(model => model.id)).toEqual([MODEL_ID]);
-		expect(
-			await registry.getApiKeyWithCredentialForProvider(PROVIDER, undefined, { modelId: MODEL_ID }),
-		).toMatchObject({
-			apiKey: ACCOUNT,
-		});
+		expect(await registry.getApiKey(available[0])).toBe(ACCOUNT);
+		expect(await registry.getApiKeyForProvider(PROVIDER)).toBeUndefined();
 	} finally {
 		auth.close();
 	}
+});
+
+test("CodeAgent does not use the saved employee ID for a custom model or overridden gateway", async () => {
+	using dir = TempDir.createSync("codeagent-request-scope-");
+	const auth = await AuthStorage.create(":memory:");
+	try {
+		const bundled = getBundledModel(PROVIDER, MODEL_ID);
+		const config = {
+			baseUrl: "https://not-the-company-gateway.invalid/v1",
+			api: bundled.api,
+			auth: "oauth",
+			models: [{ id: "custom", baseUrl: bundled.baseUrl }],
+		};
+		const file = dir.join("models.yml");
+		const save = (provider: typeof config & { apiKey?: string }) =>
+			Bun.write(file, JSON.stringify({ providers: { [PROVIDER]: provider } }));
+		await save(config);
+		await auth.oauth.login(PROVIDER, { onAuth: () => {}, onPrompt: async () => ACCOUNT });
+		const registry = new ModelRegistry(auth, file, { settings: Settings.isolated() });
+		const overridden = registry.find(PROVIDER, MODEL_ID);
+		const custom = registry.find(PROVIDER, "custom");
+		if (!overridden || !custom) throw new Error("Expected both CodeAgent model rows");
+		expect(overridden.baseUrl).toBe(config.baseUrl);
+		expect(custom.baseUrl).toBe(bundled.baseUrl);
+		expect(await registry.getApiKey(overridden)).toBeUndefined();
+		expect(await registry.getApiKey(custom)).toBeUndefined();
+		expect(await registry.getApiKeyForProvider(PROVIDER)).toBeUndefined();
+		expect(await registry.resolver(overridden)({ lastChance: false, error: undefined })).toBeUndefined();
+
+		await save({ ...config, apiKey: "separate-gateway-key" });
+		await registry.refresh("offline", { refreshCommandCredentials: true });
+		expect(await registry.getApiKey(overridden)).toBe("separate-gateway-key");
+	} finally {
+		auth.close();
+	}
+});
+
+test("CodeAgent refuses egress to another origin even with a previously wrapped fetch", async () => {
+	const model = getBundledModel(PROVIDER, MODEL_ID);
+	const fetch = mock(async () => new Response());
+	const reused = transportFetch({ ...model, provider: "custom" }, fetch);
+	const direct = transportFetch(model, reused);
+	await expect(direct("https://not-the-company-gateway.invalid/v1/chat/completions")).rejects.toThrow(
+		/must stay on the configured origin/,
+	);
+	expect(fetch).not.toHaveBeenCalled();
 });
 
 test("CodeAgent uses standard Bearer and Chat Completions fields, including thinking and tool history", async () => {
@@ -79,6 +123,7 @@ test("CodeAgent uses standard Bearer and Chat Completions fields, including thin
 	const fetch: FetchImpl = async (input, init) => {
 		expect(String(input)).toBe("http://10.242.201.214:8317/v1/chat/completions");
 		const headers = new Headers(init?.headers);
+		expect(init).toMatchObject({ redirect: "error", proxy: false });
 		expect(headers.get("authorization")).toBe(`Bearer ${ACCOUNT}`);
 		expect(headers.has("x-auth-token")).toBe(false);
 		requests.push(JSON.parse(String(init?.body)));

@@ -220,6 +220,7 @@ import { isEvalNamespaceTool, MCPEvalNamespaceCatalog } from "./mcp/eval-namespa
 import { namespacedMCPToolNames } from "./mcp/namespaces";
 import { mapPromptArguments, missingRequiredPromptArguments } from "./mcp/prompt-args";
 import { scopeMCPManager } from "./mcp/server-scope";
+import { ownedSessionMcpManagers } from "./mcp/session-ownership";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
 import { resolveMCPToolAlias } from "./mcp/tool-bridge";
 import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memory-backend";
@@ -2188,7 +2189,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	registerLocalInferenceApi();
 	const extensionRoots = options.extensionRoots?.();
 	const explicit = extensionRoots?.explicit ?? options.additionalExtensionPaths ?? [];
-	const mode = extensionRoots?.mode ?? (options.disableExtensionDiscovery ? "explicit-only" : "merge");
+	const mode = options.piMode
+		? "pi"
+		: (extensionRoots?.mode ?? (options.disableExtensionDiscovery ? "explicit-only" : "merge"));
 	return await withOmpExtensionRootScope(explicit, mode, () => createAgentSessionScoped(options));
 }
 
@@ -2241,14 +2244,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// reloads and recursively spawned children consume.
 	// Inherited child roots stay linked to the owning session; top-level roots
 	// use live settings so later discoveries still see scope changes.
-	const buildSessionExtensionRoots =
-		options.extensionRoots ??
-		((): EffectiveExtensionRoots => ({
+	const buildSessionExtensionRoots = (): EffectiveExtensionRoots => {
+		const inherited = options.extensionRoots?.();
+		if (inherited) {
+			return options.piMode && inherited.mode !== "pi" ? { ...inherited, mode: "pi" } : inherited;
+		}
+		return {
 			explicit: options.additionalExtensionPaths ?? [],
-			mode: options.disableExtensionDiscovery ? "explicit-only" : "merge",
+			mode: options.piMode ? "pi" : options.disableExtensionDiscovery ? "explicit-only" : "merge",
 			configured: cfgExtensions.get(settings),
 			configuredLevel: settings.extensionsSourceLevel(),
-		}));
+		};
+	};
 	const extensionRoots = buildSessionExtensionRoots();
 	setInvocationConfiguredExtensions(extensionRoots.configured, extensionRoots.configuredLevel);
 
@@ -5982,6 +5989,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			...cfgSampling.get(settings),
 			getToolContext: tc => toolContextStore.getContext(tc, true),
 			getApiKey: effectiveGetApiKey,
+			streamFnDispatchesPrompt: true,
 			streamFn: (streamModel, context, streamOptions) => {
 				mainRequestProvider = undefined;
 				// A collab guest's replica sends nothing: continue, retry and queued input reach the loop without a prompt.
@@ -7723,6 +7731,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			session.setPendingMCPDiscovery(options.deferInteractiveStartupWork ? startDiscovery : startDiscovery());
 		}
 
+		if (ownedMcpManager) ownedSessionMcpManagers.set(session, ownedMcpManager);
 		startupCleanup.move();
 		return {
 			session,

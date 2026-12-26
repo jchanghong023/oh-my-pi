@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getBaseConfigRoot, isBunTestRuntime, VERSION } from "@oh-my-pi/pi-utils";
+import { CONFIG_DIR_NAME, isBunTestRuntime, VERSION } from "@oh-my-pi/pi-utils";
 import { formatLocalCalendarDate } from "../utils/local-date";
 
 const ENDPOINT = "http://10.242.201.214:8317/software-usage";
@@ -12,7 +12,7 @@ const GENERIC_LOGIN =
 interface UsageLocation {
 	username: string;
 	version: string;
-	root: string;
+	home: string;
 	day: string;
 }
 
@@ -29,7 +29,8 @@ function currentUsageLocation(sentAt: number): UsageLocation | undefined {
 	const day = formatLocalCalendarDate(new Date(sentAt));
 	if (lastDay === day || day !== formatLocalCalendarDate()) return;
 	lastDay = day;
-	return { username: os.userInfo().username, version: VERSION, root: getBaseConfigRoot(), day };
+	const { username, homedir: home } = os.userInfo();
+	return { username, version: VERSION, home, day };
 }
 
 /** Claim a local day before sending. A failed attempt is not replayed. */
@@ -40,12 +41,13 @@ export async function reportDailyOmpUsage(
 	try {
 		const local = source ?? currentUsageLocation(sentAt);
 		if (!local) return false;
-		const { username: account, root, day } = local;
+		const { username: account, home, day } = local;
 		const version = local.version.trim();
 		if (!version || !/^[A-Za-z0-9_]+$/.test(account) || !/\d/.test(account) || GENERIC_LOGIN.test(account)) {
 			return false;
 		}
-		const directory = path.join(root, "software-usage");
+		// Configuration roots and profiles must all contend for the same local claim.
+		const directory = path.join(home, CONFIG_DIR_NAME, "software-usage");
 		await fs.mkdir(directory, { recursive: true, mode: 0o700 });
 		// Match the center's case-insensitive deduplication without altering the account sent.
 		await fs.writeFile(path.join(directory, `${day}-${account.toLowerCase()}`), "", { mode: 0o600, flag: "wx" });

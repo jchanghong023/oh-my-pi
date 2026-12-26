@@ -14,7 +14,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getGithubCacheDbPath, isEnoent, logger } from "@oh-my-pi/pi-utils";
-import { openSqliteDatabaseSync } from "@oh-my-pi/pi-utils/sqlite";
+import { intranetFallbackPath } from "@oh-my-pi/pi-utils/dirs";
+import { openSqliteDatabaseSync, openSqliteReader } from "@oh-my-pi/pi-utils/sqlite";
 import type { Settings } from "../config/settings";
 import { DerivedCache } from "../utils/derived-cache";
 import { defaultGhHost, parseRepoRef } from "./gh-common";
@@ -71,6 +72,7 @@ const GENERATION_WHERE = `${KEY_WHERE} AND fetched_at = ?`;
 
 let cachedDb: DerivedCache<Database> | null = null;
 let openAttempted = false;
+let primaryDbPath: string | undefined;
 
 /**
  * Bumped by every invalidation; a fetch started before a bump returns its result but
@@ -172,7 +174,8 @@ function withDb<R>(action: string, fallback: R, fn: (db: Database) => R): R {
 		if (openAttempted) return fallback;
 		openAttempted = true;
 		try {
-			cachedDb = new DerivedCache(getGithubCacheDbPath(), openCache);
+			primaryDbPath = getGithubCacheDbPath();
+			cachedDb = new DerivedCache(primaryDbPath, openCache);
 		} catch {
 			logger.warn("github cache: failed to open DB; cache disabled");
 			return fallback;
@@ -387,6 +390,13 @@ export function retainCachedGeneration<T = unknown>(input: PutCachedInput<T>): n
 				return fetchedAt;
 			}
 			if (existing) continue;
+			// Don't reuse an ID that already names a different revision on the other mount.
+			const occupied = readGenerationPeer(db.filename, peer =>
+				peer.query(`SELECT 1 FROM github_view_cache_generation WHERE ${GENERATION_WHERE}`).get(...key, fetchedAt)
+					? true
+					: null,
+			);
+			if (occupied) continue;
 			try {
 				db.query(
 					"INSERT INTO github_view_cache_generation (auth_key, repo, kind, number, include_comments, fetched_at, retained_at, payload, rendered, source_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -406,6 +416,32 @@ export function retainCachedGeneration<T = unknown>(input: PutCachedInput<T>): n
 	});
 }
 
+/**
+ * Retained links may outlive a write redirect. Read the other store without
+ * applying migrations, creating a new DB, or copying a live DB and its WAL.
+ */
+function readGenerationPeer<T>(activeFile: string | undefined, read: (db: Database) => T | null): T | null {
+	const primary = primaryDbPath;
+	if (!primary) return null;
+	const persistent = intranetFallbackPath(primary);
+	if (!persistent) return null;
+	for (const file of [primary, persistent]) {
+		if (file === activeFile) continue;
+		try {
+			const reader = openSqliteReader(file);
+			try {
+				const value = read(reader);
+				if (value !== null) return value;
+			} finally {
+				reader.close();
+			}
+		} catch {
+			// This store may not exist, may predate pinned generations, or may be unreadable too.
+		}
+	}
+	return null;
+}
+
 /** A generation stored by {@link retainCachedGeneration}, with the time it was saved. */
 export interface CachedGeneration<T = unknown> extends CachedView<T> {
 	retainedAt: number;
@@ -420,15 +456,24 @@ export function getCachedGeneration<T = unknown>(
 	fetchedAt: number,
 	authKey: string = DEFAULT_CACHE_AUTH_KEY,
 ): CachedGeneration<T> | null {
-	return withDb("generation read", null, db => {
-		const row = db
-			.query(`SELECT * FROM github_view_cache_generation WHERE ${GENERATION_WHERE}`)
-			.get(...rowKey({ repo, kind, number, includeComments, authKey }), fetchedAt) as
+	const key = rowKey({ repo, kind, number, includeComments, authKey });
+	const read = (db: Database) =>
+		db.query(`SELECT * FROM github_view_cache_generation WHERE ${GENERATION_WHERE}`).get(...key, fetchedAt) as
 			| (Row & { retained_at: number })
-			| undefined;
-		const view = row && toView<T>(row, "generation");
-		return view ? { ...view, retainedAt: row.retained_at } : null;
+			| null;
+	let activeFile: string | undefined;
+	const current = withDb("generation read", null, db => {
+		const value = read(db);
+		activeFile = db.filename;
+		return value;
 	});
+	const peer = readGenerationPeer(activeFile, read);
+	// Older writers did not check the other store before allocating an ID.
+	// A link with two incompatible matches must never silently retarget.
+	if (current && peer && (current.payload !== peer.payload || current.rendered !== peer.rendered)) return null;
+	const row = peer && (!current || peer.retained_at > current.retained_at) ? peer : current;
+	const view = row && toView<T>(row, "generation");
+	return row && view ? { ...view, retainedAt: row.retained_at } : null;
 }
 
 /** Read a generation under the kill switch and hard TTL (from retention); expired ones are deleted. */
@@ -631,6 +676,7 @@ export function resetForTests(): void {
 	}
 	cachedDb = null;
 	openAttempted = false;
+	primaryDbPath = undefined;
 	lastSweepAt = 0;
 	authKeyMemo.clear();
 }

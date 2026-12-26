@@ -37,7 +37,7 @@ import {
 	resolveOutputSinkWindows,
 } from "../tools/output-meta";
 import { quotePosixArgv } from "../utils/shell-quote";
-import { getOrCreateSnapshot } from "../utils/shell-snapshot";
+import { getOrCreateInitializerSnapshot, getOrCreateSnapshot } from "../utils/shell-snapshot";
 import { StreamNewlineNormalizer } from "../utils/stream-newlines";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { appendImageLinks } from "../utils/image-temp";
@@ -908,6 +908,15 @@ async function executeUserShellPty(run: {
 	};
 }
 
+async function prepareSnapshot(
+	shell: string | null,
+	env: Record<string, string>,
+	initFile: string | undefined,
+): Promise<string | null> {
+	const snapshot = shell ? await getOrCreateSnapshot(shell, env, undefined, initFile) : null;
+	return snapshot ?? (initFile === undefined ? null : getOrCreateInitializerSnapshot(initFile));
+}
+
 export async function executeBash(command: string, options?: BashExecutorOptions): Promise<BashResult> {
 	const settings = await Settings.init();
 	const baseShellConfig = settings.getShellConfig();
@@ -942,7 +951,21 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const sessionEnv = options?.gitGuard
 		? { ...shellEnv, PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" }
 		: shellEnv;
-	const probeModules = bashShell && isCompanyOffline();
+	const runCdInPersistentShell = options?.useUserShell === true && !prefix && isPersistentShellCdCommand(command);
+	const useExternalShell =
+		options?.useUserShell === true && !bashShell && !isCmdShell(shell) && !runCdInPersistentShell;
+	// Agent commands use embedded Bash even if the configured external shell is not Bash.
+	// Leave the existing manual non-Bash shell environment unchanged.
+	const probeModules = !usePty && (options?.useUserShell !== true || bashShell) && isCompanyOffline();
+	const modulesSessionKey = probeModules
+		? buildSessionKey(shell, prefix, OFFLINE_MODULES_INIT, sessionEnv, options?.sessionKey, minimizer)
+		: undefined;
+	const modulesSeed =
+		probeModules && options?.seedSessionKey !== undefined
+			? shellSessions.get(
+					buildSessionKey(shell, prefix, OFFLINE_MODULES_INIT, sessionEnv, options.seedSessionKey, minimizer),
+				)
+			: undefined;
 	const requestedTimeoutMs = options?.timeout;
 	const deadlineTimeoutMs = requestedTimeoutMs === 0 ? undefined : Math.max(1_000, requestedTimeoutMs ?? 300_000);
 	const explicitTimeoutMs =
@@ -969,9 +992,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// the configured shell `prefix` after any `unset -v` it prepends. A URL cwd
 	// has no `.envrc` on the host. The rc snapshot is independent, so both load
 	// concurrently.
-	const prepare = (captureSnapshot: boolean) =>
+	const prepare = (captureSnapshot: boolean, modulesInit?: string) =>
 		Promise.all([
-			captureSnapshot ? getOrCreateSnapshot(shell, shellEnv, undefined, modulesInit) : null,
+			prepareSnapshot(captureSnapshot ? shell : null, shellEnv, modulesInit),
 			applyDirenvPreflight(command, commandCwd ?? process.cwd(), {
 				callerEnv: options?.env,
 				signal: userSignal,
@@ -981,20 +1004,13 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				commandPrefix: prefix,
 			}),
 		] as const);
-	let modulesInit: string | undefined;
-	let modulesSessionKey: string | undefined;
 	let prepared: [snapshotPath: string | null, direnv: DirenvPreflightResult] | undefined;
 	try {
-		// Key by the site initializer, not the generated file: a recovered snapshot
-		// is for new shells, not a reason to replace a live shell with user state.
-		const modulesKey = probeModules
-			? buildSessionKey(shell, prefix, OFFLINE_MODULES_INIT, sessionEnv, options?.sessionKey, minimizer)
-			: undefined;
-		// A session that already loaded Modules keeps its key even while the shared disk
-		// stops answering, so its loaded environment never flips away. One that never
-		// loaded does not take that key: a first read failure must stay recoverable, per
-		// the spec's "a new session or restart retries the load".
-		const reuseModules = modulesKey !== undefined && shellSessions.has(modulesKey);
+		// A cold shell gets one attempt. Its key is independent of the probe and
+		// snapshot so a recovered share never replaces live shell state.
+		const reuseModules =
+			modulesSeed !== undefined || (modulesSessionKey !== undefined && shellSessions.has(modulesSessionKey));
+		let modulesInit: string | undefined;
 		if (probeModules && !reuseModules) {
 			// Cancel the wait, not the filesystem call. Only access errors mean the
 			// initializer is unavailable; cancellation must not start the fallback.
@@ -1005,20 +1021,13 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				),
 			);
 		}
-		// Only a readable initializer (or an already loaded session) makes this a
-		// Modules session; otherwise the command's shell keeps the plain snapshot key
-		// so the next call probes again and can still load Modules.
-		modulesSessionKey = reuseModules || modulesInit !== undefined ? modulesKey : undefined;
-		// The first command of a session builds its snapshot: with the initializer when
-		// it is readable, otherwise with the user's environment only. A reused session
-		// already owns its state instead.
 		const captureSnapshot = bashShell && !reuseModules;
-		const coldModulesLoad = captureSnapshot && modulesInit !== undefined;
 		// A cold initializer load spends the command's budget; other startup does not.
-		if (!coldModulesLoad) startupDeadline = undefined;
-		prepared = coldModulesLoad
-			? await untilAborted(startupSignal, () => prepare(captureSnapshot))
-			: await prepare(captureSnapshot);
+		if (modulesInit === undefined) startupDeadline = undefined;
+		prepared =
+			modulesInit === undefined
+				? await prepare(captureSnapshot)
+				: await untilAborted(startupSignal, () => prepare(captureSnapshot, modulesInit));
 	} catch (error) {
 		if (!probeModules || !(error instanceof AbortError) || !startupSignal?.aborted) throw error;
 	}
@@ -1088,13 +1097,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 
 	const [snapshotPath, preflight] = prepared;
 	const commandEnv = buildNonInteractiveEnv(preflight.env, { inheritLocale: options?.useUserShell === true });
-	const runCdInPersistentShell = options?.useUserShell === true && !prefix && isPersistentShellCdCommand(command);
 	// Never wrap in cmd.exe: it is only the Windows no-bash fallback for spawn
 	// paths, and the embedded shell runs the POSIX line better directly.
-	const finalCommand =
-		options?.useUserShell === true && !bashShell && !isCmdShell(shell) && !runCdInPersistentShell
-			? buildUserShellCommand(shell, args, preflight.command)
-			: preflight.command;
+	const finalCommand = useExternalShell ? buildUserShellCommand(shell, args, preflight.command) : preflight.command;
 
 	if (usePty && ptyRequest) {
 		const requestedMs = options?.timeout;
@@ -1141,17 +1146,10 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	let shellSession = sessionBusy ? undefined : shellSessions.get(sessionKey);
 	if (!shellSession && !sessionBusy) {
 		const seed =
-			options?.seedSessionKey === undefined
-				? undefined
+			modulesSessionKey !== undefined || options?.seedSessionKey === undefined
+				? modulesSeed
 				: shellSessions.get(
-						buildSessionKey(
-							shell,
-							prefix,
-							modulesSessionKey === undefined ? snapshotPath : OFFLINE_MODULES_INIT,
-							sessionEnv,
-							options.seedSessionKey,
-							minimizer,
-						),
+						buildSessionKey(shell, prefix, snapshotPath, sessionEnv, options.seedSessionKey, minimizer),
 					);
 		shellSession = seed?.fork() ?? new Shell(shellOptions);
 		shellSessions.set(sessionKey, shellSession);

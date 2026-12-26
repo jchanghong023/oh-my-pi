@@ -6,11 +6,12 @@
  * then the text — swept while the row is live and still otherwise.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { shimmerTiers } from "@oh-my-pi/pi-tui/term/painters/shimmer";
 import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { shimmerText } from "@oh-my-pi/pi-tui/text/shimmer";
 import { truncate, truncateStart, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import type { TspCommonProps } from "@oh-my-pi/pi-wire";
 import type { CompactRow } from "../../../modes/interactive/compact-dock-view";
 import { termOf } from "../messages/fill";
 import { recentActivityRow } from "../pickers/agent-hub";
@@ -151,19 +152,32 @@ function paintCompactRow(node: UiNode, cx: PaintContext): Block {
 		: "";
 	const line = theme.fg(tone, lead) + text;
 	const current = term.tag === "omp" && detailTone !== "dim";
-	return {
-		rows: [
-			truncate(
-				current ? theme.style("strong", line) : term.tag === "think" ? theme.style("faint", line) : line,
-				cx.width,
-			),
-		],
-	};
+	const row = truncate(
+		current ? theme.style("strong", line) : term.tag === "think" ? theme.style("faint", line) : line,
+		cx.width,
+	);
+	const act = (node.props() as TspCommonProps).actions?.click;
+	if (act) {
+		const col = visibleWidth(lead);
+		const width = visibleWidth(row) - col;
+		if (width > 0) return { rows: [row], hits: [{ row: 0, col, width, height: 1, node, act }] };
+	}
+	return { rows: [row] };
 }
 
 function paintCompactBlock(node: UiNode, cx: PaintContext): Block {
 	const children = node.children();
-	const rows = children.flatMap(child => cx.paint(child, frameInner(cx.width)).rows);
+	const rows: string[] = [];
+	let hits: Hit[] | undefined;
+	const width = frameInner(cx.width);
+	for (const child of children) {
+		const block = cx.paint(child, width);
+		// Compact rows already fit the frame: one top edge, and `│ ` before the content.
+		for (const hit of block.hits ?? []) {
+			(hits ??= []).push({ ...hit, row: hit.row + rows.length + 1, col: hit.col + 2 });
+		}
+		rows.push(...block.rows);
+	}
 	if (rows.length === 0) return EMPTY_BLOCK;
 	const live = children.some(child => {
 		const term = termOf<CompactRowTerm>(child);
@@ -182,7 +196,7 @@ function paintCompactBlock(node: UiNode, cx: PaintContext): Block {
 		framed[0] = cx.theme.style("faint", framed[0]!);
 		framed[framed.length - 1] = cx.theme.style("faint", framed.at(-1)!);
 	}
-	return { rows: framed };
+	return { rows: framed, hits };
 }
 
 defineRolePainter("row", "omp.compact.row", paintCompactRow);

@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { Database } from "bun:sqlite";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import {
 	type JudgmentRequest,
 	type JudgmentResult,
@@ -8,7 +10,14 @@ import {
 	tokenUsage,
 } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { initDb, insertUserMessageStats, upsertFrustrationVerdicts } from "@oh-my-pi/omp-stats/db";
+import {
+	closeDb,
+	initDb,
+	insertUserMessageStats,
+	openFrustrationVerdictWriter,
+	saveFrustrationVerdicts,
+} from "@oh-my-pi/omp-stats/db";
+import * as dbPaths from "@oh-my-pi/omp-stats/db-paths";
 import {
 	cancelFrustrationRun,
 	estimateFrustrationRun,
@@ -21,10 +30,11 @@ import {
 import type { UserMessageStats } from "@oh-my-pi/omp-stats/types";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("pi-stats-frustration-");
+const sandbox = installStatsTestIsolation("pi-stats-frustration-");
 
 afterEach(() => {
 	setStatsJudgeProvider(undefined);
+	vi.restoreAllMocks();
 });
 
 type Signals = Partial<
@@ -66,7 +76,8 @@ function userMessage(
 }
 
 function verdict(prose: string, pAnnoyed: number, pAngry: number, target: string): void {
-	upsertFrustrationVerdicts([
+	using writer = openFrustrationVerdictWriter();
+	saveFrustrationVerdicts(writer, [
 		{
 			proseHash: hashOf(prose),
 			pAnnoyed,
@@ -292,6 +303,85 @@ describe("frustration dashboard", () => {
 		expect(stats.overall).toEqual({ messages: 4, judged: 4, annoyed: 3, atAssistant: 3, angry: 3 });
 		expect(stats.judgeAvailable).toBe(true);
 		expect(await estimateFrustrationRun("all")).toMatchObject({ available: true, messages: 0 });
+	});
+
+	it("uses paid results from either mode without judging them again after a cache reset", async () => {
+		const cache = sandbox.current()!.join("intranet", "stats.db");
+		const persistent = dbPaths.persistentStatsDbPath();
+		const normalMessage = userMessage("text judged in ordinary mode");
+		const intranetMessage = userMessage("text judged in intranet mode");
+		await initDb();
+		insertUserMessageStats([normalMessage, intranetMessage]);
+		verdict(normalMessage.prose, 0, 0, "none");
+		// A competing run finishing later must not replace the already-paid verdict.
+		verdict(normalMessage.prose, 1, 1, "assistant");
+		closeDb();
+
+		const preferred = vi.spyOn(dbPaths, "preferredStatsDbPath").mockReturnValue(cache);
+		await initDb();
+		insertUserMessageStats([normalMessage, intranetMessage]);
+		const judge = new FakeJudge();
+		setStatsJudgeProvider(async () => judge);
+		const started = await startFrustrationRun("all");
+		if (!started.started) throw new Error(started.error);
+		await started.finished;
+		expect(judge.states).toEqual([intranetMessage.prose]);
+		expect((await getFrustrationDashboardStats("all")).overall).toMatchObject({ judged: 2, angry: 1 });
+		closeDb();
+
+		await fs.rm(cache);
+		await initDb();
+		insertUserMessageStats([normalMessage, intranetMessage]);
+		expect(await estimateFrustrationRun("all")).toMatchObject({ messages: 0 });
+		closeDb();
+
+		preferred.mockReturnValue(persistent);
+		expect((await getFrustrationDashboardStats("all")).overall).toMatchObject({ judged: 2, angry: 1 });
+	});
+
+	it("allows the ordinary performance import to read a store first created by intranet judging", async () => {
+		vi.spyOn(dbPaths, "preferredStatsDbPath").mockReturnValue(sandbox.current()!.join("intranet", "stats.db"));
+		await initDb();
+		insertUserMessageStats([userMessage("first intranet analysis")]);
+		setStatsJudgeProvider(async () => new FakeJudge());
+
+		const started = await startFrustrationRun("all");
+		if (!started.started) throw new Error(started.error);
+		await started.finished;
+		expect((await getFrustrationDashboardStats("all")).overall.judged).toBe(1);
+
+		// The ordinary performance importer reads this store before any ordinary stats sync.
+		using reader = new Database(dbPaths.persistentStatsDbPath(), { readonly: true });
+		const rows = reader
+			.query(`
+				SELECT provider, model, output_tokens, duration, ttft, service_tier FROM messages
+				WHERE duration > 0 AND output_tokens > 0 AND stop_reason != 'error'
+				ORDER BY timestamp DESC, rowid DESC
+			`)
+			.all();
+		expect(rows).toEqual([]);
+	});
+
+	it("reuses a provably local verdict in the old shared cache but not an ambiguous one", async () => {
+		const legacy = sandbox.current()!.join("old-shared", "stats.db");
+		const local = userMessage("judged and unique to this config root");
+		const ambiguous = userMessage("judged and present in two config roots");
+		const foreign = { ...userMessage(ambiguous.prose), sessionFile: "/another/root/session.jsonl" };
+		const preferred = vi.spyOn(dbPaths, "preferredStatsDbPath").mockReturnValue(legacy);
+		const original = await initDb();
+		insertUserMessageStats([local, ambiguous, foreign]);
+		const load = original.query(`INSERT INTO frustration_verdicts VALUES (?, 1, 1, 'assistant', 'test/judge', 1)`);
+		load.run(local.proseHash);
+		load.run(ambiguous.proseHash);
+		closeDb();
+
+		preferred.mockReturnValue(dbPaths.persistentStatsDbPath());
+		vi.spyOn(dbPaths, "legacySharedStatsDbPath").mockReturnValue(legacy);
+		await initDb();
+		insertUserMessageStats([local, ambiguous]);
+		setStatsJudgeProvider(async () => new FakeJudge());
+		expect((await getFrustrationDashboardStats("all")).overall).toMatchObject({ messages: 2, judged: 1, angry: 1 });
+		expect(await estimateFrustrationRun("all")).toMatchObject({ messages: 1, chars: ambiguous.prose.length });
 	});
 
 	it("refuses a second run while one is active and cancels in-flight judgments", async () => {

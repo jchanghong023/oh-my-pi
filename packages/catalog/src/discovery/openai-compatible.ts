@@ -4,6 +4,18 @@ import { discoveryFetch } from "../utils";
 
 const MODELS_PATH = "/models";
 
+/** HTTP response from a roster endpoint that rejected discovery. */
+export class OpenAICompatibleDiscoveryHttpError extends Error {
+	constructor(
+		readonly status: number,
+		baseUrl: string,
+	) {
+		const host = URL.parse(baseUrl)?.host;
+		const message = `GET /models returned HTTP ${status}`;
+		super(host ? `${host}: ${message}` : message);
+	}
+}
+
 /**
  * Default hard deadline applied to an OpenAI-compatible `/models` probe when
  * the caller supplies neither an `AbortSignal` nor an explicit `timeoutMs`.
@@ -198,7 +210,8 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 		}
 
 		if (!response.ok) {
-			return fail(`GET /models returned HTTP ${response.status}`);
+			if (options.throwOnError) throw new OpenAICompatibleDiscoveryHttpError(response.status, baseUrl);
+			return null;
 		}
 
 		try {

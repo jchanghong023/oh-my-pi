@@ -7,7 +7,9 @@ import { validateAgentAccountPools } from "../config/account-pools";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { assertModelFitsTaskEffortCeiling, capEffortCeilingAtParent } from "../thinking/levels";
 import type { ModelRegistry } from "../config/model-registry";
+import { getCompanyConfigError } from "../config/company-provider";
 import {
+	findUnavailableCompanySelector,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	resolveAgentAdvisorRolePattern,
@@ -37,6 +39,7 @@ import { subagentWorkerPool } from "../thread/subagent-worker";
 import type { PersistedSessionInit } from "../session/session-entries";
 import { extractSessionInit, hasConversationalHistory, SessionManager } from "../session/session-manager";
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
+import { REPORT_ISSUE_COMMAND_NAME, stripLegacyReportIssuePrompt } from "../tools/report-issue-command";
 import type { EventBus } from "../utils/event-bus";
 import {
 	agentSpotlightSettings,
@@ -331,6 +334,16 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			`Cannot revive subagent "${ref.id}": session file "${sessionFile}" has no message history (truncated to header/session_init). The agent was not revived.`,
 		);
 	}
+	// The last session-local handoff supersedes the spawn selector, except for
+	// exact per-call workers. Check the saved choice before expanding any role.
+	const sessionLocalModel = reopened.getSessionLocalModelChange()?.model;
+	const savedModel = init.perCallModel ? init.perCallModelIdentity : (sessionLocalModel ?? init.resolvedModel);
+	const companyBlock =
+		savedModel && findUnavailableCompanySelector([savedModel], { settings: spec.settings, saved: true });
+	if (companyBlock) {
+		await reopened.close();
+		throw new Error(companyBlock.error);
+	}
 	const resolveParentSession = () =>
 		ref.parentId === spec.rootAgentId ? spec.root : registry.get(ref.parentId ?? "")?.session;
 	const parentSession = resolveParentSession();
@@ -462,9 +475,6 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		init.modelRole && init.modelRole !== "default"
 			? [formatModelRoleAlias(init.modelRole), ...(init.resolvedModel ? [init.resolvedModel] : [])]
 			: init.resolvedModel;
-	// A session-local switch since spawn (a prewalk handoff) is the model the agent
-	// was working on; the spawn selection only backs it up when it is unavailable.
-	const sessionLocalModel = reopened.getSessionLocalModelChange()?.model;
 	// A per-call worker revives only onto its exact saved model: no role alias, no auth fallback.
 	const persistedModelPattern = init.perCallModel
 		? undefined
@@ -473,10 +483,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			: spawnModelPattern;
 	const artifactManager = spec.artifactManager;
 	if (artifactManager) reopened.adoptArtifactManager(artifactManager);
-	// A restricted contract may only reopen MCP access through the explicitly
-	// granted read-only follower; the SDK still cannot discover its own tools.
-	const restrictToolNames = init.restrictToolNames === true;
-	const allowReadOnlyMCP = restrictToolNames && init.allowReadOnlyMCP === true;
+	// Apply the live owner's PI restriction even to contracts predating PI.
+	// Read-only MCP still requires the grant recorded by a restricted spawn.
+	const restrictToolNames = spec.piMode === true || init.restrictToolNames === true;
+	const allowReadOnlyMCP = init.restrictToolNames === true && init.allowReadOnlyMCP === true;
 	// A subagent limited to no MCP server revives without one, as it spawned.
 	const mcpServers = intersectMCPServers(spec.researchMCP?.servers, init.mcpServers);
 	const mcpManager =
@@ -517,7 +527,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				settings: subagentSettings,
 				extensionRoots: spec.extensionRoots(),
 			}));
-		({ session } = await createAgentSession({
+		const systemPrompt = stripLegacyReportIssuePrompt(init.systemPrompt);
+		const { session: revived, modelFallbackMessage } = await createAgentSession({
 			cwd,
 			costGate: spec.costGate,
 			authStorage: spec.authStorage,
@@ -557,21 +568,17 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			taskDepth,
 			// Same cap as a fresh spawn: bridge long tool waits, never warm after the subagent settles.
 			cacheWarming: "streaming",
-			toolNames: init.tools,
+			toolNames: init.tools.filter(name => name !== REPORT_ISSUE_COMMAND_NAME),
 			// The persisted enabled set includes tool commands: keep them as commands,
 			// or they come back as top-level tools and change the replayed tool list.
-			mountedToolNames: init.mountedTools,
+			mountedToolNames: init.mountedTools?.filter(name => name !== REPORT_ISSUE_COMMAND_NAME),
 			outputSchema: init.outputSchema,
 			outputSchemaMode: init.outputSchemaMode,
 			restrictToolNames: restrictToolNames || undefined,
 			piMode: spec.piMode,
 			allowRestrictedExtensionTools: spec.allowRestrictedExtensionTools,
 			requireYieldTool: usesYield(init.outputSchema),
-			// Persisted workers replay their original prompts, which may still advertise Auto-QA.
-			systemPrompt: () =>
-				init.systemPrompt.map(block =>
-					block.replace(/<critical>\nAutomated QA:[^\n]*\breport_issue\b[^\n]*\n<\/critical>\n*/g, ""),
-				),
+			systemPrompt: () => systemPrompt,
 			skills,
 			// Inherit current owner policy, never extension authority from a transcript.
 			extensionRoots: spec.extensionRoots,
@@ -599,7 +606,12 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						enableMCP: mcpServers?.length !== 0,
 						mcpManager,
 					}),
-		}));
+		});
+		if (!revived.model && modelFallbackMessage && modelFallbackMessage === getCompanyConfigError()) {
+			await revived.dispose();
+			throw new Error(modelFallbackMessage);
+		}
+		session = revived;
 	} catch (error) {
 		mcpFollower?.dispose();
 		throw error;

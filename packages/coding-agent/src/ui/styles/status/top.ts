@@ -288,6 +288,7 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 	const fit = fitStatus(cx, segs, {
 		separatorWidth: visibleWidth(sep.left),
 		groups: chip ? "right" : "both",
+		shrinkAcrossGroups: look.compactDefaults,
 		groupExtra: {
 			left: (caps ? visibleWidth(caps.right) : 0) + visibleWidth(bandCap),
 			right: caps ? visibleWidth(caps.left) : 0,

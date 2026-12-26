@@ -318,7 +318,8 @@ const sensitiveField =
 	/^(?:authorization|proxy[-_]?authorization|cookies?|set-cookie|(?:access|refresh|id)?[-_]?token|api[-_]?key|password|secret|client[-_]?secret|(?:request[-_]?)?(?:body|payload)|requestBodyText|prompt|messages)$/i;
 let redactRuntimeText: ((text: string) => string) | undefined;
 
-function runtimeReplacer(key: string, value: unknown): unknown {
+/** Also used when diagnostics read pre-runtime logs that were written without redaction. */
+export function redactRuntimeLogValue(key: string, value: unknown): unknown {
 	if (sensitiveField.test(key)) return "[REDACTED]";
 	if (typeof value !== "string") return jsonReplacer(key, value);
 	if (key === "timestamp" || key === "level") return value;
@@ -439,7 +440,7 @@ function formatLogRecord(
 	// A child PID in user metadata must not change the authenticated producer.
 	if (runtimeMode) {
 		entry.pid = process.pid;
-		return JSON.stringify(entry, runtimeReplacer);
+		return JSON.stringify(entry, redactRuntimeLogValue);
 	}
 	return mayContainError(entry) ? JSON.stringify(entry, jsonReplacer) : JSON.stringify(entry);
 }
@@ -462,6 +463,7 @@ let startupFallback: NoticeHandler | undefined;
 let startupErrorHandler: NoticeHandler | undefined;
 let storageWarningHandler: NoticeHandler | undefined;
 let runtimeSender: RuntimeLogSender | undefined;
+let runtimeSessionFile: (() => string | undefined) | undefined;
 let runtimeBatch: RuntimeLogRecord[] = [];
 let runtimeBytes = 0;
 let runtimeTimer: NodeJS.Timeout | undefined;
@@ -483,12 +485,24 @@ export function setStorageWarningHandler(handler: NoticeHandler | undefined): vo
 	storageWarningHandler = handler;
 }
 
-function notifyStorageWarning(message: string): void {
+export function notifyStorageWarning(message: string): boolean {
+	if (!storageWarningHandler) return false;
 	try {
-		storageWarningHandler?.(message);
+		storageWarningHandler(message);
+		return true;
 	} catch {
 		// The UI may already be gone when a failed write completes.
+		return false;
 	}
+}
+
+/** The foreground host supplies its current custom transcript, if it has one. */
+export function setRuntimeLogSessionFile(getFile: (() => string | undefined) | undefined): void {
+	runtimeSessionFile = getFile;
+}
+
+export function getRuntimeLogSessionFile(): string | undefined {
+	return runtimeSessionFile?.();
 }
 
 export function startRuntimeLogging(): void {

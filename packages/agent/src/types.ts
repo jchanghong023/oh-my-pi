@@ -49,6 +49,8 @@ export interface QueuedMessagePreparation {
 	before?(message: AgentMessage): AgentMessage | undefined;
 	/** @internal Runs when some of this batch's originals actually reach a request or an accepted live send. */
 	onDelivered?(messages: readonly AgentMessage[]): void;
+	/** @internal Preview the request effort without committing the queued input's session changes. */
+	getReasoningOverride?(inputs: readonly AgentMessage[]): Effort | undefined;
 }
 
 /** Which agent queue a batch came from: steering amends the running task, follow-ups start the next one. */
@@ -292,6 +294,8 @@ export interface AgentToolCallingOptions {
 export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOptions {
 	/** @internal Run at most one model response with no tool declarations or execution. */
 	reportOnly?: boolean;
+	/** @internal A custom stream forwards the prompt-dispatch checkpoint to the provider's slot boundary. */
+	streamFnDispatchesPrompt?: boolean;
 	/** Resolve the host bridge only when dispatching to the Cursor transport. */
 	loadCursorExecHandlers?: () => Promise<CursorExecHandlers>;
 	model: Model;
@@ -576,11 +580,11 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	beforeModelCall?: AgentBeforeModelCall;
 
 	/**
-	 * Called once per provider request, immediately before the stream function is invoked: after
-	 * `beforeModelCall`, cancellation checks and provider-context transforms, so the request is
-	 * actually dispatched. `context` is the provider context the request is built from.
+	 * Called once at the request's dispatch checkpoint: past the provider slot and dispatch guard,
+	 * or at entry to a custom stream that does not expose that checkpoint. Provider adapters can
+	 * still prepare the payload before sending. `inputs` are new original messages, not replay.
 	 */
-	onModelCallDispatch?: (context: Context) => void;
+	onModelCallDispatch?: (context: Context, inputs: readonly AgentMessage[]) => void;
 
 	/**
 	 * Per-call owned-dialect resolver, read once per LLM call with the model
@@ -641,7 +645,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * at run-loop start. Use this so mid-run thinking-level changes apply on
 	 * the next model call instead of waiting for the next prompt.
 	 */
-	getReasoning?: () => Effort | undefined;
+	getReasoning?: (queuedOverride?: Effort) => Effort | undefined;
+	/** @internal Preview effort from new queued inputs before the request acquires a slot. */
+	getQueuedReasoning?: (inputs: readonly AgentMessage[]) => Effort | undefined;
 	/**
 	 * Dynamic `textToolCalls`, read per LLM call for the model it goes to: allowing it mid-run reaches the
 	 * next request, and a model switched to mid-run does not inherit what another was allowed.

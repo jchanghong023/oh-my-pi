@@ -269,6 +269,7 @@ export class RemoteAsyncJobManager
 		freezeProjectJobs: "callSync",
 		thawProjectJobs: "callSync",
 		availableSlots: "get",
+		taskConcurrencyOverride: "get",
 		latestGeneration: "get",
 		retireShellJob: "callSync",
 		notifyJob: "notify",

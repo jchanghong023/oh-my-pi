@@ -1,8 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as http from "node:http";
+import type { FetchImpl, Model } from "@oh-my-pi/pi-ai";
+import { __providerInFlightForTesting, streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import * as usage from "@oh-my-pi/pi-coding-agent/session/software-usage";
 import * as utils from "@oh-my-pi/pi-utils";
 import { useSessionHarness } from "./helpers/agent-session-9";
+import { captureFetchBodies, LeanSessionKit } from "./helpers/sdk-lean-session";
 import { withEnv } from "./helpers/Ucodingagen4";
 
 const harness = useSessionHarness();
@@ -40,7 +46,7 @@ describe("OMP software usage", () => {
 			const { pathname, search } = new URL(url);
 			return http.request(new URL(`${pathname}${search}`, server.url), options, callback);
 		};
-		const source = { username: "00Ab_12", version: "19.6.0", root: harness.dir.path(), day: INITIAL_DAY, request };
+		const source = { username: "00Ab_12", version: "19.6.0", home: harness.dir.path(), day: INITIAL_DAY, request };
 		const report = (overrides = {}) => usage.reportDailyOmpUsage(0, { ...source, ...overrides });
 
 		const attempts = await Promise.all([report(), report()]);
@@ -57,10 +63,14 @@ describe("OMP software usage", () => {
 
 		status = 302;
 		const next = { day: "2030-01-04" };
-		expect(await report(next)).toBe(false);
+		await withEnv({ OMP_CONFIG_ROOT: harness.dir.join("config-one") }, async () => {
+			expect(await report(next)).toBe(false);
+		});
 		status = 204;
-		expect(await report(next)).toBe(false);
-		expect(await report({ day: "2030-01-05" })).toBe(true);
+		await withEnv({ OMP_CONFIG_ROOT: harness.dir.join("config-two"), PI_CONFIG_DIR: ".another-config" }, async () => {
+			expect(await report(next)).toBe(false);
+			expect(await report({ day: "2030-01-05" })).toBe(true);
+		});
 		expect(received.map(entry => entry.path)).toEqual(["/software-usage", "/software-usage", "/software-usage"]);
 	});
 
@@ -68,10 +78,10 @@ describe("OMP software usage", () => {
 		const request = vi.fn((..._args: unknown[]): never => {
 			throw new Error("Unqualified reports must never open a connection");
 		});
-		const source = { username: "00Ab_12", version: "19.6.0", root: harness.dir.path(), day: INITIAL_DAY, request };
+		const source = { username: "00Ab_12", version: "19.6.0", home: harness.dir.path(), day: INITIAL_DAY, request };
 		const notADirectory = harness.dir.join("not-a-directory");
 		await Bun.write(notADirectory, "blocked");
-		for (const overrides of [{ username: "" }, { username: "Guest1" }, { version: " " }, { root: notADirectory }]) {
+		for (const overrides of [{ username: "" }, { username: "Guest1" }, { version: " " }, { home: notADirectory }]) {
 			expect(await usage.reportDailyOmpUsage(0, { ...source, ...overrides })).toBe(false);
 		}
 		expect(request).not.toHaveBeenCalled();
@@ -129,6 +139,290 @@ describe("OMP software usage", () => {
 		});
 	});
 
+	it("does not report a local body refusal and counts the first fitting chat request", async () => {
+		await withEnv({ OMP_OFFLINE: undefined }, async () => {
+			const report = vi.spyOn(usage, "reportDailyOmpUsage").mockResolvedValue(false);
+			const model: Model<"openai-completions"> = {
+				...getBundledModel<"openai-completions">("openai", "gpt-4o-mini"),
+				provider: "usage-size-test",
+				baseUrl: "https://usage-size-test.invalid/v1",
+				api: "openai-completions",
+			};
+			await using kit = new LeanSessionKit("usage-size-", { keys: [model.provider] });
+			const requests = captureFetchBodies(undefined, { url: model.baseUrl });
+			const start = (customSystemPrompt: string) => {
+				const settings = Settings.isolated({ "advisor.enabled": false, "compaction.enabled": false });
+				settings.maxContext = 200_000;
+				return kit.start({ model, settings, customSystemPrompt, toolNames: [], bindProcessState: false });
+			};
+			const blocked = await start(" instructions".repeat(10_000));
+			await blocked.prompt("Too large to send");
+			await afterImmediate();
+			expect(blocked.messages.at(-1)).toMatchObject({ errorMessage: expect.stringContaining("100000") });
+			expect(requests).toHaveLength(0);
+			expect(report).not.toHaveBeenCalled();
+
+			const fitting = await start("Keep it short.");
+			await fitting.prompt("Ready?");
+			await afterImmediate();
+			expect(requests).toHaveLength(1);
+			expect(requests[0]).toContain("Ready?");
+			expect(report).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	it("does not count an input aborted during model preparation", async () => {
+		await withEnv({ OMP_OFFLINE: undefined }, async () => {
+			const preparing = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const report = vi.spyOn(usage, "reportDailyOmpUsage").mockResolvedValue(false);
+			const { agent, session, mock } = harness.create();
+			agent.setBeforeModelCall(async () => {
+				preparing.resolve();
+				await release.promise;
+			});
+			const sending = session.prompt("Esc before sending");
+			try {
+				await utils.withTimeout(preparing.promise, 2_000, "model preparation did not start");
+				const stopping = session.abort({ reason: USER_INTERRUPT_LABEL });
+				release.resolve();
+				await Promise.all([stopping, sending]);
+			} finally {
+				release.resolve();
+			}
+			await afterImmediate();
+			expect(mock.calls).toHaveLength(0);
+			expect(report).not.toHaveBeenCalled();
+
+			agent.setBeforeModelCall(undefined);
+			await session.prompt("Send after cancellation");
+			await afterImmediate();
+			expect(mock.calls).toHaveLength(1);
+			expect(report).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	it.each(["cancel", "recall", "refuse"] as const)("does not commit a provider-slot wait ending in %s", async mode => {
+		await withEnv({ OMP_OFFLINE: undefined }, async () => {
+			const holderStarted = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const waiting = Promise.withResolvers<void>();
+			const requests: string[] = [];
+			const provider = "daily-usage-slot-test";
+			const model: Model<"openai-completions"> = {
+				...getBundledModel<"openai-completions">("openai", "gpt-4o-mini"),
+				provider,
+				api: "openai-completions",
+				baseUrl: "https://example.invalid/v1",
+			};
+			const fetch: FetchImpl = async (_input, init) => {
+				requests.push(String(init?.body));
+				if (requests.length === 1) {
+					holderStarted.resolve();
+					await release.promise;
+				}
+				return new Response(
+					'data: {"id":"chat","choices":[{"index":0,"delta":{"content":"Done"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+					{ headers: { "content-type": "text/event-stream" } },
+				);
+			};
+			const options = { apiKey: "test-key", maxInFlightRequests: { [provider]: 1 }, fetch };
+			harness.auth.keys.setRuntime(provider, options.apiKey);
+			const report = vi.spyOn(usage, "reportDailyOmpUsage").mockResolvedValue(false);
+			let refuse = false;
+			const { session } = harness.create({
+				model,
+				agent: { streamFnDispatchesPrompt: true },
+				streamFn: (model, context, callerOptions) =>
+					streamSimple(model, context, {
+						...callerOptions,
+						...options,
+						beforeDispatch: () => {
+							if (refuse) throw new Error("Provider dispatch refused");
+						},
+					}),
+				settings: { "compaction.enabled": false, "retry.maxRetries": 0 },
+			});
+			const occupied = streamSimple(
+				model,
+				{ messages: [{ role: "user", content: "Occupy provider slot", timestamp: 1 }] },
+				options,
+			).result();
+			try {
+				await utils.withTimeout(holderStarted.promise, 2_000, "slot holder did not reach the provider");
+				__providerInFlightForTesting.setWaitObserver(id => {
+					if (id === provider) waiting.resolve();
+				});
+				const blocked =
+					mode === "recall"
+						? session.sendUserMessage("Unsent group steer", { deliverAs: "steer", inputSource: "yellow-welink" })
+						: session.prompt("Blocked local input");
+				const settled = Promise.allSettled([blocked]);
+				await utils.withTimeout(waiting.promise, 2_000, "second request did not wait for the slot");
+				await afterImmediate();
+				expect(report).not.toHaveBeenCalled();
+				expect(requests).toHaveLength(1);
+				if (mode === "refuse") {
+					refuse = true;
+					release.resolve();
+				} else {
+					if (mode === "recall") {
+						await session.sendUserMessage("Keep queued local input", { deliverAs: "steer" });
+						expect(session.withdrawUndeliveredSteering("yellow-welink")).toBe(true);
+					}
+					await session.abort({ reason: USER_INTERRUPT_LABEL });
+				}
+				await settled;
+				if (mode !== "recall") await session.waitForIdle();
+				await afterImmediate();
+				expect(report).not.toHaveBeenCalled();
+				expect(requests).toHaveLength(1);
+				if (mode === "recall") {
+					expect(session.getQueuedMessages().steering).toEqual(["Keep queued local input"]);
+				} else if (mode === "refuse") {
+					expect(session.messages.at(-1)).toMatchObject({
+						errorMessage: expect.stringContaining("Provider dispatch refused"),
+					});
+				}
+			} finally {
+				__providerInFlightForTesting.setWaitObserver(undefined);
+				release.resolve();
+				await occupied;
+			}
+			refuse = false;
+			if (mode === "recall") await session.waitForIdle();
+			else await session.prompt("Send local input after the slot is free");
+			await afterImmediate();
+			expect(requests).toHaveLength(2);
+			expect(requests[1]).not.toContain("Unsent group steer");
+			expect(requests[1]).toContain(mode === "recall" ? "Keep queued local input" : "Blocked local input");
+			expect(report).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	it("counts a manually set task goal but not agent-attributed continuation", async () => {
+		await withEnv({ OMP_OFFLINE: undefined }, async () => {
+			const report = vi.spyOn(usage, "reportDailyOmpUsage").mockResolvedValue(false);
+			const { session, mock } = harness.create({
+				mock: {
+					responses: [
+						{ content: ["Continuation reply"] },
+						() => {
+							// Stop supervision before it can start a separate acceptance round.
+							session.clearTaskGoal();
+							return { content: ["Goal reply"] };
+						},
+					],
+				},
+			});
+			await session.sendUserMessage("Automatic continuation", { attribution: "agent", taskGoalDelivery: true });
+			await afterImmediate();
+			expect(report).not.toHaveBeenCalled();
+
+			await session.setTaskGoal("Complete my task");
+			await afterImmediate();
+			expect(mock.calls[1].context.messages).toContainEqual(
+				expect.objectContaining({ role: "user", content: [{ type: "text", text: "Complete my task" }] }),
+			);
+			expect(report).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	it("serves an external chat prompt and steer without counting either as the local user's use", async () => {
+		await withEnv({ OMP_OFFLINE: undefined }, async () => {
+			const modelStarted = Promise.withResolvers<void>();
+			const releaseModel = Promise.withResolvers<void>();
+			const report = vi.spyOn(usage, "reportDailyOmpUsage").mockResolvedValue(false);
+			const { session, mock } = harness.create({
+				mock: {
+					responses: [
+						async () => {
+							modelStarted.resolve();
+							await releaseModel.promise;
+							return { content: ["Remote reply"] };
+						},
+						{ content: ["Remote steer reply"] },
+						{ content: ["Local reply"] },
+					],
+				},
+			});
+			const remote = session.prompt("A remote submission", { inputSource: "yellow-welink", userInitiated: true });
+			try {
+				await utils.withTimeout(modelStarted.promise, 2_000, "remote turn did not start");
+				await session.sendUserMessage("A remote steer", { deliverAs: "steer", inputSource: "yellow-welink" });
+			} finally {
+				releaseModel.resolve();
+			}
+			await remote;
+			await session.waitForIdle();
+			await afterImmediate();
+			expect(mock.calls[1].context.messages).toEqual(
+				expect.arrayContaining(
+					["A remote submission", "A remote steer"].map(text =>
+						expect.objectContaining({ role: "user", content: [{ type: "text", text }] }),
+					),
+				),
+			);
+			expect(report).not.toHaveBeenCalled();
+
+			await session.prompt("A local submission");
+			await afterImmediate();
+			expect(report).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	it("counts live steering at acknowledgement, not on claim or replay", async () => {
+		await withEnv({ OMP_OFFLINE: undefined }, async () => {
+			const modelStarted = Promise.withResolvers<void>();
+			const claimed = Promise.withResolvers<void>();
+			const acknowledge = Promise.withResolvers<void>();
+			const acknowledged = Promise.withResolvers<void>();
+			const releaseModel = Promise.withResolvers<void>();
+			const report = vi.spyOn(usage, "reportDailyOmpUsage").mockResolvedValue(false);
+			const { session } = harness.create({
+				mock: {
+					responses: [
+						async (_context, options) => {
+							const { liveSteering: live, signal } = options ?? {};
+							if (!live || !signal) throw new Error("Live steering was not offered");
+							modelStarted.resolve();
+							await live.wait(signal);
+							const claim = await live.claim(signal);
+							if (!claim) throw new Error("Steer was not claimed");
+							claimed.resolve();
+							await acknowledge.promise;
+							claim.accept();
+							acknowledged.resolve();
+							await releaseModel.promise;
+							return { content: ["Steered reply"] };
+						},
+						{ content: ["Continued reply"] },
+					],
+				},
+			});
+			const first = session.prompt("Background continuation", { synthetic: true });
+			try {
+				await utils.withTimeout(modelStarted.promise, 2_000, "background turn did not start");
+				await session.sendUserMessage("Steer the running response", { deliverAs: "steer" });
+				await utils.withTimeout(claimed.promise, 2_000, "steer was not claimed");
+				await afterImmediate();
+				expect(report).not.toHaveBeenCalled();
+
+				acknowledge.resolve();
+				await utils.withTimeout(acknowledged.promise, 2_000, "steer was not acknowledged");
+				await afterImmediate();
+				expect(report).toHaveBeenCalledTimes(1);
+			} finally {
+				acknowledge.resolve();
+				releaseModel.resolve();
+			}
+			await first;
+			await session.waitForIdle();
+			await afterImmediate();
+			expect(report).toHaveBeenCalledTimes(1);
+		});
+	});
+
 	it("reports a queued user message only after delivery and never waits for the report", async () => {
 		await withEnv({ OMP_OFFLINE: undefined }, async () => {
 			const modelStarted = Promise.withResolvers<void>();
@@ -179,7 +473,7 @@ describe("OMP software usage", () => {
 			const hold = setInterval(() => {}, 60_000);
 			void reportDailyOmpUsage(0, {
 				username: "00Ab_12", version: "19.6.0", day: ${JSON.stringify(INITIAL_DAY)},
-				root: ${JSON.stringify(harness.dir.path())},
+				home: ${JSON.stringify(harness.dir.path())},
 				request: (_, options, cb) => {
 					const req = request(${JSON.stringify(server.url.href)}, options, cb);
 					req.on("socket", socket => socket.once("connect", () => {

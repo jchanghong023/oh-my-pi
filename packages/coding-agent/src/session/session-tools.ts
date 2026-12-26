@@ -78,6 +78,7 @@ import {
 import { getApprovalGrants } from "../tools/approval-cache";
 import { wrapToolWithMetaNotice } from "../tools/output-meta";
 import { isFilesystemSourcePath } from "../tools/path-utils";
+import { stripLegacyReportIssuePrompt, stripLegacyReportIssueWire } from "../tools/report-issue-command";
 import { supportsExternalThinking } from "../tools/think";
 import { supportsVideoRead } from "../tools/video-read";
 import { ToolAbortError, ToolError } from "../tools/tool-errors";
@@ -2321,19 +2322,23 @@ export class SessionTools {
 	}
 
 	/**
-	 * Makes a head the branch persisted for the current model its committed head, bytes unchanged:
-	 * the transcript was sent with it, and the first allowed fold absorbs whatever live state changed.
+	 * Restores the head the branch last sent for the current model. Ordinary drift waits for the
+	 * first allowed fold, but retired Auto-QA definitions must never be replayed, even against a warm cache.
 	 */
 	#adoptPersistedHead(restored: PersistedHead): void {
-		this.#baseSystemPrompt = restored.systemPrompt;
-		this.#applyAgentSystemPrompt(restored.systemPrompt);
-		this.#host.agent.setWireTools(restored.wire);
-		this.#recordCommittedHead(
-			restored.wire,
-			restored.wire?.tools.map(tool => tool.name) ?? this.getActiveToolNames(),
-			true,
+		const systemPrompt = stripLegacyReportIssuePrompt(restored.systemPrompt);
+		const wire = restored.wire && stripLegacyReportIssueWire(restored.wire);
+		const changed = systemPrompt !== restored.systemPrompt || wire !== restored.wire;
+		this.#baseSystemPrompt = systemPrompt;
+		this.#applyAgentSystemPrompt(systemPrompt);
+		this.#host.agent.setWireTools(wire);
+		const head = this.#recordCommittedHead(
+			wire,
+			wire?.tools.map(tool => tool.name) ?? this.getActiveToolNames(),
+			!changed,
 			{ foldedAtSeq: this.#persistedFoldedAtSeq(restored), parameterHashes: restored.parameterHashes },
 		);
+		if (head && changed) this.#host.onHeadFolded({ ...this.#foldOf(head), changed, cause: "retired-tool" });
 		this.#headDrift = true;
 	}
 
@@ -2394,11 +2399,13 @@ export class SessionTools {
 	 * with its owner's cached prefix, and records that as the committed head.
 	 */
 	adoptWireTools(owner: WireTools): void {
-		this.#host.agent.adoptWireTools(owner);
-		// The owner's wording is already in its cache: the fork's head counts as sent.
-		const head = this.#recordCommittedHead(this.#host.agent.wireTools, this.getActiveToolNames(), true);
+		const wire = stripLegacyReportIssueWire(owner);
+		this.#host.agent.adoptWireTools(wire);
+		// The owner's wording is already in its cache unless we retired an old definition.
+		const changed = wire !== owner;
+		const head = this.#recordCommittedHead(this.#host.agent.wireTools, this.getActiveToolNames(), !changed);
 		// Persisted, so a revived or resumed fork keeps the owner's wording.
-		if (head) this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause: "fork" });
+		if (head) this.#host.onHeadFolded({ ...this.#foldOf(head), changed, cause: "fork" });
 	}
 
 	/** Every model's head and the current one, for a caller that may roll a transcript change back. */

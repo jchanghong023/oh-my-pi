@@ -1,9 +1,17 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { __ompSetGrammarDir, type WasmGrammarInfo, type WasmGrammarQuery, wasmGrammarFor } from "@oh-my-pi/pi-natives";
+import { resolveCacheRoot, resolveRuntimeCachePath } from "@oh-my-pi/pi-natives/offline-root";
 import { getNativeGrammarsDir, logger, withFileLock } from "@oh-my-pi/pi-utils";
 import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
-import { intranetFallbackPath, isCompanyOffline, isIntranetStorageError } from "@oh-my-pi/pi-utils/dirs";
+import {
+	getActiveProfile,
+	getConfigRootDir,
+	intranetFallbackPath,
+	isCompanyOffline,
+	isInitialIntranetFallbackPath,
+	isIntranetStorageError,
+} from "@oh-my-pi/pi-utils/dirs";
 import { withDownload } from "../downloads/activity";
 import { downloadFile } from "../downloads/file";
 
@@ -69,23 +77,42 @@ async function fetchGrammar(
  * directory no longer scans is not downloaded again. Only a file matching the
  * grammar's pinned size and digest is reused.
  */
-async function reuseInstalledGrammar(info: WasmGrammarInfo, from: string, dest: string): Promise<void> {
-	if (await Bun.file(dest).exists()) return;
+async function reuseInstalledGrammar(info: WasmGrammarInfo, from: string, dest: string): Promise<boolean> {
 	let wasm: Uint8Array;
 	try {
-		wasm = await Bun.file(path.join(from, info.file)).bytes();
+		const file = await fs.open(
+			path.join(from, info.file),
+			fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+		);
+		try {
+			const stat = await file.stat();
+			if (!stat.isFile() || stat.size !== info.size) return false;
+			wasm = await file.readFile();
+		} finally {
+			await file.close();
+		}
 		verifyGrammar(info, wasm);
 	} catch {
-		return;
+		return false;
 	}
 	const temp = `${dest}.${crypto.randomUUID()}.part`;
 	try {
 		await Bun.write(temp, wasm);
 		await fs.rename(temp, dest);
-	} catch {
+		return true;
+	} catch (error) {
 		await fs.rm(temp, { force: true }).catch(() => {});
-		logger.debug("grammar: could not reuse installed file", { file: info.file });
+		throw error;
 	}
+}
+
+function readableStartupGrammarDir(persistent: string): string | undefined {
+	const relative = path.join("natives", "grammars");
+	if (persistent !== path.join(getConfigRootDir(), relative) || !isInitialIntranetFallbackPath(persistent)) {
+		return undefined;
+	}
+	const root = resolveCacheRoot(getActiveProfile());
+	return root ? resolveRuntimeCachePath(root, relative, "", "read-only") || undefined : undefined;
 }
 
 async function installLocked(info: WasmGrammarInfo, dir: string, dest: string): Promise<boolean> {
@@ -96,12 +123,11 @@ async function installLocked(info: WasmGrammarInfo, dir: string, dest: string): 
 			await withFileLock(
 				`${file}.install`,
 				async () => {
-					// The primary directory may still be readable when writes fail;
-					// reuse this language's installed file before downloading into
-					// the fallback, including when native lookup already moved here.
-					if (target !== dir) await reuseInstalledGrammar(info, dir, file);
 					// Another process may have finished the install while we waited.
 					if (await Bun.file(file).exists()) return;
+					// A write failure at startup or later can leave a readable, trusted source.
+					const source = target === dir ? readableStartupGrammarDir(target) : dir;
+					if (source && (await reuseInstalledGrammar(info, source, file))) return;
 					await withDownload(
 						`${info.language} grammar`,
 						tracker => fetchGrammar(info, file, (loaded, total) => tracker.update({ loaded, total })),
@@ -119,7 +145,7 @@ async function installLocked(info: WasmGrammarInfo, dir: string, dest: string): 
 		failedAt.set(dest, Date.now());
 		const storageFailure = isCompanyOffline() && isIntranetStorageError(error);
 		// Both locations failed: the shared fallback helper already warned without paths.
-		if (storageFailure && intranetFallbackPath(dir)) return false;
+		if (storageFailure && (intranetFallbackPath(dir) || isInitialIntranetFallbackPath(dir))) return false;
 		logger.warn("grammar: install failed; files in this language are skipped", {
 			language: info.language,
 			file: info.file,

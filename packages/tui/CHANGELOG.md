@@ -4,11 +4,12 @@
 
 ### Changed
 
-- Company intranet mode uses command and status symbols that are easier to display on older terminals, while honoring explicit theme overrides.
+- Company intranet mode defaults to compatible Unicode symbols on older terminals, while honoring explicit symbol-set selections and theme overrides.
 
 ### Fixed
 
 - Escape now closes open panels even when a terminal cursor position reply arrives immediately after the keypress.
+- Narrow status bars make room for turn time, branch, and job counts by shortening less important details first.
 - Deleting, adding or replacing an emoji next to another one in Tern no longer leaves deleted text showing in the prompt ([#24128](https://github.com/can1357/oh-my-pi/pull/24128) by [@jefgen](https://github.com/jefgen)).
 
 ## [19.8.13] - 2026-12-24

@@ -52,6 +52,7 @@ const SUBAGENT_COMMANDS: Readonly<Record<string, (args: string) => boolean>> = {
 	context: anyArgs,
 	debug: anyArgs,
 	dirs: anyArgs,
+	display: anyArgs,
 	dump: args => {
 		const { verb, rest } = parseSubcommand(args);
 		return !verb || ((verb === "all" || verb === "anon") && !rest);

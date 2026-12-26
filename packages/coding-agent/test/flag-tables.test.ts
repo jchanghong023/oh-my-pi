@@ -240,6 +240,10 @@ describe("--max-context", () => {
 });
 
 describe("--pi", () => {
+	it("rejects an attached value instead of enabling PI mode", () => {
+		expect(() => parseArgs(["--pi=false", "continue"])).toThrow(/--pi does not accept a value.*omit it/);
+	});
+
 	it("selects the shorter base prompt with the seven-tool launch", () => {
 		const parsed = parseArgs(["--pi", "continue"]);
 		expect(parsed).toMatchObject({
@@ -316,7 +320,7 @@ describe("--pi", () => {
 	});
 
 	it("treats --pi and --max-context after -- as literal text", () => {
-		const messages = ["--pi", "--max-context", "30k", "--tools", "read"];
+		const messages = ["--pi", "--pi=false", "--max-context", "30k", "--tools", "read"];
 		const parsed = parseArgs(["--", ...messages]);
 		expect(parsed.messages).toEqual(messages);
 		expect(parsed.pi).toBeUndefined();

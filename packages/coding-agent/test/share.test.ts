@@ -369,6 +369,7 @@ describe("normalizeShareServerUrl", () => {
 function shareServer() {
 	const uploads: Uint8Array<ArrayBuffer>[] = [];
 	const server = Bun.serve({
+		hostname: "127.0.0.1",
 		port: 0,
 		async fetch(request) {
 			if (request.method !== "POST") return new Response(null, { status: 405 });
@@ -376,7 +377,7 @@ function shareServer() {
 			return Response.json({ id: "blobshareid01" });
 		},
 	});
-	return { server, uploads, base: `http://localhost:${server.port}` };
+	return { server, uploads, base: `http://127.0.0.1:${server.port}` };
 }
 
 async function decodeUpload(url: string, uploaded: Uint8Array<ArrayBuffer>): Promise<SessionData> {
@@ -435,7 +436,123 @@ describe("shareSession", () => {
 	});
 });
 
+const SYNTHETIC_ENV_SECRET = "synthetic.env.password";
+
+async function runSavedShare(tempDir: TempDir, base: string, entries: SessionEntry[], redact = true) {
+	const data = sessionData(entries, entries.at(-1)!.id, { cwd: tempDir.path() });
+	const sessionFile = tempDir.join("session.jsonl");
+	await Bun.write(sessionFile, `${[data.header, ...entries].map(entry => JSON.stringify(entry)).join("\n")}\n`);
+	await Bun.write(
+		tempDir.join("agent", "config.yml"),
+		`share:\n  serverUrl: ${base}\n  store: blob\n${redact ? "" : "  redactSecrets: false\n"}`,
+	);
+	const proc = Bun.spawn([process.execPath, CLI_ENTRY, "share", sessionFile], {
+		cwd: tempDir.path(),
+		env: {
+			SystemRoot: process.env.SystemRoot,
+			TEMP: process.env.TEMP,
+			TMP: process.env.TMP,
+			TMPDIR: process.env.TMPDIR,
+			OMP_CONFIG_ROOT: tempDir.path(),
+			PI_CODING_AGENT_DIR: tempDir.join("agent"),
+			NO_COLOR: "1",
+			NO_PROXY: "127.0.0.1",
+			SHARE_TEST_PASSWORD: SYNTHETIC_ENV_SECRET,
+		},
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [exitCode, stdout, stderr] = await Promise.all([
+		proc.exited,
+		new Response(proc.stdout).text(),
+		new Response(proc.stderr).text(),
+	]);
+	return { exitCode, stdout, stderr };
+}
+
 describe("share command", () => {
+	test.each([true, false])("redacts saved snapshots independently of paste protection: %s", async redact => {
+		using tempDir = TempDir.createSync("omp-share-redaction-");
+		const token = `ghp_${"notarealtoken12345".repeat(2)}`;
+		const projectSecret = "synthetic.project.password";
+		const ircToken = `ghp_${"otherfaketoken1234".repeat(2)}`;
+		const userText = `keep this public context: ${token}`;
+		const entries = [
+			message("user", {
+				role: "user",
+				content: [{ type: "text", text: userText }],
+				richText: ["keep this public context: ", { type: "paste", n: 1, content: token }],
+			}),
+			message(
+				"irc",
+				{ role: "user", content: "parent message", parentIrc: { from: "parent", body: ircToken } },
+				"user",
+			),
+			bashMessage({ output: `command output: ${projectSecret}` }, "irc"),
+			message(
+				"tool",
+				{
+					role: "toolResult",
+					toolCallId: "call1",
+					toolName: "read",
+					content: [{ type: "text", text: `tool output: ${SYNTHETIC_ENV_SECRET}` }],
+				},
+				"bash",
+			),
+		];
+		await Bun.write(tempDir.join(".omp", "secrets.yml"), `- type: plain\n  content: ${projectSecret}\n`);
+		const { server, uploads, base } = shareServer();
+		try {
+			const { exitCode, stdout, stderr } = await runSavedShare(tempDir, base, entries, redact);
+
+			expect(exitCode, stderr).toBe(0);
+			expect(uploads).toHaveLength(1);
+			const url = stdout.match(/^Share URL: (\S+)/m)?.[1];
+			expect(url?.split("#")[0]).toBe(`${base}/blobshareid01`);
+			const opened = JSON.stringify(await decodeUpload(url!, uploads[0]!));
+			expect(opened).toContain("keep this public context");
+			expect(opened).toContain("command output");
+			expect(opened).toContain("tool output");
+			for (const value of [token, ircToken, projectSecret, SYNTHETIC_ENV_SECRET]) {
+				if (redact) expect(opened).not.toContain(value);
+				else expect(opened).toContain(value);
+			}
+			if (redact) expect(stdout).not.toMatch(/redaction was disabled/i);
+			else {
+				expect(opened).toContain(`"content":"${token}"`); // The saved paste atom is separate from display text.
+				expect(stdout).toMatch(/redaction was disabled/i);
+			}
+			expect(stdout).not.toMatch(/trimmed/i);
+		} finally {
+			server.stop(true);
+		}
+	});
+
+	test.each(["unreadable file", "invalid YAML", "invalid rule"] as const)(
+		"does not upload when redaction rules cannot be loaded: %s",
+		async failure => {
+			using tempDir = TempDir.createSync("omp-share-invalid-rules-");
+			const secret = "synthetic.invalid.rule.secret";
+			const rulesPath = tempDir.join(".omp", "secrets.yml");
+			if (failure === "unreadable file") await Bun.write(path.join(rulesPath, "not-a-file"), secret);
+			else if (failure === "invalid YAML") await Bun.write(rulesPath, `- type: plain\n  content: "${secret}`);
+			else await Bun.write(rulesPath, `- type: regex\n  content: "${secret}("\n`);
+			const { server, uploads, base } = shareServer();
+			try {
+				const { exitCode, stdout, stderr } = await runSavedShare(tempDir, base, [
+					messageEntry("user", null, `private input: ${secret}`),
+				]);
+				expect(exitCode).not.toBe(0);
+				expect(uploads).toHaveLength(0);
+				expect(stdout).not.toContain("Share URL:");
+				expect(stderr).toContain("secrets.yml");
+				expect(stderr).not.toContain(secret);
+			} finally {
+				server.stop(true);
+			}
+		},
+	);
+
 	test("rejects a missing path without creating or uploading a session", async () => {
 		using tempDir = TempDir.createSync("omp-share-missing-");
 		const sessionArg = "./ghost.jsonl";

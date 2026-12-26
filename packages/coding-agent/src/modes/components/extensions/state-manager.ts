@@ -162,6 +162,8 @@ export async function loadAllExtensions(
 
 	const loadOpts = {
 		cwd,
+		// The inventory normally scans disk, but must honor a PI session's isolation.
+		extensionRoots: extensionRoots?.mode === "pi" ? extensionRoots : undefined,
 		includeDisabled: true,
 		disabledExtensions: effectiveDisabledIds,
 		isSourceDisabled: (source: SourceMeta) => resolveState(source, false, undefined).state === "disabled",

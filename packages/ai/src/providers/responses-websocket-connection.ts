@@ -1,7 +1,13 @@
 import type { IncomingMessage } from "node:http";
 import { extractHttpStatusFromError, isRecord } from "@oh-my-pi/pi-utils";
 import type { RawSseEvent, WebSocketRequestInfo } from "../types";
-import { recordSizeRefusal, rejectOversize, REQUEST_BODY_LIMIT, type RequestBudget } from "../utils/request-budget";
+import {
+	dispatchBudgetedPrompt,
+	recordSizeRefusal,
+	rejectOversize,
+	REQUEST_BODY_LIMIT,
+	type RequestBudget,
+} from "../utils/request-budget";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
 import { notifyRawSseEvent } from "../utils/sse-debug";
 import {
@@ -53,6 +59,7 @@ export interface ResponsesWebSocketTimeouts {
 export interface SerializedResponsesRequest {
 	payload: string;
 	bytes: number;
+	budget: RequestBudget;
 	/** Present only for oversized appends whose on-wire byte count is unknown. */
 	oversizedAppendBudget?: RequestBudget;
 }
@@ -115,10 +122,10 @@ export function serializeBoundedResponsesRequest(
 ): SerializedResponsesRequest | undefined {
 	const payload = JSON.stringify(frame);
 	const bytes = Buffer.byteLength(payload);
-	if (bytes <= REQUEST_BODY_LIMIT) return { payload, bytes };
+	if (bytes <= REQUEST_BODY_LIMIT) return { payload, bytes, budget };
 	if (incremental) {
 		// A compressed frame has no exact preflight size; let the peer accept or refuse it.
-		if (compression !== "none") return { payload, bytes, oversizedAppendBudget: budget };
+		if (compression !== "none") return { payload, bytes, budget, oversizedAppendBudget: budget };
 		rejectOversize(budget, bytes, true);
 	}
 	budget.httpOnly = true;
@@ -681,6 +688,7 @@ export class ResponsesWebSocketConnection {
 				cause: this.#closedError?.cause,
 			});
 		}
+		if (serialized) dispatchBudgetedPrompt(serialized.budget);
 		try {
 			socket.send(payload);
 			return request;

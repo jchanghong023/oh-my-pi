@@ -20,14 +20,22 @@
  */
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
-import { AsyncJobError, type AsyncJobManagerApi } from "../async";
+import {
+	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
+	AsyncJobError,
+	AsyncJobManager,
+	type AsyncJobManagerApi,
+	type AsyncJobRunContext,
+} from "../async";
 import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
+import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage } from "../registry/agent-registry";
 import { ensurePersistedRoster } from "../registry/persisted-agents";
 import type { AgentSession } from "../session/agent-session";
 import {
 	type ContinuingSubagents,
 	hasRestorableTurn,
+	INTERRUPTED_TURN_ERROR,
 	SESSION_ACTIVATION_CUSTOM_TYPE,
 } from "../session/exit-diagnostics";
 import type { PersistedSessionInit, SessionEntry } from "../session/session-entries";
@@ -108,8 +116,14 @@ export async function restoreSession(session: AgentSession, options: RestoreOpti
 		await session.sessionManager.flush();
 		if (session.sessionManager.getSessionFile() !== sessionFile) return { turn: false, subagents: [] };
 	}
-	if (manager) {
-		for (const revival of revivals) startRevival(session, manager, revival, revivals, options);
+	if (manager && revivals.length > 0) {
+		// If not everyone can start together, let descendants start first: a
+		// resumed parent may wait on them while holding its own slot.
+		if (revivals.length > manager.availableSlots && manager instanceof AsyncJobManager) {
+			startQueuedRevivals(session, manager, revivals, options);
+		} else {
+			for (const revival of revivals) startRevival(session, manager, revival, revivals, options);
+		}
 	}
 	if (subagents.length > 0) logger.info("Restored interrupted subagents", { ids: subagents });
 	const turn = await session.restoreInterruptedTurn(continuingOf(MAIN_AGENT_ID, revivals));
@@ -182,6 +196,64 @@ async function findRevivals(session: AgentSession, sessionFile: string): Promise
 	return revivals;
 }
 
+function startQueuedRevivals(
+	session: AgentSession,
+	manager: AsyncJobManager,
+	revivals: readonly Revival[],
+	options: RestoreOptions,
+): void {
+	const owners = new Set<string>();
+	for (const { ref } of revivals) {
+		if (ref.parentId) owners.add(ref.parentId);
+	}
+	const pending = new Map<string, () => void>();
+	for (const { id } of revivals) {
+		if (owners.has(id)) pending.set(id, manager.deferRestoredOwnerDelivery(id));
+	}
+	try {
+		for (let i = revivals.length - 1; i >= 0; i--) {
+			const revival = revivals[i]!;
+			const jobId = startRevival(session, manager, revival, revivals, options);
+			const release = pending.get(revival.id);
+			if (release) {
+				void manager.getJob(jobId)!.promise.then(release);
+				pending.delete(revival.id);
+			}
+		}
+	} finally {
+		// A failed registration leaves no run to release that owner's pending deliveries.
+		for (const release of pending.values()) release();
+	}
+}
+
+/** Wait for capacity without losing the registered id or claiming a slot while queued. */
+function waitForRevivalSlot(
+	manager: AsyncJobManagerApi,
+	signal: AbortSignal,
+	markRunning: AsyncJobRunContext["markRunning"],
+): Promise<void> {
+	const { promise, resolve, reject } = Promise.withResolvers<void>();
+	const unsubscribe = manager.onJobsChanged(() => {
+		if (manager.atCapacity) return;
+		cleanup();
+		try {
+			resolve(markRunning());
+		} catch (error) {
+			reject(error);
+		}
+	});
+	const cleanup = () => {
+		unsubscribe();
+		signal.removeEventListener("abort", onAbort);
+	};
+	const onAbort = () => {
+		cleanup();
+		reject(signal.reason);
+	};
+	signal.addEventListener("abort", onAbort, { once: true });
+	return promise;
+}
+
 /**
  * Register `revival`'s interrupted turn as a background job of its parent, telling it
  * which of its own children in `revivals` go on beside it.
@@ -192,14 +264,29 @@ function startRevival(
 	revival: Revival,
 	revivals: readonly Revival[],
 	options: RestoreOptions,
-): void {
+): string {
 	const { id, ref, sessionFile, init } = revival;
 	const steps = readStepProgress(revival.entries);
 	const continuing = continuingOf(id, revivals);
-	manager.register(
+	return manager.register(
 		"task",
 		id,
-		async ({ signal }) => {
+		async ({ jobId, signal, markRunning }) => {
+			try {
+				const admission = manager.atCapacity ? waitForRevivalSlot(manager, signal, markRunning) : markRunning();
+				if (admission) await admission;
+				signal.throwIfAborted();
+			} catch (error) {
+				// A queued revival has no live turn to persist this kill.
+				if (
+					manager.getJob(jobId)?.status === "cancelled" &&
+					signal.reason !== ASYNC_JOB_MANAGER_SHUTDOWN_REASON &&
+					signal.reason !== INTERRUPTED_TURN_ERROR
+				) {
+					await AgentLifecycleManager.global().release(id, ref, { tombstone: true });
+				}
+				throw error;
+			}
 			const result = await runSubagentFollowUpTurn({
 				id,
 				agent: persistedAgentDefinition(ref.displayName, init),
@@ -231,6 +318,6 @@ function startRevival(
 			}
 			return structuredOutput ? { text, structured: structuredOutput } : text;
 		},
-		{ id, agentId: id, ownerId: ref.parentId },
+		{ id, agentId: id, ownerId: ref.parentId, queued: true, admitted: true },
 	);
 }

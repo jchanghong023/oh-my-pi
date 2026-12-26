@@ -38,6 +38,8 @@ type SkillPromptOptions = {
 
 interface InvokeSkillCommandOptions {
 	propagateErrors?: boolean;
+	/** Keep a prompt prepared asynchronously bound to the mode and conversation that invoked it. */
+	isStillCurrent?: () => boolean;
 	queueOnly?: boolean;
 	images?: ImageContent[];
 	imageLinks?: (string | undefined)[];
@@ -190,9 +192,14 @@ export async function invokeSkillCommandFromText(
 			restoreUndeliveredList(ctx, text, options);
 			return false;
 		}
-		const promptOptions = options?.queueOnly
-			? { ...built.options, queueOnly: true, onPromptQueued: options.onPromptQueued }
-			: { ...built.options, followUps: options?.followUps };
+		if (options?.isStillCurrent?.() === false) return false;
+		const promptOptions = {
+			...built.options,
+			isStillCurrent: options?.isStillCurrent,
+			...(options?.queueOnly
+				? { queueOnly: true, onPromptQueued: options.onPromptQueued }
+				: { followUps: options?.followUps }),
+		};
 		optimistic = options?.optimistic === true && !options?.queueOnly && !ctx.session.isStreaming;
 		if (optimistic) {
 			ctx.renderOptimisticSkillMessage(
@@ -201,8 +208,8 @@ export async function invokeSkillCommandFromText(
 			);
 		}
 		reachedSession = true;
-		await ctx.session.promptCustomMessage(built.message, promptOptions);
-		return true;
+		const dispatched = await ctx.session.promptCustomMessage(built.message, promptOptions);
+		return options?.isStillCurrent === undefined || dispatched;
 	} catch (err) {
 		if (optimistic) ctx.clearOptimisticSkillMessage();
 		if (!reachedSession) restoreUndeliveredList(ctx, text, options);

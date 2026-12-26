@@ -174,12 +174,10 @@ export function StatusNotice(props: {
 	const text = stripEscapes(props.message);
 	return props.action ? (
 		<toast
-			role="omp.toast.status"
 			tone={props.delivery}
 			text={text}
 			action={props.action.act}
 			label={props.action.label}
-			term={term}
 			onAction={act => props.onAction?.(act)}
 		/>
 	) : (

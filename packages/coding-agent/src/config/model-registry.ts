@@ -604,25 +604,6 @@ export interface ModelRegistryRefreshOptions {
 
 const ASCEND_PROVIDER_ID = "ascend";
 
-/**
- * Drop fork-reserved provider sections before any models.yml consumer installs
- * endpoint overrides, credentials, or model rows. The fork owns these ids, so a
- * section for one may neither swap its base URL nor attach competing creds; it
- * is ignored silently so its configured values never reach a warning or a
- * request. Arbitrary user providers pass through untouched.
- */
-function withoutReservedProviderSections(config: ModelsConfig): ModelsConfig {
-	const providers = config.providers;
-	if (providers === undefined) return config;
-	let filtered: NonNullable<ModelsConfig["providers"]> | undefined;
-	for (const providerName of Object.keys(providers)) {
-		if (providerName.trim().toLowerCase() !== COMPANY_PROVIDER_ID) continue;
-		filtered ??= { ...providers };
-		delete filtered[providerName];
-	}
-	return filtered === undefined ? config : { ...config, providers: filtered };
-}
-
 /** Authentication material returned to legacy extensions for one model request. */
 export type ResolvedRequestAuth =
 	| {
@@ -698,7 +679,7 @@ export class ModelRegistry {
 	/** Cached detections of probe targets: the last fallback of {@link resolveProviderEndpointType}. */
 	#detectedEndpointTypes: Map<string, string> = new Map();
 	/** Shared by overlapping refreshes; an explicit pass can also resolve command credentials. */
-	#endpointProbePass: { allowCommandCredentials: boolean; pending: Promise<boolean> } | undefined;
+	#endpointProbePass: { allowCommandCredentials: boolean; provider?: string; pending: Promise<boolean> } | undefined;
 	/**
 	 * Local providers registered without a models.yml entry (ollama, llama.cpp,
 	 * lm-studio, apple). Their models sort after every other provider's, so a
@@ -1348,19 +1329,30 @@ export class ModelRegistry {
 	}
 
 	/** Fingerprint eligible targets without a fresh cached detection. */
-	async #probeEndpointTypes(allowCommandCredentials: boolean): Promise<boolean> {
+	async #probeEndpointTypes(allowCommandCredentials: boolean, provider?: string): Promise<boolean> {
+		if (
+			provider !== undefined &&
+			!this.#configEndpointProbes.has(provider) &&
+			!this.#runtimeEndpointProbes.has(provider)
+		) {
+			return false;
+		}
 		const active = this.#endpointProbePass;
 		if (active) {
-			if (!allowCommandCredentials || active.allowCommandCredentials) return active.pending;
-			// The passive pass cannot satisfy an explicit refresh. Let it cache its
-			// results before checking the command-backed targets it skipped.
+			if (
+				(active.provider === undefined || active.provider === provider) &&
+				(!allowCommandCredentials || active.allowCommandCredentials)
+			) {
+				return active.pending;
+			}
+			// Let the previous pass cache its results before probing targets it did not cover.
 			const changed = await active.pending;
-			return (await this.#probeEndpointTypes(true)) || changed;
+			return (await this.#probeEndpointTypes(allowCommandCredentials, provider)) || changed;
 		}
-		const pending = this.#runEndpointProbes(allowCommandCredentials).finally(() => {
+		const pending = this.#runEndpointProbes(allowCommandCredentials, provider).finally(() => {
 			this.#endpointProbePass = undefined;
 		});
-		this.#endpointProbePass = { allowCommandCredentials, pending };
+		this.#endpointProbePass = { allowCommandCredentials, provider, pending };
 		return pending;
 	}
 
@@ -1374,11 +1366,40 @@ export class ModelRegistry {
 		return false;
 	}
 
-	async #runEndpointProbes(allowCommandCredentials: boolean): Promise<boolean> {
+	#isUnambiguousEndpointProbe(
+		provider: string,
+		target: EndpointProbeTarget,
+		allowCommandCredentials: boolean,
+	): boolean {
+		const configured = this.#configEndpointProbes.get(provider);
+		const runtime = this.#runtimeEndpointProbes.get(provider);
+		if (target !== (configured ?? runtime)) return false;
+		// Request auth is provider-wide. When the name also routes to a different
+		// configured or extension endpoint, it cannot identify either probe's key.
+		const configuredBase = this.#providerOverrides.get(provider)?.baseUrl;
+		if (configuredBase !== undefined && configuredBase !== target.baseUrl) return false;
+		const runtimeBase = this.#runtimeRegistrations.findLast(
+			({ name, config }) => name === provider && config.baseUrl !== undefined,
+		)?.config.baseUrl;
+		if (runtimeBase !== undefined && runtimeBase !== target.baseUrl) return false;
+		if (allowCommandCredentials) {
+			// A route-only registration does not replace the provider key installed earlier.
+			const keyRegistration = this.#runtimeRegistrations.findLast(
+				({ name, config }) => name === provider && !!config.apiKey,
+			);
+			if (keyRegistration && keyRegistration.config.baseUrl !== target.baseUrl) return false;
+		}
+		const overrideBase = this.#runtimeProviderOverrides.get(provider)?.baseUrl;
+		return overrideBase === undefined || overrideBase === target.baseUrl;
+	}
+
+	async #runEndpointProbes(allowCommandCredentials: boolean, onlyProvider?: string): Promise<boolean> {
 		const pending: Promise<boolean>[] = [];
 		for (const targets of [this.#configEndpointProbes, this.#runtimeEndpointProbes]) {
 			for (const [provider, target] of targets) {
-				if (this.#isProviderDisabled(provider)) continue;
+				if ((onlyProvider !== undefined && provider !== onlyProvider) || this.#isProviderDisabled(provider))
+					continue;
+				if (!this.#isUnambiguousEndpointProbe(provider, target, allowCommandCredentials)) continue;
 				if (!allowCommandCredentials && this.#probeUsesCommandCredentials(provider, target)) continue;
 				if (readEndpointTypeDetection(provider, target.baseUrl, this.#cacheDbPath)) continue;
 				pending.push(this.#probeEndpointType(provider, target, allowCommandCredentials));
@@ -1395,10 +1416,13 @@ export class ModelRegistry {
 		allowCommandCredentials: boolean,
 	): Promise<boolean> {
 		try {
-			const headers: Record<string, string> = { ...(await resolveConfigHeaders(target.headers)) };
-			const apiKey = allowCommandCredentials
-				? await this.getApiKeyForProvider(provider)
-				: await passiveEndpointProbeAuth.run(true, () => this.getApiKeyForProvider(provider));
+			const resolveKey = () => this.getApiKeyForProvider(provider, undefined, { baseUrl: target.baseUrl });
+			const [apiKey, configuredHeaders] = await Promise.all([
+				allowCommandCredentials ? resolveKey() : passiveEndpointProbeAuth.run(true, resolveKey),
+				resolveConfigHeaders(target.headers),
+			]);
+			if (!this.#isUnambiguousEndpointProbe(provider, target, allowCommandCredentials)) return false;
+			const headers: Record<string, string> = { ...configuredHeaders };
 			if (isDiscoveryBearerApiKey(apiKey)) headers.Authorization = `Bearer ${apiKey}`;
 			const detection = await probeEndpointType(this.#discoveryFetch(provider), target.baseUrl, headers);
 			if (!detection) return false;
@@ -1787,12 +1811,13 @@ export class ModelRegistry {
 				this.#suppressedSelectors.delete(selector);
 			}
 		}
-		await this.#refreshRuntimeDiscoveries(
-			strategy,
-			new Set([providerId]),
-			undefined,
-			options?.refreshCommandCredentials === true,
-		);
+		const explicit = options?.refreshCommandCredentials === true;
+		const probes =
+			explicit && !this.#staticCatalogOnly && strategy !== "offline"
+				? this.#probeEndpointTypes(true, providerId)
+				: undefined;
+		await this.#refreshRuntimeDiscoveries(strategy, new Set([providerId]), undefined, explicit);
+		if (probes && (await probes)) this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
 		// #reloadStaticModels above may have rebuilt #models from static sources,
 		// dropping models previously discovered by OTHER runtime providers (their
 		// fetchDynamicModels results live only in #models + the SQLite cache, not
@@ -2257,13 +2282,12 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Local company eligibility: `true`/`false` when this registry resolves the
-	 * company lane from client settings, or `undefined` when a broker-backed
-	 * gateway must use the ordinary credential store instead. An absent local
-	 * lane stays fail-closed (`false`), never broker-authenticated.
+	 * In the client-side company lane, authentication depends on the Claude
+	 * snapshot. A custom provider named `company` in ordinary mode, or a
+	 * broker-backed gateway, uses the ordinary credential store.
 	 */
 	#localCompanyEligibility(): boolean | undefined {
-		if (this.#ignoreLocalModelConfig) return undefined;
+		if (this.#ignoreLocalModelConfig || !isCompanyLaneActive()) return undefined;
 		return this.#companyConfig() !== undefined;
 	}
 
@@ -3348,7 +3372,19 @@ export class ModelRegistry {
 			};
 		}
 
-		const value = withoutReservedProviderSections(loadedValue);
+		const skipped = [...skippedModelsConfigEntries(loadedValue)];
+		let providers: ModelsConfig["providers"];
+		if (isCompanyLaneActive()) {
+			for (const name of Object.keys(loadedValue.providers ?? {})) {
+				if (name.trim().toLowerCase() !== COMPANY_PROVIDER_ID) continue;
+				providers ??= { ...loadedValue.providers };
+				delete providers[name];
+				skipped.push(
+					`Provider "${name}" is reserved in company intranet mode; rename it to use the custom provider.`,
+				);
+			}
+		}
+		const value = providers === undefined ? loadedValue : { ...loadedValue, providers };
 
 		for (const keyPath of getUnknownCompatKeys(value)) {
 			if (this.#warnedCompatKeys.has(keyPath)) continue;
@@ -3385,6 +3421,10 @@ export class ModelRegistry {
 				baseUrlApis.add(providerApi);
 			}
 			const baseUrlScope = baseUrlApis.size > 0 ? [...baseUrlApis] : undefined;
+			const bareDiscoveryBaseUrl =
+				providerConfig.discovery?.type === "openai-models-list" && providerConfig.discovery.injectV1 === false
+					? normalizeBareDiscoveryBaseUrl(providerConfig.baseUrl)
+					: undefined;
 			// Always set overrides when baseUrl/headers/apiKey/authHeader/compat/disableStrictTools/guardrail*/transport are present
 			if (
 				providerConfig.baseUrl ||
@@ -3404,10 +3444,7 @@ export class ModelRegistry {
 					baseUrl:
 						providerConfig.discovery?.type === "litellm"
 							? normalizeLiteLLMDiscoveryBaseUrl(providerConfig.baseUrl)
-							: providerConfig.discovery?.type === "openai-models-list" &&
-								  providerConfig.discovery.injectV1 === false
-								? normalizeBareDiscoveryBaseUrl(providerConfig.baseUrl)
-								: providerConfig.baseUrl,
+							: (bareDiscoveryBaseUrl ?? providerConfig.baseUrl),
 					headers: providerConfig.headers,
 					apiKey: providerConfig.apiKey,
 					authHeader: providerConfig.authHeader,
@@ -3432,7 +3469,7 @@ export class ModelRegistry {
 					: undefined;
 			if (probeBaseUrl) {
 				this.#configEndpointProbes.set(providerName, {
-					baseUrl: probeBaseUrl,
+					baseUrl: bareDiscoveryBaseUrl ?? probeBaseUrl,
 					headers: providerConfig.headers,
 					config: providerConfig,
 				});
@@ -3480,7 +3517,6 @@ export class ModelRegistry {
 
 		// Skipped entries stay an error, so it reaches the user where a rejected file's does;
 		// the entries that passed still load.
-		const skipped = skippedModelsConfigEntries(value);
 		let skippedError: ConfigError | undefined;
 		if (skipped.length > 0) {
 			const err = new Error(skipped.join("\n"));
@@ -4748,8 +4784,9 @@ export class ModelRegistry {
 			);
 			// An offline pass only reads the cache: a missing row means "not fetched
 			// yet" (a cold, credential-scoped namespace), not an unreachable provider.
-			const status =
-				result.source === "cache"
+			const status = result.fetchAuthRejected
+				? "unauthenticated"
+				: result.source === "cache"
 					? "cached"
 					: result.source === "bundled" && result.stale && strategy !== "offline"
 						? "unavailable"
@@ -5963,7 +6000,7 @@ export class ModelRegistry {
 	 * Catalog inspection never executes command-backed values.
 	 */
 	async getProviderHeaders(provider: string): Promise<Record<string, string> | undefined> {
-		if (provider === COMPANY_PROVIDER_ID) return undefined;
+		if (provider === COMPANY_PROVIDER_ID && isCompanyLaneActive()) return undefined;
 		const resolver = createConfigHeaderResolver([
 			this.#providerOverrides.get(provider)?.headers,
 			this.#runtimeProviderOverrides.get(provider)?.headers,
@@ -6281,8 +6318,13 @@ export class ModelRegistry {
 	}
 
 	#registerProvider(providerName: string, config: ProviderConfigInput, sourceId: string | undefined): void {
-		if (providerName.trim().toLowerCase() === COMPANY_PROVIDER_ID) {
-			throw new Error(`Provider "${providerName}" is reserved by this fork and cannot be registered.`);
+		if (
+			providerName.trim().toLowerCase() === COMPANY_PROVIDER_ID &&
+			(this.#ignoreLocalModelConfig || isCompanyLaneActive())
+		) {
+			throw new Error(
+				`Provider "${providerName}" is reserved for the company intranet model lane and cannot be registered.`,
+			);
 		}
 		if (config.streamSimple && !config.api) {
 			throw new Error(`Provider ${providerName}: "api" is required when registering streamSimple.`);

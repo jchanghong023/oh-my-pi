@@ -13,7 +13,7 @@
 ### Fixed
 
 - Windows 启动不再额外创建一组按逻辑处理器数量分配的异步调度线程，降低多开时的内存提交压力。
-- Linux 内网语法缓存与 OMP 使用相同的共享内存目录校验和持久目录回退规则。
+- On Linux intranet, grammar installation and loading agree on the persistent fallback when either native or grammar cache directories in shared memory are unavailable.
 - On Windows, direnv preserves separate PATH entries and drive letters when adding or removing directories.
 - PTY launch failures identify the executable that could not be started.
 - Built-in `rsync` keeps a completed transfer's result if cancellation arrives after that result is decided.

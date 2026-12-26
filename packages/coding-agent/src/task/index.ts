@@ -1104,7 +1104,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 
 	#getSpawnSemaphore(): Semaphore {
 		const max =
-			this.session.getAgentSession?.()?.taskConcurrencyOverride ?? cfgTaskMaxConcurrency.get(this.session.settings);
+			this.session.asyncJobManager?.taskConcurrencyOverride ?? cfgTaskMaxConcurrency.get(this.session.settings);
 		if (this.#spawnSemaphore) {
 			this.#spawnSemaphore.resize(max);
 		} else {

@@ -4,6 +4,7 @@ import * as path from "node:path";
 import type { AgentMessage, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import * as ai from "@oh-my-pi/pi-ai";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { CompactFileDiff, type CompactDiffContext } from "@oh-my-pi/pi-coding-agent/modes/compact-file-diff";
 import type { ToolExecutionUpdateEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
@@ -29,6 +30,7 @@ function makeDiff(
 	updates: readonly ToolExecutionUpdateEvent[] = [],
 	sessionManager = SessionManager.inMemory(process.cwd()),
 	focus?: { node?: UiNode },
+	expandKey: () => string = () => "Ctrl+O",
 ): CompactFileDiff {
 	const field = new UiNode("editor", {});
 	const ctx: CompactDiffContext = {
@@ -42,13 +44,7 @@ function makeDiff(
 		composer: { field, completing: () => false },
 		hyperlinks: () => true,
 	};
-	return new CompactFileDiff(
-		ctx,
-		availableRows,
-		() => sessionManager.branchNavigationRevision,
-		undefined,
-		() => "Ctrl+O",
-	);
+	return new CompactFileDiff(ctx, availableRows, () => sessionManager.branchNavigationRevision, undefined, expandKey);
 }
 
 function editEvent(id: string, file: string, diff = "@@ -1 +1 @@\n-old\n+new\n") {
@@ -423,7 +419,22 @@ describe("CompactFileDiff live rendering", () => {
 		expect(text(replay)).toBe(latest);
 	});
 
-	it("applies a hosted fetch boundary when Cursor declares it after local write results", () => {
+	it("preserves the one-row change summary without advertising a disabled expand key", () => {
+		initTheme();
+		const live = makeDiff(
+			() => 1,
+			[],
+			[],
+			undefined,
+			undefined,
+			() => "",
+		);
+		deliver(live, editEvent("parser", path.resolve("parser.ts")));
+		expect(text(live)).toMatch(/修改.*parser\.ts.*\+1\/-1/);
+		expect(text(live)).not.toMatch(/Ctrl\+O|展开/);
+	});
+
+	it("replaces the old batch as soon as a write follows a streamed hosted fetch", () => {
 		initTheme();
 		const messages: AgentMessage[] = [
 			{ role: "user", content: "Write, fetch documentation, then write", timestamp: 1 },
@@ -434,15 +445,70 @@ describe("CompactFileDiff live rendering", () => {
 		const fetch = { toolCallId: "hosted-fetch", toolName: "web_fetch" };
 
 		deliver(live, before);
+		const streamedCall = (call: typeof fetch) => ({ ...toolCall(call), [kCursorExecResolved]: true as const });
+		const announcement = {
+			...createAssistantMessage(""),
+			content: [streamedCall(before), streamedCall(fetch)],
+			timestamp: 2,
+		};
+		deliver(live, {
+			type: "message_update",
+			message: announcement,
+			assistantMessageEvent: { type: "toolcall_start", contentIndex: 1, partial: announcement },
+		});
+		expect(text(live)).toContain("before-fetch.ts"); // A boundary alone does not clear the preview.
 		deliver(live, after);
-		expect(text(live)).toMatch(/before-fetch\.ts[\s\S]*after-fetch\.ts/);
-		declare(live, messages, toolCall(before), toolCall(fetch), toolCall(after));
 		const current = text(live);
 		expect(current).toContain("after-fetch.ts");
 		expect(current).not.toContain("before-fetch.ts");
 
+		declare(live, messages, toolCall(before), toolCall(fetch), toolCall(after));
 		messages.push(resultMessage(before, 3), resultMessage(after, 4));
 		const replay = makeDiff(() => 30, messages);
+		replay.restore(messages);
+		expect(text(replay)).toBe(current);
+	});
+
+	it("replaces the previous batch with the files a partially rejected Sloppy edit actually wrote", async () => {
+		initTheme();
+		using tmp = TempDir.createSync("compact-partial-edit-");
+		await Bun.write(tmp.join("written.ts"), "const b = 1;\n");
+		await Bun.write(tmp.join("rejected.ts"), "const c = 1;\n");
+		const messages: AgentMessage[] = [{ role: "user", content: "Edit, read, then edit again", timestamp: 1 }];
+		const manager = SessionManager.inMemory(tmp.path());
+		const live = makeDiff(() => 30, messages, [], manager);
+		const old = editEvent("old", tmp.join("previous.ts"));
+		const read = { toolCallId: "separator", toolName: "read" };
+		const call = { toolCallId: "partial-edit", toolName: "edit" };
+		declare(live, messages, toolCall(old), toolCall(read), toolCall(call));
+		deliver(live, old);
+		expect(text(live)).toContain("previous.ts");
+
+		const result = await new EditTool(toolSession(tmp.path()), "sloppy").execute(call.toolCallId, {
+			input: [
+				"@@:open written.ts",
+				"@@:find",
+				"const b = 1;",
+				"@@:rep",
+				"const b = 2;",
+				"@@:open rejected.ts",
+				"@@:find",
+				"no match",
+				"@@:rep",
+				"const c = 2;",
+			].join("\n"),
+		});
+		expect(result.isError).toBe(true);
+		expect(await Bun.file(tmp.join("written.ts")).text()).toBe("const b = 2;\n");
+		expect(await Bun.file(tmp.join("rejected.ts")).text()).toBe("const c = 1;\n");
+		const partial = { type: "tool_execution_end", ...call, isError: true, result } as const;
+		deliver(live, partial);
+		const current = text(live);
+		expect(current).toMatch(/written\.ts[\s\S]*const b = 2/);
+		expect(current).not.toMatch(/previous\.ts|rejected\.ts/);
+
+		messages.push(resultMessage(old, 3), resultMessage(partial, 4));
+		const replay = makeDiff(() => 30, messages, [], manager);
 		replay.restore(messages);
 		expect(text(replay)).toBe(current);
 	});

@@ -26,6 +26,9 @@ import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-s
 import { $which, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { DEFAULT_SHARE_URL } from "@oh-my-pi/pi-wire";
 import { $ } from "bun";
+import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../commands/settings";
+import type { Settings } from "../config/settings";
+import { buildSecretObfuscator } from "../secrets";
 import { obfuscateToolArguments } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { SecretValueSet } from "../secrets/placeholder";
@@ -401,12 +404,20 @@ function redactShareMessage(
 ): AgentMessage {
 	switch (message.role) {
 		case "user":
+			return {
+				...message,
+				// The static viewer uses content, not the unprojected composer or IRC body.
+				richText: undefined,
+				parentIrc: undefined,
+				providerPayload: undefined,
+				content: redactShareContent(o, message.content, sharedRegexSecretValues),
+			};
 		case "developer":
 			return {
 				...message,
 				providerPayload: undefined,
 				content: redactShareContent(o, message.content, sharedRegexSecretValues),
-			} as AgentMessage;
+			};
 		case "custom":
 		case "hookMessage":
 			return {
@@ -508,16 +519,55 @@ function redactShareMessage(
 	}
 }
 
+/** Apply the built-in share policy independently of live-session secret protection. */
+export async function shareConfiguredSession(
+	sm: SessionManager,
+	settings: Settings,
+	options?: Pick<ShareSessionOptions, "state" | "store" | "obfuscator"> & { signal?: AbortSignal },
+): Promise<{ url: string; status: string }> {
+	const redactSecrets = cfgShareRedactSecrets.get(settings);
+	const serverUrl = cfgShareServerUrl.get(settings);
+	const store = options?.store ?? cfgShareStore.get(settings);
+	let data = buildSessionData(sm, options?.state);
+	if (redactSecrets) {
+		const agentDir = settings.getAgentDir();
+		const obfuscator = await buildSecretObfuscator({
+			cwd: sm.getCwd(),
+			agentDir,
+			keyDir: agentDir,
+			includeScanner: true,
+			strictConfig: true,
+			namedSecrets: options?.obfuscator?.getNamedSecrets(),
+		});
+		if (!obfuscator) throw new Error("Share secret redaction is unavailable.");
+		data = redactSessionDataForShare(obfuscator, data);
+	}
+	options?.signal?.throwIfAborted();
+	const result = await uploadShareSnapshot(data, serverUrl, store);
+	const lines = [`Share URL: ${result.url}`];
+	if (result.gistUrl) lines.push(`Gist: ${result.gistUrl}`);
+	if (!redactSecrets) lines.push("Warning: secret redaction was disabled for this share.");
+	if (result.truncated) lines.push("Note: large content was trimmed to fit the share size limit.");
+	return { url: result.url, status: lines.join("\n") };
+}
+
 /** Share the session; uploads to the share server unless `options.store` is `"gist"`. */
 export async function shareSession(sm: SessionManager, options?: ShareSessionOptions): Promise<ShareSessionResult> {
-	const data = buildShareSnapshot(sm, options);
+	return uploadShareSnapshot(buildShareSnapshot(sm, options), options?.serverUrl, options?.store);
+}
+
+async function uploadShareSnapshot(
+	data: SessionData,
+	serverUrl: string | undefined,
+	store: ShareStore | undefined,
+): Promise<ShareSessionResult> {
 	const keyBytes = new Uint8Array(SHARE_KEY_BYTES);
 	crypto.getRandomValues(keyBytes);
 	const key = await crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["encrypt"]);
 	const keyText = Buffer.from(keyBytes).toString("base64url");
-	const base = normalizeShareServerUrl(options?.serverUrl);
+	const base = normalizeShareServerUrl(serverUrl);
 
-	if (options?.store === "gist") {
+	if (store === "gist") {
 		const forGist = await sealToFit(key, data, GIST_MAX_SEALED_BYTES);
 		const gist = await tryCreateGist(forGist.sealed);
 		if (gist) {

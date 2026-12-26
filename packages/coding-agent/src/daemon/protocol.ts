@@ -20,6 +20,8 @@ export const DAEMON_PROTOCOL_VERSION = 1;
 /** Additive capability; logging alone never requests an upgrade. */
 export const DAEMON_RUNTIME_LOGS_CAP = "runtime-logs";
 export const DAEMON_RUNTIME_LOGS_VERSION = 1;
+/** Error frames may carry a verified reference to a locally registered transcript. */
+export const DAEMON_REGISTERED_LOG_SESSIONS_CAP = "registered-log-sessions";
 /** A distinct line prefix lets the receiver enforce the tighter log limit before decoding JSON. */
 export const DAEMON_RUNTIME_LOGS_PREFIX = "runtime-logs ";
 export const DAEMON_RUNTIME_LOGS_MAX_FRAME_BYTES = 256 * 1024;

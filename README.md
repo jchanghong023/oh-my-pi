@@ -150,6 +150,8 @@ The [settings reference](docs/settings.md) and [keyboard shortcuts reference](do
 | `/maxconcurrency` | Show or temporarily set this session's subagent concurrency limit (1–100); `/maxconcurrency reset` restores the configured value. Raising it above 32 also raises this session's shared background-job budget to match. |
 | `tui.titleState` | Defaults to `true` in ordinary mode and `false` in company intranet mode. |
 | `advisor.immuneTurns` | Defaults to **10** primary steps, not upstream's 3. During this cooldown, further concerns do not interrupt the main agent; blockers can still interrupt. |
+| `secrets.enabled` | Defaults to `off`: a password or key pasted into a prompt can be sent as plain text. In `/settings`, set **Hide Secrets** to `auto` or `on` to hide detected secrets on paste. |
+| `lsp.enabled` | Defaults to `false`. Enable **LSP** in `/settings` to use language servers for features such as finding definitions or renaming symbols. |
 
 ## Every tool, _benchmaxxed_.
 

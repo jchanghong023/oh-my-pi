@@ -576,7 +576,11 @@ export class UiHelpers {
 		const transcript = ctx.shell.transcript;
 		const { viewSession } = ctx;
 		// Preserved: message_start handler owns this lifecycle (see #783)
-		if (!resume) ctx.pendingTools.clear();
+		if (!resume) {
+			ctx.pendingTools.clear();
+			if (!replica) ctx.eventController?.resetPendingRequestsForReplay();
+		}
+		const activeRunStartedAt = !resume && !replica ? viewSession.runStartedAt : undefined;
 		const activeFrames = new Map(
 			ctx.viewSession.activeToolExecutionUpdates?.().map(event => [event.toolCallId, event.partialResult]),
 		);
@@ -921,20 +925,28 @@ export class UiHelpers {
 				const request = showsUsage(requestItems, "request")
 					? requestUsage(message, turnUsage.startedAt, requestItems)
 					: undefined;
-				// Selected items with nothing to show (no cache reads, no ttft) draw no empty row.
-				// A still-open run hands its timed row to the controller, which prints it at the run's end.
-				if (request && usageMetrics(request).length > 0 && viewSession.runStartedAt !== undefined) {
-					ctx.eventController?.inheritPendingRequest(
+				// Only the active run's timed rows wait for its end; earlier replies keep their rows in place.
+				// Use the local completion stamp, not the request timestamp supplied by the provider.
+				const drawable = request && usageMetrics(request).length > 0 ? request : undefined;
+				if (
+					drawable?.turnElapsedMs !== undefined &&
+					drawable.items.has("request.delta") &&
+					activeRunStartedAt !== undefined &&
+					message.completedAt !== undefined &&
+					message.completedAt >= activeRunStartedAt &&
+					ctx.eventController
+				) {
+					ctx.eventController.inheritPendingRequest(
 						message,
 						turnUsage.startedAt,
-						request,
+						drawable,
 						undefined,
 						stepSummaries?.get(message.timestamp),
 					);
 					pendingUsage = undefined;
 					pendingReadUsageCallIds = undefined;
 				} else {
-					pendingUsage = request && usageMetrics(request).length > 0 ? request : undefined;
+					pendingUsage = drawable;
 					pendingReadUsageCallIds = pendingUsage ? groupedReadUsageCallIds(message) : undefined;
 				}
 			} else if (message.role === "toolResult") {
@@ -1154,35 +1166,30 @@ export class UiHelpers {
 	 * Fast-path history rewind (esc-esc branch, /tree rewind to an ancestor): drop the blocks
 	 * at/after `message` in place instead of the destructive full replay. Rows already in
 	 * terminal scrollback cannot change, so this works only while every dropped block is still on
-	 * screen; returns false when the caller must fall back to
+	 * screen; returns no context when the caller must fall back to
 	 * `renderInitialMessages({ clearTerminalHistory: true })`.
 	 *
 	 * Callers must have already rewound the session so that `message` and everything after it
 	 * are no longer part of the view session's transcript.
 	 */
-	truncateTranscriptFromMessage(message: AgentMessage): boolean {
-		if (!this.#editableInPlace()) return false;
-		const context = this.#transcriptContext();
+	truncateTranscriptFromMessage(message: AgentMessage): SessionContext | undefined {
+		if (!this.#editableInPlace()) return undefined;
+		const context = this.transcriptContext();
 		// The cut message still present means the session was not actually rewound past it.
-		if (context.messages.includes(message)) return false;
-		return this.#truncateAt(message, context);
-	}
-
-	/** The view session's transcript messages, as a replay draws them. */
-	transcriptMessages(): readonly AgentMessage[] {
-		return this.#transcriptContext().messages;
+		if (context.messages.includes(message)) return undefined;
+		return this.#truncateAt(message, context) ? context : undefined;
 	}
 
 	/**
 	 * Fast path after a fork onto a prefix of the shown history (a turn's fork action): the new
 	 * session's transcript is `shown` cut short, so the blocks past the kept prefix are dropped in
 	 * place, as a rewind drops them, instead of replaying the whole history; a fork that kept all of
-	 * it leaves the transcript as it is. `shown` is {@link transcriptMessages} from before the fork.
-	 * Returns false when the caller must fall back to `renderInitialMessages({ clearTerminalHistory: true })`.
+	 * it leaves the transcript as it is. `shown` is the transcript from before the fork.
+	 * Returns no context when the caller must fall back to `renderInitialMessages({ clearTerminalHistory: true })`.
 	 */
-	keepTranscriptPrefix(shown: readonly AgentMessage[]): boolean {
-		if (!this.#editableInPlace()) return false;
-		const context = this.#transcriptContext();
+	keepTranscriptPrefix(shown: readonly AgentMessage[]): SessionContext | undefined {
+		if (!this.#editableInPlace()) return undefined;
+		const context = this.transcriptContext();
 		const kept = context.messages;
 		// Messages a context build derives from entries (custom messages, summaries) are new objects each build.
 		let common = 0;
@@ -1195,14 +1202,16 @@ export class UiHelpers {
 		// Past the shared history the fork may only add what draws nothing (a hidden context message).
 		for (let i = common; i < kept.length; i++) {
 			const message = kept[i]!;
-			if (message.role !== "custom" || message.display) return false;
+			if (message.role !== "custom" || message.display) return undefined;
 		}
 		// The first dropped message that draws is where the cut goes.
 		for (let i = common; i < shown.length; i++) {
 			const message = shown[i]!;
-			if (message.role !== "custom" || message.display) return this.#truncateAt(message, context);
+			if (message.role !== "custom" || message.display) {
+				return this.#truncateAt(message, context) ? context : undefined;
+			}
 		}
-		return true;
+		return context;
 	}
 
 	/** Whether the shown transcript may be edited in place of a replay. */
@@ -1213,10 +1222,13 @@ export class UiHelpers {
 		return ctx.pendingTools.size === 0;
 	}
 
-	#transcriptContext(): SessionContext {
-		return this.ctx.viewSession.buildTranscriptSessionContext({
+	/** The viewed session's transcript, using the same history options as a full replay. */
+	transcriptContext(): SessionContext {
+		const session = this.ctx.viewSession;
+		return session.buildTranscriptSessionContext({
 			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
 			includeLiveTranscript: true,
+			keepInFlightToolCalls: session.isStreaming,
 		});
 	}
 
@@ -1428,13 +1440,7 @@ export class UiHelpers {
 		const transcript = ctx.shell.transcript;
 		const session = ctx.viewSession;
 		const superseded = () => generation !== this.#replayGeneration || ctx.viewSession !== session;
-		// Collapsed replay keeps in-flight calls so pending tools remain routable during mid-turn rebuilds.
-		const buildContext = (): SessionContext =>
-			ctx.viewSession.buildTranscriptSessionContext({
-				collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
-				includeLiveTranscript: true,
-				keepInFlightToolCalls: ctx.viewSession.isStreaming,
-			});
+		const buildContext = () => this.transcriptContext();
 		const parked = options.focus && this.#parked?.session === session ? this.#parked : undefined;
 		let context = buildContext();
 

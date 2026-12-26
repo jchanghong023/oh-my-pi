@@ -480,22 +480,12 @@ export class ModelControls {
 	}
 
 	async #getScopedModelsWithApiKey(): Promise<Array<{ model: Model; thinkingLevel?: ThinkingLevel }>> {
-		const apiKeysByProvider = new Map<string, string | undefined>();
+		const { modelRegistry, sessionId } = this.#host;
+		const id = sessionId();
 		const result: Array<{ model: Model; thinkingLevel?: ThinkingLevel }> = [];
 
 		for (const scoped of this.scopedModels) {
-			const provider = scoped.model.provider;
-			let apiKey: string | undefined;
-			if (apiKeysByProvider.has(provider)) {
-				apiKey = apiKeysByProvider.get(provider);
-			} else {
-				apiKey = await this.#host.modelRegistry.getApiKeyForProvider(provider, this.#host.sessionId());
-				apiKeysByProvider.set(provider, apiKey);
-			}
-
-			if (apiKey) {
-				result.push(scoped);
-			}
+			if (await modelRegistry.getApiKey(scoped.model, id)) result.push(scoped);
 		}
 
 		return result;
@@ -812,6 +802,23 @@ export class ModelControls {
 		this.#resolveAutoThinkingLevel(effort);
 	}
 
+	#chillaxFloor(): Effort | undefined {
+		if (!this.#host.magicKeywordEnabled("chillax")) return undefined;
+		const model = this.#model;
+		return model?.reasoning && takesPerMessageEffort(model) ? minimumSupportedEffort(model) : undefined;
+	}
+
+	#chillaxLowersPinnedEffort(floor: Effort): boolean {
+		const current = toReasoningEffort(this.#thinkingLevel);
+		return current !== undefined && THINKING_EFFORTS.indexOf(floor) < THINKING_EFFORTS.indexOf(current);
+	}
+
+	/** Preview a queued `chillax` request; its changes to the session wait until dispatch. */
+	previewChillaxReasoning(): Effort | undefined {
+		const floor = this.#chillaxFloor();
+		return floor !== undefined && (this.#autoThinking || this.#chillaxLowersPinnedEffort(floor)) ? floor : undefined;
+	}
+
 	/**
 	 * Apply a `chillax` keyword in `promptText`: drop effort to the model's
 	 * lowest supported level from the next request on. Only models that take
@@ -822,19 +829,14 @@ export class ModelControls {
 	 * @returns Whether the keyword applied, so auto classification must not run for the turn.
 	 */
 	applyChillax(promptText: string): boolean {
-		if (!this.#host.magicKeywordEnabled("chillax") || !containsMagicKeyword(promptText, "chillax")) return false;
-		const model = this.#model;
-		if (!model?.reasoning || !takesPerMessageEffort(model)) return false;
-		const floor = minimumSupportedEffort(model);
+		if (!containsMagicKeyword(promptText, "chillax")) return false;
+		const floor = this.#chillaxFloor();
 		if (floor === undefined) return false;
 		if (this.#autoThinking) {
 			this.#resolveAutoThinkingLevel(floor);
 			return true;
 		}
-		const current = toReasoningEffort(this.#thinkingLevel);
-		if (current !== undefined && THINKING_EFFORTS.indexOf(floor) < THINKING_EFFORTS.indexOf(current)) {
-			this.setThinkingLevel(floor);
-		}
+		if (this.#chillaxLowersPinnedEffort(floor)) this.setThinkingLevel(floor);
 		return true;
 	}
 

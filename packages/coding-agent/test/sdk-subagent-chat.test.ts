@@ -11,6 +11,7 @@ import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my
 import { createSessionCommands } from "@oh-my-pi/pi-coding-agent/sdk-commands";
 import { type AgentSession, CollabReplicaTurnError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import { compressMessages } from "@oh-my-pi/pi-coding-agent/session/compress-role";
 import { computeSessionContextBreakdown } from "@oh-my-pi/pi-coding-agent/session/context-usage-runtime";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
@@ -512,7 +513,10 @@ describe("SDK subagent chat", () => {
 				toolNames: [],
 			});
 			await session.prompt("Report the result.");
-			if (cap) await session.prompt("And the port?");
+			if (cap) {
+				session.freshSession();
+				await session.prompt("And the port?");
+			}
 			expect(session.messages.some(m => m.role === "assistant" && textOf(m) === log)).toBe(true);
 		}
 		expect(compressor.calls).toHaveLength(1);
@@ -527,21 +531,250 @@ describe("SDK subagent chat", () => {
 		expect(bodies[2]).toContain(log);
 	});
 
-	it("does not dispatch a request if the fixed rules exceed the cap, and remains cancellable", async () => {
+	it.each([
+		{ cap: 4_000, logCopies: 3_500, sameOrigin: true, label: "same gateway's token limit" },
+		{ cap: 100_000, logCopies: 12_000, sameOrigin: true, label: "same gateway's byte limit" },
+		{ cap: 4_000, logCopies: 12_000, sameOrigin: false, label: "independent gateway's own window" },
+	])("fits role summary uploads to the $label", async ({ cap, logCopies, sameOrigin }) => {
+		const model = buildModel({
+			id: "chat",
+			name: "Chat",
+			api: "openai-completions",
+			provider: "summary-gateway",
+			baseUrl: "https://summary-gateway.invalid/chat",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 4096,
+		});
+		const compressor = {
+			...model,
+			id: "summary",
+			baseUrl: sameOrigin ? "https://summary-gateway.invalid/summary" : "https://independent-summary.invalid/v1",
+		};
+		kit.authStorage.keys.setRuntime(model.provider, "test-key");
+		vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue([model, compressor]);
+		const options = quietOptions({ modelRoles: { compress: `${compressor.provider}/${compressor.id}` } });
+		options.settings.maxContext = cap;
+		const session = await kit.start({ ...options, model });
+		const bodies = captureFetchBodies(undefined, { url: compressor.baseUrl });
+		const text = `FIRST-FINDING ${" server evidence".repeat(logCopies)} LAST-FINDING`;
+
+		expect(await compressMessages(session, [{ role: "user", content: text, timestamp: Date.now() }])).toBe("ok");
+		expect(bodies[0]).toContain("FIRST-FINDING");
+		expect(bodies.at(-1)).toContain("LAST-FINDING");
+		if (sameOrigin) {
+			expect(bodies.length).toBeGreaterThan(1);
+			for (const body of bodies) expect(Buffer.byteLength(body)).toBeLessThanOrEqual(100_000);
+		} else {
+			expect(bodies).toHaveLength(1);
+			expect(bodies[0]).toContain(text);
+			expect(Buffer.byteLength(bodies[0]!)).toBeGreaterThan(100_000);
+		}
+	});
+
+	it("prepares a handoff from over-window history without losing the goal, decision or focus", async () => {
+		const model = createMockModel({
+			contextWindow: 128_000,
+			handler: { content: ["## Goal\nFinish the route inventory."] },
+		});
+		const sessionManager = SessionManager.inMemory(kit.dir.path());
+		const log = " sprawling log".repeat(30_000);
+		sessionManager.appendMessage({ role: "user", content: "Inventory public routes.", timestamp: Date.now() });
+		sessionManager.appendMessage(createAssistantMessage(log));
+		sessionManager.appendMessage(createAssistantMessage("Keep route A or B?"));
+		sessionManager.appendMessage({ role: "user", content: "Keep route A.", timestamp: Date.now() });
+		const options = quietOptions();
+		options.settings.maxContext = 8_000;
+		const session = await kit.start({ ...options, model, sessionManager, toolNames: [] });
+
+		const result = await session.compact("Prioritize health routes.", { mode: "handoff" });
+		expect(result.summary).toContain("Finish the route inventory.");
+		const request = JSON.stringify(model.calls[0]!.context.messages);
+		for (const text of [
+			"Inventory public routes.",
+			"Keep route A or B?",
+			"Keep route A.",
+			"Prioritize health routes.",
+		])
+			expect(request).toContain(text);
+		expect(request).not.toContain(log);
+		expect(
+			sessionManager
+				.getEntries()
+				.some(
+					entry => entry.type === "message" && entry.message.role === "assistant" && textOf(entry.message) === log,
+				),
+		).toBe(true);
+	});
+
+	it("stops instead of retrying when the fixed rules exceed the cap", async () => {
 		const model = createMockModel({ handler: { content: ["Unexpected request"] } });
 		const options = quietOptions();
 		options.settings.maxContext = 100;
 		const session = await kit.start({ ...options, model, customSystemPrompt: "fixed rules ".repeat(500) });
-		const waiting = Promise.withResolvers<string>();
+		const retries: string[] = [];
 		session.subscribe(event => {
-			if (event.type === "auto_retry_start") waiting.resolve(event.errorMessage);
+			if (event.type === "auto_retry_start") {
+				retries.push(event.errorMessage);
+				session.abortRetry();
+			}
 		});
-		const turn = session.prompt("Keep the fixed rules.");
-		const reason = await Promise.race([waiting.promise, turn.then(() => "stopped")]);
-		await session.abort();
-		await turn;
-		expect(reason).toContain("--max-context");
+		await session.prompt("Keep the fixed rules.");
+		await session.waitForIdle();
+		expect(retries).toEqual([]);
+		expect(session.messages.findLast(message => message.role === "assistant")).toMatchObject({
+			stopReason: "error",
+			errorMessage: "--max-context: not enough room for instructions, tools and a reply",
+		});
 		expect(model.calls).toHaveLength(0);
+	});
+
+	it.each([
+		"start",
+		"saved",
+		"failed",
+		"switching",
+		"shake fallback",
+		"shake retry",
+		"smolscan fallback",
+		"committing",
+		"rescue",
+	])("does not restart when compaction is cancelled at %s", async stage => {
+		const sessionManager = SessionManager.inMemory(kit.dir.path());
+		const shake = stage === "shake fallback" || stage === "shake retry";
+		const smolscan = stage === "smolscan fallback";
+		if (stage === "shake retry") {
+			sessionManager.appendMessage({ role: "user", content: "Read the raw evidence.", timestamp: Date.now() });
+			sessionManager.appendMessage({
+				...createAssistantMessage(""),
+				stopReason: "toolUse",
+				content: [{ type: "toolCall", id: "evidence", name: "bash", arguments: { command: "cat evidence.txt" } }],
+			});
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: "evidence",
+				toolName: "bash",
+				content: [{ type: "text", text: " raw evidence".repeat(1_000) }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+		}
+		for (let i = 0; i < 8; i++) {
+			sessionManager.appendMessage({ role: "user", content: `Inspect service ${i}.`, timestamp: Date.now() });
+			sessionManager.appendMessage(createAssistantMessage(" observed event".repeat(128)));
+		}
+		let mainRequests = 0;
+		const model = createMockModel({
+			contextWindow: 128_000,
+			handler(context) {
+				if (!context.tools?.length) {
+					return stage === "failed" || stage === "switching"
+						? { stopReason: "error", errorMessage: "HTTP 403 Forbidden" }
+						: { content: ["Eight services were inspected."] };
+				}
+				if (++mainRequests > 1) return { content: ["Done."] };
+				return {
+					stopReason: "error",
+					errorMessage: "413 maximum context length is 30000 tokens",
+					responseStatus: 413,
+				};
+			},
+		});
+		vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue([model]);
+		const options = quietOptions({
+			"compaction.enabled": true,
+			"compaction.asyncEnabled": false,
+			"compaction.idleEnabled": false,
+			"compaction.methodOrder": shake
+				? ["shake", "soft"]
+				: smolscan
+					? ["smolscan", "soft"]
+					: stage === "switching"
+						? ["soft", "shake"]
+						: ["soft"],
+			"compaction.keepRecentTokens": 512,
+			"retry.baseDelayMs": 1,
+		});
+		options.settings.maxContext = 30_000;
+		const session = await kit.start({ ...options, model, sessionManager });
+		if (stage === "shake retry") {
+			const elide = session.shake.bind(session);
+			vi.spyOn(session, "shake").mockImplementation((mode, options) =>
+				elide(
+					mode,
+					options?.config && mainRequests > 0
+						? { ...options, config: { ...options.config, protectTokens: 0, minSavings: 0 } }
+						: options,
+				),
+			);
+		}
+		const started: string[] = [];
+		const finished: string[] = [];
+		let cancelled = false;
+		if (stage === "committing" || stage === "rescue") {
+			const getContextUsage = session.getContextUsage.bind(session);
+			vi.spyOn(session, "getContextUsage").mockImplementation(options =>
+				sessionManager.getLatestCompaction()
+					? { tokens: 40_000, contextWindow: 30_000, percent: 133 }
+					: getContextUsage(options),
+			);
+			if (stage === "committing") {
+				const save = sessionManager.appendCompaction.bind(sessionManager);
+				vi.spyOn(sessionManager, "appendCompaction").mockImplementation((...args) => {
+					const id = save(...args);
+					cancelled = true;
+					session.abortCompaction();
+					return id;
+				});
+			} else {
+				const elide = session.shake.bind(session);
+				vi.spyOn(session, "shake").mockImplementation((mode, options) => {
+					if (sessionManager.getLatestCompaction()) {
+						cancelled = true;
+						session.abortCompaction();
+					}
+					return elide(mode, options);
+				});
+			}
+		}
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_start") started.push(event.action);
+			if (event.type === "auto_compaction_end") finished.push(event.errorMessage ?? event.action);
+			if (
+				(stage === "start" && event.type === "auto_compaction_start") ||
+				(event.type === "auto_compaction_end" &&
+					((stage === "saved" && event.result) ||
+						(stage === "failed" && event.errorMessage) ||
+						(stage === "switching" && event.errorMessage?.includes("next preferred compaction method")) ||
+						(stage === "shake fallback" && event.action === "shake" && event.errorMessage) ||
+						(stage === "shake retry" && event.action === "shake" && event.willRetry) ||
+						(smolscan && event.action === "smolscan" && event.errorMessage)))
+			) {
+				cancelled = true;
+				session.abortCompaction();
+			}
+		});
+
+		await session.prompt("Report the recent incidents.");
+		await session.waitForIdle();
+		expect(cancelled, `Compaction outcomes: ${finished.join("; ")}`).toBe(true);
+		expect(mainRequests).toBe(1);
+		expect(started).toEqual([shake ? "shake" : smolscan ? "smolscan" : "context-full"]);
+		const saved = sessionManager.getLatestCompaction();
+		if (stage === "saved" || stage === "committing" || stage === "rescue") {
+			expect(saved?.summary).toContain("Eight services were inspected.");
+			expect(saved?.warning).toBeUndefined();
+		} else {
+			expect(saved).toBeNull();
+		}
+
+		if (stage === "shake retry") {
+			expect(JSON.stringify(sessionManager.getModelBranch())).not.toContain(" raw evidence".repeat(1_000));
+		}
+		await session.prompt("Try again now.");
+		expect(mainRequests).toBe(2);
 	});
 
 	it("uses local history after a failed automatic summary and does not repeat a delivered answer", async () => {

@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getHistoryDbPath, getStatsDbPath, isTestOnRealAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { statsDbPathsForCleanup } from "@oh-my-pi/omp-stats/db-paths";
+import { getHistoryDbPath, isTestOnRealAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { readSessionHeaderIdSync, sessionIdFromContent } from "./session-header-id";
 /**
  * Purge the SQLite rows a deleted session leaves behind (`history.db` prompts,
@@ -204,15 +205,14 @@ export function purgeDeletedSessionRows(sessionPath: string, options?: PurgeDele
 	}
 	if (testDefaultPaths) return;
 	try {
-		const statsDbPath = options?.statsDbPath ?? getStatsDbPath();
-		if (fs.existsSync(statsDbPath)) {
-			const db = new Database(statsDbPath);
+		const statsDbPaths = options?.statsDbPath ? [options.statsDbPath] : statsDbPathsForCleanup();
+		for (const statsDbPath of statsDbPaths) {
 			try {
+				if (!fs.existsSync(statsDbPath)) continue;
+				using db = new Database(statsDbPath);
 				db.run("PRAGMA busy_timeout = 5000");
 				deleteStatsRowsForSession(db, sessionPath);
-			} finally {
-				db.close();
-			}
+			} catch {}
 		}
 	} catch {}
 }

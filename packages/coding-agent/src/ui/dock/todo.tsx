@@ -146,16 +146,19 @@ export function todoWindow(
 	};
 }
 
-/** The task the plan is on: the one in progress, else the first pending. */
-export function nextTodo(phases: readonly TodoPhase[]): TodoItem | undefined {
+/** The current task, preferring explicit progress, then work being done by a subagent. */
+export function nextTodo(phases: readonly TodoPhase[], matched?: TodoWindow["matched"]): TodoItem | undefined {
 	let pending: TodoItem | undefined;
+	let delegated: TodoItem | undefined;
 	for (const phase of phases) {
 		for (const task of phase.tasks) {
 			if (task.status === "in_progress") return task;
-			if (!pending && task.status === "pending") pending = task;
+			if (task.status !== "pending") continue;
+			pending ??= task;
+			if (!delegated && matched?.(task)) delegated = task;
 		}
 	}
-	return pending;
+	return delegated ?? pending;
 }
 
 /** `… 3 more stages`. */

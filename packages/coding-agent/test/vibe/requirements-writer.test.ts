@@ -378,6 +378,33 @@ it("restricts native solution writes and whole edit batches to solution paths un
 	expect(await fs.readFile(path.join(repo, proposal), "utf8")).toBe(after);
 });
 
+it("accepts only ASCII case variants of fixed solution filenames on Windows", async () => {
+	await using kit = new LeanSessionKit("@omp-solution-case-");
+	const session = await kit.start({
+		hasUI: false,
+		settings: Settings.isolated({ "tools.approvalMode": "yolo" }),
+		toolNames: ["read", "write"],
+	});
+	session.setVibeModeState({ enabled: true, workModeId: "solution" });
+	await session.activateVibeTools(["read"], "solution");
+	const write = session.getToolByName("write")!;
+	const dir = "docs/areq/IR-1/SR-001";
+	const disallowed = `${dir}/tas\u212As.md`;
+	await expect(write.execute("reject-non-ascii-case", { path: disallowed, content: before })).rejects.toThrow(
+		solutionRefusal,
+	);
+	await expect(fs.access(kit.dir.join(dir))).rejects.toHaveProperty("code", "ENOENT");
+
+	const uppercase = `${dir}/TASKS.MD`;
+	const args = { path: uppercase, content: before };
+	if (process.platform === "win32") {
+		await write.execute("allow-ascii-case", args);
+		expect(await fs.readFile(kit.dir.join(uppercase), "utf8")).toBe(before);
+	} else {
+		await expect(write.execute("reject-uppercase", args)).rejects.toThrow(solutionRefusal);
+	}
+});
+
 it("refuses a mixed Magic edit before editing any solution document", async () => {
 	await using kit = new LeanSessionKit("@omp-solution-magic-");
 	const proposal = "docs/areq/draft_A/first release/proposal.md";

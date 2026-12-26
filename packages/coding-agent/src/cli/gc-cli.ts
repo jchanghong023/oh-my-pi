@@ -5,6 +5,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip, createGzip } from "node:zlib";
 import { withStatsSyncLock } from "@oh-my-pi/omp-stats/aggregator";
+import { statsDbPathsForCleanup } from "@oh-my-pi/omp-stats/db-paths";
 import { isCompressScratchPath } from "@oh-my-pi/omp-stats/parser";
 import {
 	errorMessage,
@@ -17,7 +18,6 @@ import {
 	getModelDbPath,
 	getReportsDir,
 	getSessionsDir,
-	getStatsDbPath,
 	getTerminalSessionsDir,
 	hashPath,
 	isPidAlive,
@@ -1689,20 +1689,25 @@ async function collectArchivedStatsSessions(
 	return sessions;
 }
 
-function statsDbPath(options: ResolvedGcOptions): string {
-	return path.resolve(options.agentDir) === path.resolve(getAgentDir())
-		? getStatsDbPath()
-		: path.join(options.agentDir, "stats.db");
-}
-
 async function cleanupStatsRowsForArchivedSessions(
 	options: ResolvedGcOptions,
 	archiveRoot: string,
 	newlyArchivedSessions: SessionInfo[],
 	result: ArchiveGcResult,
 ): Promise<void> {
-	const dbPath = statsDbPath(options);
-	if (!(await pathExists(dbPath))) return;
+	const candidates =
+		path.resolve(options.agentDir) === path.resolve(getAgentDir())
+			? statsDbPathsForCleanup()
+			: [path.join(options.agentDir, "stats.db")];
+	const dbPaths: string[] = [];
+	for (const candidate of candidates) {
+		try {
+			if (await pathExists(candidate)) dbPaths.push(candidate);
+		} catch (error) {
+			result.errors.push(`stats cleanup ${candidate}: ${errorMessage(error)}`);
+		}
+	}
+	if (dbPaths.length === 0) return;
 	const sessionsRoot = getSessionsDir(options.agentDir);
 
 	const archivedByPath = new Map<string, StatsSession>();
@@ -1738,29 +1743,32 @@ async function cleanupStatsRowsForArchivedSessions(
 		return;
 	}
 
-	try {
-		await withStatsSyncLock(dbPath, async () => {
-			const retainedStatsSessions = await Promise.all(
-				retainedSessions.map(async session => {
-					const header = await readSessionLineageHeader(session.path);
-					if (!header || header.id !== session.id) {
-						throw new Error(`session header changed during stats cleanup: ${session.path}`);
-					}
-					return {
-						path: session.path,
-						id: session.id,
-						parentSession: header.parentSession,
-						historicalPaths: managedHistoricalSessionPaths(header, session.path, sessionsRoot),
-						identities: createStatsIdentities(),
-					};
-				}),
-			);
-			const context = buildStatsCleanupPlans([...archivedByPath.values()], retainedStatsSessions, dbPath);
-			await populateStatsTransferTargets(context);
-			result.statsRowsDeleted = reconcileStatsRowsForSessions(dbPath, context.plans);
-		});
-	} catch (error) {
-		result.errors.push(`stats cleanup: ${errorMessage(error)}`);
+	const archivedStatsSessions = [...archivedByPath.values()];
+	for (const dbPath of dbPaths) {
+		try {
+			await withStatsSyncLock(dbPath, async () => {
+				const retainedStatsSessions = await Promise.all(
+					retainedSessions.map(async session => {
+						const header = await readSessionLineageHeader(session.path);
+						if (!header || header.id !== session.id) {
+							throw new Error(`session header changed during stats cleanup: ${session.path}`);
+						}
+						return {
+							path: session.path,
+							id: session.id,
+							parentSession: header.parentSession,
+							historicalPaths: managedHistoricalSessionPaths(header, session.path, sessionsRoot),
+							identities: createStatsIdentities(),
+						};
+					}),
+				);
+				const context = buildStatsCleanupPlans(archivedStatsSessions, retainedStatsSessions, dbPath);
+				await populateStatsTransferTargets(context);
+				result.statsRowsDeleted += reconcileStatsRowsForSessions(dbPath, context.plans);
+			});
+		} catch (error) {
+			result.errors.push(`stats cleanup ${dbPath}: ${errorMessage(error)}`);
+		}
 	}
 }
 

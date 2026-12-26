@@ -206,6 +206,52 @@ describe("WorkPool dispatch", () => {
 		expect(cards.map(cardMode)).toContain("completed");
 	});
 
+	it("uses the owning root's live task limit for derived work, until it is reset", async () => {
+		const session = makeSession([], 2);
+		const manager = session.asyncJobManager as AsyncJobManager;
+		let override: number | undefined = 1;
+		manager.getTaskConcurrencyOverride = () => override;
+		const { gates } = gatedFirstTurns();
+		const followUp = stubFollowUps();
+		const workpool = pool({ ...session, getAgentId: () => "Child" });
+		try {
+			workpool.push(["one", "two"]);
+			await until(() => workpool.agents[0]?.queue.length === 1);
+			expect(workpool.agents).toHaveLength(1);
+
+			override = 3;
+			workpool.push(["three", "four"]);
+			await until(() => gates.size === 3);
+			expect(workpool.agents).toHaveLength(3);
+
+			override = undefined;
+			workpool.push(["five"]);
+			expect(workpool.agents).toHaveLength(3);
+			expect(workpool.items[4]?.status).toBe("queued");
+
+			override = 1;
+			const [first, second, third] = workpool.agents;
+			for (const worker of [first!, second!]) {
+				const job = manager.getJob(worker.jobId!)!;
+				gates.get(worker.id)!.resolve();
+				await job.promise;
+				expect(followUp).not.toHaveBeenCalled();
+			}
+			workpool.push(["six"]);
+			await until(() => workpool.items[5]?.agentId !== undefined);
+			expect(workpool.items[5]?.status).toBe("queued");
+			expect(followUp).not.toHaveBeenCalled();
+
+			gates.get(third!.id)!.resolve();
+			await finishPool(session, workpool);
+			expect(workpool.items.map(item => item.status)).toEqual(Array(6).fill("completed"));
+			expect(followUp.mock.calls[0]?.[0].id).toBe(first!.id);
+		} finally {
+			for (const gate of gates.values()) gate.resolve();
+			await finishPool(session, workpool);
+		}
+	});
+
 	it("hands a queued batch to a follow-up turn after the first turn settles", async () => {
 		const session = makeSession([], 1);
 		const first = Promise.withResolvers<void>();

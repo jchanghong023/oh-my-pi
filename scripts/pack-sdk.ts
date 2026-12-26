@@ -8,6 +8,7 @@ import { resolveLocalHostAddon } from "./host-detect";
 
 const root = path.resolve(import.meta.dir, "..");
 const nativePath = "packages/natives/native";
+const runtimeBenchPrompts = "packages/coding-agent/src/prompts/bench/";
 
 const version = (await Bun.file(path.join(root, "packages/coding-agent/package.json")).json()) as { version: string };
 const natives = (await Bun.file(path.join(root, "packages/natives/package.json")).json()) as { version: string };
@@ -86,7 +87,10 @@ async function pack(out: string): Promise<void> {
 		.filter(
 			name =>
 				name &&
-				!/^packages\/[^/]+\/(?:bench|test|examples)\//.test(name) &&
+				// The CLI imports these templates at runtime; they are not repository benchmark fixtures.
+				(name.startsWith(runtimeBenchPrompts) || !/(?:^|\/)(?:bench|test|examples)\//.test(name)) &&
+				!/\.(?:test|bench|examples)\.[^/]+$/.test(name) &&
+				!name.startsWith("packages/coding-agent/scripts/bench-") &&
 				!(name.startsWith(`${nativePath}/pi_natives.`) && name.endsWith(".node")),
 		);
 	const files = [...new Set([...paths, "scripts/compile-sdk-host.ts"])];

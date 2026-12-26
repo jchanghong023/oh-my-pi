@@ -4,7 +4,8 @@
 
 ### Fixed
 
-- Linux 内网统计库在共享内存不可用时改用个人配置目录，并从会话记录恢复统计。
+- Linux intranet statistics stay separate across configuration roots, even for identically named profiles. If shared memory is unavailable, statistics rebuild from chats in the persistent profile directory.
+- Paid frustration-analysis results survive clearing shared memory or switching network modes. Archiving sessions removes their usage from all of the profile's active and fallback statistics stores.
 
 ## [19.8.13] - 2026-12-24
 

@@ -13,9 +13,11 @@ import {
 	getAgentDbPath,
 	getAgentDir,
 	getAuthBrokerSnapshotCachePath,
+	getBaseConfigRoot,
 	getConfigRootDir,
+	getDefaultProfileAgentDir,
+	getDefaultProfileAuthEncrypt,
 	getProfileCredentialDbPath,
-	getProfileRootDir,
 	isEnoent,
 	isRetryableStatus,
 	logger,
@@ -629,7 +631,7 @@ async function openCredentialStore(
 		// broker round trip. A token revoked since the cache was written surfaces
 		// through that background path exactly like a mid-session revocation.
 		// Opened before the broker store, whose constructor starts background sync that a failed open would leak.
-		const local = await openLocalStore(agentDir, readConfig);
+		const { local, shared } = await openProfileStores(agentDir, readConfig);
 		const broker = new RemoteAuthCredentialStore({
 			client,
 			initialSnapshot,
@@ -637,19 +639,30 @@ async function openCredentialStore(
 			accountPool,
 		});
 		return {
-			store: new HybridAuthCredentialStore({ broker, local }),
+			store: new HybridAuthCredentialStore({ broker, local, shared }),
 			sourceLabel: options.sourceLabel ?? `broker ${brokerConfig.url}`,
 		};
 	}
 
+	const { local, shared, dbPath } = await openProfileStores(agentDir, readConfig);
+	return {
+		store: shared ? profileCredentialStore(local, shared) : local,
+		sourceLabel: options.sourceLabel ?? `local ${dbPath}`,
+	};
+}
+
+async function openProfileStores(agentDir: string, readConfig: ReadAuthSettings) {
+	const localPath = getAgentDbPath(agentDir);
 	const dbPath = getProfileCredentialDbPath(agentDir);
-	const sourceLabel = options.sourceLabel ?? `local ${dbPath}`;
-	const local = await openLocalStore(agentDir, readConfig);
-	if (dbPath === getAgentDbPath(agentDir)) return { store: local, sourceLabel };
+	const defaultDir = getDefaultProfileAgentDir();
+	const configRoot = getBaseConfigRoot();
+	const local = await openLocalStore(localPath, readConfig);
+	if (dbPath === localPath) return { local, dbPath };
 	try {
-		const defaultDir = path.join(getProfileRootDir(undefined), "agent");
-		const shared = await openLocalStore(defaultDir, authSettingsReader({ agentDir: defaultDir }), dbPath);
-		return { store: profileCredentialStore(local, shared), sourceLabel };
+		const env = getDefaultProfileAuthEncrypt(defaultDir, configRoot);
+		const encrypt = await resolveCredentialEncryption(env, authSettingsReader({ agentDir: defaultDir }));
+		const shared = await SqliteAuthCredentialStore.open(dbPath, { encrypt, preserveSealed: true });
+		return { local, shared, dbPath };
 	} catch (error) {
 		local.close();
 		throw error;
@@ -675,16 +688,18 @@ export class AuthBrokerStartupError extends AIError.AuthBrokerError {
  * encrypts its own store.
  */
 export function openLocalAuthCredentialStore(agentDir: string = getAgentDir()): Promise<SqliteAuthCredentialStore> {
-	return openLocalStore(agentDir, authSettingsReader({ agentDir }));
+	return openLocalStore(getAgentDbPath(agentDir), authSettingsReader({ agentDir }));
 }
 
-async function openLocalStore(
-	agentDir: string,
+async function resolveCredentialEncryption(
+	env: string | undefined,
 	readConfig: ReadAuthSettings,
-	dbPath = getAgentDbPath(agentDir),
-): Promise<SqliteAuthCredentialStore> {
-	const env = $env.OMP_AUTH_ENCRYPT;
-	const encrypt: CredentialEncryption = env ? parseFlag(env) : ((await readConfig()).encrypt ?? "auto");
+): Promise<CredentialEncryption> {
+	return env ? parseFlag(env) : ((await readConfig()).encrypt ?? "auto");
+}
+
+async function openLocalStore(dbPath: string, readConfig: ReadAuthSettings): Promise<SqliteAuthCredentialStore> {
+	const encrypt = await resolveCredentialEncryption($env.OMP_AUTH_ENCRYPT, readConfig);
 	return SqliteAuthCredentialStore.open(dbPath, { encrypt });
 }
 

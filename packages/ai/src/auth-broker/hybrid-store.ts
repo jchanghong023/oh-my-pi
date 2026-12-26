@@ -6,9 +6,8 @@
  * pauses the provider; the login would vanish on the next snapshot. When an
  * upload comes back unserved, {@link HybridAuthCredentialStore} saves the login
  * in the local SQLite store (`agent.db`) instead and records the provider there,
- * so it keeps resolving locally across restarts. Providers whose logins hinge
- * on a key only this machine holds (`device-bound #true` in their auth rule)
- * always stay local. Every other provider goes to the broker.
+ * so it keeps resolving locally across restarts. Providers marked `device-bound`
+ * always use the machine's saved model logins, even when a broker is configured.
  *
  * ```ts
  * const store = new HybridAuthCredentialStore({
@@ -41,30 +40,31 @@ import type { Provider } from "../types";
 import type { ClientUsageIdentity, ObservedUsageEntry, UsageReport } from "../usage";
 import { AuthBrokerUnservedProviderError, type RemoteAuthCredentialStore } from "./remote-store";
 
-/** Providers whose logins never reach the broker: their refresh token is bound to a key that stays on this machine. */
-const DEVICE_BOUND_PROVIDERS: readonly string[] = authProviders()
+/** Providers whose logins never reach the broker. */
+const DEVICE_BOUND_PROVIDERS = authProviders()
 	.filter(policy => policy.deviceBound)
 	.map(policy => policy.id);
 
-/** The two stores {@link HybridAuthCredentialStore} splits providers between. */
 export interface HybridAuthCredentialStoreOptions {
 	broker: RemoteAuthCredentialStore;
 	local: SqliteAuthCredentialStore;
+	/** Default profile's saved device-bound logins, when different from `local`. */
+	shared?: SqliteAuthCredentialStore;
 }
 
 /**
  * {@link AuthCredentialStore} over a broker store plus the local SQLite store,
- * split by provider. Local providers (those `local` lists in
- * {@link SqliteAuthCredentialStore.listBrokerLocalProviders}) are read, written,
- * refreshed, and blocked in SQLite; the broker's rows for them are hidden. Every
+ * split by provider. Device-bound providers use the default model login store;
+ * fallback providers recorded in {@link SqliteAuthCredentialStore.listBrokerLocalProviders}
+ * use the active profile's database. Broker rows for either group are hidden. Every
  * other provider goes to the broker exactly as with
  * {@link RemoteAuthCredentialStore}, until an upload for it comes back unserved
  * ({@link AuthBrokerUnservedProviderError}): then the login is saved locally and
  * the provider becomes local. Logging out of a local provider's last login
  * returns it to the broker for the next login.
  *
- * Row ids share one number space: a local row carries its SQLite id negated, so
- * id-only calls (blocks, disables, refresh) route without a provider.
+ * Broker ids are positive. Local ids encode the SQLite row id and its database.
+ * Blocks for both SQLite databases stay in the active profile.
  *
  * Local providers use this machine's SQLite refresh leases. Broker-managed
  * credentials use the broker's own leases and usage reports; `AuthStorage` probes local
@@ -73,11 +73,27 @@ export interface HybridAuthCredentialStoreOptions {
 export class HybridAuthCredentialStore implements AuthCredentialStore, CredentialRefreshLeaseStore {
 	readonly #broker: RemoteAuthCredentialStore;
 	readonly #local: SqliteAuthCredentialStore;
+	readonly #shared: SqliteAuthCredentialStore | undefined;
 	#routes: Set<string> | undefined;
 
 	constructor(opts: HybridAuthCredentialStoreOptions) {
 		this.#broker = opts.broker;
 		this.#local = opts.local;
+		this.#shared = opts.shared;
+	}
+
+	#byProvider(provider: string): SqliteAuthCredentialStore {
+		return this.#shared && DEVICE_BOUND_PROVIDERS.includes(provider) ? this.#shared : this.#local;
+	}
+
+	#byId(id: number): SqliteAuthCredentialStore {
+		return isSharedId(id) ? this.#shared! : this.#local;
+	}
+
+	#localRows<T extends { id: number }>(store: SqliteAuthCredentialStore, rows: T[]): T[] {
+		const shared = store === this.#shared;
+		for (const row of rows) row.id = hybridId(row.id, shared);
+		return rows;
 	}
 
 	get #localProviders(): Set<string> {
@@ -87,45 +103,49 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 	close(): void {
 		this.#broker.close();
 		this.#local.close();
+		this.#shared?.close();
 	}
 
 	pollExternalChanges(): boolean {
 		// Poll both: each probe also consumes the change it reports.
 		const broker = this.#broker.pollExternalChanges();
 		const local = this.#local.pollExternalChanges();
+		const shared = this.#shared?.pollExternalChanges();
 		// Another process may have kept a login locally; it records the provider before saving the row.
 		if (local) this.#routes = undefined;
-		return broker || local;
+		return broker || local || shared === true;
 	}
 
 	acknowledgeLocalChanges(): void {
 		this.#local.acknowledgeLocalChanges();
+		this.#shared?.acknowledgeLocalChanges();
 	}
 
 	async unlockSealedCredentials(provider: string): Promise<void> {
-		if (this.#localProviders.has(provider)) await this.#local.unlockSealedCredentials(provider);
+		if (this.#localProviders.has(provider)) await this.#byProvider(provider).unlockSealedCredentials(provider);
 	}
 
 	hasSealedCredentials(provider: string): boolean {
-		return this.#localProviders.has(provider) && this.#local.hasSealedCredentials(provider);
+		return this.#localProviders.has(provider) && this.#byProvider(provider).hasSealedCredentials(provider);
 	}
 
 	listAuthCredentials(provider?: string): StoredAuthCredential[] {
 		if (provider !== undefined) {
-			return this.#localProviders.has(provider)
-				? this.#local.listAuthCredentials(provider).map(toHybridRow)
-				: this.#broker.listAuthCredentials(provider);
+			if (!this.#localProviders.has(provider)) return this.#broker.listAuthCredentials(provider);
+			const store = this.#byProvider(provider);
+			return this.#localRows(store, store.listAuthCredentials(provider));
 		}
-		if (!this.#routes) {
+		if (!this.#routes && !this.#shared) {
 			const { providers, credentials } = this.#local.readBrokerLocalSnapshot(DEVICE_BOUND_PROVIDERS);
 			this.#routes = providers;
 			const rows = this.#broker.listAuthCredentials().filter(row => !providers.has(row.provider));
-			for (const row of credentials) rows.push(toHybridRow(row));
+			for (const row of credentials) rows.push(toHybridRow(row, false));
 			return rows;
 		}
 		const rows = this.#broker.listAuthCredentials().filter(row => !this.#localProviders.has(row.provider));
 		for (const local of this.#localProviders) {
-			for (const row of this.#local.listAuthCredentials(local)) rows.push(toHybridRow(row));
+			const store = this.#byProvider(local);
+			for (const row of store.listAuthCredentials(local)) rows.push(toHybridRow(row, store === this.#shared));
 		}
 		return rows;
 	}
@@ -136,26 +156,33 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 
 	async listDisabledCredentials(provider?: string, signal?: AbortSignal): Promise<DisabledCredentialSummary[]> {
 		if (provider !== undefined && this.#localProviders.has(provider)) {
-			return (await this.#local.listDisabledCredentials(provider)).map(toHybridRow);
+			const store = this.#byProvider(provider);
+			return this.#localRows(store, await store.listDisabledCredentials(provider));
 		}
 		const broker = await this.#broker.listDisabledCredentials(provider, signal);
 		if (provider !== undefined) return broker;
 		const summaries = broker.filter(summary => !this.#localProviders.has(summary.provider));
 		for (const local of this.#localProviders) {
-			for (const summary of await this.#local.listDisabledCredentials(local)) summaries.push(toHybridRow(summary));
+			const store = this.#byProvider(local);
+			for (const summary of await store.listDisabledCredentials(local)) {
+				summaries.push(toHybridRow(summary, store === this.#shared));
+			}
 		}
 		return summaries;
 	}
 
 	updateAuthCredential(id: number, credential: AuthCredential): void {
-		if (isLocalId(id)) this.#local.updateAuthCredential(-id, credential);
+		if (isLocalId(id)) this.#byId(id).updateAuthCredential(sqliteId(id), credential);
 		else this.#broker.updateAuthCredential(id, credential);
 	}
 
 	async deleteAuthCredential(id: number, disabledCause: string): Promise<boolean> {
 		if (!isLocalId(id)) return this.#broker.deleteAuthCredential(id, disabledCause);
-		const provider = this.#local.listAuthCredentials().find(row => row.id === -id)?.provider;
-		const deleted = await this.#local.deleteAuthCredential(-id, disabledCause);
+		const store = this.#byId(id);
+		const rowId = sqliteId(id);
+		const provider =
+			store === this.#local ? store.listAuthCredentials().find(row => row.id === rowId)?.provider : undefined;
+		const deleted = await store.deleteAuthCredential(rowId, disabledCause);
 		if (deleted && provider !== undefined) this.#returnToBrokerIfEmpty(provider);
 		return deleted;
 	}
@@ -167,7 +194,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 		lease?: CredentialRefreshLeaseFence,
 	): boolean {
 		return isLocalId(id)
-			? this.#local.tryDisableAuthCredentialIfMatches(-id, expectedData, disabledCause, lease)
+			? this.#byId(id).tryDisableAuthCredentialIfMatches(sqliteId(id), expectedData, disabledCause, lease)
 			: this.#broker.tryDisableAuthCredentialIfMatches(id, expectedData, disabledCause);
 	}
 
@@ -177,7 +204,9 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 		credential: AuthCredential,
 		lease?: CredentialRefreshLeaseFence,
 	): boolean {
-		if (isLocalId(id)) return this.#local.tryUpdateAuthCredentialIfMatches(-id, expectedData, credential, lease);
+		if (isLocalId(id)) {
+			return this.#byId(id).tryUpdateAuthCredentialIfMatches(sqliteId(id), expectedData, credential, lease);
+		}
 		// The broker persists its own refreshes; mirror the row as AuthStorage does for a store without CAS.
 		this.#broker.updateAuthCredential(id, credential);
 		return true;
@@ -190,32 +219,32 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 
 	/** Claim refresh ownership for a local row in SQLite. */
 	tryAcquireCredentialRefreshLease(credentialId: number, owner: string, expiresAtMs: number): boolean {
-		return this.#local.tryAcquireCredentialRefreshLease(-credentialId, owner, expiresAtMs);
+		return this.#byId(credentialId).tryAcquireCredentialRefreshLease(sqliteId(credentialId), owner, expiresAtMs);
 	}
 
 	/** Read when a local row's refresh lease expires. */
 	getCredentialRefreshLeaseExpiresAt(credentialId: number): number | undefined {
-		return this.#local.getCredentialRefreshLeaseExpiresAt(-credentialId);
+		return this.#byId(credentialId).getCredentialRefreshLeaseExpiresAt(sqliteId(credentialId));
 	}
 
 	/** Release refresh ownership for a local row. */
 	releaseCredentialRefreshLease(credentialId: number, owner: string): void {
-		this.#local.releaseCredentialRefreshLease(-credentialId, owner);
+		this.#byId(credentialId).releaseCredentialRefreshLease(sqliteId(credentialId), owner);
 	}
 
 	/** Extend a local row's refresh lease without changing its owner. */
 	renewCredentialRefreshLease(credentialId: number, owner: string, expiresAtMs: number): boolean {
-		return this.#local.renewCredentialRefreshLease(-credentialId, owner, expiresAtMs);
+		return this.#byId(credentialId).renewCredentialRefreshLease(sqliteId(credentialId), owner, expiresAtMs);
 	}
 
 	/** Read the last refresh lease holder for a local row, even if expired. */
 	getCredentialRefreshLeaseHolder(credentialId: number): CredentialRefreshLeaseHolder | undefined {
-		return this.#local.getCredentialRefreshLeaseHolder(-credentialId);
+		return this.#byId(credentialId).getCredentialRefreshLeaseHolder(sqliteId(credentialId));
 	}
 
 	/** Restore a local row's prior refresh lease after a failed takeover. */
 	handBackCredentialRefreshLease(credentialId: number, owner: string, holder: CredentialRefreshLeaseHolder): boolean {
-		return this.#local.handBackCredentialRefreshLease(-credentialId, owner, holder);
+		return this.#byId(credentialId).handBackCredentialRefreshLease(sqliteId(credentialId), owner, holder);
 	}
 
 	replaceAuthCredentials(provider: string, credentials: AuthCredential[]): Promise<StoredAuthCredential[]> {
@@ -239,12 +268,13 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 				this.#keepLocal(provider);
 			}
 		}
-		return (await write(this.#local)).map(toHybridRow);
+		const store = this.#byProvider(provider);
+		return this.#localRows(store, await write(store));
 	}
 
 	async deleteAuthCredentials(provider: string, disabledCause: string): Promise<void> {
 		if (!this.#localProviders.has(provider)) return this.#broker.deleteAuthCredentials(provider, disabledCause);
-		await this.#local.deleteAuthCredentials(provider, disabledCause);
+		await this.#byProvider(provider).deleteAuthCredentials(provider, disabledCause);
 		this.#returnToBrokerIfEmpty(provider);
 	}
 
@@ -288,34 +318,35 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 
 	getCredentialBlock(credentialId: number, providerKey: string, blockScope: string): number | undefined {
 		return isLocalId(credentialId)
-			? this.#local.getCredentialBlock(-credentialId, providerKey, blockScope)
+			? this.#local.getCredentialBlock(blockId(credentialId), providerKey, blockScope)
 			: this.#broker.getCredentialBlock(credentialId, providerKey, blockScope);
 	}
 
 	getCredentialBlockScopes(credentialId: number, providerKey: string): ReadonlyMap<string, number> {
 		return isLocalId(credentialId)
-			? this.#local.getCredentialBlockScopes(-credentialId, providerKey)
+			? this.#local.getCredentialBlockScopes(blockId(credentialId), providerKey)
 			: this.#broker.getCredentialBlockScopes(credentialId, providerKey);
 	}
 
 	getCredentialBlockReconcileAfter(credentialId: number, providerKey: string, blockScope: string): number | undefined {
 		return isLocalId(credentialId)
-			? this.#local.getCredentialBlockReconcileAfter(-credentialId, providerKey, blockScope)
+			? this.#local.getCredentialBlockReconcileAfter(blockId(credentialId), providerKey, blockScope)
 			: this.#broker.getCredentialBlockReconcileAfter(credentialId, providerKey, blockScope);
 	}
 
 	upsertCredentialBlock(block: StoredCredentialBlock): void {
-		if (isLocalId(block.credentialId)) this.#local.upsertCredentialBlock(toHybridBlock(block));
-		else this.#broker.upsertCredentialBlock(block);
+		if (isLocalId(block.credentialId)) {
+			this.#local.upsertCredentialBlock({ ...block, credentialId: blockId(block.credentialId) });
+		} else this.#broker.upsertCredentialBlock(block);
 	}
 
 	deleteCredentialBlock(credentialId: number, providerKey: string, blockScope: string): void {
-		if (isLocalId(credentialId)) this.#local.deleteCredentialBlock(-credentialId, providerKey, blockScope);
+		if (isLocalId(credentialId)) this.#local.deleteCredentialBlock(blockId(credentialId), providerKey, blockScope);
 		else this.#broker.deleteCredentialBlock(credentialId, providerKey, blockScope);
 	}
 
 	deleteCredentialBlocks(credentialId: number): void {
-		if (isLocalId(credentialId)) this.#local.deleteCredentialBlocks(-credentialId);
+		if (isLocalId(credentialId)) this.#local.deleteCredentialBlocks(blockId(credentialId));
 		else this.#broker.deleteCredentialBlocks(credentialId);
 	}
 
@@ -326,9 +357,12 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 
 	listCredentialBlocks(credentialIds: readonly number[]): StoredCredentialBlock[] {
 		const blocks = this.#broker.listCredentialBlocks(credentialIds.filter(id => !isLocalId(id)));
-		const localIds = credentialIds.filter(isLocalId).map(id => -id);
+		const localIds = credentialIds.filter(isLocalId).map(blockId);
 		if (localIds.length > 0) {
-			for (const block of this.#local.listCredentialBlocks(localIds)) blocks.push(toHybridBlock(block));
+			for (const block of this.#local.listCredentialBlocks(localIds)) {
+				block.credentialId = hybridId(Math.abs(block.credentialId), block.credentialId < 0);
+				blocks.push(block);
+			}
 		}
 		return blocks;
 	}
@@ -392,15 +426,28 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 	}
 }
 
-/** Local SQLite ids are positive; their hybrid ids are negated. */
 function isLocalId(id: number): boolean {
 	return id < 0;
 }
 
-function toHybridRow<T extends { id: number }>(row: T): T {
-	return { ...row, id: -row.id };
+function hybridId(id: number, shared: boolean): number {
+	return -(id * 2 + (shared ? 1 : 0));
 }
 
-function toHybridBlock(block: StoredCredentialBlock): StoredCredentialBlock {
-	return { ...block, credentialId: -block.credentialId };
+function isSharedId(id: number): boolean {
+	return id % 2 !== 0;
+}
+
+function sqliteId(id: number): number {
+	return Math.floor(-id / 2);
+}
+
+/** Negative ids in a profile's block table refer to shared credential rows. */
+function blockId(id: number): number {
+	return isSharedId(id) ? -sqliteId(id) : sqliteId(id);
+}
+
+function toHybridRow<T extends { id: number }>(row: T, shared: boolean): T {
+	row.id = hybridId(row.id, shared);
+	return row;
 }

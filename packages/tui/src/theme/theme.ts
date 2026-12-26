@@ -230,7 +230,7 @@ export class ResolvedTheme implements Theme {
 		};
 		this.#attributeOrder = typo === UNDERLINE ? ATTRIBUTE_ORDER : [typo, ...ATTRIBUTE_ORDER];
 		this.symbols = new ThemeSymbols({
-			preset: options.symbolPreset ?? json.symbols?.preset ?? "unicode",
+			preset: options.symbolPreset ?? json.symbols?.preset,
 			overrides: json.symbols?.overrides,
 			spinnerFrames: json.symbols?.spinnerFrames,
 			emoji: options.emoji,

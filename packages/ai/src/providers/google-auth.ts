@@ -16,6 +16,7 @@ import { Buffer } from "node:buffer";
 import * as os from "node:os";
 import * as path from "node:path";
 import { $envpos, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import * as AIError from "../error";
 import type { FetchImpl } from "../types";
 import { raceWithSignal } from "../utils/abort";
@@ -249,6 +250,11 @@ async function resolveAccessTokenUncached(
 ): Promise<{ source: string; token: TokenResponse }> {
 	const adc = await loadAdcCredentials();
 	if (adc) {
+		if (isCompanyOffline()) {
+			throw new AIError.ConfigurationError(
+				"OMP_OFFLINE disables Google Vertex credential exchange. Supply an existing access token to continue.",
+			);
+		}
 		const creds = adc.creds;
 		const credentialType: string = creds.type;
 		let token: TokenResponse;
@@ -337,7 +343,7 @@ export async function getVertexAccessToken(options?: { signal?: AbortSignal; fet
 	const explicitToken = Bun.env.GOOGLE_CLOUD_ACCESS_TOKEN || Bun.env.CLOUDSDK_AUTH_ACCESS_TOKEN;
 	if (explicitToken) return explicitToken;
 	const fetchImpl = options?.fetch ?? globalThis.fetch.bind(globalThis);
-	const skew = getRefreshSkewMs();
+	const skew = isCompanyOffline() ? 0 : getRefreshSkewMs();
 	const now = Date.now();
 
 	// Best-effort cache key probe: we don't know the source until we resolve, but cached entries

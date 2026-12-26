@@ -1,7 +1,10 @@
-import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { settings } from "../src/config/settings";
+import { cfgDisplayCollapseCompacted } from "../src/modes/settings";
 import type { AgentSessionEvent } from "../src/session/agent-session-events";
+import type { AsyncJobSnapshot } from "../src/session/agent-session-types";
 import { keyLabel } from "../src/ui/keys/hints";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { compactCapture } from "./helpers/compact-capture";
@@ -20,7 +23,56 @@ describe("compact terminal states", () => {
 		);
 	};
 	const omp = () => compact().find(row => /\bomp\s/.test(row)) ?? "";
+	const summary = (marker: string) => compact().some(row => row.includes("思考") && row.includes(marker));
+	async function clickCancel() {
+		const { mode, term } = fixture;
+		mode.shell.setInlineMouse("click");
+		await mode.shell.nextFrame();
+		const line = omp();
+		expect(line).toContain("Esc 取消");
+		const y = term.screen().indexOf(line);
+		const x = Bun.stringWidth(line.slice(0, line.indexOf("Esc 取消")));
+		term.mouse({ x, y });
+		term.mouse({ x, y, action: "release" });
+	}
 	const tool = (needle: string) => compact().find(row => row.includes(needle) && /\d\d:\d\d:\d\d/.test(row)) ?? "";
+	it("restores a visible pre-compaction summary on mode switch but never revives it after clear", async () => {
+		const { mode, session, term } = fixture;
+		cfgDisplayCollapseCompacted.set(settings, false);
+		const marker = "Reviewing the earlier facts.";
+		const request = { role: "user", content: "Earlier request.", timestamp: 1 } as const;
+		const prior = {
+			...createAssistantMessage(""),
+			content: [
+				{ type: "thinking", thinking: marker },
+				{ type: "text", text: "Earlier answer." },
+			],
+		} satisfies Message;
+		const current = { role: "user", content: "Current request.", timestamp: 2 } as const;
+		session.sessionManager.appendMessage(request);
+		session.sessionManager.appendMessage(prior);
+		const kept = session.sessionManager.appendMessage(current);
+		session.sessionManager.appendCompaction("Earlier history summarized", undefined, kept, 100);
+		session.agent.appendMessage(current);
+		mode.setToolActivity("detailed");
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		await mode.renderInitialMessages({ clearTerminalHistory: true, resetCompactActivity: "session" });
+		await term.settle();
+		expect(term.text()).toContain("Earlier answer.");
+		term.paste("/display compact");
+		term.press("enter");
+		await term.waitFor(() => summary(marker));
+
+		await mode.handleResetContextCommand();
+		await mode.renderInitialMessages({ clearTerminalHistory: true, resetCompactActivity: "session" });
+		await term.settle();
+		expect(term.text()).toContain("Earlier answer.");
+		expect(summary(marker)).toBe(false);
+		await dispatch({ type: "agent_start" });
+		await term.settle();
+		expect(summary(marker)).toBe(false);
+	});
 	const glyph = (name: string) => currentTheme().symbols.symbol(name);
 	const color = (line: string, token: string) => {
 		const x = line.indexOf(token);
@@ -111,6 +163,66 @@ describe("compact terminal states", () => {
 		await dispatch({ type: "agent_start" });
 		await mark("new run");
 		expect(omp()).not.toContain("重试");
+	});
+	scenario("stopping a background wait never looks like a successful reply", async mark => {
+		const { session, term } = fixture;
+		const preliminary = createAssistantMessage("I started the background job.");
+		const job = { id: "bg_1", type: "bash", label: "Background job", startTime: 1, status: "running" } as const;
+		let active = true;
+		let running: AsyncJobSnapshot["running"] = [job];
+		const restore = [
+			vi.spyOn(session, "isRunActive", "get").mockImplementation(() => active),
+			vi
+				.spyOn(session, "wakeSources", "get")
+				.mockImplementation(() => (active ? { jobs: [job.id], agents: [], queued: false } : undefined)),
+			vi.spyOn(session, "getAsyncJobSnapshot").mockImplementation(() => ({
+				running,
+				recent: [],
+				delivery: { queued: 0, delivering: false, pendingJobIds: [] },
+			})),
+			vi.spyOn(session, "abort").mockImplementation(async () => {
+				active = false;
+				await dispatch({ type: "agent_end", messages: [preliminary] });
+			}),
+		];
+		try {
+			await dispatch({ type: "agent_start" });
+			await dispatch({ type: "agent_pause", messages: [preliminary], yielded: true, awaiting: true });
+			await mark("waiting");
+			term.press("escape");
+			await term.waitFor(() => omp().includes("已中断"));
+			running = [];
+			await refresh();
+			await mark("job finished");
+			expect(omp()).toContain("已中断");
+			expect(omp()).not.toContain("已完成");
+		} finally {
+			for (const spy of restore) spy.mockRestore();
+		}
+	});
+	scenario("clicking the retry stop control cancels backoff", async mark => {
+		const { session, term } = fixture;
+		const retrying = vi.spyOn(session, "isRetrying", "get").mockReturnValue(true);
+		const abort = vi.spyOn(session, "abortRetry").mockImplementation(() => {
+			retrying.mockReturnValue(false);
+			void dispatch({ type: "auto_retry_end", success: false, attempt: 1, finalError: "Retry cancelled" });
+		});
+		try {
+			await dispatch({
+				type: "auto_retry_start",
+				attempt: 1,
+				maxAttempts: 3,
+				delayMs: 3000,
+				errorMessage: "Timeout",
+			});
+			await mark("retrying");
+			await clickCancel();
+			await term.waitFor(() => omp().includes("已取消重试"), 1000);
+			expect(abort).toHaveBeenCalledWith({ userInitiated: true });
+		} finally {
+			abort.mockRestore();
+			retrying.mockRestore();
+		}
 	});
 	scenario("retry countdown advances and disappears after recovery", async mark => {
 		const now = Date.now();
@@ -220,6 +332,30 @@ describe("compact terminal states", () => {
 		});
 		await mark("cancelled");
 		expect(omp()).toContain("已取消压缩");
+	});
+	scenario("clicking the compaction stop control cancels compaction", async mark => {
+		const { session, term } = fixture;
+		const compacting = vi.spyOn(session, "isCompacting", "get").mockReturnValue(true);
+		const abort = vi.spyOn(session, "abortCompaction").mockImplementation(() => {
+			compacting.mockReturnValue(false);
+			void dispatch({
+				type: "auto_compaction_end",
+				action: "context-full",
+				aborted: true,
+				willRetry: false,
+				result: undefined,
+			});
+		});
+		try {
+			await dispatch({ type: "auto_compaction_start", action: "context-full", reason: "threshold" });
+			await mark("compacting");
+			await clickCancel();
+			await term.waitFor(() => omp().includes("已取消压缩"), 1000);
+			await mark("cancelled");
+		} finally {
+			abort.mockRestore();
+			compacting.mockRestore();
+		}
 	});
 	scenario("ask row counts multiple questions and clears after close", async mark => {
 		const { mode, term } = fixture;

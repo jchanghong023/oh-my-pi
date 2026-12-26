@@ -18,5 +18,5 @@ export const PLAIN_THEME: Theme = {
 	depth: "16",
 	fgSgr: () => "",
 	hex: () => "#000000",
-	symbols: new ThemeSymbols({ preset: "unicode" }),
+	symbols: new ThemeSymbols({}),
 };

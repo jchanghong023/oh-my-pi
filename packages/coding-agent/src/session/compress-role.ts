@@ -9,6 +9,7 @@ import {
 	type UserContentBlock,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import type { RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { clampThinkingLevelForModel, getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { logger, stringifyJson } from "@oh-my-pi/pi-utils";
@@ -19,6 +20,7 @@ import compressPrompt from "../prompts/session/compress-role.md" with { type: "t
 import { obfuscateMessages } from "../secrets/message-transform";
 import { concreteThinkingLevel, shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import type { AgentSession } from "./agent-session";
+import { ContextLimit, NO_CONTEXT_ROOM } from "./context-limit";
 import { journalCompletion } from "./model-usage-journal";
 import { cfgProvidersMaxInFlightRequests, validateProviderMaxInFlightRequests } from "./settings";
 
@@ -149,6 +151,10 @@ export async function compressMessages(
 			maxInFlightRequests: validateProviderMaxInFlightRequests(cfgProvidersMaxInFlightRequests.get(settings)),
 			fallbacks: [],
 		};
+		const activeOrigin = URL.parse(activeModel.baseUrl)?.origin;
+		const sharedGateway =
+			activeOrigin !== undefined && activeOrigin !== "null" && activeOrigin === URL.parse(model.baseUrl)?.origin;
+		const limit = sharedGateway ? new ContextLimit(settings.maxContext) : undefined;
 		const tokenizer = new Tokenizer(model);
 		let summary: string | undefined;
 		let chunks = 0;
@@ -179,14 +185,25 @@ export async function compressMessages(
 
 		async function summarize(model: Model, context: Context): Promise<string | typeof SPLIT_INPUT | undefined> {
 			signal?.throwIfAborted();
-			if (countContextOverrun(context, model, tokenizer) !== undefined) return SPLIT_INPUT;
+			const output = Math.min(OUTPUT_TOKENS, model.maxTokens || OUTPUT_TOKENS);
+			const requestBudget: RequestBudget | undefined = limit ? { httpOnly: true } : undefined;
+			const fitted: SimpleStreamOptions = { ...options, maxTokens: output, requestBudget };
+			if (limit) {
+				try {
+					context = limit.fit(model, context, fitted, tokenizer, "side");
+				} catch (error) {
+					if (error instanceof Error && error.message === NO_CONTEXT_ROOM) return SPLIT_INPUT;
+					throw error;
+				}
+			} else {
+				if (countContextOverrun(context, model, tokenizer) !== undefined) return SPLIT_INPUT;
+				fitted.maxTokens = fitOutputTokensToContextWindow(model, context, output, tokenizer).maxTokens;
+			}
 			const efforts = getSupportedStandardEfforts(model);
 			const defaultEffort = efforts.find(effort => effort !== Effort.Minimal) ?? efforts[0];
 			const reasoning = selectedLevel
 				? clampThinkingLevelForModel(model, toReasoningEffort(selectedLevel))
 				: defaultEffort;
-			const output = Math.min(OUTPUT_TOKENS, model.maxTokens || OUTPUT_TOKENS);
-			const maxTokens = fitOutputTokensToContextWindow(model, context, output, tokenizer).maxTokens;
 			session.costGate.admit();
 			const journal = journalCompletion(session.sessionManager, {
 				purpose: "compaction:compress",
@@ -194,11 +211,10 @@ export async function compressMessages(
 				usageOnly: true,
 			});
 			const inner = streamSimple(model, context, {
-				...options,
+				...fitted,
 				apiKey: modelRegistry.resolver(model, authSession),
 				reasoning,
 				disableReasoning: shouldDisableReasoning(selectedLevel),
-				maxTokens,
 			});
 			void inner.result().then(journal, () => {});
 			const stream = session.costGate.meter(inner);
@@ -207,7 +223,9 @@ export async function compressMessages(
 			const response = await stream.result();
 			signal?.throwIfAborted();
 			if (response.stopReason !== "stop") {
-				return AIError.isContextOverflow(response) || AIError.isPayloadRejection(response)
+				return requestBudget?.rejected ||
+					AIError.isContextOverflow(response) ||
+					AIError.isPayloadRejection(response)
 					? SPLIT_INPUT
 					: undefined;
 			}

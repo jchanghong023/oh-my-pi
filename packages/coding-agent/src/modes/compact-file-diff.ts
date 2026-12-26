@@ -1,6 +1,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { signal, UiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
@@ -14,6 +15,7 @@ import { InternalUrlRouter } from "../internal-urls";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import { isUserAuthoredMessage } from "../session/messages";
 import {
+	asyncJobId,
 	asyncJobState,
 	isSettledJobFrame,
 	type JobResultData,
@@ -73,11 +75,6 @@ type ToolEvent = Extract<AgentSessionEvent, { type: "tool_execution_start" | "to
 
 type CardView = "header" | "preview" | "expanded";
 
-function jobIdFromDetails(details: unknown): string | undefined {
-	if (!isRecord(details) || !isRecord(details.async)) return undefined;
-	return typeof details.async.jobId === "string" ? details.async.jobId : undefined;
-}
-
 /** Display facts the dock reads; the transcript keeps the full tool state. */
 export interface CompactDiffContext {
 	readonly displayMode: string;
@@ -86,7 +83,12 @@ export interface CompactDiffContext {
 			InteractiveModeContext["viewSession"]["sessionManager"],
 			"getCwd" | "getSessionId" | "getLeafId" | "getBranch" | "getEntries"
 		>;
-		readonly agent: { readonly state: { readonly messages: readonly AgentMessage[] } };
+		readonly agent: {
+			readonly state: {
+				readonly messages: readonly AgentMessage[];
+				readonly streamMessage?: AgentMessage | null;
+			};
+		};
 		readonly activeToolExecutionUpdates: InteractiveModeContext["viewSession"]["activeToolExecutionUpdates"];
 	};
 	readonly shell: Pick<InteractiveModeContext["shell"], "size" | "focused">;
@@ -160,9 +162,6 @@ export class CompactFileDiff {
 	#jobs = new Map<string, TurnOwner>();
 	readonly expanded = signal(false);
 	#stats?: { types: string; lines: string };
-	hasChanges(): boolean {
-		return this.#batch.length > 0;
-	}
 
 	#offset = 0;
 	#maxOffset = 0;
@@ -204,9 +203,7 @@ export class CompactFileDiff {
 			this.#launches.delete(event.toolCallId);
 			const details = event.result.details;
 			const jobId =
-				isSnapshotTool(event.toolName) && asyncJobState(details) === "running"
-					? jobIdFromDetails(details)
-					: undefined;
+				isSnapshotTool(event.toolName) && asyncJobState(details) === "running" ? asyncJobId(details) : undefined;
 			if (jobId !== undefined) this.#jobs.set(jobId, launch);
 		}
 	}
@@ -220,18 +217,22 @@ export class CompactFileDiff {
 			}
 			return;
 		}
-		if (
-			event.type === "message_end" &&
-			event.message.role === "assistant" &&
-			event.message.content.some(block => block.type === "toolCall")
-		) {
+		if ((event.type === "message_update" || event.type === "message_end") && event.message.role === "assistant") {
+			const streaming = event.type === "message_update";
+			// Hosted calls can have no local execution events. Use their authoritative
+			// streamed IDs before a later result arrives; other calls use the final message.
+			const declaresCall = event.message.content.some(
+				block =>
+					block.type === "toolCall" && (!streaming || (isCursorExecResolved(block) && !this.#calls.has(block.id))),
+			);
+			if (!declaresCall) return;
 			this.#enterTurn(this.#currentTurn());
-			if (this.#registerAssistantCalls(event.message)) this.#selectBatch();
+			if (this.#registerAssistantCalls(event.message, streaming)) this.#selectBatch();
 			return;
 		}
 		if (event.type === "tool_execution_update") {
 			if (!isSnapshotTool(event.toolName) || !isSettledJobFrame(event.partialResult.details)) return;
-			const jobId = jobIdFromDetails(event.partialResult.details);
+			const jobId = asyncJobId(event.partialResult.details);
 			if (jobId === undefined) return;
 			const launch = this.#jobs.get(jobId) ?? this.#launches.get(event.toolCallId);
 			if (!this.#jobs.delete(jobId)) this.#launches.delete(event.toolCallId);
@@ -290,14 +291,14 @@ export class CompactFileDiff {
 				let result: ToolResultFrame = message;
 				if (isSnapshotTool(toolName) && asyncJobState(message.details) === "running") {
 					// Only a matching settled frame supersedes the persisted running snapshot.
-					const jobId = jobIdFromDetails(message.details);
+					const jobId = asyncJobId(message.details);
 					if (jobId === undefined) continue;
 					updates ??= viewSession.activeToolExecutionUpdates();
 					const live = updates.find(
 						update =>
 							update.toolCallId === toolCallId &&
 							update.toolName === toolName &&
-							jobIdFromDetails(update.partialResult.details) === jobId &&
+							asyncJobId(update.partialResult.details) === jobId &&
 							isSettledJobFrame(update.partialResult.details),
 					)?.partialResult;
 					if (live) {
@@ -307,7 +308,7 @@ export class CompactFileDiff {
 						const saved = recorded.get(toolCallId);
 						if (
 							saved?.toolName !== toolName ||
-							jobIdFromDetails(saved.result.details) !== jobId ||
+							asyncJobId(saved.result.details) !== jobId ||
 							!isSettledJobFrame(saved.result.details)
 						)
 							continue;
@@ -316,6 +317,8 @@ export class CompactFileDiff {
 				}
 				this.#recordResult(toolCallId, toolName, result, result.isError);
 			}
+			const stream = viewSession.agent.state.streamMessage;
+			if (stream?.role === "assistant") this.#registerAssistantCalls(stream, true);
 			if (sameTurn) {
 				for (const [id, live] of previous) {
 					const call = this.#calls.get(id);
@@ -340,10 +343,10 @@ export class CompactFileDiff {
 		return call;
 	}
 
-	#registerAssistantCalls(message: AssistantMessage): boolean {
+	#registerAssistantCalls(message: AssistantMessage, resolvedOnly = false): boolean {
 		let hasDiffs = false;
 		for (const block of message.content) {
-			if (block.type !== "toolCall") continue;
+			if (block.type !== "toolCall" || (resolvedOnly && !isCursorExecResolved(block))) continue;
 			// A provider can finish local calls before declaring the whole tool sequence.
 			const call = this.#registerCall(block.id, block.name, block.arguments);
 			hasDiffs ||= !!call.diffs?.length;
@@ -427,7 +430,7 @@ export class CompactFileDiff {
 				message.toolName === toolName &&
 				message.toolCallId === toolCallId &&
 				asyncJobState(message.details) === "running" &&
-				jobIdFromDetails(message.details) === jobId
+				asyncJobId(message.details) === jobId
 			)
 				return true;
 		}
@@ -489,10 +492,21 @@ export class CompactFileDiff {
 			this.#collectDispatches(changes, fileChangeDispatches(result), changes.length);
 			return changes;
 		}
-		if (isError || isToolDiffResultError(result) || !isRecord(result)) return NO_DIFFS;
+		if (!isRecord(result)) return NO_DIFFS;
+		const details = result.details;
+		if (isError || isToolDiffResultError(result)) {
+			// A partially successful edit marks the call errored, but still reports the applied diff.
+			if (
+				(toolName !== "edit" && toolName !== "apply_patch") ||
+				!isRecord(details) ||
+				typeof details.rejected !== "string"
+			) {
+				return NO_DIFFS;
+			}
+		}
 		const changes: TurnToolDiff[] = [];
-		this.#collectDetails(changes, toolName, result.details);
-		if (changes.length === 0 && toolName === "write") this.#collectRecordedWrite(changes, call.args, result.details);
+		this.#collectDetails(changes, toolName, details);
+		if (changes.length === 0 && toolName === "write") this.#collectRecordedWrite(changes, call.args, details);
 		return changes;
 	}
 
@@ -606,7 +620,7 @@ export class CompactFileDiff {
 		const { diff, diffOmitted, firstChangedLine, op, sourcePath, move } = file;
 		if (typeof filePath !== "string" || !filePath || typeof diff !== "string") return;
 		const rename = typeof move === "string" && move ? move : undefined;
-		if (!diff && diffOmitted !== true && op !== "delete" && op !== "create" && !rename) return;
+		if (!diff && diffOmitted !== true && (file.rejected || (op !== "delete" && op !== "create" && !rename))) return;
 		const change: TurnToolDiff = {
 			path: filePath,
 			diff,
@@ -871,7 +885,7 @@ export class CompactFileDiff {
 		}
 		const count = this.#batch.length;
 		const { types, lines } = this.#stats;
-		const hint = ` · ${key} 展开`;
+		const hint = key ? ` · ${key} 展开` : "";
 		const room = Math.max(0, width - visibleWidth(hint));
 		let label: string;
 		if (count === 1) {
@@ -912,9 +926,10 @@ export class CompactFileDiff {
 			remaining -= shownRows;
 		}
 		const header = rows.at(-1);
-		if (clipped && header && this.expandKey) {
+		const key = clipped && header ? this.expandKey?.() : undefined;
+		if (key && header) {
 			// Use spare border cells only: never overwrite a long filename, its stats or the frame corner.
-			const hint = ` … ${this.expandKey()} 展开 `;
+			const hint = ` … ${key} 展开 `;
 			const end = width - 2;
 			const room = end - visibleWidth(hint);
 			if (

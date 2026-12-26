@@ -62,7 +62,15 @@ export function calculateTokensPerSecond(
 	nowMs: number = Date.now(),
 ): number | null {
 	const assistant = getLastAssistantMessage(messages);
-	if (!assistant) return null;
+	return assistant ? calculateAssistantTokensPerSecond(assistant, isStreaming, nowMs) : null;
+}
+
+/** The same per-message average for a specific assistant reply, including an in-flight reply. */
+export function calculateAssistantTokensPerSecond(
+	assistant: AssistantLikeMessage,
+	isStreaming: boolean,
+	nowMs: number = Date.now(),
+): number | null {
 	const durationMs =
 		typeof assistant.duration === "number" && Number.isFinite(assistant.duration) && assistant.duration > 0
 			? assistant.duration

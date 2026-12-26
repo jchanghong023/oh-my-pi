@@ -83,6 +83,8 @@ export interface StatusFitOptions {
 	readonly separatorWidth: number;
 	/** Groups to keep (default both). */
 	readonly groups?: StatusGroups;
+	/** Shrink elastic segments in either group before dropping a segment. */
+	readonly shrinkAcrossGroups?: boolean;
 	/** Cells a non-empty group takes besides its segments, separators and edge spaces (end caps). */
 	readonly groupExtra?: { readonly left: number; readonly right: number };
 	/**
@@ -142,15 +144,21 @@ export function fitStatus(cx: PaintContext, segs: readonly UiNode[], options: St
 		return fit.leftWidth + fit.rightWidth + gap;
 	};
 
+	const sides = [left, right];
 	while (total() > width) {
 		let victim: Slot | undefined;
-		for (const slot of [...left, ...right]) if (!victim || yieldsBefore(slot, victim)) victim = slot;
+		for (const group of sides) {
+			for (const slot of group) if (!victim || yieldsBefore(slot, victim)) victim = slot;
+		}
 		if (!victim) break;
 		const side = victim.side === "left" ? left : right;
 		let elastic: Slot | undefined;
-		for (const slot of side) {
-			if (slot.min === undefined || slot.width <= slot.min) continue;
-			if (!elastic || yieldsBefore(slot, elastic)) elastic = slot;
+		for (const group of sides) {
+			if (group !== side && !options.shrinkAcrossGroups) continue;
+			for (const slot of group) {
+				if (slot.min === undefined || slot.width <= slot.min) continue;
+				if (!elastic || yieldsBefore(slot, elastic)) elastic = slot;
+			}
 		}
 		if (elastic?.min !== undefined) {
 			const target = elastic.width - Math.min(elastic.width - elastic.min, total() - width);

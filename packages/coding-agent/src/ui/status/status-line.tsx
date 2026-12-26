@@ -69,7 +69,7 @@ export type StatusHookLook = {
 };
 
 /** The bar's segments, in order, for `settings` over `facts`. */
-export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): StatusSeg[] {
+export function statusSegs(settings: StatusLineSettings, facts: StatusFacts, compactColumns?: number): StatusSeg[] {
 	const effective = effectiveStatusSettings(settings);
 	const taskGoalStatus = facts.taskGoalStatus ? sanitizeStatusText(facts.taskGoalStatus) : "";
 	const collect = (ids: readonly StatusLineSegmentId[]) =>
@@ -82,19 +82,21 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): St
 	const badges: StatusSeg[] = [];
 	if (facts.jobs > 0) {
 		const count = `${facts.jobs}`;
+		const pieces: LookPiece[] = [
+			{ icon: "job", s: "statusLineSubagents" },
+			{ t: count, s: "statusLineSubagents" },
+		];
+		const detail = facts.jobGlance ? jobGlancePieces(facts.jobGlance) : undefined;
+		const optionalTail = compactColumns !== undefined ? detail : undefined;
+		if (detail && !optionalTail) pieces.push(...detail);
 		badges.push({
 			key: "jobs",
 			side: "right",
 			priority: 0,
 			icon: "job",
 			spans: [{ t: count, s: "statusLineSubagents" }],
-			look: {
-				pieces: [
-					{ icon: "job", s: "statusLineSubagents" },
-					{ t: count, s: "statusLineSubagents" },
-					...(facts.jobGlance ? jobGlancePieces(facts.jobGlance) : []),
-				],
-			},
+			...(optionalTail ? { min: 1 } : {}),
+			look: { pieces, optionalTail },
 		});
 	}
 	const rightCount = badges.length + right.length;
@@ -113,13 +115,22 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): St
 		out.push({
 			key: id,
 			side: "left",
-			priority: elastic ? rightCount + left.length + 2 : rightCount + 1 + (left.length - index),
+			priority:
+				id === "subagents" && compactColumns !== undefined && compactColumns < 120
+					? 1
+					: elastic
+						? rightCount + left.length + 2
+						: rightCount + 1 + (left.length - index),
 			...(elastic ? { min: ELASTIC_MIN } : {}),
 			...view,
 		});
 	});
 	badges.forEach((seg, index) => {
-		out.push({ ...seg, priority: rightCount - index });
+		out.push({
+			...seg,
+			priority:
+				compactColumns !== undefined && compactColumns >= 60 ? rightCount + left.length + 3 : rightCount - index,
+		});
 	});
 	right.forEach(({ id, view }, index) => {
 		const elastic = id === "session_name";
@@ -170,6 +181,7 @@ export interface StatusChrome {
 export type StatusTopLook = {
 	readonly attachment: StatusAttachment;
 	readonly compact?: boolean;
+	readonly compactDefaults?: boolean;
 	/** The bar's segments. */
 	readonly segs: readonly UiNode[];
 	readonly separator: StatusLineSeparatorStyle;
@@ -194,6 +206,7 @@ export type StatusTopLook = {
 export type StatusBarLook = {
 	readonly groups: "both" | "left";
 	readonly compact: boolean;
+	readonly compactDefaults?: boolean;
 	/** The configured separator style, drawn as the plain glyph for it (`plainSeparator`). */
 	readonly separator: StatusLineSeparatorStyle;
 	/** Segments of another bar to draw (the chrome's bars borrow the panel's). */
@@ -232,16 +245,15 @@ export function createStatusLine(props: StatusLineProps): {
 	/** The bar as a shape shows it: in its top `attachment`, or the full standalone bar without one. */
 	preview(attachment: StatusAttachment | undefined): UiNode;
 } {
-	const compact = computed(() => {
-		const width = props.compactColumns?.();
-		return width && width < 120 && (props.settings().preset ?? "default") === "default" ? width : undefined;
-	});
-	const isCompact = () => compact() !== undefined;
+	const compactDefaults = computed(() =>
+		(props.settings().preset ?? "default") === "default" ? props.compactColumns?.() : undefined,
+	);
+	const isCompact = () => (compactDefaults() ?? Infinity) < 120;
 	const segs = computed(() => {
-		const width = compact();
+		const width = compactDefaults();
 		const settings = props.settings();
 		const facts = props.facts();
-		if (!width) return statusSegs(settings, facts);
+		if (!width || width >= 120) return statusSegs(settings, facts, width);
 		const options = settings.segmentOptions;
 		const model = options?.model;
 		const items = statusSegs(
@@ -251,12 +263,17 @@ export function createStatusLine(props: StatusLineProps): {
 					...options,
 					model: {
 						...model,
-						...(width < 60 ? { showThinkingLevel: false } : {}),
-						maxLength: Math.min(model?.maxLength ?? Infinity, Math.max(6, Math.floor(width / 3))),
+						...(width < 60 && model?.showThinkingLevel === undefined ? { showThinkingLevel: false } : {}),
+						maxLength:
+							model?.maxLength ??
+							(model?.display === undefined && model?.showProvider === undefined
+								? Math.max(6, Math.floor(width / 3))
+								: undefined),
 					},
 				},
 			},
 			facts,
+			width,
 		);
 		return items.filter(({ key }) => {
 			if (key === "token_rate" || key === "cache_hit") return false;
@@ -280,6 +297,7 @@ export function createStatusLine(props: StatusLineProps): {
 			return {
 				attachment,
 				compact: isCompact(),
+				compactDefaults: compactDefaults() !== undefined,
 				segs: barSegs(),
 				separator: separator(),
 				transparent: settings.transparent === true,
@@ -303,7 +321,13 @@ export function createStatusLine(props: StatusLineProps): {
 		(
 			<status
 				role="omp.status"
-				term={(): StatusBarLook => ({ groups, compact: isCompact(), separator: separator(), segs: barSegs() })}
+				term={(): StatusBarLook => ({
+					groups,
+					compact: isCompact(),
+					compactDefaults: compactDefaults() !== undefined,
+					separator: separator(),
+					segs: barSegs(),
+				})}
 			/>
 		) as UiNode;
 	const bottoms = { full: bottom("both"), left: bottom("left") };
@@ -329,6 +353,7 @@ export function createStatusLine(props: StatusLineProps): {
 				term={(): StatusBarLook => ({
 					groups: props.placement().bar === "left" ? "left" : "both",
 					compact: isCompact(),
+					compactDefaults: compactDefaults() !== undefined,
 					separator: separator(),
 				})}
 			>

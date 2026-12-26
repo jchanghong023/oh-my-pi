@@ -273,6 +273,33 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
 	});
 
+	it("keeps the previous Δ under its reply and appends the active run's Δ only once after repeated redraws", async () => {
+		cfgDisplayUsageItems.set(settings, ["request.delta"]);
+		const { ctx, controller, helpers, streamState } = createFixture();
+		const nextPromptAt = PROMPT_AT + 70_000;
+		streamState.runStartedAt = nextPromptAt;
+		const messages: AgentMessage[] = [
+			userMessage(),
+			assistantMessage({ content: [{ type: "text", text: "Previous answer" }] }),
+			{ role: "user", content: "Next question", timestamp: nextPromptAt },
+			assistantMessage({
+				content: [{ type: "text", text: "Current answer" }],
+				timestamp: nextPromptAt + 1_000,
+				completedAt: nextPromptAt + 2_000,
+			}),
+		];
+
+		for (let i = 0; i < 2; i++) {
+			ctx.shell.transcript.clear();
+			helpers.renderSessionContext({ messages } as SessionContext);
+			const screen = transcriptText(ctx);
+			expect(elapsedRows(screen)).toEqual([TURN_ELAPSED_LABEL]);
+			expect(screen).toMatch(/Previous answer[\s\S]*Δ 1m[\s\S]*Next question/);
+		}
+		await controller.handleEvent({ type: "agent_end", messages: messages.slice(2) });
+		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL, "Δ 2.0s"]);
+	});
+
 	it.each(["next run", "same run"])("clears a stale live prompt anchor in the %s", async when => {
 		const { ctx, controller } = createFixture();
 		controller.resetTranscriptAnchors();

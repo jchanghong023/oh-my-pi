@@ -11,7 +11,15 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { resolveCacheRoot, resolveRuntimeCachePath } from "@oh-my-pi/pi-natives/offline-root";
+import type * as CacheFallback from "@oh-my-pi/pi-utils/cache-fallback";
+import {
+	getActiveProfile,
+	getAgentCacheSubdir,
+	getAgentDir,
+	intranetFallbackPath,
+	isCompanyOffline,
+} from "@oh-my-pi/pi-utils/dirs";
 import { isCompiledBinary } from "@oh-my-pi/pi-utils/env";
 import type * as FileLock from "@oh-my-pi/pi-utils/file-lock";
 import { embeddedBundledWorkflowArchive } from "./bundled-workflows-archive";
@@ -26,7 +34,7 @@ export const BUNDLED_OPENSPEC_MARKERS = [
 const SOURCE_PACKAGE_ROOT = path.resolve(import.meta.dir, "../../../..");
 const SOURCE_PACKAGE_DIR = path.resolve(import.meta.dir, "../..");
 const SOURCE_ARCHIVE_PATTERN = /^bundled-workflows\.tar.*\.gz$/;
-const CACHE_DIRECTORY = path.join("cache", "bundled-workflows");
+const CACHE_DIRECTORY = "bundled-workflows";
 const COMPLETE_MARKER = ".omp-complete";
 /** Full member manifest (`<relative>\t<size>` per line) written beside the complete marker. */
 const MANIFEST_FILE = ".omp-manifest";
@@ -50,16 +58,7 @@ export async function getBundledOpenSpecRoot(agentDir?: string): Promise<string>
 	const archive = embeddedBundledWorkflowArchive;
 	if (!archive) throw new Error("Bundled workflow resources are missing from this build; rebuild omp.");
 	if (!DIGEST_PATTERN.test(archive.digest)) throw new Error("Bundled workflow archive has an invalid content digest");
-	return resolveArchiveRoot(archive.path, archive.digest, cacheRootFor(agentDir));
-}
-
-/** Static `dirs` import keeps the build helper free of the pi-utils native barrel. */
-function defaultAgentDir(): string {
-	return getAgentDir();
-}
-
-function cacheRootFor(agentDir: string | undefined): string {
-	return path.resolve(agentDir ?? defaultAgentDir(), CACHE_DIRECTORY);
+	return resolveArchiveRoot(archive.path, archive.digest, agentDir);
 }
 
 async function resolveSourceRoot(agentDir: string | undefined): Promise<string> {
@@ -76,7 +75,7 @@ async function resolveSourceRoot(agentDir: string | undefined): Promise<string> 
 				`${SOURCE_ARCHIVE_PATTERN.source} asset exists in ${path.join(SOURCE_PACKAGE_DIR, "dist")}.`,
 		);
 	}
-	return resolveArchiveRoot(archive.path, archive.digest, cacheRootFor(agentDir));
+	return resolveArchiveRoot(archive.path, archive.digest, agentDir);
 }
 
 const sourceArchives = new Map<string, Promise<{ path: string; digest: string } | undefined>>();
@@ -113,11 +112,39 @@ async function readSourceArchive(): Promise<{ path: string; digest: string } | u
 
 const extractions = new Map<string, Promise<string>>();
 
-function resolveArchiveRoot(archivePath: string, digest: string, cacheRoot: string): Promise<string> {
+function resolveArchiveRoot(archivePath: string, digest: string, agentDir: string | undefined): Promise<string> {
+	const defaultDir = getAgentDir();
+	const requestedDir = path.resolve(agentDir ?? defaultDir);
+	// Tool and discovery callers pass the resolved default directory explicitly;
+	// a different SDK directory keeps its historical local cache.
+	if (process.platform === "linux" && isCompanyOffline() && requestedDir === path.resolve(defaultDir)) {
+		// Like the file lock, defer the runtime helper so archive builds can import the digest on its own.
+		const { withCacheFallback }: typeof CacheFallback = require("@oh-my-pi/pi-utils/cache-fallback.js");
+		return withCacheFallback(getAgentCacheSubdir(CACHE_DIRECTORY), async dir => {
+			if (!intranetFallbackPath(dir)) return resolveCachedArchive(archivePath, digest, dir);
+			const sharedRoot = resolveCacheRoot(getActiveProfile());
+			if (!sharedRoot) throw unsafeCacheDirectory();
+			// Start with a private namespace, not a previously published tree in a shared cache directory.
+			return resolveCachedArchive(archivePath, digest, path.join(dir, "private"), sharedRoot);
+		});
+	}
+	return resolveCachedArchive(archivePath, digest, path.join(requestedDir, "cache", CACHE_DIRECTORY));
+}
+
+function unsafeCacheDirectory(): Error {
+	return Object.assign(new Error("Unsafe OpenSpec shared cache directory"), { code: "EACCES" });
+}
+
+function resolveCachedArchive(
+	archivePath: string,
+	digest: string,
+	cacheRoot: string,
+	sharedRoot?: string,
+): Promise<string> {
 	const extractionKey = `${cacheRoot}\0${digest}`;
 	let extraction = extractions.get(extractionKey);
 	if (!extraction) {
-		extraction = extractArchive(archivePath, digest, cacheRoot).catch(error => {
+		extraction = extractArchive(archivePath, digest, cacheRoot, sharedRoot).catch(error => {
 			extractions.delete(extractionKey);
 			throw error;
 		});
@@ -126,13 +153,25 @@ function resolveArchiveRoot(archivePath: string, digest: string, cacheRoot: stri
 	return extraction;
 }
 
-async function extractArchive(archivePath: string, digest: string, cacheRoot: string): Promise<string> {
+async function extractArchive(
+	archivePath: string,
+	digest: string,
+	cacheRoot: string,
+	sharedRoot?: string,
+): Promise<string> {
 	const root = path.join(cacheRoot, digest);
+	if (
+		sharedRoot &&
+		(!resolveRuntimeCachePath(sharedRoot, path.relative(sharedRoot, cacheRoot), "", "private-write") ||
+			!resolveRuntimeCachePath(cacheRoot, digest, "", "private-write"))
+	) {
+		throw unsafeCacheDirectory();
+	}
 	const openSpecRoot = path.join(root, BUNDLED_OPENSPEC_DIR);
 	const marker = path.join(root, COMPLETE_MARKER);
 	if (await isPublished(root, marker, digest)) return fs.realpath(openSpecRoot);
 
-	await fs.mkdir(cacheRoot, { recursive: true });
+	await fs.mkdir(cacheRoot, { recursive: true, mode: sharedRoot ? 0o700 : undefined });
 	const { withFileLock }: typeof FileLock = require("@oh-my-pi/pi-utils/file-lock.js");
 	await withFileLock(
 		// The lock lives beside the content-addressed directory; its path is

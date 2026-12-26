@@ -1,4 +1,5 @@
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { $env, $envExact, logger } from "@oh-my-pi/pi-utils";
 import {
 	type ApiKeyResolver,
@@ -300,6 +301,8 @@ export class KeyCascade implements KeysApi {
 			return await this.#deps.overrides.resolve(configKey);
 		}
 
+		// Provider-only discovery cannot use CodeAgent's saved employee ID.
+		if (provider === "codeagent") return undefined;
 		await this.#deps.pool.adoptExternalChanges();
 
 		// Precedence: a deliberate OAuth/login credential wins, then an explicit env var,
@@ -566,6 +569,13 @@ export class KeyCascade implements KeysApi {
 		const configKey = restricted ? undefined : this.#deps.overrides.configKey(provider);
 		if (configKey !== undefined) {
 			return this.#unstoredKey(provider, await this.#deps.overrides.resolve(configKey), options);
+		}
+
+		// An employee ID is a login for a bundled CodeAgent model at its original gateway,
+		// not a provider-wide fallback for discovery, added models, or configured endpoints.
+		if (provider === "codeagent") {
+			const bundled = options?.modelId ? getBundledModel(provider, options.modelId) : undefined;
+			if (!bundled || options?.baseUrl !== bundled.baseUrl) return undefined;
 		}
 
 		// Precedence: a deliberate OAuth/login credential wins, then an explicit env var,

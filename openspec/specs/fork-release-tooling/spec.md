@@ -11,8 +11,9 @@
 根 `package.json` MUST 提供 `cnb` 脚本，以 Windows x64 为协调端，按 `--repo`、`--tag`、`--asset`（可重复）发布 CNB 资产；`--help` MUST 说明默认来源、标签和四个默认资产。
 
 #### Scenario: 资产选择与双主机构建
-- **WHEN** 用户只选择 Windows 资产，或同时选择 Windows 和 Linux 资产
-- **THEN** 只构建并覆盖所选的现有资产；同时构建时 Windows 与 Ubuntu-24.04 WSL 的 Git 提交和 Bun 版本／修订必须一致，否则拒绝发布。
+- **WHEN** 用户选择 Windows 或 Linux 资产
+- **THEN** 只构建并覆盖所选的现有资产；Linux 资产在 Ubuntu-26.04 WSL 中构建。
+- **AND** 同时构建 Windows 和 Linux 资产时，两端的 Git 提交和 Bun 版本／修订必须一致，否则拒绝发布。
 
 #### Scenario: 发布前校验与失败可见
 - **WHEN** 工作树或子模块不干净、身份不一致、上传地址非 HTTPS、或发布失败

@@ -127,30 +127,36 @@ async function runTask(taskName: RustTaskName): Promise<number> {
 
 async function runLocalTests(cargoBinary: string, log: TestLog): Promise<number> {
 	const preflight = await runCommand(cargoBinary, ["cargo", "nextest", "--version"], log);
+	// If cargo itself could not launch, neither phase can run.
 	if (preflight === undefined) return 1;
-	if (preflight !== 0) {
-		reportTestBlock(log, `cargo nextest --version failed with exit code ${preflight}; Nextest is unavailable`);
-		return preflight;
+
+	let nextest = preflight;
+	if (preflight === 0) {
+		nextest =
+			(await runCommand(
+				cargoBinary,
+				[
+					...NEXTEST_WORKSPACE,
+					"--status-level=pass",
+					"--final-status-level=fail",
+					"--success-output=immediate",
+					"--failure-output=immediate-final",
+				],
+				log,
+			)) ?? 1;
+	} else {
+		reportTestBlock(
+			log,
+			`Skipping Nextest: cargo nextest --version failed with exit code ${preflight}; continuing with doctests`,
+		);
 	}
 
-	const nextest = await runCommand(
-		cargoBinary,
-		[
-			...NEXTEST_WORKSPACE,
-			"--status-level=pass",
-			"--final-status-level=fail",
-			"--success-output=immediate",
-			"--failure-output=immediate-final",
-		],
-		log,
-	);
-	if (nextest === undefined) return 1;
 	const doctest = await runCommand(cargoBinary, TASK_COMMANDS["test:rs"][1], log);
 	return nextest || (doctest ?? 1);
 }
 
 function reportTestBlock(log: TestLog, reason: string): void {
-	const message = `Cannot continue test:rs: ${reason} (see .tmp/test-rs.log)`;
+	const message = `test:rs: ${reason} (see .tmp/test-rs.log)`;
 	console.error(message);
 	log.write(`${message}\n`);
 }

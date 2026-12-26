@@ -19,6 +19,7 @@ provider "codeagent" {
 	supports-developer-role #false
 	supports-prompt-cache-key #false
 	supports-usage-in-streaming #true
+	read-output-reasoning-token-details #true
 	// Keep the shared service's sampling defaults; it rejects optional extensions such as min_p.
 	supports-sampling-params #false
 	supports-penalty-and-stop-params #false

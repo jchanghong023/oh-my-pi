@@ -597,23 +597,22 @@ impl GitRepo {
 				"--porcelain",
 			])?));
 		}
-		let primary_root = self
-			.info()
-			.common_dir
-			.parent()
-			.filter(|_| {
-				self
-					.info()
-					.common_dir
-					.file_name()
-					.is_some_and(|name| name == ".git")
-			})
-			.unwrap_or_else(|| self.root())
-			.to_owned();
-		let primary_head =
-			parse_head_with_refs(&self.info().common_dir.join("HEAD"), &self.info().common_dir)?;
-		let mut out = vec![entry_from_head(primary_root, &primary_head)];
-		let admin_root = self.info().common_dir.join("worktrees");
+		let common = &self.info().common_dir;
+		let primary = if self.is_common_repo_bare()? {
+			// Like `git worktree list --porcelain`, retain a row for the bare
+			// repository, but it has no checkout and holds no branch.
+			WorktreeEntry { path: common.clone(), head: None, branch: None, detached: false }
+		} else {
+			let primary_root = common
+				.parent()
+				.filter(|_| common.file_name().is_some_and(|name| name == ".git"))
+				.unwrap_or_else(|| self.root())
+				.to_owned();
+			let primary_head = parse_head_with_refs(&common.join("HEAD"), common)?;
+			entry_from_head(primary_root, &primary_head)
+		};
+		let mut out = vec![primary];
+		let admin_root = common.join("worktrees");
 		let Ok(admins) = std::fs::read_dir(admin_root) else {
 			return Ok(out);
 		};
@@ -638,7 +637,7 @@ impl GitRepo {
 			// caller.
 			let root = super::normalize_path(&dir.join(parent));
 			// Keep the known path even when creation stopped before writing HEAD.
-			out.push(match parse_head_with_refs(&dir.join("HEAD"), &self.info().common_dir) {
+			out.push(match parse_head_with_refs(&dir.join("HEAD"), common) {
 				Ok(head) => entry_from_head(root, &head),
 				Err(_) => {
 					WorktreeEntry { path: root, head: None, branch: None, detached: false }

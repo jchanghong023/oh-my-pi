@@ -352,8 +352,21 @@ export const __providerInFlightForTesting = {
 	},
 };
 
+function admitProviderRequest(
+	options: Pick<StreamOptions, "beforeDispatch" | "beforePromptDispatch" | "requestBudget"> | undefined,
+): void {
+	options?.beforeDispatch?.();
+	if (!options?.beforePromptDispatch) return;
+	// Probes can share the transport, so arm its checkpoint only for the admitted chat request.
+	if (options.requestBudget) options.requestBudget.beforePromptDispatch = options.beforePromptDispatch;
+	else options.beforePromptDispatch();
+}
+
 function withProviderInFlightLimit<
-	TOptions extends Pick<StreamOptions, "signal" | "maxInFlightRequests" | "beforeDispatch" | "headers"> & {
+	TOptions extends Pick<
+		StreamOptions,
+		"signal" | "maxInFlightRequests" | "beforeDispatch" | "beforePromptDispatch" | "requestBudget" | "headers"
+	> & {
 		apiKey?: ApiKey;
 		extraHeaders?: Record<string, string>;
 	},
@@ -377,7 +390,7 @@ function withProviderInFlightLimit<
 	const policy = planCapExempt ? undefined : authPolicyFor(model.provider);
 	const limit = resolveProviderInFlightLimit(model.provider, policy?.maxInFlight, options);
 	if (limit === undefined) {
-		options?.beforeDispatch?.();
+		admitProviderRequest(options);
 		return healLeakedThinking(model, context, dispatch(false));
 	}
 	const sharedScope =
@@ -397,7 +410,7 @@ function withProviderInFlightLimit<
 			if (options?.signal?.aborted) {
 				throw options.signal.reason ?? new AIError.AbortError("Provider request aborted before dispatch");
 			}
-			options?.beforeDispatch?.();
+			admitProviderRequest(options);
 			const inner = healLeakedThinking(model, context, dispatch(true));
 			let terminalEvent: AssistantMessageEvent | undefined;
 			for await (const event of inner) {
@@ -1266,6 +1279,7 @@ function streamSimpleRoute<TApi extends Api>(
 	if (model.api === "gitlab-duo-agent") {
 		// Does not route through withProviderInFlightLimit, so heal explicitly.
 		requestOptions.beforeDispatch?.();
+		requestOptions.beforePromptDispatch?.();
 		return healLeakedThinking(
 			model,
 			context,
@@ -1705,6 +1719,8 @@ function mapOptionsForApi<TApi extends Api>(
 		liveSteering: options?.liveSteering,
 		maxInFlightRequests: options?.maxInFlightRequests,
 		beforeDispatch: options?.beforeDispatch,
+		beforePromptDispatch: options?.beforePromptDispatch,
+		requestBudget: options?.requestBudget,
 		onPayload: options?.onPayload,
 		onResponse: options?.onResponse,
 		onSseEvent: options?.onSseEvent,

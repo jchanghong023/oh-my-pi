@@ -60,11 +60,15 @@ OMP MUST 提供从公开 CNB 来源安装 Linux glibc x64 或 Windows x64 独立
 
 ### Requirement: 手动更新及内网禁用
 
-OMP MUST 不在启动时自动检查更新；普通模式支持手动检查和通过 `omp update` 原位更新独立安装，使用 CNB 发布信息检查和校验 CNB 独立版更新。公司内网模式（`OMP_OFFLINE=1`）停用全部 `omp update` 入口，包括插件更新与插件更新检查。
+OMP MUST 不在启动时自动检查更新；普通模式支持手动检查和通过 `omp update` 原位更新独立安装，使用 CNB 发布信息检查和校验 CNB 独立版更新。公司内网模式（`OMP_OFFLINE=1`）停用全部 `omp update` 入口，包括插件更新与插件更新检查，并禁止用安装命令从在线源替换已安装的插件。
 
 #### Scenario: 公司内网执行插件更新
 - **WHEN** 公司内网模式下执行 `omp update --plugins` 或 `omp update --plugins --check`
 - **THEN** 命令以非零状态拒绝，不查询插件更新、不下载或修改已安装插件；普通模式保持原有插件更新行为。
+
+#### Scenario: 公司内网用安装命令更换插件
+- **WHEN** 公司内网模式下，`omp plugin install` 或 `omp install` 指向已安装插件的在线源，例如用 `omp plugin install pkg@2.0.0` 更换已安装的 `pkg`
+- **THEN** 命令以非零状态拒绝，不替换该插件；`--force` 不解除此限制。若在本地就能确定将发生替换，则在查询或下载前拒绝。若插件市场的首次安装目标没有声明版本，可先获取源以确定实际版本，但不得覆盖其他项目或用户范围的已安装副本。首次安装和从本地目录安装（包括替换）继续沿用原有行为。
 
 #### Scenario: 更新后同步已安装的 Browser Relay
 - **WHEN** 普通模式成功更新独立安装，且 Browser Relay 已安装

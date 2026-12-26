@@ -4,12 +4,21 @@
  * Creates a .tar.gz archive with session data, logs, system info, and optional profiling data.
  */
 
-import type { Dirent } from "node:fs";
+import { constants, type Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { createGunzip } from "node:zlib";
 import type { WorkProfile } from "@oh-my-pi/pi-natives";
-import { getReportsDir, getRuntimeLogDirs, isEnoent, localDay, logger, spillIdOfFileName } from "@oh-my-pi/pi-utils";
+import { getReportsDir, isEnoent, localDay, logger, spillIdOfFileName } from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
+import {
+	getConfigRootDir,
+	getLogsDir,
+	getRegisteredSessionLogsDir,
+	getRuntimeLogDirs,
+	isCompanyOffline,
+} from "@oh-my-pi/pi-utils/dirs";
+import { isLegacyRuntimeLog } from "@oh-my-pi/pi-utils/logger/runtime-files";
 import { JSONL_SUFFIX } from "../advisor/transcript-names";
 import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
 import { readSessionHeaderId } from "../session/session-loader";
@@ -19,9 +28,10 @@ import type { CpuProfile, MemoryStats } from "./profiler";
 import { collectSystemInfo, sanitizeEnv } from "./system-info";
 
 const MAX_LOG_LINES = 5000;
-/** Byte budget for each report log member or viewer page. Never split a record. */
+/** Byte budget for each report source tail, session summary or viewer page. */
 const MAX_LOG_BYTES = 2 * 1024 * 1024;
 const LOG_FILE_PATTERN = /^(?:debug|info|warn|error)_(?:omp|daemon)\.log$/;
+const INCOMPLETE_LOGS = "Some OMP logs could not be read; these diagnostics may be incomplete.";
 
 export interface ReportBundleOptions {
 	/** Session file path */
@@ -213,20 +223,59 @@ async function collectSessionIds(sessionFile: string | undefined): Promise<Set<s
 	return ids;
 }
 
-async function listLogFiles(): Promise<Set<string>> {
-	// Embedded callers can still write to an explicit file transport. Its
-	// first buffered record does not have an open path until it is flushed.
+async function listLogFiles(sessionFile: string | undefined): Promise<{ files: Set<string>; incomplete: boolean }> {
+	// An embedded file transport opens its first file only when flushed.
 	logger.flush();
 	const embedded = logger.currentLogFile();
 	const files = new Set<string>(embedded ? [embedded] : []);
-	for (const directory of await getRuntimeLogDirs()) {
-		const dir = await fs.opendir(directory).catch(() => undefined);
-		if (!dir) continue;
-		for await (const entry of dir) {
-			if (entry.isFile() && LOG_FILE_PATTERN.test(entry.name)) files.add(path.join(directory, entry.name));
+	let incomplete = false;
+	const locations = new Set(
+		await getRuntimeLogDirs().catch(() => {
+			incomplete = true;
+			return [getLogsDir()];
+		}),
+	);
+	if (isCompanyOffline()) {
+		const configured = process.env.PI_CODING_AGENT_SESSION_DIR;
+		const sessions = sessionFile ? path.dirname(path.resolve(sessionFile)) : configured && path.resolve(configured);
+		if (sessions) {
+			try {
+				const root = await fs.realpath(sessions);
+				const directory = getRegisteredSessionLogsDir(root, getConfigRootDir());
+				let entry = root;
+				for (const component of path.relative(root, path.dirname(directory)).split(path.sep)) {
+					entry = path.join(entry, component);
+					if (!(await fs.lstat(entry)).isDirectory()) throw new Error("Invalid registered session log directory");
+				}
+				locations.add(directory);
+			} catch (error) {
+				if (!isEnoent(error)) incomplete = true;
+			}
 		}
 	}
-	return files;
+	const archives = new Set<string>();
+	for (const directory of locations) {
+		archives.add(path.join(path.dirname(directory), "logs-legacy"));
+	}
+	for (const directory of [...locations, ...archives]) {
+		try {
+			if (!(await fs.lstat(directory)).isDirectory()) {
+				incomplete = true;
+				continue;
+			}
+			for await (const entry of await fs.opendir(directory)) {
+				if (
+					entry.isFile() &&
+					(isLegacyRuntimeLog(entry.name) || (!archives.has(directory) && LOG_FILE_PATTERN.test(entry.name)))
+				) {
+					files.add(path.join(directory, entry.name));
+				}
+			}
+		} catch (error) {
+			if (!isEnoent(error)) incomplete = true;
+		}
+	}
+	return { files, incomplete };
 }
 
 interface TimedLogLine {
@@ -242,20 +291,13 @@ class RecentLogLines {
 	#bytes = 0;
 	// Any record older than one already dropped cannot reach the output.
 	#oldest = -Infinity;
-	readonly #maxBytes: number;
-
-	constructor(
-		private readonly maxLines: number,
-		private readonly warning?: string,
-	) {
-		this.#maxBytes = MAX_LOG_BYTES - (warning ? Buffer.byteLength(warning) + 1 : 0);
-	}
+	constructor(private readonly maxLines: number) {}
 
 	add(record: TimedLogLine): void {
-		if (record.time < this.#oldest || record.bytes > this.#maxBytes) return;
+		if (record.time < this.#oldest || record.bytes > MAX_LOG_BYTES) return;
 		this.#lines.push(record);
 		this.#bytes += record.bytes;
-		if (this.#bytes > this.#maxBytes * 2 || this.#lines.length > this.maxLines * 2) this.#trim();
+		if (this.#bytes > MAX_LOG_BYTES * 2 || this.#lines.length > this.maxLines * 2) this.#trim();
 	}
 
 	#trim(): void {
@@ -264,7 +306,7 @@ class RecentLogLines {
 		let start = this.#lines.length;
 		while (start > 0 && this.#lines.length - start < this.maxLines) {
 			const next = bytes + this.#lines[start - 1]!.bytes;
-			if (next > this.#maxBytes) break;
+			if (next > MAX_LOG_BYTES) break;
 			bytes = next;
 			start--;
 		}
@@ -275,98 +317,133 @@ class RecentLogLines {
 		this.#bytes = bytes;
 	}
 
-	text(): string {
+	records(warning?: string): TimedLogLine[] {
 		this.#trim();
-		const lines = this.#lines.map(record => record.line);
-		if (this.warning) lines.unshift(this.warning);
-		return lines.join("\n");
+		const budget = warning ? MAX_LOG_BYTES - Buffer.byteLength(warning) - 1 : MAX_LOG_BYTES;
+		while (this.#bytes > budget) this.#bytes -= this.#lines.shift()!.bytes;
+		return this.#lines;
 	}
 }
 
-/** Scan complete JSONL records using bounded memory, even for a malformed file. */
-async function scanLogs(
-	files: ReadonlySet<string>,
+/** Scan a snapshot of a file using bounded memory, including pre-upgrade compressed logs. */
+async function scanLogFile(
+	filePath: string,
+	seen: Set<string>,
 	accept: (record: TimedLogLine, day: string) => void,
-): Promise<void> {
-	for (const filePath of files) {
-		const file = await fs.open(filePath, "r").catch(err => {
-			if (!isEnoent(err)) throw err;
-		});
-		if (!file) continue;
-		try {
-			const { size } = await file.stat();
-			if (size === 0) continue;
-			const parts: Buffer[] = [];
-			let length = 0;
-			// Snapshot the readable range so a live append cannot extend the scan.
-			const stream = file.createReadStream({ end: size - 1, autoClose: false });
-			for await (const chunk of stream as AsyncIterable<Buffer>) {
-				for (let start = 0; start < chunk.length;) {
-					const newline = chunk.indexOf(10, start);
-					const end = newline === -1 ? chunk.length : newline;
-					length += end - start;
-					if (length >= MAX_LOG_BYTES) parts.length = 0;
-					else if (newline === -1) parts.push(chunk.subarray(start, end));
-					else if (length > 0) {
-						let line: string;
-						if (parts.length === 0) line = chunk.toString("utf8", start, end);
-						else {
-							parts.push(chunk.subarray(start, end));
-							line = Buffer.concat(parts, length).toString("utf8");
-						}
-						const record = parseLogLine(line.trimEnd());
-						if (record) accept(record, localDay(new Date(record.time)));
+): Promise<boolean> {
+	try {
+		await using file = await fs.open(
+			filePath,
+			constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+		);
+		const stat = await file.stat();
+		if (!stat.isFile()) return false;
+		if (!stat.size) return true;
+		// A legacy file can be temporarily in both directories during migration.
+		const identity = stat.ino ? `${stat.dev}:${stat.ino}` : undefined;
+		if (identity && seen.has(identity)) return true;
+		if (identity) seen.add(identity);
+		const legacy = isLegacyRuntimeLog(path.basename(filePath));
+		const input = file.createReadStream({ end: stat.size - 1, autoClose: false });
+		const stream = legacy && filePath.endsWith(".gz") ? input.compose(createGunzip()) : input;
+		const parts: Buffer[] = [];
+		let length = 0;
+		for await (const chunk of stream as AsyncIterable<Buffer>) {
+			for (let start = 0; start < chunk.length;) {
+				const newline = chunk.indexOf(10, start);
+				const end = newline === -1 ? chunk.length : newline;
+				length += end - start;
+				if (length >= MAX_LOG_BYTES) parts.length = 0;
+				else if (newline === -1) parts.push(chunk.subarray(start, end));
+				else if (length > 0) {
+					let line: string;
+					if (parts.length === 0) line = chunk.toString("utf8", start, end);
+					else {
+						parts.push(chunk.subarray(start, end));
+						line = Buffer.concat(parts, length).toString("utf8");
 					}
-					if (newline === -1) break;
-					parts.length = 0;
-					length = 0;
-					start = newline + 1;
+					const record = parseLogLine(line.trimEnd(), legacy);
+					if (record) accept(record, localDay(new Date(record.time)));
 				}
+				if (newline === -1) break;
+				parts.length = 0;
+				length = 0;
+				start = newline + 1;
 			}
-		} finally {
-			await file.close();
 		}
+		return true;
+	} catch (error) {
+		return isEnoent(error); // A file can move between listing and opening.
 	}
 }
 
-function parseLogLine(line: string): TimedLogLine | undefined {
+function parseLogLine(line: string, legacy: boolean): TimedLogLine | undefined {
 	try {
 		const record = JSON.parse(line) as { timestamp?: unknown; sessionId?: unknown } | null;
 		if (typeof record?.timestamp !== "string") return;
 		const time = Date.parse(record.timestamp);
-		if (Number.isFinite(time)) return { line, bytes: Buffer.byteLength(line) + 1, time, sessionId: record.sessionId };
+		if (!Number.isFinite(time)) return;
+		if (legacy) line = JSON.stringify(record, logger.redactRuntimeLogValue);
+		return { line, bytes: Buffer.byteLength(line) + 1, time, sessionId: record.sessionId };
 	} catch {
 		// A failed write can leave a malformed JSONL record.
 	}
 }
 
-async function collectSameDayLogs(sessionFile: string | undefined): Promise<{ tails: string; sessionLines: string }> {
-	const sessionIds = await collectSessionIds(sessionFile);
-	const files = await listLogFiles();
-	const today = localDay(new Date());
-	const recent = new RecentLogLines(1000, logger.logStorageWarning());
-	const session = new RecentLogLines(MAX_LOG_LINES);
-	await scanLogs(files, (record, day) => {
-		if (day !== today) return;
-		const inSession = typeof record.sessionId === "string" && sessionIds.has(record.sessionId);
-		if (inSession) session.add(record);
-		if (!sessionFile || typeof record.sessionId !== "string" || inSession) recent.add(record);
-	});
-	return { tails: recent.text(), sessionLines: session.text() };
+function logWarnings(incomplete: boolean, storage?: string): string | undefined {
+	return incomplete ? (storage ? `${storage}\n${INCOMPLETE_LOGS}` : INCOMPLETE_LOGS) : storage;
 }
 
-export async function createDebugLogSource(): Promise<DebugLogSource> {
-	const files = await listLogFiles();
-	let olderDay: string | undefined;
-	const readDay = async (target: string, warning?: string): Promise<string> => {
-		const recent = new RecentLogLines(MAX_LOG_LINES, warning);
-		let previous: string | undefined;
-		await scanLogs(files, (record, day) => {
-			if (day === target) recent.add(record);
-			else if (day < target && (!previous || day > previous)) previous = day;
+function logText(records: TimedLogLine[], warning?: string): string {
+	const lines = records.map(record => record.line);
+	if (warning) lines.unshift(warning);
+	return lines.join("\n");
+}
+
+async function collectSameDayLogs(sessionFile: string | undefined): Promise<{ tails: string; sessionLines: string }> {
+	const sessionIds = await collectSessionIds(sessionFile);
+	const locations = await listLogFiles(sessionFile);
+	let incomplete = locations.incomplete;
+	const today = localDay(new Date());
+	const tails: TimedLogLine[] = [];
+	const session = new RecentLogLines(MAX_LOG_LINES);
+	const seen = new Set<string>();
+	for (const file of locations.files) {
+		const recent = new RecentLogLines(1000);
+		const read = await scanLogFile(file, seen, (record, day) => {
+			if (day !== today) return;
+			const inSession = typeof record.sessionId === "string" && sessionIds.has(record.sessionId);
+			if (inSession) session.add(record);
+			if (!sessionFile || typeof record.sessionId !== "string" || inSession) recent.add(record);
 		});
+		incomplete ||= !read;
+		for (const record of recent.records()) tails.push(record);
+	}
+	tails.sort((a, b) => a.time - b.time);
+	return {
+		tails: logText(tails, logWarnings(incomplete, logger.logStorageWarning())),
+		sessionLines: logText(session.records()),
+	};
+}
+
+export async function createDebugLogSource(sessionFile?: string): Promise<DebugLogSource> {
+	const locations = await listLogFiles(sessionFile);
+	let olderDay: string | undefined;
+	const readDay = async (target: string, storageWarning?: string): Promise<string> => {
+		const recent = new RecentLogLines(MAX_LOG_LINES);
+		const seen = new Set<string>();
+		let incomplete = locations.incomplete;
+		let previous: string | undefined;
+		for (const file of locations.files) {
+			const read = await scanLogFile(file, seen, (record, day) => {
+				if (day === target) recent.add(record);
+				else if (day < target && (!previous || day > previous)) previous = day;
+			});
+			incomplete ||= !read;
+		}
 		olderDay = previous;
-		return recent.text();
+		const warning = logWarnings(incomplete, storageWarning);
+		return logText(recent.records(warning), warning);
 	};
 	return {
 		getInitialText: () => readDay(localDay(new Date()), logger.logStorageWarning()),

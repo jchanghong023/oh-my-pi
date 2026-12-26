@@ -154,10 +154,10 @@ export class WorkPool {
 		}
 	}
 
-	/** Current worker ceiling from the live `task.maxConcurrency` setting. */
+	/** Current worker ceiling, including the root session's temporary override. */
 	limit(): number {
 		const configured =
-			this.session.getAgentSession?.()?.taskConcurrencyOverride ?? cfgTaskMaxConcurrency.get(this.session.settings);
+			this.session.asyncJobManager?.taskConcurrencyOverride ?? cfgTaskMaxConcurrency.get(this.session.settings);
 		return configured > 0 ? configured : Infinity;
 	}
 
@@ -260,6 +260,12 @@ export class WorkPool {
 			});
 	}
 
+	#freeWorkerSlots(): number {
+		let slots = this.limit();
+		for (const agent of this.agents) if (agent.state === "running") slots--;
+		return slots;
+	}
+
 	#contextLoad(agent: WorkPoolAgent): number {
 		const tokens = agent.contextTokens ?? 0;
 		const window = agent.contextWindow;
@@ -294,8 +300,12 @@ export class WorkPool {
 		if (idle) {
 			item.agentId = idle.id;
 			idle.queue.push(item);
-			this.#card("dispatched", idle.id, `[${item.id}] ${item.text}`);
-			this.#drain(idle);
+			if (this.#freeWorkerSlots() > 0) {
+				this.#card("dispatched", idle.id, `[${item.id}] ${item.text}`);
+				this.#drain(idle);
+			} else {
+				this.#card("queued", idle.id, `[${item.id}] ${item.text}`);
+			}
 			return;
 		}
 		if (this.agents.length < this.limit()) {
@@ -317,6 +327,12 @@ export class WorkPool {
 		const launch = await allocateStructuredSubagentLaunch(this.session, `${this.name}-${index}`);
 		if (this.closed || item.status !== "queued") {
 			launch.release();
+			return;
+		}
+		// The limit may have changed while the worker id was being reserved.
+		if (this.agents.length >= this.limit()) {
+			launch.release();
+			await this.#dispatch(item);
 			return;
 		}
 		const { id } = launch;
@@ -493,6 +509,24 @@ export class WorkPool {
 		batch.jobId = jobId;
 		agent.jobId = jobId;
 		manager.watchJobs([jobId]);
+		if (!this.freshAgents) {
+			void manager.getJob(jobId)?.promise.then(() => {
+				if (agent.state !== "dead") agent.state = "idle";
+				if (this.closed) return;
+				// Backfill only after the preceding job releases its shared slot.
+				let slots = this.#freeWorkerSlots();
+				for (let i = 0; i < this.agents.length && slots > 0;) {
+					const worker = this.agents[i]!;
+					if (worker.state === "idle" && worker.queue.length > 0) {
+						this.#drain(worker);
+						// A rejected admission removes the worker and shifts the next one here.
+						if (this.agents[i] !== worker) continue;
+						slots--;
+					}
+					i++;
+				}
+			});
+		}
 	}
 
 	/** Admission never touched a worker's lifecycle or yield contract. */
@@ -586,9 +620,7 @@ export class WorkPool {
 				}
 			}
 		}
-		if (!this.freshAgents && yieldCleared && ref && (ref.status === "idle" || ref.status === "parked")) {
-			this.#drain(agent);
-		} else {
+		if (this.freshAgents || !yieldCleared || !ref || (ref.status !== "idle" && ref.status !== "parked")) {
 			this.#retireWorker(agent);
 		}
 		this.#notifyDrained();

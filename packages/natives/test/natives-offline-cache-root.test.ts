@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { __resetDirsFromEnvForTests, __saveDirsForTests, getNativeGrammarsDir } from "../../utils/src/dirs";
 import {
 	DIRECTORY_MODE,
 	mockSharedMemory,
@@ -72,6 +73,23 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 			nativesDir: path.join(privateRoot, "profiles", "team", "natives"),
 			addonCacheDir: path.join(configRoot, "profiles", "team", "natives"),
 		});
+	});
+
+	it("reads and installs grammars in the same persistent directory when the shared grammar child is unsafe", () => {
+		const restoreDirs = __saveDirsForTests();
+		process.env.OMP_OFFLINE = "1";
+		process.env.OMP_PROFILE = "team";
+		const nativeRoot = path.join(privateRoot, "profiles", "team", "natives");
+		shm.entries.set(nativeRoot, { mode: DIRECTORY_MODE | 0o700, uid: UID });
+		shm.entries.set(path.join(nativeRoot, "grammars"), { mode: DIRECTORY_MODE | 0o500, uid: UID });
+		try {
+			__resetDirsFromEnvForTests();
+			const grammarDir = getNativeGrammarsDir();
+			expect(grammarDir).toBe(path.join(configRoot, "profiles", "team", "natives", "grammars"));
+			expect(path.join(offlineRoot.resolveNativeDirs().nativesDir, "grammars")).toBe(grammarDir);
+		} finally {
+			restoreDirs();
+		}
 	});
 
 	it("keeps the executable addon off an XDG cache root on the shared-memory mount", () => {

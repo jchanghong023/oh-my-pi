@@ -14,6 +14,7 @@ import {
 	setTerminalTitleSpinnerInterval,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleState,
+	setTerminalTitleStateEnabled,
 	type TerminalTitleSpinnerStyle,
 	type TerminalTitleState,
 } from "@oh-my-pi/pi-coding-agent/utils/title-generator";
@@ -156,6 +157,23 @@ describe("disposeTerminalTitleState", () => {
 			const value = savedWslEnv[key];
 			if (value === undefined) delete Bun.env[key];
 			else Bun.env[key] = value;
+		}
+	});
+
+	it("keeps an intranet title static despite explicitly enabling run state, and still allows renaming", () => {
+		const previous = Bun.env.OMP_OFFLINE;
+		Bun.env.OMP_OFFLINE = "1";
+		try {
+			setTerminalTitleStateEnabled(true);
+			setSessionTerminalTitle("Named by the user");
+			setTerminalTitleState("working");
+			setTerminalTitleState("attention");
+			expect(titles()).toEqual(["π: my-project", "π: Named by the user"]);
+			expect(ticked(1_000)).toEqual([]);
+		} finally {
+			if (previous === undefined) delete Bun.env.OMP_OFFLINE;
+			else Bun.env.OMP_OFFLINE = previous;
+			setTerminalTitleStateEnabled(true);
 		}
 	});
 

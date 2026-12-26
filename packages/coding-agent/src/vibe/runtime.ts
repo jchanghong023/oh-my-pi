@@ -347,6 +347,7 @@ export class VibeSessionRegistry {
 	readonly #blockingWaits = new WeakMap<AgentSessionHandle, Map<string, () => boolean>>();
 	readonly #terminationTails = new Map<string, Promise<void>>();
 	readonly #terminatedScopes = new Set<string>();
+	readonly #pendingWorkerTeardown = new Map<string, Set<Promise<void>>>();
 	readonly #pendingSpawns = new Map<string, number>();
 	#teardownGraceMs = VIBE_TEARDOWN_GRACE_MS;
 
@@ -696,14 +697,36 @@ export class VibeSessionRegistry {
 		AgentRegistry.global().unregister(id, ref);
 	}
 
+	#trackWorkerTeardown(scope: VibeOwnerScope, completion: Promise<void>): void {
+		const key = scopeKey(scope, "");
+		let pending = this.#pendingWorkerTeardown.get(key);
+		if (!pending) this.#pendingWorkerTeardown.set(key, (pending = new Set()));
+		pending.add(completion);
+		const remove = () => {
+			pending.delete(completion);
+			if (pending.size === 0) this.#pendingWorkerTeardown.delete(key);
+		};
+		void completion.then(remove, remove);
+	}
+
+	/** A destructive parent operation cannot leave worker cleanup running against the old session. */
+	async waitForWorkerTeardown(scope: VibeOwnerScope): Promise<void> {
+		const key = scopeKey(scope, "");
+		let pending: Set<Promise<void>> | undefined;
+		while ((pending = this.#pendingWorkerTeardown.get(key))) {
+			await Promise.allSettled(pending);
+		}
+	}
+
 	async #releaseRefWithinDeadline(
 		id: string,
 		ref: AgentRef,
 		deadline: number,
 		action: "detach" | "release",
+		scope?: VibeOwnerScope,
 	): Promise<void> {
 		const task = this.#trackAgentRelease(id, ref, action);
-		await waitForVibeTeardown([task], deadline);
+		if (!(await waitForVibeTeardown([task], deadline)) && scope) this.#trackWorkerTeardown(scope, task.promise);
 		this.#finishAgentRelease(id, ref, task, action);
 	}
 
@@ -724,6 +747,7 @@ export class VibeSessionRegistry {
 		sessionStorage: SessionStorage | undefined,
 		expected?: AgentRef | null,
 		teardownDeadline?: number,
+		scope?: VibeOwnerScope,
 	): Promise<void> {
 		const registry = AgentRegistry.global();
 		const existing = registry.get(id);
@@ -740,7 +764,7 @@ export class VibeSessionRegistry {
 		if (existing?.status === "aborted" && !existing.session) return;
 		if (existing && !registry.setStatus(id, "aborted", existing)) return;
 		if (existing && teardownDeadline !== undefined) {
-			await this.#releaseRefWithinDeadline(id, existing, teardownDeadline, "release");
+			await this.#releaseRefWithinDeadline(id, existing, teardownDeadline, "release", scope);
 		} else if (existing && AgentLifecycleManager.global().has(id, existing)) {
 			await AgentLifecycleManager.global().release(id, existing);
 		} else if (existing?.session) {
@@ -1271,7 +1295,10 @@ export class VibeSessionRegistry {
 			deadline,
 		);
 		for (const { record, ref, releaseTask, job, jobTask } of cleanup) {
-			if (ref && releaseTask) this.#finishAgentRelease(record.id, ref, releaseTask, "detach");
+			if (ref && releaseTask) {
+				if (releaseTask.status() === "pending") this.#trackWorkerTeardown(scope, releaseTask.promise);
+				this.#finishAgentRelease(record.id, ref, releaseTask, "detach");
+			}
 			if (job && jobTask?.status() === "pending") {
 				logger.warn("vibe: timed out waiting for cancelled worker turn; cleanup continues in the background", {
 					id: record.id,
@@ -1282,26 +1309,35 @@ export class VibeSessionRegistry {
 			if (this.#records.has(scopeKey(scope, record.id))) continue;
 			const lateRef = this.#registeredAgent(record);
 			if (lateRef && lateRef !== ref) {
-				await this.#releaseRefWithinDeadline(record.id, lateRef, deadline, "detach");
+				await this.#releaseRefWithinDeadline(record.id, lateRef, deadline, "detach", scope);
 			}
 		}
 		return records.length;
 	}
 
 	#continueSuspendedCleanup(scope: VibeOwnerScope, record: VibeRecord, jobTask: TrackedVibeTeardown): void {
-		void jobTask.promise
-			.then(async () => {
-				if (this.#records.has(scopeKey(scope, record.id))) return;
-				const lateRef = this.#registeredAgent(record);
-				if (!lateRef) return;
-				await this.#releaseRefWithinDeadline(record.id, lateRef, Date.now() + this.#teardownGraceMs, "detach");
-			})
-			.catch(error => {
-				logger.warn("vibe: failed to finish suspended worker cleanup", {
-					id: record.id,
-					error: error instanceof Error ? error.message : String(error),
-				});
-			});
+		this.#trackWorkerTeardown(
+			scope,
+			jobTask.promise
+				.then(async () => {
+					if (this.#records.has(scopeKey(scope, record.id))) return;
+					const lateRef = this.#registeredAgent(record);
+					if (!lateRef) return;
+					await this.#releaseRefWithinDeadline(
+						record.id,
+						lateRef,
+						Date.now() + this.#teardownGraceMs,
+						"detach",
+						scope,
+					);
+				})
+				.catch(error => {
+					logger.warn("vibe: failed to finish suspended worker cleanup", {
+						id: record.id,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}),
+		);
 	}
 
 	/** Terminate one worker; a tombstone failure still tears it down before reconciliation and error delivery. */
@@ -1392,6 +1428,7 @@ export class VibeSessionRegistry {
 									sessionStorage,
 									undefined,
 									teardownDeadline,
+									scope,
 								);
 							}
 						},
@@ -1453,7 +1490,10 @@ export class VibeSessionRegistry {
 			[releaseTask, ...jobCleanup.map(entry => entry.task)].filter(task => task !== undefined),
 			deadline,
 		);
-		if (registered && releaseTask) this.#finishAgentRelease(record.id, registered, releaseTask, "release");
+		if (registered && releaseTask) {
+			if (releaseTask.status() === "pending") this.#trackWorkerTeardown(record, releaseTask.promise);
+			this.#finishAgentRelease(record.id, registered, releaseTask, "release");
+		}
 		const pendingJobs = jobCleanup.filter(entry => entry.task.status() === "pending");
 		for (const { job } of pendingJobs) {
 			logger.warn("vibe: timed out waiting for cancelled worker turn; cleanup continues in the background", {
@@ -1513,6 +1553,7 @@ export class VibeSessionRegistry {
 					record.sessionStorage,
 					expected,
 					teardownDeadline,
+					record,
 				);
 			}
 		} catch (error) {
@@ -1528,14 +1569,17 @@ export class VibeSessionRegistry {
 		jobTasks: readonly TrackedVibeTeardown[],
 		expected: AgentRef | undefined,
 	): void {
-		void Promise.allSettled(jobTasks.map(task => task.promise))
-			.then(() => this.#markTerminalRecord(record, expected, Date.now() + this.#teardownGraceMs))
-			.catch(error => {
-				logger.warn("vibe: failed to finish killed worker cleanup", {
-					id: record.id,
-					error: error instanceof Error ? error.message : String(error),
-				});
-			});
+		this.#trackWorkerTeardown(
+			record,
+			Promise.allSettled(jobTasks.map(task => task.promise))
+				.then(() => this.#markTerminalRecord(record, expected, Date.now() + this.#teardownGraceMs))
+				.catch(error => {
+					logger.warn("vibe: failed to finish killed worker cleanup", {
+						id: record.id,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}),
+		);
 	}
 
 	/** Build the ExecutorOptions for a first spawn, mirroring the `task`/eval-bridge plumbing. */
@@ -1688,6 +1732,7 @@ export class VibeSessionRegistry {
 								launchReservation: launch.token,
 								onCleanupDeferred: completion => {
 									pendingCleanup = completion;
+									this.#trackWorkerTeardown(record, completion);
 								},
 							})
 						: await runSubagentFollowUpTurn({

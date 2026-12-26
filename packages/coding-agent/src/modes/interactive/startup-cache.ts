@@ -33,7 +33,7 @@ import type { ComposerThemePreferences } from "../view-model/prompt/composer-cac
 import { parseStatusPrediction, type StatusPrediction } from "./status-prediction";
 
 /** Bump whenever a payload format changes; older stores are cleared on open. */
-const FORMAT_VERSION = 3;
+const FORMAT_VERSION = 4; // A cached "unicode" now denotes an explicit choice, not the default.
 /** Project key of rows that serve every project lacking its own. */
 const ANY_PROJECT = "";
 

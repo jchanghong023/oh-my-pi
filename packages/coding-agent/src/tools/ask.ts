@@ -40,7 +40,7 @@ import {
 import { shiftImageMarkers } from "../modes/view-model/prompt/composer-attachments";
 import { disambiguateDisplayLabels } from "../utils/render-utils";
 import { earlierCalls, everyCall, type FileTouchingTool } from "./earlier-calls";
-import type { AskToolDetails } from "./details/ask";
+import { ASK_TIMED_OUT_UNANSWERED, type AskToolDetails } from "./details/ask";
 import { ToolError } from "./tool-errors";
 import { isRecord, logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import type {
@@ -70,7 +70,6 @@ const HEADLESS_FORK_ASK_ERROR = prompt.render(askHeadlessForkMessage);
 const NO_NAMED_CONTROLS_ERROR =
 	"Error: the form has no named controls. Put at least one <input>, <select> or <textarea> with a `name` attribute inside the <form>.";
 
-const ASK_TIMED_OUT_UNANSWERED = "The ask timed out before the user answered its required fields; no answer was given.";
 const INVALID_ASK_ERROR = "Error: ask takes one `html` string holding a <form>.";
 
 // Window after the timeout deadline within which an `undefined` answer is
@@ -694,7 +693,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		if (answered.timedOut && named.some(field => fieldError(field, answered.data[field.name!]) !== undefined)) {
 			return {
 				content: [{ type: "text", text: ASK_TIMED_OUT_UNANSWERED }],
-				details: { answers: [] },
+				details: { answers: [], timedOutUnanswered: true },
 			};
 		}
 

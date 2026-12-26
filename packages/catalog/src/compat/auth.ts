@@ -65,7 +65,7 @@ export function providerListedFrom(provider: string): number | undefined {
 	return byId[provider]?.listedFrom;
 }
 
-/** Whether `provider`'s logins hinge on a key only this machine holds (`device-bound #true`), so no auth broker stores them. */
+/** Whether `provider`'s logins must stay on this machine (`device-bound #true`). */
 export function providerDeviceBound(provider: string): boolean {
 	return byId[provider]?.deviceBound === true;
 }

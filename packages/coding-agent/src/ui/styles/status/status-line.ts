@@ -160,6 +160,10 @@ class LookPainter {
 	row(look: SegLook, width: number): string {
 		const ellipsis = this.#theme.symbols.ellipsis;
 		const full = look.pieces.map(piece => this.piece(piece)).join("");
+		if (look.optionalTail) {
+			const detail = look.optionalTail.map(piece => this.piece(piece)).join("");
+			return visibleWidth(full) + visibleWidth(detail) <= width ? full + detail : full;
+		}
 		if (visibleWidth(full) <= width) return full;
 		if (look.truncate !== "start") return truncate(full, width, ellipsis);
 		// Start-cut: the leading icons stay while they fit, and the text keeps its tail (in its own style).
@@ -224,7 +228,10 @@ function paintBar(node: UiNode, cx: PaintContext): Block {
 		right: sep.right && cx.theme.style("statusLineSep", sep.right),
 	};
 	const fitted = groups === "left" ? segs.filter(seg => (seg.props() as { side?: string }).side !== "right") : segs;
-	const fit = fitStatus(cx, fitted, { separatorWidth: Math.max(visibleWidth(sep.left), visibleWidth(sep.right)) });
+	const fit = fitStatus(cx, fitted, {
+		separatorWidth: Math.max(visibleWidth(sep.left), visibleWidth(sep.right)),
+		shrinkAcrossGroups: props.term?.compactDefaults,
+	});
 	const { row, hits } = statusRow(cx, fitted, { separator, fit });
 	const overflow = props.term?.compact ? [] : statusOverflow(cx, fitted, fit, sep);
 	if (!row && overflow.length === 0) return EMPTY_BLOCK;

@@ -199,6 +199,8 @@ export interface AgentOptions extends AgentToolCallingOptions {
 	 * Custom stream function (for proxy backends, etc.). Default uses streamSimple.
 	 */
 	streamFn?: StreamFn;
+	/** When wrapping streamSimple, forward its prompt-dispatch checkpoint instead of committing at stream entry. */
+	streamFnDispatchesPrompt?: boolean;
 	/** Absolute wall-clock deadline in Unix epoch milliseconds. */
 	deadline?: number;
 
@@ -419,6 +421,7 @@ interface QueuedMessageDelivery {
 	additional: readonly AgentMessage[];
 	/** Runs when some of this batch's originals actually reach a request or an accepted live send. */
 	onDelivered?: (messages: readonly AgentMessage[]) => void;
+	getReasoningOverride?: (inputs: readonly AgentMessage[]) => Effort | undefined;
 	/** One original was recalled; remaining inputs still need fresh preparation. */
 	needsPreparation?: boolean;
 }
@@ -552,6 +555,7 @@ export class Agent {
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
 	#onModelCallDispatch?: () => void;
+	#onInputMessagesDispatched?: (messages: readonly AgentMessage[]) => void;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
@@ -573,6 +577,7 @@ export class Agent {
 	#cursorToolResultDrain: CursorToolResultEntry[] | undefined;
 
 	streamFn: StreamFn;
+	readonly #promptDispatchStreamFn?: StreamFn;
 	getApiKey?: (model: Model) => Promise<ApiKey | undefined> | ApiKey | undefined;
 	/** Prepare actual queue deliveries after dequeue gates; commit runs only while ownership remains valid. */
 	prepareQueuedMessages?: PrepareQueuedMessages;
@@ -626,6 +631,7 @@ export class Agent {
 		this.#followUpMode = opts.followUpMode || "one-at-a-time";
 		this.#interruptMode = opts.interruptMode || "immediate";
 		this.streamFn = opts.streamFn || streamSimple;
+		if (opts.streamFnDispatchesPrompt) this.#promptDispatchStreamFn = this.streamFn;
 		this.#sessionId = opts.sessionId;
 		this.deadline = opts.deadline;
 		this.#promptCacheKey = opts.promptCacheKey;
@@ -1384,6 +1390,7 @@ export class Agent {
 				next: 0,
 				additional: additional ?? [],
 				onDelivered: preparation?.onDelivered,
+				getReasoningOverride: preparation?.getReasoningOverride,
 			};
 			const before = this.#collectQueuedPreludes(delivery, preparation);
 			delete this.#queuedMessageClaims[queue];
@@ -1663,6 +1670,7 @@ export class Agent {
 				delivery.needsPreparation = false;
 				delivery.additional = additional ?? [];
 				delivery.onDelivered = preparation?.onDelivered;
+				delivery.getReasoningOverride = preparation?.getReasoningOverride;
 				const before = this.#collectQueuedPreludes(delivery, preparation);
 				for (const context of delivery.additional) this.#withdrawnMessages.delete(context);
 				if (before) {
@@ -1713,9 +1721,14 @@ export class Agent {
 		this.#onModelCallSystemPrompt = fn;
 	}
 
-	/** Called right before each model request is handed to the stream function, once nothing can cancel it. */
+	/** Called at provider dispatch after the slot and dispatch guard, or at entry to a custom stream. */
 	setOnModelCallDispatch(fn: (() => void) | undefined): void {
 		this.#onModelCallDispatch = fn;
+	}
+
+	/** Called for new inputs at the request dispatch checkpoint or live steering acknowledgement. */
+	setOnInputMessagesDispatched(fn: ((messages: readonly AgentMessage[]) => void) | undefined): void {
+		this.#onInputMessagesDispatched = fn;
 	}
 
 	/**
@@ -2628,9 +2641,10 @@ export class Agent {
 			intentDescription: this.#intentDescription,
 			pruneToolDescriptions: this.#pruneToolDescriptions,
 			getPruneToolDescriptions: () => this.#pruneToolDescriptions,
-			onModelCallDispatch: context => {
+			onModelCallDispatch: (context, inputs) => {
 				this.#noteDispatchedContext(context);
 				this.#onModelCallDispatch?.();
+				if (inputs.length > 0) this.#onInputMessagesDispatched?.(inputs);
 			},
 			getWireTools: requested => {
 				if (!requestWire) return this.#wireToolsFor(requested);
@@ -2667,15 +2681,23 @@ export class Agent {
 				requestModel = this.#state.model ?? model;
 				return requestModel;
 			},
-			getReasoning: () => {
+			streamFnDispatchesPrompt: this.streamFn === this.#promptDispatchStreamFn,
+			getReasoning: queuedOverride => {
 				const override = firstRequestEffort;
 				firstRequestEffort = undefined;
 				return override &&
 					override.model === requestModel &&
-					!this.#state.disableReasoning &&
+					(queuedOverride !== undefined || !this.#state.disableReasoning) &&
 					lastContextMessage(this.#state.messages) === retryTail
 					? override.effort
-					: this.#state.thinkingLevel;
+					: (queuedOverride ?? this.#state.thinkingLevel);
+			},
+			getQueuedReasoning: inputs => {
+				for (const delivery of this.#queuedMessageDeliveries) {
+					const override = delivery.getReasoningOverride?.(inputs);
+					if (override !== undefined) return override;
+				}
+				return undefined;
 			},
 			getDisableReasoning: () => this.#state.disableReasoning,
 			getServiceTier: this.#serviceTierResolver,
@@ -2689,20 +2711,26 @@ export class Agent {
 			isUndeliveredQueuedMessage: message => this.#isUndeliveredQueuedMessage(message),
 			isWithdrawnQueuedMessage: message => this.#withdrawnMessages.get(message) === loopAbortController,
 			onQueuedMessagesCommitted: messages => {
-				const committed = new Set(messages);
-				for (const delivery of this.#queuedMessageDeliveries) {
-					const delivered = delivery.messages
-						.slice(delivery.next)
-						.filter(
-							message =>
-								committed.has(message) && this.#committedQueuedMessages.get(message) !== loopAbortController,
-						);
-					if (delivered.length > 0) delivery.onDelivered?.(delivered);
-				}
+				let committed: Set<AgentMessage> | undefined;
 				for (const message of messages) {
-					if (this.#isUndeliveredQueuedMessage(message)) {
+					if (
+						this.#committedQueuedMessages.get(message) !== loopAbortController &&
+						this.#isUndeliveredQueuedMessage(message)
+					) {
 						this.#committedQueuedMessages.set(message, loopAbortController);
+						(committed ??= new Set()).add(message);
 					}
+				}
+				if (!committed) return;
+				// A delivery hook may synchronously notify listeners; the dispatch already owns these inputs.
+				for (const delivery of this.#queuedMessageDeliveries) {
+					if (!delivery.onDelivered) continue;
+					let delivered: AgentMessage[] | undefined;
+					for (let i = delivery.next; i < delivery.messages.length; i++) {
+						const message = delivery.messages[i];
+						if (committed.has(message)) (delivered ??= []).push(message);
+					}
+					if (delivered) delivery.onDelivered(delivered);
 				}
 			},
 			hasSteeringMessages: () =>
@@ -2714,7 +2742,10 @@ export class Agent {
 				),
 			waitForSteeringMessages: signal => this.#waitForSteeringMessages(signal),
 			onLiveSteeringTaken: messages => this.#adoptLiveSteering(messages),
-			onLiveSteeringAccepted: messages => this.#acceptLiveSteering(messages),
+			onLiveSteeringAccepted: messages => {
+				this.#acceptLiveSteering(messages);
+				this.#onInputMessagesDispatched?.(messages);
+			},
 			onLiveSteeringDeferred: messages => this.#deferLiveSteering(messages),
 			prepareRecalledQueuedMessages: (inputs, signal, insert) =>
 				this.#prepareRecalledQueuedMessages(inputs, signal ?? loopSignal, insert),

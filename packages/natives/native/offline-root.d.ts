@@ -3,6 +3,12 @@ export function offlineFromEnv(): boolean;
 export function resolveConfigRootOverride(): string | undefined;
 export function resolveLinuxPrivateCacheRoot(): string | undefined;
 export function resolveCacheRoot(profile: string | undefined, offline?: boolean): string | undefined;
+export function resolveRuntimeCachePath(
+	root: string,
+	relative: string,
+	fallback: string,
+	access?: "write" | "read-only" | "private-write",
+): string;
 export interface NativeDirs {
 	/** Grammar cache root; follows the intranet `/dev/shm` cache when active. */
 	nativesDir: string;

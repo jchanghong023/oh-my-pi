@@ -7,7 +7,7 @@ import type { CollabHost } from "../collab/host";
 import { type CollabHostSnapshot, listCollabHosts } from "../collab/registry";
 import { settings } from "../config/settings";
 import { parseExportArgs } from "../export/html/args";
-import { shareSession } from "../export/share";
+import { shareConfiguredSession } from "../export/share";
 import type { InteractiveModeContext } from "../modes/types";
 import { feedback } from "../modes/view-model/chrome/status-notice";
 import type { AgentSession } from "../session/agent-session";
@@ -26,7 +26,6 @@ import { formatDumpArchiveReport } from "../session/session-dump-format";
 import type { SlashCommandSpec } from "./types";
 
 import { cfgBrowserEnabled, cfgBrowserHeadless } from "../tools/browser/settings";
-import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../commands/settings";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 /** Scheme-less display form of a collab browser deep link, OSC 8 linked to it. */
@@ -305,16 +304,12 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 		description: "Share session via an encrypted link (share server or secret gist)",
 		handle: async (_command, runtime) => {
 			try {
-				const result = await shareSession(runtime.sessionManager, {
-					serverUrl: cfgShareServerUrl.get(runtime.settings),
-					store: cfgShareStore.get(runtime.settings),
+				const result = await shareConfiguredSession(runtime.sessionManager, runtime.settings, {
 					state: runtime.session.state,
-					obfuscator: cfgShareRedactSecrets.get(runtime.settings) ? runtime.session.obfuscator : undefined,
+					obfuscator: runtime.session.obfuscator,
+					signal: runtime.signal,
 				});
-				const lines = [`Share URL: ${result.url}`];
-				if (result.gistUrl) lines.push(`Gist: ${result.gistUrl}`);
-				if (result.truncated) lines.push("Note: large content was trimmed to fit the share size limit.");
-				await runtime.output(lines.join("\n"));
+				await runtime.output(result.status);
 			} catch (err) {
 				return usage(`Failed to share session: ${errorMessage(err)}`, runtime);
 			}

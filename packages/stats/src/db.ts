@@ -1,6 +1,7 @@
-import { Database } from "bun:sqlite";
-import { mkdirSync } from "node:fs";
+import { constants, Database } from "bun:sqlite";
+import * as fs from "node:fs";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import type { ServiceTier, StopReason, Usage } from "@oh-my-pi/pi-ai";
 import { pricingPeerFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import {
@@ -11,9 +12,10 @@ import {
 	hasRecurringTariff,
 } from "@oh-my-pi/pi-catalog/models";
 import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
-import { $envpos, getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
+import { $envpos, getConfigRootDir, isEnoent, VERSION } from "@oh-my-pi/pi-utils";
 import { fallbackCacheSync, selectedCachePath, withCacheFallbackSync } from "@oh-my-pi/pi-utils/cache-fallback";
 import { ChunkedInsert } from "./chunked-insert";
+import { legacySharedStatsDbPath, persistentStatsDbPath, preferredStatsDbPath } from "./db-paths";
 import { classifyAgentType, type ParseSessionResult, readResetFork, type SessionParserState } from "./parser";
 import { ensureRollupSchema, getDailyActivityFromRollup } from "./rollup";
 import {
@@ -196,8 +198,11 @@ function busyTimeoutPragma(): string {
 }
 
 function openStatsDb(filename: string): Database {
-	mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
-	const database = new Database(filename);
+	fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
+	const database = new Database(
+		filename,
+		constants.SQLITE_OPEN_READWRITE | constants.SQLITE_OPEN_CREATE | constants.SQLITE_OPEN_URI,
+	);
 	try {
 		initializeStatsDatabase(database);
 		return database;
@@ -215,8 +220,19 @@ export function fallbackStatsDb(filename: string, error: unknown): void {
 
 /** Publish only a fully initialized connection. Opening and switching are synchronous. */
 export async function initDb(): Promise<Database> {
-	return (db ??= withCacheFallbackSync(getStatsDbPath(), openStatsDb));
+	return (db ??= withCacheFallbackSync(preferredStatsDbPath(), openStatsDb));
 }
+
+const FRUSTRATION_VERDICTS_SCHEMA = `
+	CREATE TABLE IF NOT EXISTS frustration_verdicts (
+		prose_hash TEXT PRIMARY KEY,
+		p_annoyed REAL NOT NULL,
+		p_angry REAL NOT NULL,
+		target TEXT NOT NULL,
+		judge TEXT NOT NULL,
+		judged_at INTEGER NOT NULL
+	);
+`;
 
 function initializeStatsDatabase(database: Database): void {
 	// Install the busy handler BEFORE any lock-taking statement. See
@@ -323,16 +339,7 @@ function initializeStatsDatabase(database: Database): void {
 		CREATE INDEX IF NOT EXISTS idx_user_messages_timestamp_entry ON user_messages(timestamp, entry_id);
 		CREATE INDEX IF NOT EXISTS idx_user_messages_timestamp_model ON user_messages(timestamp, model, provider);
 
-		-- Judge verdicts keyed by prose hash: identical messages share one verdict,
-		-- and verdicts outlive user_messages re-parses. No backfill wipes this table.
-		CREATE TABLE IF NOT EXISTS frustration_verdicts (
-			prose_hash TEXT PRIMARY KEY,
-			p_annoyed REAL NOT NULL,
-			p_angry REAL NOT NULL,
-			target TEXT NOT NULL,
-			judge TEXT NOT NULL,
-			judged_at INTEGER NOT NULL
-		);
+		${FRUSTRATION_VERDICTS_SCHEMA}
 
 		CREATE TABLE IF NOT EXISTS tool_calls (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1537,7 +1544,10 @@ export async function getDailyActivity(days = 371): Promise<DailyActivityPoint[]
 export function readDailyActivity(days = 371): DailyActivityPoint[] | null {
 	let reader: Database;
 	try {
-		reader = new Database(db?.filename ?? selectedCachePath(getStatsDbPath()), { readwrite: true, create: false });
+		reader = new Database(db?.filename ?? selectedCachePath(preferredStatsDbPath()), {
+			readwrite: true,
+			create: false,
+		});
 	} catch {
 		// `create: false` refuses to open a database that does not exist yet.
 		return null;
@@ -1997,14 +2007,94 @@ function toFrustrationCounts(row: FrustrationCountsRow | undefined): Frustration
 	};
 }
 
+const attachedVerdictStores = new WeakMap<Database, Set<string>>();
+
+function attachVerdictStore(database: Database, schema: string, filename: string): boolean {
+	let attached = attachedVerdictStores.get(database);
+	if (!attached) {
+		attached = new Set();
+		attachedVerdictStores.set(database, attached);
+	}
+	if (!attached.has(schema)) {
+		try {
+			fs.statSync(filename);
+		} catch (error) {
+			if (isEnoent(error)) return false;
+			throw error;
+		}
+		const uri = pathToFileURL(filename);
+		uri.searchParams.set("mode", "ro");
+		database.run(`ATTACH DATABASE ? AS ${schema}`, [uri.href]);
+		attached.add(schema);
+	}
+	return Boolean(
+		database
+			.query(`SELECT 1 FROM ${schema}.sqlite_schema WHERE type = 'table' AND name = 'frustration_verdicts'`)
+			.get(),
+	);
+}
+
+function frustrationVerdictJoin(database: Database): { withVerdicts: string; joinVerdicts: string } {
+	const sources: string[] = [];
+	const fields = "prose_hash, p_annoyed, p_angry, target";
+	const persistent = persistentStatsDbPath();
+	const configFallback = path.join(getConfigRootDir(), "stats.db");
+	for (const [schema, filename] of [
+		["paid_verdicts", persistent],
+		["fallback_verdicts", configFallback],
+	] as const) {
+		if (schema === "fallback_verdicts" && filename === persistent) continue;
+		if (filename === database.filename) sources.push(`SELECT ${fields} FROM main.frustration_verdicts`);
+		else if (attachVerdictStore(database, schema, filename)) {
+			sources.push(`SELECT ${fields} FROM ${schema}.frustration_verdicts`);
+		}
+	}
+
+	const legacy = legacySharedStatsDbPath();
+	if (legacy && attachVerdictStore(database, "legacy_verdicts", legacy)) {
+		// This old cache may contain several config roots. A hash alone cannot
+		// establish ownership; use only verdicts whose old message references
+		// all match currently ingested messages of this scope. Never copy them.
+		sources.push(`SELECT ${fields} FROM legacy_verdicts.frustration_verdicts WHERE prose_hash IN (
+			SELECT old.prose_hash
+			FROM legacy_verdicts.user_messages old
+			JOIN legacy_verdicts.frustration_verdicts paid ON paid.prose_hash = old.prose_hash
+			LEFT JOIN main.user_messages local
+			  ON local.session_file = old.session_file AND local.entry_id = old.entry_id AND local.prose_hash = old.prose_hash
+			GROUP BY old.prose_hash
+			HAVING COUNT(local.id) = COUNT(*)
+		)`);
+	}
+
+	const join = (source: string) => `LEFT JOIN ${source} v ON v.prose_hash = u.prose_hash`;
+	if (sources.length === 0) {
+		return { withVerdicts: "", joinVerdicts: join("main.frustration_verdicts") };
+	}
+	if (sources.length === 1) {
+		return { withVerdicts: "", joinVerdicts: join(`(${sources[0]})`) };
+	}
+	// One verdict per hash; the standard persistent store takes precedence.
+	const candidates = sources.map((source, i) => `SELECT *, ${i} AS priority FROM (${source})`).join(" UNION ALL ");
+	return {
+		withVerdicts: `WITH verdict_candidates AS (${candidates}), verdicts AS (
+			SELECT ${fields} FROM (
+				SELECT *, ROW_NUMBER() OVER (PARTITION BY prose_hash ORDER BY priority) AS rank FROM verdict_candidates
+			) WHERE rank = 1
+		)`,
+		joinVerdicts: join("verdicts"),
+	};
+}
+
 /** Frustration tallies over every user message with prose in range, linked to a model or not. */
 export function getFrustrationOverall(cutoff?: number | null): FrustrationCounts {
 	if (!db) return toFrustrationCounts(undefined);
 	const hasCutoff = hasRangeCutoff(cutoff);
+	const { withVerdicts, joinVerdicts } = frustrationVerdictJoin(db);
 	const stmt = db.query(`
+		${withVerdicts}
 		SELECT ${FRUSTRATION_COUNTS_SQL}
 		FROM user_messages u
-		LEFT JOIN frustration_verdicts v ON v.prose_hash = u.prose_hash
+		${joinVerdicts}
 		WHERE u.prose != ''${hasCutoff ? " AND u.timestamp >= ?" : ""}
 	`);
 	const row = (hasCutoff ? stmt.get(cutoff) : stmt.get()) as FrustrationCountsRow | undefined;
@@ -2018,10 +2108,12 @@ export function getFrustrationOverall(cutoff?: number | null): FrustrationCounts
 export function getFrustrationByModel(cutoff?: number | null): FrustrationModelRow[] {
 	if (!db) return [];
 	const hasCutoff = hasRangeCutoff(cutoff);
+	const { withVerdicts, joinVerdicts } = frustrationVerdictJoin(db);
 	const stmt = db.query(`
+		${withVerdicts}
 		SELECT u.model AS model, u.provider AS provider, MIN(u.timestamp) AS first_seen, ${FRUSTRATION_COUNTS_SQL}
 		FROM user_messages u
-		LEFT JOIN frustration_verdicts v ON v.prose_hash = u.prose_hash
+		${joinVerdicts}
 		WHERE u.prose != '' AND u.model IS NOT NULL${hasCutoff ? " AND u.timestamp >= ?" : ""}
 		GROUP BY u.model, u.provider
 	`);
@@ -2035,12 +2127,14 @@ export function getFrustrationByModel(cutoff?: number | null): FrustrationModelR
 }
 
 /** Unique unjudged prose in range, one row per prose hash. */
-function pendingProseSql(hasCutoff: boolean): string {
+function pendingProseSql(database: Database, hasCutoff: boolean): string {
+	const { withVerdicts, joinVerdicts } = frustrationVerdictJoin(database);
 	return `
+		${withVerdicts}
 		SELECT u.prose_hash AS hash, MIN(u.prose) AS prose
 		FROM user_messages u
-		WHERE u.prose != ''${hasCutoff ? " AND u.timestamp >= ?" : ""}
-		  AND NOT EXISTS (SELECT 1 FROM frustration_verdicts v WHERE v.prose_hash = u.prose_hash)
+		${joinVerdicts}
+		WHERE u.prose != ''${hasCutoff ? " AND u.timestamp >= ?" : ""} AND v.prose_hash IS NULL
 		GROUP BY u.prose_hash
 	`;
 }
@@ -2049,7 +2143,7 @@ function pendingProseSql(hasCutoff: boolean): string {
 export function getPendingFrustrationProse(cutoff?: number | null): PendingProse[] {
 	if (!db) return [];
 	const hasCutoff = hasRangeCutoff(cutoff);
-	const stmt = db.query(pendingProseSql(hasCutoff));
+	const stmt = db.query(pendingProseSql(db, hasCutoff));
 	return (hasCutoff ? stmt.all(cutoff) : stmt.all()) as PendingProse[];
 }
 
@@ -2058,23 +2152,36 @@ export function getPendingFrustrationTotals(cutoff?: number | null): { messages:
 	if (!db) return { messages: 0, chars: 0 };
 	const hasCutoff = hasRangeCutoff(cutoff);
 	const stmt = db.query(
-		`SELECT COUNT(*) AS messages, COALESCE(SUM(LENGTH(prose)), 0) AS chars FROM (${pendingProseSql(hasCutoff)})`,
+		`SELECT COUNT(*) AS messages, COALESCE(SUM(LENGTH(prose)), 0) AS chars FROM (${pendingProseSql(db, hasCutoff)})`,
 	);
 	const row = (hasCutoff ? stmt.get(cutoff) : stmt.get()) as { messages: number; chars: number } | undefined;
 	return { messages: row?.messages ?? 0, chars: row?.chars ?? 0 };
 }
 
-/**
- * Cache (or replace) verdicts, all in one transaction: a judge run lands
- * dozens per second, and a commit per verdict would contend with ingest for
- * the write lock every time.
- */
-export function upsertFrustrationVerdicts(verdicts: readonly FrustrationVerdict[]): void {
-	if (!db || verdicts.length === 0) return;
-	const database = db;
+/** Open the durable writer before any judge requests are sent. */
+export function openFrustrationVerdictWriter(): Database {
+	const filename = persistentStatsDbPath();
+	fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
+	const database = new Database(filename);
+	try {
+		database.run(busyTimeoutPragma());
+		// An ordinary-mode caller can read this file before opening the stats dashboard.
+		// Bootstrap a new stats DB normally, without running backfills on an existing one.
+		if (!database.query("SELECT 1 FROM sqlite_schema LIMIT 1").get()) initializeStatsDatabase(database);
+		database.run("PRAGMA synchronous = FULL");
+		database.transaction(() => database.run(FRUSTRATION_VERDICTS_SCHEMA)).immediate();
+		return database;
+	} catch (error) {
+		database.close();
+		throw error;
+	}
+}
+
+/** Commit each paid batch together, preserving any verdict another run already saved. */
+export function saveFrustrationVerdicts(database: Database, verdicts: readonly FrustrationVerdict[]): void {
 	const stmt = database.query(
-		`INSERT OR REPLACE INTO frustration_verdicts (prose_hash, p_annoyed, p_angry, target, judge, judged_at)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO frustration_verdicts (prose_hash, p_annoyed, p_angry, target, judge, judged_at)
+		 VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(prose_hash) DO NOTHING`,
 	);
 	database.transaction(() => {
 		for (const v of verdicts) stmt.run(v.proseHash, v.pAnnoyed, v.pAngry, v.target, v.judge, v.judgedAt);

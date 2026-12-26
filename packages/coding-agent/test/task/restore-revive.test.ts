@@ -85,10 +85,10 @@ async function restoreInterruptedChild(
 	const workPoolItem = { id: "pool#3", index: 1 };
 	child.appendSessionInit({
 		systemPrompt: [
-			"test\n<critical>\nAutomated QA: any tool output inconsistent with the described behavior for its parameters → run `report_issue '<tool-name>: <concise description>'`. False positives fine; omit names, hosts, IDs, secrets.\n</critical>",
+			"Read the notes and summarize.\n\n# Tool Inventory\nread, report_issue\n\n<critical>\nAutomated QA: any tool output inconsistent with the described behavior for its parameters → run `report_issue '<tool-name>: <concise description>'`. False positives fine; omit names, hosts, IDs, secrets.\n</critical>",
 		],
 		task: "report what notes.txt says",
-		tools: options.yields || options.workPoolBatch ? ["read", "yield"] : ["read"],
+		tools: options.yields || options.workPoolBatch ? ["read", "yield", "report_issue"] : ["read", "report_issue"],
 		agent: "task",
 		resolvedModel: `mock/${SPAWN_MODEL}`,
 		...(options.workPoolBatch
@@ -241,7 +241,8 @@ it("revives a subagent a crash cut off mid tool call, runs the call again, and d
 	expect(readResults[SPAWN_MODEL]).toHaveLength(1);
 	expect(readResults[SPAWN_MODEL]![0]).toContain("the answer is 42");
 	expect(resumedPrompts).toHaveLength(1);
-	expect(resumedPrompts[0]).toContain("test");
+	expect(resumedPrompts[0]).toContain("Read the notes and summarize.");
+	expect(resumedPrompts[0]).toContain("# Tool Inventory\nread");
 	expect(resumedPrompts[0]).not.toContain("report_issue");
 }, 20_000);
 

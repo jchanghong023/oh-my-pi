@@ -1,7 +1,14 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseEnv } from "node:util";
-import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from "./dirs";
+import {
+	getAgentDir,
+	getBaseConfigRoot,
+	getConfigRootDir,
+	getDefaultProfileAgentDir,
+	getProjectDir,
+	refreshDirsFromEnv,
+} from "./dirs";
 import { homeDir, launchProjectDir } from "./dotenv-pin";
 import { isBunTestRuntime } from "./test-runtime";
 
@@ -380,6 +387,8 @@ export function withOmpOtelEnv<T>(fn: () => T): T {
 	}
 }
 
+// Keep the provenance of OMP's dotenv policy separate from a launch or project override.
+let authEncryptFromOmpDotenv: string | undefined;
 for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 	for (const key in file) {
 		if (isMacosMallocStackLoggingEnvName(key)) continue;
@@ -387,6 +396,7 @@ for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 		if (!Bun.env[key]) {
 			Bun.env[key] = file[key];
 			if (file === projectEnv) projectEnvNamesLoadedByOmp.add(key);
+			else if (isAuthEncryptEnvName(key)) authEncryptFromOmpDotenv = file[key];
 		}
 	}
 }
@@ -396,7 +406,7 @@ for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 // resolver cached its paths at module load — before this file ran — so rebuild
 // it now from the updated env. `getAgentDir()` already located the `.env` from
 // the profile name + home, so this re-reads only the directory vars.
-refreshDirsFromEnv();
+refreshDirsFromEnv(readDefaultAgentDirOverride);
 
 /**
  * Intentional re-export of Bun.env.
@@ -406,6 +416,43 @@ refreshDirsFromEnv();
  * overrides (project, home) have been applied, so $env always reflects the correct values.
  */
 export const $env: Record<string, string> = Bun.env as Record<string, string>;
+
+function isAuthEncryptEnvName(name: string): boolean {
+	return (process.platform === "win32" ? name.toUpperCase() : name) === "OMP_AUTH_ENCRYPT";
+}
+
+function readDotenvValue(values: Record<string, string>, name: string): string | undefined {
+	if (process.platform !== "win32") return values[name] || undefined;
+	for (const key in values) {
+		if (values[key] && key.toUpperCase() === name) return values[key];
+	}
+	return undefined;
+}
+
+function readDefaultAgentDirOverride(): string | undefined {
+	const key = "PI_CODING_AGENT_DIR";
+	// The named agent/root files configure that environment only, even when selected before dotenv loads.
+	const isSharedProject =
+		path.relative(launchProjectDir, getAgentDir()) !== "" &&
+		path.relative(launchProjectDir, getConfigRootDir()) !== "";
+	return (
+		(isSharedProject ? readDotenvValue(projectEnv, key) : undefined) ??
+		readDotenvValue(parseEnvFile(path.join(getDefaultProfileAgentDir(), ".env")), key) ??
+		readDotenvValue(parseEnvFile(path.join(getBaseConfigRoot(), ".env")), key) ??
+		readDotenvValue(homeEnv, key)
+	);
+}
+
+/** Resolve the default profile's encryption flag without inheriting a named profile's dotenv policy. */
+export function getDefaultProfileAuthEncrypt(agentDir: string, configRoot: string): string | undefined {
+	const live = $env.OMP_AUTH_ENCRYPT;
+	if (live && live !== authEncryptFromOmpDotenv) return live;
+	return (
+		readDotenvValue(parseEnvFile(path.join(agentDir, ".env")), "OMP_AUTH_ENCRYPT") ??
+		readDotenvValue(parseEnvFile(path.join(configRoot, ".env")), "OMP_AUTH_ENCRYPT") ??
+		readDotenvValue(homeEnv, "OMP_AUTH_ENCRYPT")
+	);
+}
 
 /**
  * Resolve the first environment variable value from the given keys.

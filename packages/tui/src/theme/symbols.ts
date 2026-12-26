@@ -20,10 +20,8 @@ const PRESETS: Readonly<Record<SymbolPreset, SymbolTable>> = {
 };
 /**
  * Company-intranet Unicode preset: the default unicode table with the few
- * emoji glyphs older terminals rarely cover rewritten as text symbols. Only
- * the unicode preset takes this patch, and a theme's own `symbols.overrides`
- * still apply after it, so an explicit ASCII/nerd preset or per-glyph theme
- * setting wins.
+ * emoji glyphs older terminals rarely cover rewritten as text symbols.
+ * An explicit preset or per-glyph override takes precedence.
  */
 const OFFLINE_UNICODE: SymbolTable = {
 	...PRESETS.unicode,
@@ -73,12 +71,13 @@ export function languageKey(lang: string | undefined): string | undefined {
 
 /** The glyph table of a preset (no theme overrides). */
 export function presetSymbols(preset: SymbolPreset): SymbolTable {
-	return preset === "unicode" && isCompanyOffline() ? OFFLINE_UNICODE : PRESETS[preset];
+	return PRESETS[preset];
 }
 
 /** Options a theme file gives its symbols. */
 export interface SymbolOptions {
-	readonly preset: SymbolPreset;
+	/** Unset uses the terminal's default Unicode glyphs. */
+	readonly preset?: SymbolPreset;
 	readonly overrides?: Readonly<Record<string, string>>;
 	readonly spinnerFrames?: SpinnerFramesOverride;
 	/** How the terminal draws emoji-capable glyphs (default {@link CONSERVATIVE_EMOJI}). */
@@ -113,8 +112,8 @@ export class ThemeSymbols implements SymbolSet {
 	readonly #table: SymbolTable;
 
 	constructor(options: SymbolOptions) {
-		this.preset = options.preset;
-		const base = presetSymbols(options.preset);
+		this.preset = options.preset ?? "unicode";
+		const base = options.preset === undefined && isCompanyOffline() ? OFFLINE_UNICODE : presetSymbols(this.preset);
 		const table: Record<string, string> = { ...base };
 		const overrides = options.overrides ?? {};
 		for (const key in overrides) {
@@ -130,7 +129,7 @@ export class ThemeSymbols implements SymbolSet {
 		this.box = boxOf(table, "boxRound");
 		this.sharp = boxOf(table, "boxSharp");
 		const frames = options.spinnerFrames;
-		const spinners = SPINNERS[options.preset];
+		const spinners = SPINNERS[this.preset];
 		if (Array.isArray(frames)) {
 			this.spinnerFrames = frames;
 			this.activityFrames = frames;

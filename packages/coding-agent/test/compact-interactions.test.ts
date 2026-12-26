@@ -59,18 +59,30 @@ describe("compact replay with live user interaction", () => {
 				if (!paged && frame.phase === "result" && frame.name === "write" && hasLast(term.screen())) {
 					capture.frame("full batch");
 					term.resize(120, 26);
-					await term.waitFor(rows => hasLast(rows) && !rows.some(row => row.includes("line E2")));
-					capture.frame("clipped preview");
+					const hasBatchStats = (rows: string[]) =>
+						rows.some(row => /5 项变更 · 修改 4 · 写入 1 \+4\/-4（部分统计） · Ctrl\+O 展开/.test(row));
+					await term.waitFor(hasBatchStats);
+					const folded = term.screen();
+					expect(folded.join("\n")).not.toMatch(/(?:Edit|Write):|line E2/);
+					expect(folded.some(row => row.includes("主代理必跑序列"))).toBe(true);
+					expect(folded.some(row => row.includes(draft))).toBe(true);
+					capture.frame("batch statistics with todo and draft");
+					const firstPosition = /a\.txt · 1\/5 · 1–\d+\/\d+.*PgUp\/PgDn · Esc/;
 					term.press("ctrl+o");
-					await mode.shell.nextFrame();
+					await term.waitFor(rows => hasFirst(rows) && rows.some(row => firstPosition.test(row)));
 					term.press("pagedown");
-					await term.waitFor(rows => !hasFirst(rows));
+					await term.waitFor(
+						rows =>
+							!hasFirst(rows) &&
+							rows.some(row => /[a-e]\.txt · [1-5]\/5 · \d+–\d+\/\d+.*PgUp\/PgDn · Esc/.test(row)) &&
+							!rows.some(row => firstPosition.test(row)),
+					);
 					capture.frame("pagedown");
 					term.press("pageup");
-					await term.waitFor(hasFirst);
+					await term.waitFor(rows => hasFirst(rows) && rows.some(row => firstPosition.test(row)));
 					capture.frame("pageup");
 					term.press("escape");
-					await mode.shell.nextFrame();
+					await term.waitFor(hasBatchStats);
 					term.resize(160, 60);
 					await term.waitFor(rows => hasFirst(rows) && hasLast(rows));
 					capture.frame("restored batch");

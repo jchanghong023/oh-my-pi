@@ -149,6 +149,7 @@ function scriptedStream(script: ReplayScript, record: ReplayRecord): CacheWarmSt
 	}
 	return {
 		async *[Symbol.asyncIterator]() {
+			record.options?.beforePromptDispatch?.();
 			for (const event of events) {
 				if (signal?.aborted) return;
 				record.consumed.push(event.type);
@@ -352,7 +353,8 @@ describe("cache warmer lifecycle", () => {
 	test("replays a Converse request under a one-token cap, reads it to its end, and re-arms on a hit", async () => {
 		const h = harness();
 		const model = converseModel({ thinking: { mode: "anthropic-adaptive", efforts: [Effort.High] } });
-		start(h, { reasoning: Effort.High, maxTokens: 4_096 }, model);
+		const beforePromptDispatch = vi.fn();
+		start(h, { reasoning: Effort.High, maxTokens: 4_096, beforePromptDispatch }, model);
 		expect(h.warmer.status).toMatchObject({ state: "scheduled", decision: { method: "replay" } });
 		await advance(SHORT_DELAY_MS);
 		expect(h.replays).toMatchObject([
@@ -372,6 +374,7 @@ describe("cache warmer lifecycle", () => {
 		expect(h.warmer.status.state).toBe("scheduled");
 		await advance(SHORT_DELAY_MS);
 		expect(h.replays).toHaveLength(2);
+		expect(beforePromptDispatch).not.toHaveBeenCalled();
 	});
 
 	test("never warms a provider the catalog declares no refresh for", async () => {

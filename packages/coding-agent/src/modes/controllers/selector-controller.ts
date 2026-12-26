@@ -32,6 +32,7 @@ import {
 } from "../../config/model-presets";
 import { resolveAdvisorRoleSelection, resolveModelOverride, resolveModelRoleValue } from "../../config/model-resolver";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models";
 import { formatModelSelectorValue } from "../../config/model-selector";
 import type { ModelSpeed } from "../../config/service-tier";
 import { configuredProviderIconValue, saveProviderIcon } from "../../config/provider-icons";
@@ -313,6 +314,17 @@ interface AgentModelTarget {
 	readonly session: AgentViewSession;
 }
 
+interface RewindDraft {
+	richText: readonly RichTextPart[];
+	images: ImageContent[];
+	links: (string | undefined)[];
+}
+
+interface RewindDraftChange {
+	before: RewindDraft;
+	restored: RewindDraft;
+}
+
 /** An open menu: registered when the request runs, given its overlay once the screen mounts. */
 interface OpenMenu {
 	handle?: OverlayHandle;
@@ -341,8 +353,11 @@ export class SelectorController {
 	#agentHub: AgentHubHandle | undefined;
 	/** A history picker waiting for its loading notice's frame. */
 	#historyPickerOpening: Promise<void> | undefined;
+	#undoRewindAction: (() => boolean) | undefined;
 
-	constructor(private ctx: InteractiveModeContext) {}
+	constructor(private ctx: InteractiveModeContext) {
+		ctx.composer.addKeyHandler(key => key.id === "alt+u" && (this.#undoRewindAction?.() ?? false));
+	}
 
 	/**
 	 * Mount a fullscreen screen (a menu, picker or dashboard on the alternate screen). Its rows and
@@ -436,16 +451,14 @@ export class SelectorController {
 		return acquireModelRoleMutation();
 	}
 
-	async #refreshOAuthProviderAuthState(): Promise<void> {
-		const { getOAuthProviders } = await loadProviderAuthUi();
-		const oauthProviders = getOAuthProviders();
-		await Promise.all(
-			oauthProviders.map(provider =>
-				this.ctx.session.modelRegistry
-					.getApiKeyForProvider(provider.id, this.ctx.session.sessionId)
-					.catch(() => undefined),
-			),
-		);
+	async #hasUsableProviderAuth(session: AgentViewSession, provider: string): Promise<boolean> {
+		const { modelRegistry, sessionId } = session;
+		if (provider === "codeagent") {
+			// A saved employee ID is model-scoped, not a provider-wide discovery key.
+			const model = modelRegistry.find(provider, DEFAULT_MODEL_PER_PROVIDER.codeagent);
+			return model !== undefined && !!(await modelRegistry.getApiKey(model, sessionId));
+		}
+		return !!(await modelRegistry.getApiKeyForProvider(provider, sessionId));
 	}
 
 	/**
@@ -1783,11 +1796,7 @@ export class SelectorController {
 			options.done?.();
 		};
 		const composer = this.ctx.composer;
-		const draft = {
-			richText: composer.richText(),
-			images: composer.pendingImages.slice(),
-			links: composer.pendingImageLinks.slice(),
-		};
+		const before = this.#snapshotDraft();
 		let summarizing = false;
 		let removeEscape: (() => void) | undefined;
 		let restoreTaskGoal: (() => void) | undefined;
@@ -1937,14 +1946,14 @@ export class SelectorController {
 			}
 			this.ctx.statusLine.refresh();
 			const restorePrompt =
-				isUserTarget && (!fromTree || (!composer.text().trim() && !composer.pendingImages.length));
+				isUserTarget && (!fromTree || (!composer.richText().length && !composer.pendingImages.length));
 			if (restorePrompt) {
 				const restoredRich =
 					result.editorRichText ??
 					(result.editorText !== undefined ? legacyTextToRichText(result.editorText) : undefined);
 				const restoredImages = result.editorImages ?? [];
 				const later =
-					options.mergeDraft && (draft.richText.length > 0 || draft.images.length > 0) ? draft : undefined;
+					options.mergeDraft && (before.richText.length > 0 || before.images.length > 0) ? before : undefined;
 				if (later && restoredRich) {
 					// The prompt the turn took, then whatever was typed or attached since Enter.
 					composer.setRichText(
@@ -1972,15 +1981,20 @@ export class SelectorController {
 					: dropped > 0
 						? `Rewound ${dropped} turn${dropped === 1 ? "" : "s"}`
 						: "Rewound to selected point";
+			this.#undoRewindAction = undefined;
 			if (!options.silent) {
+				const message = fromTree && isUserTarget && !restorePrompt ? `${moved} · draft kept` : moved;
 				this.ctx.showStatus(
-					moved,
+					message,
 					realLeafId
 						? {
 								action: {
 									act: "undo",
-									label: "Undo",
-									run: () => void this.#undoRewind(realLeafId, restorePrompt ? draft : undefined),
+									label: this.ctx.shell.native() ? "Undo" : `Undo (${formatKeyHint("alt+u")})`,
+									run: this.#offerUndoRewind(
+										realLeafId,
+										restorePrompt ? { before, restored: this.#snapshotDraft() } : undefined,
+									),
 								},
 							}
 						: undefined,
@@ -2004,14 +2018,40 @@ export class SelectorController {
 		await this.ctx.reloadTodos();
 	}
 
-	/**
-	 * Undo of a rewind: the leaf goes back to `leafId`, where it was (the rewind kept that path as a branch),
-	 * and `draft`, what the editor held before the rewind put a prompt there, comes back.
-	 */
-	async #undoRewind(
-		leafId: string,
-		draft: { richText: readonly RichTextPart[]; images: ImageContent[]; links: (string | undefined)[] } | undefined,
-	): Promise<void> {
+	#snapshotDraft(): RewindDraft {
+		const composer = this.ctx.composer;
+		return {
+			richText: composer.richText(),
+			images: composer.pendingImages.slice(),
+			links: composer.pendingImageLinks.slice(),
+		};
+	}
+
+	#offerUndoRewind(leafId: string, draft?: RewindDraftChange): () => boolean {
+		const manager = this.ctx.sessionManager;
+		const sessionId = manager.getSessionId();
+		const rewoundLeaf = manager.getLeafId();
+		const run = () => {
+			if (
+				this.#undoRewindAction !== run ||
+				this.ctx.viewSession !== this.ctx.session ||
+				this.ctx.sessionManager !== manager ||
+				manager.getSessionId() !== sessionId ||
+				manager.getLeafId() !== rewoundLeaf ||
+				this.ctx.session.isSessionTransitioning
+			) {
+				return false;
+			}
+			this.#undoRewindAction = undefined;
+			void this.#undoRewind(leafId, draft);
+			return true;
+		};
+		this.#undoRewindAction = run;
+		return run;
+	}
+
+	/** Restore the original branch, and replace the draft only if the user hasn't changed it. */
+	async #undoRewind(leafId: string, draft?: RewindDraftChange): Promise<void> {
 		try {
 			const result = await this.ctx.session.navigateTree(leafId, { requireIdle: true, exactLeaf: true });
 			if (result.cancelled) {
@@ -2021,7 +2061,19 @@ export class SelectorController {
 			await this.ctx.renderInitialMessages({ clearTerminalHistory: true, resetCompactActivity: "branch" });
 			await this.ctx.reloadTodos();
 			this.ctx.statusLine.refresh();
-			if (draft) this.ctx.composer.setRichText(draft.richText, draft.images, draft.links);
+			if (draft) {
+				const { before, restored } = draft;
+				const composer = this.ctx.composer;
+				// The composer fills missing links asynchronously without editing the draft.
+				if (
+					composer.pendingImages.length === restored.images.length &&
+					composer.pendingImages.every((image, i) => image === restored.images[i]) &&
+					restored.links.every((link, i) => link === undefined || link === composer.pendingImageLinks[i]) &&
+					Bun.deepEquals(composer.richText(), restored.richText)
+				) {
+					composer.setRichText(before.richText, before.images, before.links);
+				}
+			}
 			this.ctx.showStatus("Rewind undone");
 		} catch (error) {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -2631,7 +2683,7 @@ export class SelectorController {
 	 * Run the OAuth login flow for `providerId` inside a cancellable login
 	 * dialog in the composer's place. Esc aborts: the dialog's abort signal
 	 * reaches the provider flow, any pending prompt rejects, and the composer
-	 * comes back at once. Returns true when credentials were stored.
+	 * comes back at once. Returns true when the provider can be reopened after sign-in.
 	 */
 	async #handleOAuthLogin(providerId: string): Promise<boolean> {
 		const { getOAuthCredentialProvider, getOAuthProviders, PASTE_CODE_LOGIN_PROVIDERS } = await loadProviderAuthUi();
@@ -2651,7 +2703,10 @@ export class SelectorController {
 		);
 		const handle = this.ctx.showEditorAreaDialog(() => LoginDialog({ state: dialog }));
 		try {
-			const identity = await this.ctx.session.modelRegistry.authStorage.oauth.login(providerId, {
+			const session = this.ctx.session;
+			const registry = session.modelRegistry;
+			const credentialProvider = getOAuthCredentialProvider(providerId);
+			const identity = await registry.authStorage.oauth.login(providerId, {
 				signal: dialog.signal,
 				onBrowserSession: captureBrowserSession,
 				onAuth: (info: { url: string; launchUrl?: string; instructions?: string }) => {
@@ -2676,22 +2731,55 @@ export class SelectorController {
 							)
 					: undefined,
 			});
-			// Re-discover the just-authenticated provider and adopt a default model
-			// when the session had none, so the status line stops reading "no-model".
-			await this.ctx.session.refreshAfterLogin(providerId);
+			// API-key entry only stores the key. Discovery can separately tell us
+			// whether the service accepted it or could not refresh the roster.
+			const previousDiscovery = registry.getProviderDiscoveryState(credentialProvider);
+			await session.refreshAfterLogin(providerId);
 			this.ctx.statusLine.refresh();
 			this.ctx.updateEditorBorderColor();
+			const latestDiscovery = registry.getProviderDiscoveryState(credentialProvider);
+			const discovery = latestDiscovery === previousDiscovery ? undefined : latestDiscovery;
+			const providerName = providerDisplayName(providerId);
+			const destination = await credentialStoreLabel(credentialProvider);
+			const needsDiscovery = credentialProvider === "ascend";
+			if (identity?.type === "api_key" && (discovery || needsDiscovery)) {
+				// Provider-wide discovery can select a different stored key or a config override.
+				// Its result only verifies the new key when that key was the sole candidate.
+				const auth = registry.authStorage;
+				if (
+					!discovery ||
+					(needsDiscovery && discovery.source !== "provider" && discovery.error === undefined) ||
+					auth.credentials.list(credentialProvider).length !== 1 ||
+					auth.keys.source(credentialProvider)?.kind !== "api_key"
+				) {
+					this.ctx.present(() =>
+						outcomeLinesView([
+							["warning", `The new API key for ${providerName} has not been verified.`],
+							["dim", `API key saved to ${destination}`],
+						]),
+					);
+					return false;
+				}
+				const rejected = discovery.status === "unauthenticated";
+				if (rejected || discovery.status === "unavailable" || discovery.error !== undefined) {
+					this.ctx.present(() =>
+						outcomeLinesView([
+							rejected
+								? ["error", `${providerName} rejected authentication. Check the API key and try /login again.`]
+								: ["warning", `Could not refresh models for ${providerName}. Try refreshing again later.`],
+							["dim", `API key saved to ${destination}`],
+						]),
+					);
+					return false;
+				}
+			}
 			// Name the account (and Anthropic organization) that was stored so a
 			// login that lands on an unintended account/subscription is visible
 			// immediately instead of silently replacing an existing registration.
 			const who = formatLoginIdentity(identity);
-			const destination = await credentialStoreLabel(getOAuthCredentialProvider(providerId));
 			this.ctx.present(() =>
 				outcomeLinesView([
-					[
-						"success",
-						successText(`Successfully logged in to ${providerDisplayName(providerId)}${who ? ` as ${who}` : ""}`),
-					],
+					["success", successText(`Successfully logged in to ${providerName}${who ? ` as ${who}` : ""}`)],
 					...(identity
 						? loginFollowUps(providerId, identity, `/login ${providerId}`).map(
 								({ tone, text }) => [tone, text] as const,
@@ -2818,12 +2906,27 @@ export class SelectorController {
 		}
 
 		const { getOAuthProviders } = await loadProviderAuthUi();
-		if (mode === "logout") {
-			await this.#refreshOAuthProviderAuthState();
-			const oauthProviders = getOAuthProviders();
-			const loggedInProviders = oauthProviders.filter(provider =>
-				this.ctx.session.modelRegistry.authStorage.credentials.has(provider.id),
+		const authSession = this.ctx.session;
+		const authStorage = authSession.modelRegistry.authStorage;
+		const providers = getOAuthProviders();
+		const disabledProviders = cfgDisabledProviders.get(settings);
+		if (mode === "login") {
+			const disabled = new Set(disabledProviders);
+			const unlockProviders = new Set<string>();
+			for (const provider of providers) {
+				const storedAs = provider.storeCredentialsAs ?? provider.id;
+				if (provider.available && !disabled.has(provider.id) && !disabled.has(storedAs))
+					unlockProviders.add(storedAs);
+			}
+			// Recover locally sealed logins as well as commits from another profile, before choosing which rows to check.
+			await authStorage.credentials.poll(unlockProviders).catch(error => {
+				this.ctx.showError(`Could not refresh saved credentials: ${errorMessage(error)}`);
+			});
+		} else {
+			await Promise.all(
+				providers.map(provider => this.#hasUsableProviderAuth(authSession, provider.id).catch(() => false)),
 			);
+			const loggedInProviders = providers.filter(provider => authStorage.credentials.has(provider.id));
 			if (loggedInProviders.length === 0) {
 				this.ctx.showStatus("No stored provider credentials to log out. Remove env or config auth at its source.");
 				return;
@@ -2833,21 +2936,15 @@ export class SelectorController {
 		// Each credential the picker can act on is checked once while it is open; a closed picker drops late answers.
 		const authState = signal<ReadonlyMap<string, OAuthAuthState>>(new Map());
 		let open = true;
-		const authSession = this.ctx.session;
-		const authStorage = authSession.modelRegistry.authStorage;
-		for (const provider of getOAuthProviders()) {
+		for (const provider of providers) {
 			const stored =
 				mode === "logout"
 					? authStorage.credentials.has(provider.id)
 					: authStorage.keys.source(provider.id) !== undefined;
 			if (!stored) continue;
 			authState.set(new Map([...authState.peek(), [provider.id, "checking"]]));
-			void authSession.modelRegistry
-				.getApiKeyForProvider(provider.id, authSession.sessionId)
-				.then(
-					apiKey => !!apiKey,
-					() => false,
-				)
+			void this.#hasUsableProviderAuth(authSession, provider.id)
+				.catch(() => false)
 				.then(valid => {
 					if (open) authState.set(new Map([...authState.peek(), [provider.id, valid ? "valid" : "invalid"]]));
 				});
@@ -2859,8 +2956,8 @@ export class SelectorController {
 			};
 			return OAuthSelector({
 				mode,
-				auth: this.ctx.session.modelRegistry.authStorage,
-				disabledProviders: cfgDisabledProviders.get(settings),
+				auth: authStorage,
+				disabledProviders,
 				authState,
 				onSelect: selectedProviderId => {
 					close();

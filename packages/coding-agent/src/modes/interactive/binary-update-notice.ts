@@ -1,12 +1,38 @@
 import * as fs from "node:fs/promises";
+import { CString, dlopen, FFIType } from "bun:ffi";
 import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import { isCompiledBinary } from "@oh-my-pi/pi-utils/env";
-import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { isEnoent, isEnotdir } from "@oh-my-pi/pi-utils/fs-error";
+
+function linuxPublishedPath(launchDir: string): string {
+	// Linux saves the path passed to exec even when argv[0] is a bare command
+	// and process.execPath points through a symlink to the versioned binary.
+	try {
+		const libc = dlopen("libc.so.6", { getauxval: { args: [FFIType.u64], returns: FFIType.ptr } });
+		try {
+			const execfn = libc.symbols.getauxval(31n); // AT_EXECFN
+			if (execfn) {
+				const entry = new CString(execfn).toString();
+				// Let the kernel traverse symlink/.. rather than normalizing it away.
+				return entry.startsWith("/") ? entry : `${launchDir}/${entry}`;
+			}
+		} finally {
+			libc.close();
+		}
+	} catch {
+		// Keep watching the executable itself if libc cannot provide its entry path.
+	}
+	return process.execPath;
+}
 
 export function watchBinaryUpdate(signal: AbortSignal, warn: (message: string) => void): void {
 	if (process.platform !== "linux" || !isCompanyOffline() || !isCompiledBinary() || signal.aborted) return;
 
-	const publishedPath = process.execPath;
+	// OMP can change directories on resume; the shell's PWD still names the
+	// launch directory for a relative executable or PATH entry.
+	const shellCwd = process.env.PWD;
+	const launchDir = shellCwd?.startsWith("/") ? shellCwd : process.cwd();
+	let publishedPath: string | undefined;
 	let checking = false;
 	const timer = setInterval(async () => {
 		if (checking || signal.aborted) return;
@@ -15,8 +41,9 @@ export function watchBinaryUpdate(signal: AbortSignal, warn: (message: string) =
 			// NFS may rename an unlinked executable to .nfs*. Compare identities, not names.
 			const running = await fs.stat("/proc/self/exe", { bigint: true });
 			if (signal.aborted) return;
+			publishedPath ??= linuxPublishedPath(launchDir);
 			const published = await fs.stat(publishedPath, { bigint: true }).catch(error => {
-				if (isEnoent(error)) return undefined;
+				if (isEnoent(error) || isEnotdir(error)) return undefined;
 				throw error;
 			});
 			if (signal.aborted || (published?.dev === running.dev && published.ino === running.ino)) return;

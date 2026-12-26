@@ -143,7 +143,7 @@ export function todoHudRows(theme: Theme, view: TodoWindow, width: number, compa
 /** `TODO 2/5 · ☐ next task` (or `☑ done`): the plan folded into the status row. */
 export function todoCompactLine(theme: Theme, view: TodoWindow, compactMode = false): string {
 	const header = `${theme.style("strong", theme.fg("accent", "TODO"))} ${theme.fg("dim", `${view.closed}/${view.total}`)}`;
-	const next = nextTodo(view.phases);
+	const next = nextTodo(view.phases, compactMode ? view.matched : undefined);
 	const task = next
 		? todoLine(theme, next, view.matched(next), compactMode)
 		: theme.fg("success", `${theme.symbols.symbol("checkbox.checked")} done`);
@@ -161,10 +161,12 @@ function paintTodoHud(node: UiNode, cx: PaintContext): Block {
 	if (model.expanded() && compactMode) {
 		const all = todoHudRows(cx.theme, view, cx.width, compactMode);
 		const size = Math.max(1, budget - 1);
-		model.lastPage = Math.max(0, Math.ceil((all.length - 2) / size) - 1);
+		const end = all.length - 1; // The decorative tail is not a page of todo content.
+		model.lastPage = Math.max(0, Math.ceil((end - 2) / size) - 1);
 		const page = Math.min(model.page(), model.lastPage);
 		const start = 2 + page * size;
-		const rows = all.slice(start, start + size);
+		const rows = all.slice(start, Math.min(end, start + size));
+		if (page === model.lastPage && rows.length < size) rows.push(all[end]!);
 		if (budget > 1) {
 			const nav = model.lastPage ? `${page + 1}/${model.lastPage + 1} · PgUp/PgDn · ` : "";
 			rows.unshift(truncate(`${all[1]} ${nav}Esc`, cx.width));

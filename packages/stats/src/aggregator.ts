@@ -2,7 +2,6 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import {
 	getAgentDbPath,
-	getStatsDbPath,
 	intranetFallbackPath,
 	isIntranetStorageError,
 	isRecord,
@@ -29,6 +28,7 @@ import {
 	replayInheritedPrefixes,
 	setFileOffset,
 } from "./db";
+import { preferredStatsDbPath } from "./db-paths";
 import {
 	getSessionEntry,
 	listAllSessionFiles,
@@ -264,7 +264,7 @@ export async function smokeTestSyncWorker({ timeoutMs = 5_000 }: { timeoutMs?: n
  * bar walks at a steady rate).
  */
 export async function syncAllSessions(opts?: SyncOptions): Promise<{ processed: number; files: number }> {
-	const preferred = currentDb()?.filename ?? selectedCachePath(getStatsDbPath());
+	const preferred = currentDb()?.filename ?? selectedCachePath(preferredStatsDbPath());
 	let locked = false;
 	const sync = async (filename: string, options?: SyncOptions) =>
 		withStatsSyncLock(filename, async () => {

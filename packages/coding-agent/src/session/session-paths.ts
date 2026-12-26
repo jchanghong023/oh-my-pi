@@ -276,7 +276,7 @@ export function sessionDirNamesForCwd(cwd: string): Set<string> {
 	return legacy;
 }
 
-/** Sibling session buckets for `cwd`'s folder, plus the test for files in ambiguous numeric-suffix buckets. */
+/** Candidate sibling buckets with a required header check: bucket names lose path boundaries. */
 export async function worktreeSessionListing(
 	cwd: string,
 	sessionDir: string,
@@ -289,29 +289,92 @@ export async function worktreeSessionListing(
 		const family = await worktreeFamily(cwd, options.settings);
 		if (!family) return { dirs: [], accept: acceptAll };
 		const { primary, prefix, locations } = family;
-		const managed = await managedWorktreeSessionDirs(primary, prefix, sessionsRoot);
-		const dirs = new Set(managed.dirs);
-		for (const location of locations) {
-			const dir = sessionDirForCwd(path.resolve(location.root, prefix), sessionsRoot);
-			if (options.stranded && location.offline) dirs.delete(dir);
-			else dirs.add(dir);
-		}
-		dirs.delete(path.resolve(sessionDir));
-		const ambiguousDirs = new Set([...managed.ambiguousDirs].map(dir => path.resolve(dir)));
-		const accept = (file: string, sessionCwd: string | undefined): boolean => {
-			if (!ambiguousDirs.has(path.resolve(path.dirname(file)))) return true;
-			// Undefined is an index-only row whose header has not been read yet.
-			if (sessionCwd === undefined) return false;
-			return sessionCwd === "" || managed.acceptsCwd(sessionCwd);
+		const equivalentPaths = new Map<string, string>();
+		const canonical = (dir: string) => resolveEquivalentPath(dir, { throughMissing: true, cache: equivalentPaths });
+		const knownRoots = new Set<string>();
+		const siblings = new Map<string, { dir: string; folders: Set<string>; checkRemoved: boolean }>();
+		const siblingFor = (dir: string) => {
+			const key = sessionFolderKey(dir);
+			let sibling = siblings.get(key);
+			if (!sibling) siblings.set(key, (sibling = { dir, folders: new Set(), checkRemoved: false }));
+			return sibling;
 		};
-		return { dirs: [...dirs], accept };
+		for (const location of locations) {
+			const root = canonical(location.root);
+			knownRoots.add(sessionFolderKey(root));
+			if (options.stranded && location.offline) continue;
+			const folder = path.resolve(root, prefix);
+			siblingFor(sessionDirForCwd(folder, sessionsRoot)).folders.add(sessionFolderKey(folder));
+		}
+
+		// A removed worktree may have been beside a checkout or at a base no longer configured.
+		// The bucket name can shortlist candidates, but only the header recovers the actual path.
+		const hashes = new Set([hashPath(primary), hashPath(canonical(primary))]);
+		const nameEnd = `-(?:${[...hashes].join("|")})(?:-(?:[2-9]|[1-9]\\d|100))?`;
+		const flags = process.platform === "win32" ? "i" : "";
+		const rootName = new RegExp(`^[\\w.-]+${nameEnd}$`, flags);
+		const relativePrefix = path.relative(primary, path.resolve(primary, prefix));
+		const suffix = relativePrefix ? `-${relativePrefix.replace(/[/\\:]/g, "-")}` : "";
+		const bucketName = new RegExp(`${nameEnd}${RegExp.escape(suffix)}(?:--)?$`, flags);
+		const entries = await fs.promises.readdir(sessionsRoot).catch(() => []);
+		for (const entry of entries) {
+			if (bucketName.test(entry)) siblingFor(path.join(sessionsRoot, entry)).checkRemoved = true;
+		}
+		const up = relativePrefix
+			? relativePrefix
+					.split(path.sep)
+					.map(() => "..")
+					.join(path.sep)
+			: "";
+		const missingRoots = new Map<string, boolean>();
+		siblings.delete(sessionFolderKey(sessionDir));
+		const accept = (file: string, sessionCwd: string | undefined): boolean => {
+			const bucket = sessionFolderKey(path.dirname(file));
+			const sibling = siblings.get(bucket);
+			if (!sibling) return true;
+			// Index-only rows and headers with no cwd cannot establish which folder owns the session.
+			if (!sessionCwd || !path.isAbsolute(sessionCwd)) return false;
+			if (sibling.folders.has(sessionFolderKey(sessionCwd))) return true;
+			const folder = canonical(sessionCwd);
+			const folderKey = sessionFolderKey(folder);
+			if (sibling.folders.has(folderKey)) return true;
+			if (!sibling.checkRemoved) return false;
+
+			const root = path.resolve(folder, up);
+			if (!rootName.test(path.basename(root)) || sessionFolderKey(path.resolve(root, prefix)) !== folderKey) {
+				return false;
+			}
+			const rootKey = sessionFolderKey(root);
+			if (knownRoots.has(rootKey)) return false;
+			let missing = missingRoots.get(rootKey);
+			if (missing === undefined) {
+				// A present, unregistered checkout can be an unrelated clone.
+				try {
+					missing = fs.lstatSync(root, { throwIfNoEntry: false }) === undefined;
+				} catch (error) {
+					missing = isEnoent(error);
+				}
+				missingRoots.set(rootKey, missing);
+			}
+			if (!missing) return false;
+
+			const { encodedDirName, shadowedHomeDirName } = getDefaultSessionDirName(folder);
+			for (const name of [encodedDirName, shadowedHomeDirName, encodeLegacyAbsoluteSessionDirName(folder)]) {
+				if (name !== undefined && sessionFolderKey(path.join(sessionsRoot, name)) === bucket) {
+					sibling.folders.add(folderKey);
+					return true;
+				}
+			}
+			return false;
+		};
+		return { dirs: Array.from(siblings.values(), sibling => sibling.dir), accept };
 	} catch (error) {
 		logger.debug("Worktree session directory lookup failed", { cwd, error: String(error) });
 		return { dirs: [], accept: acceptAll };
 	}
 }
 
-/** Session buckets for both backends, including removed worktrees whose sessions can be resumed. */
+/** Candidate session buckets for both backends, including removed worktrees. */
 export async function worktreeSessionDirs(
 	cwd: string,
 	sessionDir: string,
@@ -320,77 +383,9 @@ export async function worktreeSessionDirs(
 	return (await worktreeSessionListing(cwd, sessionDir, options)).dirs;
 }
 
-/**
- * Session directories for the `prefix` folder of agent-managed worktrees of
- * the repository at `primaryRoot`, matched by directory name. Those worktrees
- * live at `<parent of a checkout root>/<slug>-<hashPath(primaryRoot)>[-<n>]`
- * or `<configured worktree base>/<slug>-<hashPath(primaryRoot)>[-<n>]` (see
- * `createLinkedSessionWorktree` and `resolveAvailableWorktreePath`), so the
- * match needs no git metadata and survives the worktree's removal. Buckets
- * with an allocation suffix, or query prefixes that could alias one, are
- * ambiguous with `<worktree>/<n>` folders; `acceptsCwd` tells their sessions
- * apart by recorded cwd.
- */
-async function managedWorktreeSessionDirs(
-	primaryRoot: string,
-	prefix: string,
-	sessionsRoot: string,
-): Promise<{ dirs: string[]; ambiguousDirs: ReadonlySet<string>; acceptsCwd: (cwd: string) => boolean }> {
-	const prefixParts = prefix ? path.normalize(prefix).split(path.sep).filter(Boolean) : [];
-	const suffix = encodeRelativeSessionDirName("", prefixParts.join(path.sep));
-	// An absolute-path bucket appends `--`; both forms must match.
-	const suffixes = [suffix, `${suffix}--`];
-	// The name hashes the root as spelled when the worktree was made; a symlinked
-	// spelling (macOS `/tmp` vs `/private/tmp`) hashes differently, so accept both.
-	const hashes = [...new Set([hashPath(primaryRoot), hashPath(resolveEquivalentPath(primaryRoot))])];
-	// resolveAvailableWorktreePath allocates the unsuffixed name or -2 through -100.
-	const base = `[\\w.-]+-(?:${hashes.join("|")})`;
-	const allocationSuffix = "(?:[2-9]|[1-9]\\d|100)";
-	const encodedName = new RegExp(`(?:^|-)${base}(?:-(${allocationSuffix}))?$`);
-	const worktreeName = new RegExp(`^[\\w.-]+-(?:${hashes.join("|")})(?:-${allocationSuffix})?$`);
-	const prefixAliasesAllocation =
-		prefixParts[0] !== undefined && new RegExp(`^${allocationSuffix}$`).test(prefixParts[0]);
-	let entries: string[];
-	try {
-		entries = await fs.promises.readdir(sessionsRoot);
-	} catch {
-		return { dirs: [], ambiguousDirs: new Set<string>(), acceptsCwd: () => false };
-	}
-	const dirs: string[] = [];
-	const ambiguousDirs = new Set<string>();
-	for (const entry of entries) {
-		if (!entry.startsWith("-")) continue;
-		for (const tail of suffixes) {
-			if (tail !== suffix && !entry.startsWith("--")) continue;
-			if (!entry.endsWith(tail)) continue;
-			const worktreePath = tail ? entry.slice(0, -tail.length) : entry;
-			const match = encodedName.exec(worktreePath);
-			if (!match) continue;
-			const dir = path.join(sessionsRoot, entry);
-			dirs.push(dir);
-			if (match[1] !== undefined || prefixAliasesAllocation) ambiguousDirs.add(dir);
-			break;
-		}
-	}
-	return {
-		dirs,
-		ambiguousDirs,
-		acceptsCwd: cwd => sessionCwdIsWorktreeFolder(cwd, prefixParts, worktreeName),
-	};
-}
-
-/** Whether `cwd` is a managed worktree root with `prefixParts` appended. */
-function sessionCwdIsWorktreeFolder(cwd: string, prefixParts: readonly string[], worktreeName: RegExp): boolean {
-	let root = path.resolve(cwd);
-	for (let index = prefixParts.length - 1; index >= 0; index--) {
-		const component = path.basename(root);
-		const expected = prefixParts[index]!;
-		const matches =
-			process.platform === "win32" ? component.toLowerCase() === expected.toLowerCase() : component === expected;
-		if (!matches) return false;
-		root = path.dirname(root);
-	}
-	return worktreeName.test(path.basename(root));
+function sessionFolderKey(folder: string): string {
+	const resolved = path.resolve(stripWindowsExtendedLengthPrefix(folder));
+	return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
 /**

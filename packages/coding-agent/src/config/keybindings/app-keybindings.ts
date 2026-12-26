@@ -149,7 +149,7 @@ export const KEYBINDINGS = {
 	},
 	"app.tools.toggleVisibility": {
 		defaultKeys: "ctrl+shift+o",
-		description: "Cycle display mode: detailed, concise, clean, compact",
+		description: "Cycle available display modes",
 	},
 	"app.ask.hide": {
 		defaultKeys: "alt+h",

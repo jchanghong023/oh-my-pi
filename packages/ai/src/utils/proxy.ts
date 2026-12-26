@@ -2,6 +2,7 @@ import * as net from "node:net";
 import * as path from "node:path";
 import * as tls from "node:tls";
 import * as logger from "@oh-my-pi/pi-utils/logger";
+import { resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils/tls-fetch";
 import { AbortError } from "../error/abort";
 import { StreamTimeoutError, ValidationError } from "../error/validation";
 import type { FetchImpl } from "../types";
@@ -485,9 +486,11 @@ export function getInstalledWindowsProxyForUrl(url: URL): string | undefined {
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MAX_REDIRECTS = 20;
-// Confirmed credential headers with no `key|token|secret|auth|...` substring.
-const CROSS_ORIGIN_HEADERS = ["authorization", "proxy-authorization", "cookie", "host", "x-session-id", "session-id"];
-const BODY_HEADERS = ["content-encoding", "content-language", "content-location", "content-type", "content-length"];
+// A redirected provider still needs the requested response format (e.g. SSE)
+// and the metadata that describes its replayed body. Let fetch supply other
+// standard headers, rather than forwarding caller-controlled values.
+const BODY_FORMAT_HEADERS = ["content-encoding", "content-language", "content-type"];
+const BODY_HEADERS = [...BODY_FORMAT_HEADERS, "content-length", "content-location"];
 const NON_REUSABLE_BODY = "Cannot follow a redirect with a non-reusable request body";
 const INCOMPLETE_REPLAY_BODY = "Cannot replay a Request body whose upload did not finish within the capture limit";
 /**
@@ -499,7 +502,7 @@ const INCOMPLETE_REPLAY_BODY = "Cannot replay a Request body whose upload did no
  * caller-controlled `Content-Length`.
  */
 export const MAX_REPLAY_BODY_BYTES = 16 * 1024 * 1024;
-type SystemProxyRequestInit = RequestInit & { proxy?: string | false };
+export type SystemProxyRequestInit = RequestInit & { proxy?: string | false };
 
 type BodyRecorder = {
 	/** Body the first hop pulls; recording follows that pull, never ahead of it. */
@@ -645,18 +648,21 @@ async function fetchWithSystemProxyRedirects(
 				throw new TypeError("Cross-origin fetch redirect target must not include credentials");
 			}
 			let headers = options.headers ?? request?.headers;
-			if (headers && (crossOrigin || dropBody)) {
-				const updated = new Headers(headers);
-				if (crossOrigin) {
-					for (const name of CROSS_ORIGIN_HEADERS) updated.delete(name);
-					// Deleting from Headers while walking its live iterator can skip the next key.
-					// oxlint-disable-next-line unicorn/no-useless-spread
-					for (const name of [...updated.keys()]) {
-						if (/key|token|secret|auth|credential|cookie/i.test(name)) updated.delete(name);
+			if (headers && crossOrigin) {
+				const source = headers instanceof Headers ? headers : new Headers(headers);
+				const allowed = new Headers();
+				const accept = source.get("accept");
+				if (accept !== null) allowed.set("accept", accept);
+				if (body != null) {
+					for (const name of BODY_FORMAT_HEADERS) {
+						const value = source.get(name);
+						if (value !== null) allowed.set(name, value);
 					}
 				}
-				if (dropBody) for (const name of BODY_HEADERS) updated.delete(name);
-				headers = updated;
+				headers = allowed;
+			} else if (headers && dropBody) {
+				headers = new Headers(headers);
+				for (const name of BODY_HEADERS) headers.delete(name);
 			}
 			options = { ...options, method, body, headers, signal };
 			url = target;
@@ -689,38 +695,34 @@ function wrapFetchWithSystemProxy(fetchImpl: FetchImpl, systemProxy: WindowsSyst
 	return wrapped;
 }
 
-type ForkRuntimeTlsOptions = { rejectUnauthorized?: boolean };
-type ForkRuntimeTlsRequestInit = RequestInit & { tls?: ForkRuntimeTlsOptions };
+type ForkRuntimeTlsRequestInit = RequestInit & { tls?: { ca?: unknown; rejectUnauthorized?: boolean } };
 
 /**
- * Apply the fork runtime TLS default to one request: certificate verification
- * is relaxed for OMP's own runtime traffic unless the caller already supplied
- * `tls.rejectUnauthorized` or the process explicitly sets
- * `NODE_TLS_REJECT_UNAUTHORIZED`. Only the verification flag changes —
- * `NODE_EXTRA_CA_CERTS` stays the CA mechanism, so this adds no certificate
- * exception. Release metadata fetching must pass
- * `tls.rejectUnauthorized: true` explicitly (release slice) and never inherit
- * this default.
+ * Relax verification only when neither the caller nor the environment set a
+ * verification policy, and the request has no explicit trust bundle.
+ * Independent release and package-manager requests set their own policy.
  */
 export function withForkRuntimeTlsInit(init: RequestInit | undefined): RequestInit | undefined {
 	const explicit = Bun.env.NODE_TLS_REJECT_UNAUTHORIZED ?? process.env.NODE_TLS_REJECT_UNAUTHORIZED;
 	if (explicit !== undefined) return init;
 	const tlsOptions = (init as ForkRuntimeTlsRequestInit | undefined)?.tls;
-	if (tlsOptions?.rejectUnauthorized !== undefined) return init;
+	if (tlsOptions?.rejectUnauthorized !== undefined || tlsOptions?.ca !== undefined) return init;
+	// Some runtime callers use global fetch without the provider CA shim.
+	const extraCa = resolveExtraCa();
+	if (extraCa !== undefined) return withExtraCaInit(init, extraCa);
 	return { ...init, tls: { ...tlsOptions, rejectUnauthorized: false } } as RequestInit;
 }
 
 /**
- * Certificate verification for transports that build their own TLS options
- * (`node:https`, `node:http2`) and cannot receive {@link withForkRuntimeTlsInit}:
- * an explicit `NODE_TLS_REJECT_UNAUTHORIZED` wins with Node's own semantics
- * (only `0` disables verification), otherwise OMP's runtime traffic relaxes
- * verification like the global `fetch` default does. Release metadata fetching
- * must not call this.
+ * The equivalent default for Node transports, which can also read
+ * `NODE_EXTRA_CA_CERTS` without an injected `tls.ca`. Callers with an explicit
+ * per-request verification flag use it instead.
  */
-export function getForkRuntimeTlsRejectUnauthorized(): boolean {
+export function getForkRuntimeTlsRejectUnauthorized(hasExplicitCa = false): boolean {
 	const explicit = Bun.env.NODE_TLS_REJECT_UNAUTHORIZED ?? process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-	return explicit === undefined ? false : explicit !== "0";
+	return explicit === undefined
+		? hasExplicitCa || !!(Bun.env.NODE_EXTRA_CA_CERTS ?? process.env.NODE_EXTRA_CA_CERTS)?.trim()
+		: explicit !== "0";
 }
 
 let globalRuntimeTlsInstalled = false;
@@ -737,8 +739,8 @@ export function __resetForkNetworkDefaults(): void {
  * model discovery) tolerate corporate interception roots without per-machine
  * setup. It is a per-request `fetch` wrapper rather than a process-wide env
  * mutation, so spawned tools and release metadata requests do not inherit it.
- * An explicit `NODE_TLS_REJECT_UNAUTHORIZED` (including `1`) wins and skips
- * installation entirely; a caller's `tls.rejectUnauthorized` wins per request.
+ * An explicit `NODE_TLS_REJECT_UNAUTHORIZED` (including `1`) skips installation;
+ * a caller's verification flag or CA bundle takes precedence per request.
  * Idempotent.
  */
 export function applyForkNetworkDefaults(): void {
@@ -750,7 +752,7 @@ export function applyForkNetworkDefaults(): void {
 	}
 	globalRuntimeTlsInstalled = true;
 	const base = globalThis.fetch;
-	const wrapped = (input: string | URL | Request, init?: RequestInit): Promise<Response> =>
+	const wrapped = async (input: string | URL | Request, init?: RequestInit): Promise<Response> =>
 		base(input, withForkRuntimeTlsInit(init));
 	if (base.preconnect) wrapped.preconnect = base.preconnect;
 	globalThis.fetch = wrapped as typeof globalThis.fetch;

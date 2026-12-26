@@ -466,6 +466,74 @@ describe("session worktree helpers (real git)", () => {
 		},
 	);
 
+	async function makeRebaseConflict(target: string) {
+		for (const [cwd, text] of [
+			[repo, "main\n"],
+			[target, "feature\n"],
+		] as const) {
+			await Bun.write(path.join(cwd, "tracked.txt"), text);
+			git(cwd, "add", "tracked.txt");
+			git(cwd, "commit", "-qm", text.trim());
+		}
+	}
+
+	it.each(["--merge", "--apply"])("refuses to check out a branch during a paused rebase (%s)", async backend => {
+		const target = await create();
+		await makeRebaseConflict(target.path);
+		expect(() => git(target.path, "rebase", backend, "main")).toThrow("failed:");
+		const before = worktreePaths(repo);
+		const conflict = git(target.path, "status", "--porcelain");
+		expect(conflict).toBe("UU tracked.txt");
+
+		await expect(create()).rejects.toThrow("finish or abort the rebase first");
+		expect(worktreePaths(repo)).toEqual(before);
+		expect(git(target.path, "status", "--porcelain")).toBe(conflict);
+
+		git(target.path, "rebase", "--abort");
+		expect(await create()).toMatchObject({ path: target.path, created: false });
+	});
+
+	it("refuses to check out a branch queued for update by a paused rebase", async () => {
+		const target = await create();
+		await makeRebaseConflict(target.path);
+		git(target.path, "branch", "topic");
+		const oldTip = git(repo, "rev-parse", "topic");
+		await commitFile(target.path, "later.txt");
+		expect(() => git(target.path, "rebase", "--merge", "--update-refs", "main")).toThrow("failed:");
+		const before = worktreePaths(repo);
+
+		await expect(create("topic")).rejects.toThrow("will be updated by a rebase");
+		expect(worktreePaths(repo)).toEqual(before);
+
+		await Bun.write(path.join(target.path, "tracked.txt"), "resolved\n");
+		git(target.path, "add", "tracked.txt");
+		git(target.path, "-c", "core.editor=true", "rebase", "--continue");
+		const newTip = git(repo, "rev-parse", "topic");
+		expect(newTip).not.toBe(oldTip);
+		const checkout = await create("topic");
+		expect(checkout).toMatchObject({ baseCommit: newTip, created: true, createdBranch: false });
+		expect(git(checkout.path, "status", "--porcelain")).toBe("");
+	});
+
+	it("checks out a bare repository's default branch from a linked worktree", async () => {
+		const bare = path.join(root, "bare.git");
+		const tip = git(repo, "rev-parse", "HEAD");
+		git(repo, "clone", "-q", "--bare", ".", bare);
+		const source = path.join(root, "linked");
+		git(bare, "-c", `core.hooksPath=${path.join(root, "no-hooks")}`, "worktree", "add", "-qb", "feature", source);
+		await commitFile(source, "feature.txt");
+		const settings = Settings.isolated(NO_OVNFS);
+
+		const target = await createSessionWorktree(source, settings, "main");
+		expect(target).toMatchObject({ baseCommit: tip, created: true, createdBranch: false });
+		expect(git(target.path, "symbolic-ref", "--short", "HEAD")).toBe("main");
+		expect(await exists(path.join(target.path, "feature.txt"))).toBe(false);
+		expect(await createSessionWorktree(source, settings, "main")).toMatchObject({
+			path: target.path,
+			created: false,
+		});
+	});
+
 	it("summarizes a branch-tip worktree differently from a clean-HEAD one", async () => {
 		git(repo, "branch", "wt/existing");
 		const existing = await createSessionWorktree(repo, Settings.isolated(NO_OVNFS), "wt/existing");

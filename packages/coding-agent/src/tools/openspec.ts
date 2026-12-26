@@ -1,7 +1,12 @@
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import openspecDescription from "../prompts/tools/openspec.md" with { type: "text" };
-import { type OpenSpecRequest, runBundledOpenSpec } from "../spec-driven/openspec-core";
+import { bundledOpenSpecCore, type OpenSpecRequest, runBundledOpenSpec } from "../spec-driven/openspec-core";
+import { approvalDatedChildTreeKey } from "./approval";
+import { approvalCacheKeyForPath } from "./approval-cache";
+import { approvalTreeSearchKey } from "./approval-targets";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { PLAN_MODE_READ_ONLY_ERROR } from "./plan-mode-guard";
 import type { ToolSession } from "./registry";
@@ -107,6 +112,85 @@ function assertPlanModeWritable(session: ToolSession, effect: "read" | "write"):
 	}
 }
 
+/** OpenSpec's own filesystem targets, excluding the tool's internal bundled-resource cache. */
+function restrictionPaths(cwd: string, args: OpenSpecArgs): string[] {
+	const core = bundledOpenSpecCore();
+	const nearestRoot = core.findRepoPlanningRootSync(cwd);
+	const root = args.action === "init" ? cwd : nearestRoot;
+	if (root === null) return [];
+	const planning = path.join(root, "openspec");
+	const changes = path.join(planning, "changes");
+	const archive = path.join(changes, "archive");
+	const specs = path.join(planning, "specs");
+	const configs = (dir: string) => [path.join(dir, "config.yaml"), path.join(dir, "config.yml")];
+	const targets = configs(planning).map(approvalCacheKeyForPath);
+	const exact = (...paths: string[]) => targets.push(...paths.map(approvalCacheKeyForPath));
+	const tree = (dir: string) => targets.push(approvalTreeSearchKey(approvalCacheKeyForPath(dir)));
+	const schemas = () => {
+		tree(path.join(planning, "schemas"));
+		tree(core.getUserSchemasDir());
+	};
+	const change = (id?: string | null) => tree(id ? path.join(changes, id) : changes);
+	const spec = (id?: string | null) => {
+		if (id) exact(path.join(specs, id, "spec.md"));
+		else tree(specs);
+	};
+
+	switch (args.action) {
+		case "init":
+			exact(planning, changes, specs, archive, path.join(specs, ".gitkeep"), path.join(archive, ".gitkeep"));
+			if (nearestRoot && nearestRoot !== root) exact(...configs(path.join(nearestRoot, "openspec")));
+			break;
+		case "new_change":
+			exact(changes, specs, archive);
+			if (args.change) exact(path.join(changes, args.change, ".openspec.yaml"));
+			schemas();
+			break;
+		case "archive":
+			change(args.change);
+			exact(archive, path.join(archive, ".openspec-archive.lock"));
+			// The core adds its local date only at execution, so protect every date
+			// for this change without treating unrelated archived changes as targets.
+			if (args.change) targets.push(approvalDatedChildTreeKey(approvalCacheKeyForPath(archive), args.change));
+			break;
+		case "context":
+		case "doctor":
+			exact(planning, changes, specs, archive);
+			break;
+		case "schemas":
+		case "templates":
+			schemas();
+			break;
+		case "list":
+		case "show":
+			if (args.kind === "spec" || args.kind === "specs") spec(args.id);
+			else {
+				change(args.id);
+				schemas();
+			}
+			break;
+		case "status":
+		case "artifact_path":
+			change(args.change);
+			schemas();
+			break;
+		case "instructions":
+			if (args.artifact !== "create" || args.change) {
+				change(args.change);
+				if (args.artifact !== "archive") schemas();
+			}
+			break;
+		case "validate":
+			if (args.kind !== "spec") {
+				change(args.id);
+				// Validating deltas may compare them against any formal spec.
+				tree(specs);
+			} else spec(args.id);
+			break;
+	}
+	return targets;
+}
+
 export class OpenSpecTool implements AgentTool<typeof openSpecSchema, unknown> {
 	readonly name = "openspec";
 	readonly label = "OpenSpec";
@@ -122,8 +206,24 @@ export class OpenSpecTool implements AgentTool<typeof openSpecSchema, unknown> {
 	// Preserve extra root keys for a hard refusal, rather than silently retrying
 	// a mutation after the generic validator repairs away unknown fields.
 	readonly lenientArgValidation = true;
+	readonly #approvalTargets = new WeakMap<object, { cwd: string; paths: readonly string[] } | undefined>();
 
 	constructor(private readonly session: ToolSession) {}
+
+	// Only bind the final input (after extension preflight), not preliminary approval queries.
+	readonly bindApprovalTargets = (args: unknown): void => {
+		if (isRecord(args)) this.#approvalTargets.set(args, undefined);
+	};
+
+	readonly approvalRestrictionPaths = (args: unknown): readonly string[] | undefined => {
+		if (!isRecord(args)) return undefined;
+		const parsed = openSpecSchema(args);
+		if (parsed instanceof type.errors) return undefined;
+		const cwd = this.session.cwd;
+		const paths = restrictionPaths(cwd, parsed);
+		if (this.#approvalTargets.has(args)) this.#approvalTargets.set(args, { cwd, paths });
+		return paths;
+	};
 
 	async execute(
 		_id: string,
@@ -136,13 +236,35 @@ export class OpenSpecTool implements AgentTool<typeof openSpecSchema, unknown> {
 		if (parsed instanceof type.errors) invalidArgs(parsed.summary);
 		validateAction(parsed);
 		const effect = this.effect(parsed);
+		const approvedTargets = isRecord(params) ? this.#approvalTargets.get(params) : undefined;
 		assertPlanModeWritable(this.session, effect);
 		const earlier = earlierCalls(context, signal, OBSERVED_BY[effect]);
 		if (earlier) await earlier;
 		signal?.throwIfAborted();
 		// A mode switch (e.g. ACP) can land while waiting for earlier calls of the batch; recheck live state.
 		assertPlanModeWritable(this.session, effect);
-		const details = await runBundledOpenSpec(this.session.cwd, this.session.agentDir, parsed);
+		const cwd = this.session.cwd;
+		const details = await runBundledOpenSpec(
+			cwd,
+			this.session.agentDir,
+			parsed,
+			approvedTargets &&
+				(() => {
+					signal?.throwIfAborted();
+					assertPlanModeWritable(this.session, effect);
+					const current =
+						cwd === approvedTargets.cwd && this.session.cwd === cwd ? restrictionPaths(cwd, parsed) : undefined;
+					if (
+						!current ||
+						current.length !== approvedTargets.paths.length ||
+						current.some((target, i) => target !== approvedTargets.paths[i])
+					) {
+						throw new ToolError(
+							"OpenSpec targets changed during approval. Retry the call against the current project.",
+						);
+					}
+				}),
+		);
 		return {
 			content: [{ type: "text", text: JSON.stringify(details) }],
 			details,

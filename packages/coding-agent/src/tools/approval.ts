@@ -550,40 +550,68 @@ function resolvePolicy(
 	};
 }
 
-/** Whether `candidate` is `root` or lies below it; both are cache keys, so equally normalized. */
-function isWithinFolder(root: string, candidate: string): boolean {
-	return relativePathWithinNormalizedRoot(root, candidate) !== null;
+const DATED_CHILD_TREE_PREFIX = "dated-child-tree\0";
+
+/** A restriction-only tree whose first segment may be chosen by date at execution. */
+export function approvalDatedChildTreeKey(directory: string, child: string): string {
+	const name = process.platform === "win32" ? child.toLowerCase() : child;
+	return `${DATED_CHILD_TREE_PREFIX}${directory}\0${name}`;
+}
+
+interface RestrictionSubject {
+	path: string;
+	recursive: boolean;
+	datedChild?: string;
+}
+
+function restrictionSubjectMatches(
+	{ path: subject, recursive, datedChild }: RestrictionSubject,
+	folder: string,
+): boolean {
+	if (relativePathWithinNormalizedRoot(folder, subject) !== null) return true;
+	if (!recursive) return false;
+	const relative = relativePathWithinNormalizedRoot(subject, folder);
+	if (relative === null) return false;
+	if (datedChild === undefined) return true;
+	const [child] = relative.split(path.sep, 1);
+	// Uncreated Windows targets may not have their final long spelling yet. Preserve
+	// the stricter match when a potential short name or non-ASCII casing is involved.
+	if (process.platform === "win32" && (/~\d|\P{ASCII}/u.test(child) || /\P{ASCII}/u.test(datedChild))) {
+		return true;
+	}
+	const name = process.platform === "win32" ? child.replace(/[. ]+$/u, "") : child;
+	return (
+		name === datedChild ||
+		(!/^\d{4}-\d{2}-\d{2}-/u.test(datedChild) && name.replace(/^-?\d+-\d+-\d+-/u, "") === datedChild)
+	);
 }
 
 /**
  * Absolute filesystem paths a call touches, keyed like grants (symlinks resolved, case-folded on
- * Windows); `recursive` marks a search that reads the whole tree below its path. A call whose tool
- * reports no targets is matched by the directory it runs in — its own `cwd` argument when it names
- * one, else the session's — plus any `approvalRestrictionPaths`. Non-filesystem targets (internal
- * and web URLs) touch no folder.
+ * Windows); `recursive` marks a call that touches the tree below its path. A call whose tool
+ * reports no cache targets is matched by the directory it runs in — its own `cwd` argument when it
+ * names one, else the session's — plus `approvalRestrictionPaths`, which can also report tree keys
+ * without taking part in remembered approvals. Internal and web URLs touch no folder.
  */
-function restrictionSubjects(
-	tool: ApprovalSubject,
-	args: unknown,
-	cwd: string | undefined,
-): { path: string; recursive: boolean }[] {
+function restrictionSubjects(tool: ApprovalSubject, args: unknown, cwd: string | undefined): RestrictionSubject[] {
 	const targets = approvalCacheTargets(tool, args);
-	if (targets.length > 0) {
-		const subjects: { path: string; recursive: boolean }[] = [];
-		for (const target of targets) {
-			const treeFolder = approvalTreeSearchFolderKey(target);
-			const subject = treeFolder ?? target;
-			// Re-keyed: the path resolves symlinks and drops a directory key's trailing separator.
-			if (path.isAbsolute(subject)) {
-				subjects.push({ path: approvalCacheKeyForPath(subject), recursive: treeFolder !== undefined });
+	const subjects: RestrictionSubject[] = [];
+	for (const target of targets.length > 0 ? targets : (tool.approvalRestrictionPaths?.(args) ?? [])) {
+		if (targets.length === 0 && target.startsWith(DATED_CHILD_TREE_PREFIX)) {
+			const [directory, datedChild] = target.slice(DATED_CHILD_TREE_PREFIX.length).split("\0", 2);
+			if (path.isAbsolute(directory)) {
+				subjects.push({ path: approvalCacheKeyForPath(directory), recursive: true, datedChild });
 			}
+			continue;
 		}
-		return subjects;
+		const treeFolder = approvalTreeSearchFolderKey(target);
+		const subject = treeFolder ?? target;
+		// Re-keyed: the path resolves symlinks and drops a directory key's trailing separator.
+		if (path.isAbsolute(subject)) {
+			subjects.push({ path: approvalCacheKeyForPath(subject), recursive: treeFolder !== undefined });
+		}
 	}
-	const subjects = (tool.approvalRestrictionPaths?.(args) ?? [])
-		.filter(target => path.isAbsolute(target))
-		.map(target => ({ path: approvalCacheKeyForPath(target), recursive: false }));
-	if (cwd === undefined) return subjects;
+	if (targets.length > 0 || cwd === undefined) return subjects;
 	let workingDirectory = cwd;
 	const requested = isRecord(args) ? args.cwd : undefined;
 	if (typeof requested === "string" && requested.trim().length > 0) {
@@ -621,7 +649,7 @@ export function restrictedFolderReason(
 	if (folders.length === 0) return undefined;
 	for (const subject of restrictionSubjects(tool, args, restrictions.cwd)) {
 		for (const { key, label } of folders) {
-			if (isWithinFolder(key, subject.path) || (subject.recursive && isWithinFolder(subject.path, key))) {
+			if (restrictionSubjectMatches(subject, key)) {
 				return `Restricted folder: ${sanitizeText(shortenPath(label))}`;
 			}
 		}

@@ -3,12 +3,14 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
 import { isEnoent, logger, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { getRegisteredSessionLogsDir, hashPath } from "@oh-my-pi/pi-utils/dirs";
 import type { LogLevel, RuntimeLogRecord } from "@oh-my-pi/pi-utils/logger";
 import { daemonBuildId } from "../../src/daemon/build";
 import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
 import { daemonEndpoint, daemonTokenPath } from "../../src/daemon/paths";
 import {
 	DAEMON_PROTOCOL_VERSION,
+	DAEMON_REGISTERED_LOG_SESSIONS_CAP,
 	DAEMON_RUNTIME_LOGS_CAP,
 	DAEMON_RUNTIME_LOGS_MAX_FRAME_BYTES,
 	DAEMON_RUNTIME_LOGS_PREFIX,
@@ -84,6 +86,77 @@ test("routes level, sender PID and session to only the profile bound in the daem
 	}
 }, 10_000);
 
+test("routes registered custom-session errors without trusting arbitrary paths or other profiles' markers", async () => {
+	await using root = await TempDir.create("omp-custom-log");
+	const { daemon } = await TestDaemon.start({ env: daemonEnv(root) });
+	const file = root.join("selected-session", "chat.jsonl");
+	const orphan = root.join("unregistered", "chat.jsonl");
+	const token = (target: string) => ({
+		key: hashPath(target),
+		digest: Bun.CryptoHasher.hash("sha256", target, "hex"),
+	});
+	const route = (source: DaemonConn, location: string, message: string) => {
+		const line = record("error", message);
+		source.sendFrame(DAEMON_RUNTIME_LOGS_PREFIX + JSON.stringify({ records: [line], session: token(location) }));
+		return line.line;
+	};
+	try {
+		await Bun.write(file, '{"type":"session","id":"chat"}\n');
+		await Bun.write(root.join("profiles", "alpha", "agent", "custom-session-files", token(file).key), file);
+		await Bun.write(root.join("profiles", "alpha", "logs"), "unusable config log directory");
+		const alpha = await daemon.connect({ offline: true, profile: "alpha" });
+		const beta = await daemon.connect({ offline: true, profile: "beta" });
+		const expected = route(alpha, file, "registered");
+		route(beta, file, "wrong profile");
+		route(alpha, orphan, "unregistered");
+		for (const source of [alpha, beta]) {
+			await source.event(event => event.ev === "runtime-log-storage-failed", "invalid session location", 2_000);
+		}
+		const logFile = path.join(
+			getRegisteredSessionLogsDir(path.dirname(file), root.join("profiles", "alpha")),
+			"error_omp.log",
+		);
+		const saved = await until(
+			async () => {
+				const lines = await logLines(logFile);
+				if (lines.includes(expected)) return lines;
+			},
+			"custom session log",
+			2_000,
+		);
+		expect(saved).toEqual([expected]);
+		expect(await logLines(root.join("profiles", "beta", "logs", "error_omp.log"))).toEqual([]);
+		expect(await Bun.file(orphan).exists()).toBe(false);
+
+		// A second daemon can use the same profile name and session directory without
+		// reading or writing the first daemon's runtime log.
+		await using other = await TempDir.create("omp-custom-log-other");
+		const second = await TestDaemon.start({ env: daemonEnv(other) });
+		try {
+			const config = other.join("profiles", "alpha");
+			await Bun.write(path.join(config, "agent", "custom-session-files", token(file).key), file);
+			await fs.mkdir(path.join(config, "logs", "error_omp.log"), { recursive: true });
+			const client = await second.daemon.connect({ offline: true, profile: "alpha" });
+			const otherExpected = route(client, file, "same profile name, different configuration");
+			const otherLog = path.join(getRegisteredSessionLogsDir(path.dirname(file), config), "error_omp.log");
+			const otherSaved = await until(
+				async () => {
+					const lines = await logLines(otherLog);
+					if (lines.includes(otherExpected)) return lines;
+				},
+				"second configuration's log",
+				2_000,
+			);
+			expect(otherSaved).toEqual([otherExpected]);
+			expect(await logLines(logFile)).toEqual([expected]);
+		} finally {
+			await second.daemon.dispose();
+		}
+	} finally {
+		await daemon.dispose();
+	}
+}, 10_000);
+
 test("a stalled log volume does not wait on control requests or other profiles, and storage warnings are scoped", async () => {
 	await using root = await TempDir.create("omp-log-stall");
 	const { daemon, conn } = await TestDaemon.start({
@@ -149,7 +222,12 @@ async function captureBatches(run: (state: { links: CapturedLink[]; supportsLogs
 						JSON.stringify({
 							v: DAEMON_PROTOCOL_VERSION,
 							daemon: { pid: process.pid, build: daemonBuildId(), startedAt: 1 },
-							caps: state.supportsLogs ? { [DAEMON_RUNTIME_LOGS_CAP]: DAEMON_RUNTIME_LOGS_VERSION } : {},
+							caps: state.supportsLogs
+								? {
+										[DAEMON_RUNTIME_LOGS_CAP]: DAEMON_RUNTIME_LOGS_VERSION,
+										[DAEMON_REGISTERED_LOG_SESSIONS_CAP]: 1,
+									}
+								: {},
 						}),
 					);
 				} else if (line.startsWith(DAEMON_RUNTIME_LOGS_PREFIX)) {
@@ -234,6 +312,38 @@ test("negotiates only on the shared connection, batches by level and discards pe
 	});
 });
 
+test("sends a scoped error using the registered transcript reference, not a filesystem path", async () => {
+	await captureBatches(async state => {
+		const previous = process.env.OMP_OFFLINE;
+		process.env.OMP_OFFLINE = "1";
+		const file = path.resolve("private", "custom.jsonl");
+		logger.setRuntimeLogSessionFile(() => file);
+		try {
+			const client = await daemonClient();
+			logger.startRuntimeLogging();
+			logger.error("custom session error");
+			logger.setRuntimeLogSessionFile(undefined);
+			logger.error("default profile error");
+			await client.request({ op: "ping" });
+			const frames = state.links[0].frames;
+			expect(frames).toHaveLength(2);
+			expect(frames[0]).not.toContain(file);
+			const scoped = JSON.parse(frames[0].slice(DAEMON_RUNTIME_LOGS_PREFIX.length));
+			expect(scoped.session).toEqual({
+				key: hashPath(file),
+				digest: Bun.CryptoHasher.hash("sha256", file, "hex"),
+			});
+			expect(JSON.parse(scoped.records[0].line).message).toBe("custom session error");
+			const [profile] = JSON.parse(frames[1].slice(DAEMON_RUNTIME_LOGS_PREFIX.length));
+			expect(JSON.parse(profile.line).message).toBe("default profile error");
+		} finally {
+			logger.setRuntimeLogSessionFile(undefined);
+			if (previous === undefined) delete process.env.OMP_OFFLINE;
+			else process.env.OMP_OFFLINE = previous;
+		}
+	});
+});
+
 test("bounds congested wire writes and reports daemon storage loss once without logging it back", async () => {
 	await captureBatches(async state => {
 		const client = await daemonClient();
@@ -247,10 +357,15 @@ test("bounds congested wire writes and reports daemon storage loss once without 
 		});
 		const drainSpy = spyOn(IpcConnection.prototype, "drained").mockReturnValue(drained.promise);
 		try {
-			logger.warn("accepted before backpressure");
+			logger.info("accepted before backpressure");
+			logger.flush();
+			logger.info("discard low priority from mixed batch");
+			logger.warn("reserved warning");
 			for (let i = 0; i < 64; i++) logger.warn("drop while blocked");
+			logger.error("reserved error");
+			logger.error("drop after reserve");
 			await client.request({ op: "ping" });
-			expect(messages(link)).toEqual([["accepted before backpressure"]]);
+			expect(messages(link)).toEqual([["accepted before backpressure"], ["reserved warning"], ["reserved error"]]);
 		} finally {
 			writeSpy.mockRestore();
 			drainSpy.mockRestore();

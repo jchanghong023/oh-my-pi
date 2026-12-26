@@ -6,12 +6,14 @@ import {
 	type AuthBrokerServerHandle,
 	AuthBrokerUnservedProviderError,
 	HybridAuthCredentialStore,
+	openAuthCredentialStore,
 	RemoteAuthCredentialStore,
 	startAuthBroker,
 } from "@oh-my-pi/pi-ai/auth-broker";
 import { registerOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/registry/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/registry/oauth/types";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, getAgentDbPath, setProfile, TempDir } from "@oh-my-pi/pi-utils";
+import { withEnv } from "./helpers";
 
 const TOKEN = "test-bearer";
 const UNSERVED = "test-unserved-oauth";
@@ -114,6 +116,144 @@ describe("logins an auth broker stores but does not serve", () => {
 		} finally {
 			storage.close();
 		}
+	});
+
+	test("a named profile keeps its device-bound login and private blocks when it enables a broker", async () => {
+		const restoreDirs = __saveDirsForTests();
+		try {
+			await withEnv(
+				{ OMP_CONFIG_ROOT: temp.path(), OMP_AUTH_ENCRYPT: "0", PI_CODING_AGENT_DIR: undefined },
+				async () => {
+					setProfile(undefined);
+					delete process.env.PI_CODING_AGENT_DIR;
+					setProfile("work");
+					const provider = "google-ai-ultra";
+					const login = { type: "oauth" as const, ...LOGIN, expires: Date.now() + 3_600_000 };
+					const { store: withoutBroker } = await openAuthCredentialStore({ brokerConfig: null });
+					try {
+						await withoutBroker.upsertAuthCredential(provider, login);
+					} finally {
+						withoutBroker.close();
+					}
+
+					const fallback = await SqliteAuthCredentialStore.open(getAgentDbPath());
+					try {
+						fallback.markBrokerLocalProvider(UNSERVED);
+						await fallback.upsertAuthCredential(UNSERVED, { type: "api_key", key: "named-fallback" });
+					} finally {
+						fallback.close();
+					}
+
+					const options = {
+						brokerConfig: { url: handle.url, token: TOKEN },
+						cachePath: temp.join("snapshot.json"),
+					};
+					const { store: work } = await openAuthCredentialStore(options);
+					try {
+						if (!(work instanceof HybridAuthCredentialStore)) throw new Error("expected a broker-backed store");
+						const [shared] = work.listAuthCredentials(provider);
+						const [local] = work.listAuthCredentials(UNSERVED);
+						expect(shared?.credential).toEqual(login);
+						expect(local?.credential).toEqual({ type: "api_key", key: "named-fallback" });
+						expect(shared!.id).not.toBe(local!.id);
+						const providerKey = `${provider}:quota`;
+						const until = Date.now() + 60_000;
+						work.upsertCredentialBlock({
+							credentialId: shared!.id,
+							providerKey,
+							blockScope: "",
+							blockedUntilMs: until,
+						});
+						expect(work.getCredentialBlock(shared!.id, providerKey, "")).toBe(until);
+
+						setProfile("home");
+						const { store: home } = await openAuthCredentialStore(options);
+						try {
+							if (!(home instanceof HybridAuthCredentialStore))
+								throw new Error("expected a broker-backed store");
+							const [sameLogin] = home.listAuthCredentials(provider);
+							expect(sameLogin?.credential).toEqual(login);
+							expect(home.getCredentialBlock(sameLogin!.id, providerKey, "")).toBeUndefined();
+							expect(home.listAuthCredentials(UNSERVED)).toEqual([]);
+							await home.deleteAuthCredential(sameLogin!.id, "logged out");
+							expect(work.pollExternalChanges()).toBe(true);
+							expect(work.listAuthCredentials(provider)).toEqual([]);
+							expect(work.listAuthCredentials(UNSERVED)).toEqual([local]);
+						} finally {
+							home.close();
+						}
+					} finally {
+						work.close();
+					}
+				},
+			);
+		} finally {
+			restoreDirs();
+		}
+	});
+
+	test("saving CodeAgent stays in SQLite, and a broker over that database will not serve its key", async () => {
+		const client = new AuthBrokerClient({ url: handle.url, token: TOKEN });
+		const snapshot = await client.fetchSnapshot();
+		if (snapshot.status !== 200) throw new Error("broker returned no snapshot");
+		// Simulate a previously saved remote CodeAgent credential from an older broker.
+		const initialSnapshot = {
+			...snapshot.snapshot,
+			credentials: [
+				{
+					id: 1,
+					provider: "codeagent",
+					credential: { type: "api_key" as const, key: "remote-test-id" },
+					identityKey: null,
+					rotatesInMs: null,
+				},
+			],
+		};
+		const remote = new RemoteAuthCredentialStore({ client, initialSnapshot, streamSnapshots: false });
+		const storage = new AuthStorage(new HybridAuthCredentialStore({ broker: remote, local: await openAgentDb() }));
+		const login = { type: "api_key" as const, key: "local-test-id", source: "login" as const };
+		try {
+			await storage.credentials.reload();
+			expect(storage.credentials.get("codeagent")).toBeUndefined();
+			await storage.oauth.login("codeagent", { ...loginCallbacks, onPrompt: async () => login.key });
+			expect(storage.credentials.get("codeagent")).toEqual(login);
+			expect(await readAgentDb("codeagent")).toEqual([login]);
+			expect(brokerStorage.credentials.get("codeagent")).toBeUndefined();
+		} finally {
+			storage.close();
+		}
+
+		// A broker can be served from the same default database that a client writes to.
+		await brokerStorage.credentials.set("codeagent", [login]);
+		const served = await client.fetchSnapshot();
+		if (served.status !== 200) throw new Error("broker returned no snapshot");
+		expect(served.snapshot.credentials.map(entry => entry.provider)).not.toContain("codeagent");
+	});
+
+	test("a broker cannot manage local-only rows in a database it shares with the client", async () => {
+		const client = new AuthBrokerClient({ url: handle.url, token: TOKEN });
+		const login = { type: "api_key" as const, key: "local-test-id" };
+		await brokerStorage.credentials.set("codeagent", [login]);
+		const [local] = brokerStorage.credentials.list("codeagent");
+		const id = local!.id;
+		const scope = { providerKey: "codeagent:api_key", blockScope: "test" };
+		await expect(
+			client.upsertCredentialBlock(id, { ...scope, blockedUntilMs: Date.now() + 60_000 }),
+		).rejects.toMatchObject({
+			status: 404,
+		});
+		await expect(client.deleteCredentialBlock(id, scope)).rejects.toMatchObject({ status: 404 });
+		await expect(client.deleteCredentialBlocks(id)).rejects.toMatchObject({ status: 404 });
+		await expect(client.disableCredentialIfMatches(id, JSON.stringify(login), "disabled")).rejects.toMatchObject({
+			status: 404,
+		});
+		await expect(client.disableCredential(id, "disabled")).rejects.toMatchObject({ status: 404 });
+		expect(brokerStorage.credentials.get("codeagent")).toEqual(login);
+
+		await brokerStorage.credentials.set("anthropic", [{ type: "api_key", key: "broker-test-key" }]);
+		const [ordinary] = brokerStorage.credentials.list("anthropic");
+		await expect(client.disableCredential(ordinary!.id, "disabled")).resolves.toEqual({ ok: true });
+		expect(brokerStorage.credentials.get("anthropic")).toBeUndefined();
 	});
 
 	test("a broker-only client fails the upload instead of reporting a login that vanishes", async () => {

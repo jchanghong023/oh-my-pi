@@ -107,6 +107,7 @@ describe("report bundle logs", () => {
 
 		expect(logMessages(await text("logs.txt"))).toEqual([
 			"late arrival",
+			"legacy",
 			"daemon warning",
 			"fatal in crashed pid",
 			"later invocation",
@@ -134,6 +135,54 @@ describe("report bundle logs", () => {
 		expect(source.hasOlderLogs()).toBe(false);
 		const { text } = await bundle({ sessionFile: undefined });
 		expect(logMessages(await text("logs.txt"))).toEqual(["before fallback", "after fallback"]);
+	});
+
+	it("redacts and merges archived records even when another log location or file cannot be read", async () => {
+		const root = await isolatedRoot();
+		const broken = path.join(root, "bad-logs");
+		await Bun.write(broken, "not a directory");
+		vi.spyOn(dirs, "getRuntimeLogDirs").mockResolvedValue([broken, path.join(root, "logs")]);
+		const archive = path.join(root, "logs-legacy");
+		const line = (message: string, timestamp: string, token?: string) =>
+			`${JSON.stringify({ timestamp, level: "error", message, token })}\n`;
+		await Bun.write(
+			path.join(archive, "omp.2026-01-01.log.1.gz"),
+			Bun.gzipSync(line("archived", recordTime(11), "do-not-copy-old-credential")),
+		);
+		await Bun.write(path.join(archive, "omp.2026-01-02.log.1.gz"), "damaged gzip");
+		await writeLog(root, "error_omp.log", line("current", recordTime(12)));
+		const { text } = await bundle({ sessionFile: undefined });
+		const logs = await text("logs.txt");
+		const [warning, ...entries] = logs.split("\n");
+		expect(warning).toContain("diagnostics may be incomplete");
+		expect(logMessages(entries.join("\n"))).toEqual(["archived", "current"]);
+		expect(logs).not.toContain("do-not-copy-old-credential");
+		expect(logs).not.toContain(root);
+	});
+
+	it("only reads the current configuration's logs when configurations share a session directory", async () => {
+		const root = await isolatedRoot();
+		const config = path.join(root, "config", "profiles", "alpha");
+		vi.spyOn(dirs, "isCompanyOffline").mockReturnValue(true);
+		vi.spyOn(dirs, "getConfigRootDir").mockReturnValue(config);
+		const custom = path.join(root, "custom");
+		const sessionFile = path.join(custom, "chat.jsonl");
+		const log = (message: string) => `${JSON.stringify({ timestamp: recordTime(12), message, sessionId: "chat" })}\n`;
+		await Bun.write(sessionFile, '{"type":"session","id":"chat"}\n');
+		for (const [configRoot, message] of [
+			[config, "our error"],
+			[path.join(root, "other-config", "profiles", "alpha"), "other configuration's error"],
+			[path.join(root, "config", "profiles", "beta"), "other profile's error"],
+		] as const) {
+			await Bun.write(
+				path.join(dirs.getRegisteredSessionLogsDir(custom, configRoot), "error_omp.log"),
+				log(message),
+			);
+		}
+		const source = await createDebugLogSource(sessionFile);
+		const { text } = await bundle({ sessionFile });
+		expect(logMessages(await source.getInitialText())).toEqual(["our error"]);
+		expect(logMessages(await text("session-logs.txt"))).toEqual(["our error"]);
 	});
 
 	it("includes this process's records still buffered by the batching file transport", async () => {
@@ -175,7 +224,7 @@ describe("report bundle logs", () => {
 			record("copied artifact's session", "copied-session", recordTime(15)),
 			record("nested only", undefined).replace("}", ',"detail":{"sessionId":"main-session"}}'),
 			record("main yesterday", "main-session", recordTime(14, 1)),
-			...Array.from({ length: 750 }, (_, i) => record(`filler ${i}`, undefined, recordTime(13))),
+			...Array.from({ length: 1100 }, (_, i) => record(`filler ${i}`, undefined, recordTime(13))),
 			record("main late", "main-session", recordTime(15)),
 		];
 		await writeLog(root, "warn_omp.log", `${lines.join("\n")}\n`);
@@ -188,7 +237,8 @@ describe("report bundle logs", () => {
 		const { text } = await bundle({ sessionFile });
 
 		const recent = logMessages(await text("logs.txt"));
-		expect(recent).toHaveLength(1000);
+		expect(recent).toHaveLength(1750);
+		expect(recent).toContain("daemon filler 0");
 		expect(recent.at(-1)).toBe("main late");
 		expect(recent).not.toContain("main early");
 		expect(recent).not.toContain("other session");
@@ -196,7 +246,7 @@ describe("report bundle logs", () => {
 		expect(logMessages(await text("session-logs.txt"))).toEqual(["main early", "subagent early", "main late"]);
 	});
 
-	it("bounds each merged report member by UTF-8 bytes and skips a malformed or oversized record without losing the next", async () => {
+	it("bounds report source tails and the session summary by UTF-8 bytes without losing the next valid record", async () => {
 		const root = await isolatedRoot();
 		const sessionFile = path.join(root, "session-main.jsonl");
 		await Bun.write(sessionFile, '{"type":"session","version":3,"id":"main-session","cwd":"/"}\n');
@@ -211,7 +261,7 @@ describe("report bundle logs", () => {
 
 		const { text } = await bundle({ sessionFile });
 
-		expect(await text("logs.txt")).toBe(`${newer}\n${last}`);
+		expect(await text("logs.txt")).toBe(`${older}\n${newer}\n${last}`);
 		expect(await text("session-logs.txt")).toBe(`${newer}\n${last}`);
 	});
 });

@@ -46,6 +46,7 @@ import { cfgHideThinkingBlock } from "../../session/settings";
 import {
 	executeBuiltinSlashCommand,
 	executeInlineBuiltinSlashCommand,
+	isWeLinkLocalControl,
 	lookupBuiltinSlashCommand,
 } from "../../slash-commands/builtin-registry";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
@@ -249,29 +250,6 @@ const DETACHED_DRAFT_COMMANDS = new Set([
 	"omfg",
 	"handoff",
 	"cleanse",
-]);
-
-// During takeover, only reviewed controls may consume a local submission. A
-// builtin is not necessarily a control: /queue, /btw, and others submit work.
-const WELINK_LOCAL_CONTROLS = new Set([
-	"changelog",
-	"context",
-	"display",
-	"effort",
-	"exit",
-	"forget-approvals",
-	"hotkeys",
-	"jobs",
-	"model",
-	"pause",
-	"quit",
-	"resume",
-	"session",
-	"settings",
-	"stats",
-	"switch",
-	"tree",
-	"usage",
 ]);
 
 function isDocumentModeCommand(text: string): boolean {
@@ -935,6 +913,7 @@ export class InputController {
 			return true;
 		}
 		if (km.matches(key, "app.thinking.cycle")) {
+			if (km.matches(key, "tui.input.tab") && this.ctx.composer.completing()) return false;
 			this.cycleThinkingFromComposer();
 			return true;
 		}
@@ -1005,10 +984,10 @@ export class InputController {
 	#onPlanKey(key: KeyEvent): boolean {
 		const bindings = this.ctx.keybindings;
 		const matchesPlan = bindings.matches(key, "app.plan.toggle");
-		// A focused empty mention can still use Shift+Tab when the default Plan chord yields.
+		// An empty mention can use Shift+Tab only while it is the effective Plan chord.
 		if (
 			key.id === "shift+tab" &&
-			(matchesPlan || !bindings.hasUserBinding("app.plan.toggle")) &&
+			matchesPlan &&
 			this.#composerFocused() &&
 			this.ctx.composer.cycleMentionScopeBackward()
 		)
@@ -1241,7 +1220,7 @@ export class InputController {
 		this.#imagePastes++;
 		let holding = true;
 		let pathCount = 0;
-		let afterFallback: (() => void) | undefined;
+		let afterFallback: (() => void)[] | undefined;
 		const abort = new AbortController();
 		this.#imagePasteAborts.add(abort);
 		const release = () => {
@@ -1249,7 +1228,7 @@ export class InputController {
 			holding = false;
 			abort.signal.removeEventListener("abort", release);
 			this.#imagePasteAborts.delete(abort);
-			afterFallback?.();
+			if (afterFallback) for (const cleanup of afterFallback) cleanup();
 			// Replayed after the rest of the paste lands in the draft (an HTML paste's text).
 			if (--this.#imagePastes === 0) queueMicrotask(() => this.#replayHeldInput());
 		};
@@ -1263,7 +1242,7 @@ export class InputController {
 				if (count > 0) abort.signal.removeEventListener("abort", release);
 			},
 			cleanUpAbortedAttachment: cleanup => {
-				if (holding && pathCount > 1) afterFallback = cleanup;
+				if (holding && pathCount > 1) (afterFallback ??= []).push(cleanup);
 				else cleanup();
 			},
 			signal: abort.signal,
@@ -1858,10 +1837,12 @@ export class InputController {
 		return executeBuiltinSlashCommand(text, { ctx: this.ctx, input: draft, draftDetached: true });
 	}
 
-	async #handleWeLink(raw: string, document?: readonly RichTextPart[]): Promise<boolean> {
+	/** No match returns synchronously so Enter can take the attachment slots before replay advances. */
+	#handleWeLink(raw: string, document?: readonly RichTextPart[]): true | Promise<void> | undefined {
 		const { yellowChat, composer, approvalOwnsComposer } = this.ctx;
-		if (!yellowChat || approvalOwnsComposer) return false;
+		if (!yellowChat || approvalOwnsComposer) return;
 		const attached = composer.pendingImages.length > 0 || composer.pendingAudios.length > 0;
+		if (!yellowChat.on && (attached || !raw.trimStart().startsWith("/"))) return;
 		let text = normalizeSubmissionText(raw);
 		const armed = yellowChat.on && document ? this.#takeArmedBareCommand() : undefined;
 		const bare = yellowChat.on && document ? this.#resolveBareSlashCommand(text, raw, attached, armed) : undefined;
@@ -1872,35 +1853,50 @@ export class InputController {
 			yellowChat.command(command.args);
 			return true;
 		}
-		if (!yellowChat.on) return false;
-		const builtin = command && lookupBuiltinSlashCommand(command.name);
-		if (command && builtin && WELINK_LOCAL_CONTROLS.has(builtin.name) && (!command.args || builtin.allowArgs)) {
+		if (!yellowChat.on) return;
+		if (command && isWeLinkLocalControl(command.name, command.args)) {
 			if (bare?.confirm) {
 				this.#confirmBareCommand(raw, text);
 				return true;
 			}
+			const richText = document ?? composer.richText();
 			if (!document) this.#clearDraft();
-			try {
-				// Run this as a control only; do not fall back to a prompt if it declines the input.
-				const result = await executeBuiltinSlashCommand(text, {
-					ctx: this.ctx,
-					input: { richText: document },
-				});
-				if (result === true) {
-					this.#settleSlashCommand(text, result, document);
-					return true;
-				}
-			} catch (error) {
-				restoreDetachedDraft(composer, document ?? text);
-				this.ctx.showError(error instanceof Error ? error.message : String(error));
-				return true;
-			}
-			restoreDetachedDraft(composer, document ?? text);
-		} else if (document) {
-			composer.setRichText(document);
+			return this.#runWeLinkLocalControl(text, richText);
 		}
-		this.ctx.showWarning("WeLink 接管中，输入 /welink off 恢复本地输入");
+		// Enter already took the text, but its attachment slots are still in the composer.
+		if (document) composer.setRichText(document);
+		this.#warnWeLinkTakeover();
 		return true;
+	}
+
+	async #runWeLinkLocalControl(text: string, richText: readonly RichTextPart[]): Promise<void> {
+		const { composer } = this.ctx;
+		const restore = () => {
+			const current = composer.richText();
+			composer.setRichText([richText, current.length ? "\n\n" : "", current]);
+		};
+		try {
+			// A control cannot fall back to a prompt. It has no attachments and need not clear the next draft.
+			const result = await executeBuiltinSlashCommand(text, {
+				ctx: this.ctx,
+				input: { richText },
+				draftDetached: true,
+			});
+			if (result === true) {
+				this.#settleSlashCommand(text, result, richText);
+				return;
+			}
+		} catch (error) {
+			restore();
+			this.ctx.showError(error instanceof Error ? error.message : String(error));
+			return;
+		}
+		restore();
+		this.#warnWeLinkTakeover();
+	}
+
+	#warnWeLinkTakeover(): void {
+		this.ctx.showWarning("WeLink 接管中，输入 /welink off 恢复本地输入");
 	}
 
 	setupEditorSubmitHandler(): void {
@@ -2922,7 +2918,14 @@ export class InputController {
 		// left in the queue keep theirs so their delivery echo is still recognized
 		// as local and does not blank the editor the dequeue just restored to.
 		this.ctx.locallySubmittedUserSignatures.delete(`${popped.text}\u0000${popped.images?.length ?? 0}`);
-		this.#restoreEntriesToEditor([popped], { queued: this.#restoresAsQueued(popped) });
+		// A real /goal-queue invocation never enters the message queue. Preserve a literal
+		// message with that spelling even when it is being merged into an existing draft.
+		const literalGoalQueue =
+			!this.ctx.focusedAgentId && parseSlashCommand(popped.text.trimStart())?.name === "goal-queue";
+		this.#restoreEntriesToEditor([popped], {
+			queued: this.#restoresAsQueued(popped),
+			keepQueuePrefix: literalGoalQueue,
+		});
 		this.ctx.showStatus("Restored last queued message to editor", feedback.state);
 	}
 
@@ -3236,7 +3239,11 @@ export class InputController {
 		if (this.ctx.composer.afterAttachments(() => void this.handleFollowUp())) return;
 		const composer = this.ctx.composer;
 		const draft = this.#captureDraft(composer.expandedText(), composer.richText());
-		if (this.ctx.yellowChat && (await this.#handleWeLink(draft.text))) return;
+		const handled = this.#handleWeLink(draft.text);
+		if (handled !== undefined) {
+			await handled;
+			return;
+		}
 		const { text, richText, images, imageLinks } = draft;
 		const audios = draft.audios;
 		if (!text && !images && !audios && !richText?.length) return;
@@ -3562,7 +3569,12 @@ export class InputController {
 		richText: readonly RichTextPart[],
 		dispatch: (text: string, richText: readonly RichTextPart[], origin: TuiSubmissionOrigin) => Promise<void>,
 	): Promise<void> {
-		if (this.ctx.yellowChat && (await this.#handleWeLink(text, richText))) return;
+		const handled = this.#handleWeLink(text, richText);
+		if (handled !== undefined) {
+			await handled;
+			return;
+		}
+		// Dispatch synchronously up to its first await: the next input may already be queued for replay.
 		const origin = this.#submissionOrigin();
 		if (this.ctx.goalModeEnabled && (text || richText.length > 0)) {
 			this.ctx.cancelGoalContinuation({ autopilotOnly: true });
@@ -3877,31 +3889,40 @@ export class InputController {
 	}
 
 	async #attachPastedAudio(pastedPath: string, hold?: PasteHold, mimeOverride?: string): Promise<void> {
-		const absolutePath = await resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd());
+		const pasteSignal = hold?.signal;
+		const absolutePath = await untilAborted(pasteSignal, () =>
+			resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd()),
+		);
+		pasteSignal?.throwIfAborted();
 		const load = this.ctx.composer.beginAudioAttachment();
 		// A batch keeps its hold until every path lands; a lone audio paste releases at its chip.
 		hold?.chipReady();
 		const timeout = AbortSignal.timeout(VIDEO_PASTE_TIMEOUT_MS);
-		const signal = hold ? AbortSignal.any([hold.signal, timeout]) : timeout;
+		const signal = pasteSignal ? AbortSignal.any([pasteSignal, timeout]) : timeout;
 		try {
 			load.progress(0.2);
-			const kept = await persistSessionMediaFile(absolutePath, "audio", this.ctx.sessionManager);
-			load.progress(0.5);
-			const prepared = await prepareAudioContent(absolutePath, {
-				signal,
-				sourcePath: kept?.url ?? absolutePath,
-				mimeType: mimeOverride,
+			const prepared = await untilAborted(pasteSignal, async () => {
+				const kept = await persistSessionMediaFile(absolutePath, "audio", this.ctx.sessionManager);
+				pasteSignal?.throwIfAborted();
+				load.progress(0.5);
+				return prepareAudioContent(absolutePath, {
+					signal,
+					sourcePath: kept?.url ?? absolutePath,
+					mimeType: mimeOverride,
+				});
 			});
+			pasteSignal?.throwIfAborted();
 			load.progress(0.95);
 			load.land(prepared.audio, prepared.meta.durationSec, absolutePath, prepared.waveform);
 		} catch (error) {
-			if (error instanceof AudioError) {
+			if (!pasteSignal?.aborted && error instanceof AudioError) {
 				this.ctx.composer.insertText(pastedPath);
 				load.fail();
 				this.ctx.showStatus(error.message);
 				return;
 			}
-			load.fail();
+			if (hold?.signal.aborted) hold.cleanUpAbortedAttachment(load.fail);
+			else load.fail();
 			throw error;
 		}
 	}

@@ -1654,7 +1654,6 @@ async function runLoopBody(
 					const inputs = signal?.aborted
 						? turnMessages.filter(message => !config.isUndeliveredQueuedMessage?.(message))
 						: turnMessages;
-					config.onQueuedMessagesCommitted?.(inputs);
 					emitInputMessages(stream, inputs);
 				};
 				try {
@@ -1776,6 +1775,7 @@ async function runLoopBody(
 					if (agentPauseGate.paused) await waitForProcessPause(config, signal);
 					message = await streamAssistantResponse(
 						currentContext,
+						turnMessages,
 						config,
 						signal,
 						stream,
@@ -1793,8 +1793,12 @@ async function runLoopBody(
 							if (config.isUndeliveredQueuedMessage) signal?.throwIfAborted();
 							if (hasRecalledInput()) throw REQUEST_INPUT_WITHDRAWN;
 						},
-						() => {
-							needsResponse = true;
+						dispatched => {
+							if (dispatched) {
+								needsResponse = true;
+								config.onQueuedMessagesCommitted?.(turnMessages);
+							}
+							if (inputsEmitted) return;
 							if (!turnOpen) {
 								stream.push({ type: "turn_start" });
 								turnOpen = true;
@@ -1802,7 +1806,7 @@ async function runLoopBody(
 							emitTurnInputs();
 							inputsEmitted = true;
 							prep.laps.lap("requestSetupMs");
-							prep.end("sent", turnMessages.length);
+							prep.end(dispatched ? "sent" : "failed", turnMessages.length);
 						},
 						message => {
 							const finalToolCalls = message.content.filter(
@@ -2498,6 +2502,7 @@ async function prepareProviderCall(
  */
 async function streamAssistantResponse(
 	context: AgentContext,
+	inputs: readonly AgentMessage[],
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 	stream: EventStream<AgentEvent, AgentMessage[]>,
@@ -2510,7 +2515,7 @@ async function streamAssistantResponse(
 	forcedToolChoice?: ToolChoice,
 	prepared?: PreparedProviderCall,
 	assertInputsCurrent?: () => void,
-	onProviderStart?: () => void,
+	onProviderStart?: (dispatched: boolean) => void,
 	canDispatchFinalToolCalls?: (message: AssistantMessage) => boolean,
 ): Promise<AssistantMessage> {
 	const providerCall = prepared ?? (await prepareProviderCall(context, config, signal));
@@ -2518,6 +2523,7 @@ async function streamAssistantResponse(
 	const reportOnly = config.reportOnly === true;
 
 	const streamFunction = streamFn || streamSimple;
+	const deferredDispatch = streamFunction === streamSimple || config.streamFnDispatchesPrompt === true;
 
 	// `getServiceTier` is authoritative when present (replaces the static tier
 	// for both the wire request and telemetry), so callers can scope priority
@@ -2641,10 +2647,14 @@ async function streamAssistantResponse(
 	};
 
 	assertInputsCurrent?.();
-	onProviderStart?.();
-	// Read once after the delivery checkpoint so a `chillax` steer reaches both the request and its span.
-	const effectiveReasoning = config.getReasoning?.() ?? config.reasoning;
-	const effectiveDisableReasoning = config.getDisableReasoning?.() ?? config.disableReasoning;
+	let dispatched = !deferredDispatch;
+	if (dispatched) onProviderStart?.(true);
+	// A queued `chillax` steer determines this request's effort, but may still be recalled
+	// while the request waits for a slot. Preview it without committing the session change.
+	const queuedReasoning = deferredDispatch ? config.getQueuedReasoning?.(inputs) : undefined;
+	const effectiveReasoning = config.getReasoning?.(queuedReasoning) ?? queuedReasoning ?? config.reasoning;
+	const effectiveDisableReasoning =
+		queuedReasoning === undefined ? (config.getDisableReasoning?.() ?? config.disableReasoning) : false;
 
 	const chatStepNumber = stepCounter.count;
 	stepCounter.count += 1;
@@ -2678,12 +2688,14 @@ async function streamAssistantResponse(
 
 	try {
 		return await runInActiveSpan(chatSpan, async () => {
-			config.onModelCallDispatch?.(llmContext);
+			if (!deferredDispatch) config.onModelCallDispatch?.(llmContext, inputs);
 			const sentTools = promptToolWireTools ?? llmContext.tools;
 			const textCallLacksIntent = (name: string, args: Readonly<Record<string, unknown>>): boolean =>
 				lacksInjectedIntent(name, args, sentTools, context.tools);
-			let response = await streamFunction(model, llmContext, {
+			const requestOptions = {
 				...config,
+				// Transports can retain request options; this callback belongs to the loop only.
+				onModelCallDispatch: undefined,
 				textToolCalls: config.getTextToolCalls?.(model) ?? config.textToolCalls,
 				textCallLacksIntent,
 				apiKey,
@@ -2695,6 +2707,17 @@ async function streamAssistantResponse(
 				serviceTier: effectiveServiceTier,
 				cwd: effectiveCwd,
 				signal: finalRequestSignal,
+				beforePromptDispatch: deferredDispatch
+					? () => {
+							finalRequestSignal?.throwIfAborted();
+							config.beforePromptDispatch?.();
+							if (dispatched) return;
+							assertInputsCurrent?.();
+							dispatched = true;
+							onProviderStart?.(true);
+							config.onModelCallDispatch?.(llmContext, inputs);
+						}
+					: config.beforePromptDispatch,
 				onResponse: captureOnResponse,
 				acceptEmptyResponse: reportOnly || config.acceptEmptyResponse,
 				execHandlers: reportOnly ? undefined : config.execHandlers,
@@ -2703,7 +2726,8 @@ async function streamAssistantResponse(
 				...(reportOnly ? { loadCursorExecHandlers: undefined } : {}),
 				cursorOnToolResult: collectCursorToolResult,
 				liveSteering: providerCall.liveSteering,
-			});
+			};
+			let response = await streamFunction(model, llmContext, requestOptions);
 			if (promptToolWireTools && ownedDialect) {
 				// Re-materialize in-band tool-call text as native toolCall content blocks
 				// so the rest of the loop executes them unchanged. When the model starts
@@ -2757,6 +2781,10 @@ async function streamAssistantResponse(
 			let providerStreamSettled = false;
 			let speculationSettled = false;
 			const responseIterator = response[Symbol.asyncIterator]();
+			const openUndispatchedTurn = () => {
+				assertInputsCurrent?.();
+				onProviderStart?.(false);
+			};
 			const finishAbortedStream = async (): Promise<AssistantMessage> => {
 				try {
 					const cleanup = responseIterator.return?.();
@@ -2766,6 +2794,7 @@ async function streamAssistantResponse(
 				}
 				await speculationCoordinator?.close("run aborted");
 				speculationSettled = true;
+				if (!dispatched) openUndispatchedTurn();
 				const aborted = emitAbortedAssistantMessage(
 					partialMessage,
 					addedPartial,
@@ -2821,6 +2850,7 @@ async function streamAssistantResponse(
 
 					let event = next.value;
 					if (event.type === "done" || event.type === "error") {
+						if (!dispatched) openUndispatchedTurn();
 						if (reportOnly && requestSignal?.aborted) return await finishAbortedStream();
 						const result = await response.result();
 						const streamedContent = turnSnapshot?.content;
@@ -2971,6 +3001,7 @@ async function streamAssistantResponse(
 
 					switch (event.type) {
 						case "start":
+							if (!dispatched) openUndispatchedTurn();
 							partialMessage = event.partial;
 							if (addedPartial) {
 								context.messages[context.messages.length - 1] = partialMessage;
@@ -3116,6 +3147,7 @@ async function streamAssistantResponse(
 
 			try {
 				let trailing = prepareModelResult(await response.result());
+				if (!dispatched) openUndispatchedTurn();
 				if (reportOnly && requestSignal?.aborted) return await finishAbortedStream();
 				if (harmonyMitigationEnabled) {
 					const detection = detectHarmonyLeakInAssistantMessage(trailing);

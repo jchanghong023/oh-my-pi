@@ -31,6 +31,7 @@ const ENV_KEYS = [
 	"AWS_CONTAINER_CREDENTIALS_FULL_URI",
 	"AWS_CONTAINER_AUTHORIZATION_TOKEN",
 	"AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+	"OMP_OFFLINE",
 ] as const;
 
 function quoteForConfig(p: string): string {
@@ -398,6 +399,24 @@ describe("resolveAwsCredentials SSO token refresh", () => {
 		});
 		expect(Date.parse(persisted.expiresAt)).toBeGreaterThan(Date.now());
 		expect(await fs.readdir(cacheDir)).toEqual([filename]);
+	});
+
+	test("does not send SSO tokens to AWS in company intranet mode", async () => {
+		Bun.env.OMP_OFFLINE = "1";
+		const { oidc, bearer, resolve } = await ssoFixture();
+		await expect(resolve()).rejects.toThrow(/OMP_OFFLINE/);
+		expect(oidc).toEqual([]);
+		expect(bearer).toEqual([]);
+	});
+
+	test("continues to use AWS keys already present in company intranet mode", async () => {
+		Bun.env.OMP_OFFLINE = "1";
+		Bun.env.AWS_ACCESS_KEY_ID = "existing-access";
+		Bun.env.AWS_SECRET_ACCESS_KEY = "existing-secret";
+		const { oidc, bearer, resolve } = await ssoFixture();
+		expect(await resolve()).toMatchObject({ accessKeyId: "existing-access", secretAccessKey: "existing-secret" });
+		expect(oidc).toEqual([]);
+		expect(bearer).toEqual([]);
 	});
 
 	test("leaves a still-valid token alone", async () => {

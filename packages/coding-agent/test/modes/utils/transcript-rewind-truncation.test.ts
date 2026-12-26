@@ -60,20 +60,23 @@ describe("UiHelpers.truncateTranscriptFromMessage", () => {
 	it("falls back while streaming, with in-flight tools, or when the session still holds the cut message", () => {
 		const streaming = createHarness();
 		streaming.session.isStreaming = true;
-		expect(streaming.helpers.truncateTranscriptFromMessage(streaming.messages.user2)).toBe(false);
+		expect(streaming.helpers.truncateTranscriptFromMessage(streaming.messages.user2)).toBeUndefined();
 
 		const pending = createHarness();
 		pending.ctx.pendingTools.set("call-1", {} as PendingTool);
-		expect(pending.helpers.truncateTranscriptFromMessage(pending.messages.user2)).toBe(false);
+		expect(pending.helpers.truncateTranscriptFromMessage(pending.messages.user2)).toBeUndefined();
 		expect(pending.ctx.shell.transcript.blocks()).toHaveLength(4);
 
 		const kept = createHarness();
-		expect(kept.helpers.truncateTranscriptFromMessage(kept.messages.user1)).toBe(false);
+		expect(kept.helpers.truncateTranscriptFromMessage(kept.messages.user1)).toBeUndefined();
 	});
 
 	it("drops the rewound tail in place and reseeds the usage baseline from the survivors", () => {
 		const { ctx, helpers, messages } = createHarness();
-		expect(helpers.truncateTranscriptFromMessage(messages.user2)).toBe(true);
+		expect(helpers.truncateTranscriptFromMessage(messages.user2)?.messages).toEqual([
+			messages.user1,
+			messages.assistant1,
+		]);
 		const blocks = ctx.shell.transcript.blocks();
 		expect(blocks).toHaveLength(2);
 		expect(blocks).toContain(ctx.transcriptBlocks.get(messages.assistant1)!);
@@ -85,19 +88,25 @@ describe("UiHelpers.keepTranscriptPrefix", () => {
 	it("drops only the history a fork left out, and keeps a fork of all of it as shown", () => {
 		const cut = createHarness();
 		const { user1, assistant1, user2, assistant2 } = cut.messages;
-		expect(cut.helpers.keepTranscriptPrefix([user1, assistant1, user2, assistant2])).toBe(true);
+		expect(cut.helpers.keepTranscriptPrefix([user1, assistant1, user2, assistant2])?.messages).toEqual([
+			user1,
+			assistant1,
+		]);
 		expect(cut.ctx.shell.transcript.blocks()).toHaveLength(2);
 		expect(cut.ctx.lastAssistantUsage?.input).toBe(42);
 
 		const whole = createHarness();
-		expect(whole.helpers.keepTranscriptPrefix([whole.messages.user1, whole.messages.assistant1])).toBe(true);
+		expect(whole.helpers.keepTranscriptPrefix([whole.messages.user1, whole.messages.assistant1])?.messages).toEqual([
+			whole.messages.user1,
+			whole.messages.assistant1,
+		]);
 		expect(whole.ctx.shell.transcript.blocks()).toHaveLength(4);
 	});
 
 	it("replays when the forked history is not a prefix of the one shown", () => {
 		const { helpers, messages, ctx } = createHarness();
-		expect(helpers.keepTranscriptPrefix([messages.user1, messages.user2, messages.assistant2])).toBe(false);
-		expect(helpers.keepTranscriptPrefix([messages.user1])).toBe(false);
+		expect(helpers.keepTranscriptPrefix([messages.user1, messages.user2, messages.assistant2])).toBeUndefined();
+		expect(helpers.keepTranscriptPrefix([messages.user1])).toBeUndefined();
 		expect(ctx.shell.transcript.blocks()).toHaveLength(4);
 	});
 });

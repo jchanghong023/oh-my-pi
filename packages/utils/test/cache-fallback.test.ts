@@ -1,10 +1,13 @@
 import { expect, it, spyOn } from "bun:test";
-import { withCacheFallback, withCacheFallbackSync, selectedCachePath } from "../src/cache-fallback";
+import * as os from "node:os";
+import * as path from "node:path";
+import { selectedCachePath, withCacheFallback, withCacheFallbackSync } from "../src/cache-fallback";
 import * as dirs from "../src/dirs";
 import * as logger from "../src/logger";
+import { mockSharedMemory, SHM_ROOT } from "./helpers/offline-cache";
 
 it("changes the active cache only after closing the old handle and successfully opening the replacement", () => {
-	const path = spyOn(dirs, "intranetFallbackPath").mockReturnValue("personal");
+	const redirect = spyOn(dirs, "intranetFallbackPath").mockReturnValue("personal");
 	const calls: string[] = [];
 	try {
 		const open = (file: string) => {
@@ -30,34 +33,45 @@ it("changes the active cache only after closing the old handle and successfully 
 		}
 		expect(calls).toHaveLength(4);
 	} finally {
-		path.mockRestore();
+		redirect.mockRestore();
 	}
 });
 
-it("reports an unavailable pair of cache paths once without logging paths or swallowing errors", async () => {
-	const path = spyOn(dirs, "intranetFallbackPath").mockReturnValue("personal");
-	const warn = spyOn(logger, "warn").mockImplementation(() => {});
+it("notifies once without private details when the first usable path or both writes fail", async () => {
+	const restoreDirs = dirs.__saveDirsForTests();
+	const shm = mockSharedMemory();
+	const notify = spyOn(logger, "notifyStorageWarning").mockImplementation(() => true);
 	const calls: string[] = [];
+	const fail = async (file: string) => {
+		calls.push(file);
+		throw Object.assign(new Error("private detail"), { code: "ENOSPC" });
+	};
 	try {
-		for (let i = 0; i < 2; i++) {
-			await expect(
-				withCacheFallback("primary", async file => {
-					calls.push(file);
-					throw Object.assign(new Error("private detail"), { code: "ENOSPC" });
-				}),
-			).rejects.toThrow("共享内存与个人缓存均不可用");
+		shm.entries.delete(SHM_ROOT);
+		process.env.OMP_OFFLINE = "1";
+		process.env.OMP_CONFIG_ROOT = path.join(os.tmpdir(), "omp-cache-notice");
+		dirs.__resetDirsFromEnvForTests();
+		const persistent = dirs.getTaskAgentsCachePath();
+		await expect(withCacheFallback(persistent, fail)).rejects.toThrow("共享内存与个人缓存均不可用");
+
+		const redirect = spyOn(dirs, "intranetFallbackPath").mockReturnValue(persistent);
+		try {
+			await expect(withCacheFallback("primary", fail)).rejects.toThrow("共享内存与个人缓存均不可用");
+		} finally {
+			redirect.mockRestore();
 		}
-		expect(calls).toEqual(["primary", "personal", "primary", "personal"]);
-		expect(warn).toHaveBeenCalledTimes(1);
-		expect(JSON.stringify(warn.mock.calls)).not.toContain("private detail");
+		expect(calls).toEqual([persistent, "primary", persistent]);
+		expect(notify).toHaveBeenCalledTimes(1);
+		expect(JSON.stringify(notify.mock.calls)).not.toContain("private detail");
 	} finally {
-		path.mockRestore();
-		warn.mockRestore();
+		notify.mockRestore();
+		shm.restore();
+		restoreDirs();
 	}
 });
 
 it("retains the active database when many individual files fall back", () => {
-	const path = spyOn(dirs, "intranetFallbackPath").mockImplementation(file => "personal/" + file);
+	const redirect = spyOn(dirs, "intranetFallbackPath").mockImplementation(file => "personal/" + file);
 	try {
 		const full = Object.assign(new Error(), { code: "ENOSPC" });
 		const write = (file: string) => {
@@ -67,6 +81,6 @@ it("retains the active database when many individual files fall back", () => {
 		for (let i = 0; i < 1025; i++) withCacheFallbackSync("item-" + i, write);
 		expect(selectedCachePath("stats.db")).toBe("personal/stats.db");
 	} finally {
-		path.mockRestore();
+		redirect.mockRestore();
 	}
 });

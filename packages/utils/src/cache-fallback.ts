@@ -1,5 +1,5 @@
-import { intranetFallbackPath, isIntranetStorageError } from "./dirs";
-import * as logger from "./logger";
+import { intranetFallbackPath, isInitialIntranetFallbackPath, isIntranetStorageError } from "./dirs";
+import { notifyStorageWarning, warn } from "./logger";
 import { LRUCache } from "./lru";
 
 // Remember individual failed targets, not the entire mount. A new process tries SHM again.
@@ -16,9 +16,11 @@ export function selectedCachePath(target: string): string {
 }
 
 function alternate(target: string, error: unknown): string {
-	const fallback = isIntranetStorageError(error) ? intranetFallbackPath(target) : undefined;
-	if (!fallback) throw error;
-	return fallback;
+	if (!isIntranetStorageError(error)) throw error;
+	const fallback = intranetFallbackPath(target);
+	if (fallback) return fallback;
+	if (isInitialIntranetFallbackPath(target)) return unavailable(error);
+	throw error;
 }
 
 let warned = false;
@@ -27,7 +29,7 @@ function unavailable(error: unknown): never {
 	const message = "OMP 共享内存与个人缓存均不可用，部分运行数据未保存";
 	if (!warned) {
 		warned = true;
-		logger.warn(message);
+		if (!notifyStorageWarning(message)) warn(message);
 	}
 	throw Object.assign(new Error(message), { code: (error as NodeJS.ErrnoException).code });
 }

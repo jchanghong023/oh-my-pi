@@ -691,9 +691,8 @@ export interface CompiledAuthProvider {
 	callbackPort?: number;
 	pasteCode?: boolean;
 	/**
-	 * Logins are bound to a key that must stay on this machine (such as a DPoP
-	 * key), so they stay in the local `agent.db`: the auth broker neither stores
-	 * nor refreshes them.
+	 * Logins must stay in this machine's agent.db, either by policy or because
+	 * they depend on a key held here (such as a DPoP key).
 	 */
 	deviceBound?: boolean;
 	/** Revokes the grant at the provider. A `label` opts into separate local sign-out and disconnect actions. */

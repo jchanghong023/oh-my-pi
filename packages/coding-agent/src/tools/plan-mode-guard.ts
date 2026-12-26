@@ -44,11 +44,15 @@ export function isDocumentMode(session: Pick<ToolSession, "getVibeModeState">): 
 	return getDocumentMode(session) !== undefined;
 }
 
-/** Equality that is case- and separator-insensitive on Windows (where paths are), exact elsewhere. */
+/** Match the native document guard: fold separators and ASCII case only on Windows. */
+function documentPathKey(value: string): string {
+	return process.platform === "win32"
+		? value.replaceAll("/", "\\").replace(/[A-Z]+/g, letters => letters.toLowerCase())
+		: value;
+}
+
 function equalWin32(left: string, right: string): boolean {
-	if (process.platform !== "win32") return left === right;
-	const normalize = (value: string) => value.replaceAll("/", "\\").toLowerCase();
-	return normalize(left) === normalize(right);
+	return documentPathKey(left) === documentPathKey(right);
 }
 
 function resolveDocumentWriteRoot(cwd: string): string | null {
@@ -103,8 +107,7 @@ function isDocumentWriteTarget(target: string, root: string, mode: DocumentMode)
 	if (mode === "requirements") return equalWin32(name, "requirements.md") && equalWin32(grandparent, root);
 	return equalWin32(name, "sr-dependencies.json")
 		? equalWin32(grandparent, root)
-		: SR_DOCUMENTS.has(process.platform === "win32" ? name.toLowerCase() : name) &&
-				equalWin32(path.dirname(grandparent), root);
+		: SR_DOCUMENTS.has(documentPathKey(name)) && equalWin32(path.dirname(grandparent), root);
 }
 
 /** Only collapse `..` after proving the directory it steps out of was reached without a link. */

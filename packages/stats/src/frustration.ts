@@ -16,12 +16,13 @@
  * using the judge the omp host registered through `startServer`. Standalone
  * `omp-stats` has none and only shows the regex fallback.
  */
+import type { Database } from "bun:sqlite";
 import { type Judge, judgeQuestions, type Model } from "@oh-my-pi/pi-ai";
 import { compareRevision, parseRevision } from "@oh-my-pi/pi-catalog/compat/revision";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { errorMessage, logger } from "@oh-my-pi/pi-utils";
-import { getTimeRangeConfig, writeDerivedStats } from "./aggregator";
+import { getTimeRangeConfig } from "./aggregator";
 import {
 	type FrustrationModelRow,
 	type FrustrationVerdict,
@@ -30,8 +31,9 @@ import {
 	getPendingFrustrationProse,
 	getPendingFrustrationTotals,
 	initDb,
+	openFrustrationVerdictWriter,
 	type PendingProse,
-	upsertFrustrationVerdicts,
+	saveFrustrationVerdicts,
 } from "./db";
 import questionFile from "./prompts/judge/frustration.json" with { type: "json" };
 import type {
@@ -249,6 +251,14 @@ export async function startFrustrationRun(range?: string | null): Promise<StartF
 		await initDb();
 		const { cutoff } = getTimeRangeConfig(range);
 		const pending = shuffle(getPendingFrustrationProse(cutoff));
+		let writer: Database | undefined;
+		if (pending.length > 0) {
+			try {
+				writer = openFrustrationVerdictWriter();
+			} catch (error) {
+				return { started: false, status: 503, error: `Analysis results cannot be saved: ${errorMessage(error)}` };
+			}
+		}
 		const now = Date.now();
 		const job: FrustrationJobStatus = {
 			state: pending.length > 0 ? "running" : "done",
@@ -263,10 +273,10 @@ export async function startFrustrationRun(range?: string | null): Promise<StartF
 			concurrency: 0,
 		};
 		currentJob = job;
-		if (pending.length === 0) return { started: true, job: { ...job }, finished: Promise.resolve() };
+		if (!writer) return { started: true, job: { ...job }, finished: Promise.resolve() };
 		const controller = new AbortController();
 		currentController = controller;
-		const finished = runJob(job, judge, pending, controller);
+		const finished = runJob(job, judge, pending, controller, writer).finally(() => writer.close());
 		return { started: true, job: { ...job }, finished };
 	} finally {
 		starting = false;
@@ -327,6 +337,7 @@ async function runJob(
 	judge: StatsJudge,
 	queue: readonly PendingProse[],
 	controller: AbortController,
+	writer: Database,
 ): Promise<void> {
 	const { signal } = controller;
 	const limit = new AdaptiveLimit();
@@ -347,7 +358,7 @@ async function runJob(
 		buffered = [];
 		if (batch.length) {
 			// Persist already-paid verdicts without retrying a judge request on database failure.
-			writes = writes.then(() => writeDerivedStats(() => upsertFrustrationVerdicts(batch))).catch(crash);
+			writes = writes.then(() => saveFrustrationVerdicts(writer, batch)).catch(crash);
 		}
 	};
 	const crash = (error: unknown) => {

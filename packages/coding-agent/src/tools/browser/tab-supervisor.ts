@@ -1,7 +1,6 @@
 import {
 	errorMessage,
 	getProjectDir,
-	getPuppeteerDir,
 	logger,
 	postmortem,
 	prompt,
@@ -27,7 +26,14 @@ import { ToolError } from "../tool-errors";
 import { gracefulKillTreeOnce, isChromiumBrowserExecutable, pickElectronTarget } from "./attach";
 import type * as Cmux from "./cmux/cmux-tab";
 import { CmuxUnavailableError, mapWaitUntil } from "./cmux/rpc";
-import { browserConnection, DEFAULT_VIEWPORT, privateTargetId, targetIdForPage, targetIdForTarget } from "./launch";
+import {
+	browserConnection,
+	DEFAULT_VIEWPORT,
+	getPuppeteerSafeDir,
+	privateTargetId,
+	targetIdForPage,
+	targetIdForTarget,
+} from "./launch";
 import type { FrontTabSource, NativeTabWindow, PopupTab } from "./native-windows";
 import {
 	closeCdpTarget,
@@ -2634,7 +2640,7 @@ export function frontTabSource(kind: PuppeteerBrowserKind): FrontTabSource | und
 	}
 }
 async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTabOptions): Promise<WorkerInitPayload> {
-	const safeDir = getPuppeteerDir();
+	const safeDir = await getPuppeteerSafeDir();
 	const uploadDir = newUploadStagingDir();
 	const browserWSEndpoint = browser.wsEndpoint;
 	if (browser.kind.kind === "headless") {
@@ -3053,7 +3059,7 @@ async function recycleTimedOutWorkerTab(
 		browserWSEndpoint: tab.connectionScoped
 			? browserWSEndpoint
 			: adoptEndpoint(browserWSEndpoint, tab.browser, tab.targetId),
-		safeDir: getPuppeteerDir(),
+		safeDir: await getPuppeteerSafeDir(),
 		uploadDir: tab.uploadDir,
 		page: tab.connectionScoped
 			? { kind: "create", reload }

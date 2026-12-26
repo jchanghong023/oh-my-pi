@@ -3,6 +3,7 @@ import { type FileLockHandle, tryAcquireFileLock } from "@oh-my-pi/pi-utils/file
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { PdfConverter } from "../markit/converters/pdf";
 import type { InteractiveMode } from "../modes/interactive-mode";
+import type { PromptInputSource } from "../session/agent-session-types";
 import { weLinkErrorCode, type WeLinkHost, WeLinkInbox } from "./inbox";
 
 /** One receiver per agent directory. Viewing another room never changes the target. */
@@ -44,7 +45,11 @@ export function startWeLink(mode: InteractiveMode): void {
 	}
 }
 
-export function mainChatSender(mode: InteractiveMode, active: () => boolean): WeLinkHost["send"] {
+export function mainChatSender(
+	mode: InteractiveMode,
+	active: () => boolean,
+	inputSource: PromptInputSource = "welink",
+): WeLinkHost["send"] {
 	const { session } = mode;
 	return async ({ text, images }, delivered) => {
 		// A paused run has no stream to interrupt. An explicit steer also wakes
@@ -52,6 +57,7 @@ export function mainChatSender(mode: InteractiveMode, active: () => boolean): We
 		if (!session.isGoalQueueIdle()) {
 			await session.sendUserMessage(images.length ? [{ type: "text", text }, ...images] : text, {
 				deliverAs: "steer",
+				inputSource,
 				isStillCurrent: active,
 			});
 			delivered();
@@ -62,6 +68,7 @@ export function mainChatSender(mode: InteractiveMode, active: () => boolean): We
 			runCommands: false,
 			expandPromptTemplates: false,
 			userInitiated: true,
+			inputSource,
 			throwOnDrop: true,
 			isStillCurrent: active,
 			onGoalQueueDelivered: delivered,

@@ -50,7 +50,14 @@ export class ContextLimit {
 		this.compactionFailed = false;
 	}
 
-	fit(model: Model, context: Context, options: SimpleStreamOptions, tokenizer: Tokenizer, main: boolean): Context {
+	fit(
+		model: Model,
+		context: Context,
+		options: SimpleStreamOptions,
+		tokenizer: Tokenizer,
+		mode: "main" | "side" | "handoff",
+	): Context {
+		const main = mode === "main";
 		const window = Math.min(this.ceiling, model.contextWindow || this.ceiling);
 		// Local counts don't include every provider's chat template or tokenizer differences.
 		const headway = Math.max(OUTPUT_FIT_HEADWAY_TOKENS, Math.ceil(window * 0.05));
@@ -89,19 +96,19 @@ export class ContextLimit {
 		}
 		let input = size;
 		if (size > budget) {
-			// Never silently truncate a summarizer's source and commit an incomplete summary.
-			if (!main || budget <= 0) throw new Error(NO_CONTEXT_ROOM);
+			// A summarizer with its own source slicing must re-plan rather than lose material here.
+			if (mode === "side" || budget <= 0) throw new Error(NO_CONTEXT_ROOM);
 			const notice =
-				this.#accepted?.notice ??
+				(main ? this.#accepted?.notice : undefined) ??
 				({
 					role: "developer",
 					content: reminder.trim(),
 					attribution: "agent",
 					timestamp: Date.now(),
 				} satisfies Message);
-			messages = project(messages, tokenizer, budget, notice);
+			messages = project(messages, tokenizer, budget, notice, mode === "handoff");
 			input = tokenizer.countMessages(messages) + messages.length * MESSAGE_FRAMING_TOKENS;
-			if (level || this.#accepted) this.#pending = { source: source.slice(), sent: messages, notice };
+			if (main && (level || this.#accepted)) this.#pending = { source: source.slice(), sent: messages, notice };
 		}
 		if (input + reserve > room) throw new Error(NO_CONTEXT_ROOM);
 		const output = Math.min(room - input, requested);
@@ -117,14 +124,20 @@ export function clipUserText(text: string, length: number): string {
 		: "[... omitted ...]";
 }
 
-function project(messages: Message[], tokenizer: Tokenizer, budget: number, notice: Message): Message[] {
+function project(
+	messages: Message[],
+	tokenizer: Tokenizer,
+	budget: number,
+	notice: Message,
+	preserveLast: boolean,
+): Message[] {
 	const kept = new Map<number, Message>();
 	const cost = (message: Message) => tokenizer.countMessage(message) + MESSAGE_FRAMING_TOKENS;
 	let remaining = budget - cost(notice);
 	const users: number[] = [];
 	for (const [i, message] of messages.entries()) {
 		if (message === notice) continue;
-		if (message.role === "developer") {
+		if (message.role === "developer" || (preserveLast && i === messages.length - 1)) {
 			kept.set(i, message);
 			remaining -= cost(message);
 		} else if (message.role === "user") users.push(i);

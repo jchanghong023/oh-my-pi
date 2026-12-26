@@ -51,6 +51,7 @@ import {
 	SOURCE_PATHS,
 	scanSkillsFromDir,
 } from "./helpers";
+import { isPiExtensionDiscovery } from "./omp-extension-roots";
 
 const PROVIDER_ID = "native";
 const DISPLAY_NAME = "OMP";
@@ -514,6 +515,7 @@ registerProvider<Prompt>(promptCapability.id, {
 
 // Extension Modules
 async function loadExtensionModules(ctx: LoadContext): Promise<LoadResult<ExtensionModule>> {
+	if (isPiExtensionDiscovery(ctx)) return { items: [] };
 	const items: ExtensionModule[] = [];
 	const warnings: string[] = [];
 
@@ -698,6 +700,7 @@ registerProvider<ModelInstructionFile>(modelInstructionCapability.id, {
 
 // Hooks
 async function loadHooks(ctx: LoadContext): Promise<LoadResult<Hook>> {
+	if (isPiExtensionDiscovery(ctx)) return { items: [] };
 	const items: Hook[] = [];
 
 	const configDirs = await getConfigDirs(ctx);

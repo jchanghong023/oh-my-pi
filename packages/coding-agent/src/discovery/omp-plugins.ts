@@ -41,7 +41,12 @@ import {
 	parseRequestIdFormat,
 	scanSkillsFromDir,
 } from "./helpers";
-import { listOmpExtensionRoots, type OmpExtensionRoot } from "./omp-extension-roots";
+import {
+	allowsExtensionPackageSurface,
+	type ExtensionPackageSurface,
+	listOmpExtensionRoots,
+	type OmpExtensionRoot,
+} from "./omp-extension-roots";
 import { resolvePluginStdioPaths } from "./substitute-plugin-root";
 
 const PROVIDER_ID = "omp-plugins";
@@ -56,9 +61,11 @@ const PRIORITY = 90;
  * portable components (skills, MCP) exclusive to the `agent-plugins` provider;
  * fatally invalid Agent Plugins packages are skipped entirely.
  */
-async function allowedRoots(ctx: LoadContext, surface: "skills" | "mcp" | "other"): Promise<OmpExtensionRoot[]> {
+async function allowedRoots(ctx: LoadContext, surface: ExtensionPackageSurface): Promise<OmpExtensionRoot[]> {
+	if (!allowsExtensionPackageSurface(ctx, surface)) return [];
 	const roots = await listOmpExtensionRoots(ctx);
-	const flags = await Promise.all(roots.map(root => legacyProviderAllowed(root.path, surface)));
+	const legacySurface = surface === "rules" ? "other" : surface;
+	const flags = await Promise.all(roots.map(root => legacyProviderAllowed(root.path, legacySurface)));
 	return roots.filter((_, i) => flags[i]);
 }
 
@@ -110,7 +117,7 @@ async function loadSlashCommands(ctx: LoadContext): Promise<LoadResult<SlashComm
 // =============================================================================
 
 async function loadRules(ctx: LoadContext): Promise<LoadResult<Rule>> {
-	const roots = await allowedRoots(ctx, "other");
+	const roots = await allowedRoots(ctx, "rules");
 	const results = await Promise.all(
 		roots.map(root =>
 			loadFilesFromDir<Rule>(ctx, path.join(root.path, "rules"), PROVIDER_ID, root.level, {

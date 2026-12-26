@@ -123,7 +123,7 @@ export function subsequenceScore(query: string, target: string): number {
 
 export interface AutocompleteItem {
 	/** Remove the live invocation, then run on Enter (bare name) or any explicit pick (subcommand row). */
-	inlineAction?: { accept: "enter" | "pick"; run: () => void };
+	inlineAction?: { accept: "enter" | "pick"; run: () => void; available?: () => boolean };
 	value: string;
 	label: string;
 	description?: string;
@@ -160,6 +160,8 @@ export type ModelMentionCompletion =
 export interface SlashCommand {
 	/** Offer this command's bare invocation as an action in a draft. */
 	runInline?: () => void;
+	/** Live availability, checked again when a displayed row is picked. */
+	inlineAvailable?: () => boolean;
 	name: string;
 	aliases?: string[];
 	description?: string;
@@ -345,9 +347,14 @@ function buildSlashCommandCompletions(
 	let skillIcon: string | undefined;
 	let skillIconName: string | undefined;
 
-	const rank = (cmd: CommandEntry, name: string, nameScore: number, inline?: () => void): boolean => {
+	const rank = (
+		cmd: CommandEntry,
+		name: string,
+		nameScore: number,
+		inlineAction?: AutocompleteItem["inlineAction"],
+	): boolean => {
 		const staticDesc = getStaticCommandDescription(cmd);
-		const descScore = !inline && staticDesc ? subsequenceScore(lowerPrefix, staticDesc.toLowerCase()) * 0.5 : 0;
+		const descScore = !inlineAction && staticDesc ? subsequenceScore(lowerPrefix, staticDesc.toLowerCase()) * 0.5 : 0;
 		let score = Math.max(nameScore, descScore);
 		let value = name;
 		let label = "name" in cmd ? name : cmd.label;
@@ -355,7 +362,7 @@ function buildSlashCommandCompletions(
 		if (lowerPrefix) {
 			for (const alias of getCommandAliases(cmd)) {
 				if (alias === name) continue;
-				const aliasScore = inline
+				const aliasScore = inlineAction
 					? commandBreakoutTier(lowerPrefix, alias.toLowerCase())
 					: scoreCommandTextMatch(lowerPrefix, alias.toLowerCase());
 				if (aliasScore === 0) continue;
@@ -363,7 +370,7 @@ function buildSlashCommandCompletions(
 				descriptionMatch = false;
 				if (aliasScore <= score) continue;
 				score = aliasScore;
-				if (!inline) {
+				if (!inlineAction) {
 					value = alias;
 					label = alias;
 				}
@@ -384,7 +391,7 @@ function buildSlashCommandCompletions(
 				...(description && { description }),
 				...nativeCommandText(liveDesc, staticDesc, hint),
 				...(descriptionMatch && { descriptionMatch: true }),
-				...(inline && { inlineAction: { accept: "enter" as const, run: inline } }),
+				...(inlineAction && { inlineAction }),
 			},
 		});
 		return true;
@@ -395,7 +402,13 @@ function buildSlashCommandCompletions(
 		if (!name) continue;
 		if (midPrompt && !name.startsWith(SKILL_NAMESPACE)) {
 			if (midPrompt === "skills-and-actions" && lowerPrefix && "name" in cmd && cmd.runInline) {
-				rank(cmd, name, commandBreakoutTier(lowerPrefix, name.toLowerCase()), cmd.runInline);
+				if (cmd.inlineAvailable?.() !== false) {
+					rank(cmd, name, commandBreakoutTier(lowerPrefix, name.toLowerCase()), {
+						accept: "enter",
+						run: cmd.runInline,
+						available: cmd.inlineAvailable,
+					});
+				}
 			}
 			continue;
 		}

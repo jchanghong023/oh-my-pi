@@ -108,9 +108,9 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 	};
 	const runs = (counterFile: string) => fs.readFileSync(counterFile, "utf8");
 
-	function registryWith(providers: Record<string, object>): ModelRegistry {
+	function registryWith(providers: Record<string, object>, fetch?: FetchImpl): ModelRegistry {
 		fs.writeFileSync(modelsPath, JSON.stringify({ providers }));
-		return new ModelRegistry(authStorage, modelsPath);
+		return new ModelRegistry(authStorage, modelsPath, { fetch });
 	}
 
 	/** Registry with a `custom-proxy/custom-model` openai-completions provider, plus `extra` provider fields. */
@@ -376,12 +376,178 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 		expect(runs(counterFile)).toBe("11");
 	});
 
+	test.each(["apiKey", "header"] as const)(
+		"explicit provider refresh fingerprints only the selected endpoint using its command credentials (%s)",
+		async field => {
+			const token = file("probe-token.txt", "probe-key");
+			const counter = file("probe-counter.txt");
+			const otherCounter = file("other-probe-counter.txt");
+			const provider = (host: string, count: string) => ({
+				baseUrl: `https://${host}.invalid/v1`,
+				api: "openai-completions",
+				...(field === "apiKey"
+					? { apiKey: tokenCommand(token, count) }
+					: { auth: "none", headers: { "x-tenant-token": tokenCommand(token, count) } }),
+				models: [{ id: "custom-model" }],
+			});
+			const requests: Array<[string, string | null]> = [];
+			const fetch: FetchImpl = async (url, init) => {
+				if (!String(url).includes(".invalid/")) return new Response(null, { status: 404 });
+				const header = field === "apiKey" ? "authorization" : "x-tenant-token";
+				requests.push([String(url), new Headers(init?.headers).get(header)]);
+				return Response.json({
+					object: "list",
+					data: [{ id: "custom-model", object: "model", owned_by: "vllm" }],
+				});
+			};
+			const registry = registryWith(
+				{ "gpu-box": provider("gpu", counter), "other-box": provider("other", otherCounter) },
+				fetch,
+			);
+			await registry.refresh("online");
+			await registry.refreshProvider("gpu-box", "online");
+			expect(requests).toEqual([]);
+			expect(runs(counter)).toBe("");
+
+			await registry.refreshProvider("gpu-box", "online", { refreshCommandCredentials: true });
+			expect(requests).toEqual([
+				["https://gpu.invalid/v1/models", field === "apiKey" ? "Bearer probe-key" : "probe-key"],
+			]);
+			expect(registry.find("gpu-box", "custom-model")?.providerType).toBe("vllm");
+			expect(runs(counter)).toBe("1");
+			expect(runs(otherCounter)).toBe("");
+		},
+	);
+
+	test("explicit provider refresh fingerprints a bare discovery route with a trailing slash and reuses its detection", async () => {
+		const baseUrl = "https://gpu.invalid/tenant/compat";
+		const provider = {
+			baseUrl: `${baseUrl}/`,
+			api: "openai-completions",
+			apiKey: stdoutCommand("probe-key"),
+			discovery: { type: "openai-models-list", injectV1: false },
+			models: [{ id: "custom-model" }],
+		};
+		const probes: Array<[string, string | null]> = [];
+		const fetch: FetchImpl = async (url, init) => {
+			if (!String(url).startsWith("https://gpu.invalid/")) return new Response(null, { status: 404 });
+			if (init?.redirect === "manual") {
+				probes.push([String(url), new Headers(init.headers).get("authorization")]);
+			}
+			return Response.json({ data: [{ id: "custom-model", object: "model", owned_by: "vllm" }] });
+		};
+		const registry = registryWith({ "gpu-box": provider }, fetch);
+		expect(registry.find("gpu-box", "custom-model")?.providerType).toBeUndefined();
+
+		const explicit = { refreshCommandCredentials: true };
+		await registry.refreshProvider("gpu-box", "online", explicit);
+		expect(registry.find("gpu-box", "custom-model")?.providerType).toBe("vllm");
+
+		const reopened = registryWith({ "gpu-box": { ...provider, baseUrl } }, fetch);
+		expect(reopened.find("gpu-box", "custom-model")?.providerType).toBe("vllm");
+		await reopened.refreshProvider("gpu-box", "online", explicit);
+		expect(probes).toEqual([[`${baseUrl}/models`, "Bearer probe-key"]]);
+	});
+
+	test("explicit provider refresh keeps command credentials on one unambiguous origin", async () => {
+		const received: string[] = [];
+		const token = file("routing-token.txt", "tenant-key");
+		const counter = file("routing-counter.txt");
+		const command = tokenCommand(token, counter);
+		const listing = () => Response.json({ data: [{ id: "custom-model", object: "model", owned_by: "vllm" }] });
+		const secondary = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch: req => {
+				received.push(`secondary:${req.headers.get("x-tenant-token")}`);
+				return listing();
+			},
+		});
+		const primary = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch: req => {
+				const route = new URL(req.url).pathname;
+				const auth = req.headers.get("x-tenant-token") ?? req.headers.get("authorization");
+				received.push(`${route}:${auth}`);
+				if (route === "/cross/v1/models") return Response.redirect(new URL("/models", secondary.url).href);
+				if (route === "/same/v1/models") return Response.redirect(new URL("/local-models", req.url).href);
+				return listing();
+			},
+		});
+		try {
+			const provider = (route: string) => ({
+				baseUrl: new URL(route, primary.url).href,
+				api: "openai-completions",
+				apiKey: command,
+				headers: { "x-tenant-token": command },
+				models: [{ id: "custom-model" }],
+			});
+			const transport: FetchImpl = (input, init) => {
+				const { origin } = new URL(input instanceof Request ? input.url : input);
+				return origin === primary.url.origin || origin === secondary.url.origin
+					? fetch(input, init)
+					: Promise.resolve(new Response(null, { status: 404 }));
+			};
+			const registry = registryWith(
+				{
+					"cross-box": provider("/cross/v1"),
+					"same-box": provider("/same/v1"),
+					"shared-box": provider("/shared/v1"),
+					"path-box": provider("/path/v1"),
+				},
+				transport,
+			);
+			const force = { refreshCommandCredentials: true };
+			await registry.refreshProvider("cross-box", "online", force);
+			expect(registry.find("cross-box", "custom-model")?.providerType).toBeUndefined();
+			await registry.refreshProvider("same-box", "online", force);
+			expect(registry.find("same-box", "custom-model")?.providerType).toBe("vllm");
+
+			registry.registerProvider("shared-box", {
+				api: "openai-completions",
+				baseUrl: secondary.url.href,
+				apiKey: "extension-credential",
+			});
+			await registry.refreshProvider("shared-box", "online", force);
+
+			registry.registerProvider("path-box", {
+				api: "openai-completions",
+				baseUrl: new URL("/other/v1", primary.url).href,
+				apiKey: "extension-credential",
+			});
+			await registry.refreshProvider("path-box", "online", force);
+
+			const replacement = { api: "openai-completions" as const, baseUrl: new URL("/moved/v1", primary.url).href };
+			registry.registerProvider(
+				"moved-box",
+				{ ...replacement, baseUrl: secondary.url.href, apiKey: command },
+				"ext",
+			);
+			registry.registerProvider("moved-box", replacement, "ext");
+			await registry.refreshProvider("moved-box", "online", force);
+			expect(received).toEqual([
+				"/cross/v1/models:tenant-key",
+				"/same/v1/models:tenant-key",
+				"/local-models:tenant-key",
+			]);
+			expect(runs(counter)).toBe("11");
+
+			registry.registerProvider("moved-box", { ...replacement, apiKey: "new-gateway-key" }, "ext");
+			await registry.refreshProvider("moved-box", "online", force);
+			expect(received.at(-1)).toBe("/moved/v1/models:Bearer new-gateway-key");
+		} finally {
+			await Promise.all([primary.stop(true), secondary.stop(true)]);
+		}
+	});
+
 	test("refreshProvider('online') invalidates only that provider's command cache, and only on request", async () => {
 		const token = { a: file("token-a.txt", "a-stale"), b: file("token-b.txt", "b-stale") };
 		const counter = { a: file("counter-a.txt"), b: file("counter-b.txt") };
 		const provider = (id: "a" | "b") => ({
 			baseUrl: `https://${id}.example.com/v1`,
 			api: "openai-completions",
+			type: "vllm",
 			apiKey: tokenCommand(token[id], counter[id]),
 			models: [{ id: `model-${id}`, name: id }],
 		});

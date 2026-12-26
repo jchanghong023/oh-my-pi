@@ -1,10 +1,32 @@
 import type { SqliteAuthCredentialStore } from "./sqlite-credential-store";
 import type { AuthCredentialStore } from "./store";
 
-/** Managed MCP grants (URL-keyed and legacy) belong to the current profile. */
+// These ids resolve keys for web tools only. Search that uses a model-provider
+// login (e.g. Google or Perplexity) still shares that login as a model credential.
+const webToolCredentials: Record<string, true> = {
+	brave: true,
+	exa: true,
+	firecrawl: true,
+	jina: true,
+	kagi: true,
+	keenable: true,
+	parallel: true,
+	sofya: true,
+	tavily: true,
+	tinyfish: true,
+};
+
+/** Web-tool keys and managed MCP grants (URL-keyed and legacy) belong to the current profile. */
 export function isProfileLocalCredential(provider: string): boolean {
-	return provider.startsWith("mcp_oauth:") || provider.startsWith("mcp_oauth_");
+	return (
+		Object.hasOwn(webToolCredentials, provider) ||
+		provider.startsWith("mcp_oauth:") ||
+		provider.startsWith("mcp_oauth_")
+	);
 }
+
+const CACHE_NAMESPACE = "shared:";
+const cacheKey = (key: string) => `${CACHE_NAMESPACE}${key}`;
 
 /** As in the broker's hybrid store, local rows use negative ids outside SQLite. */
 function localRows<T extends { id: number }>(rows: T[]): T[] {
@@ -17,6 +39,7 @@ export function profileCredentialStore(
 	shared: SqliteAuthCredentialStore,
 ): AuthCredentialStore {
 	const byId = (id: number) => (id < 0 ? local : shared);
+	const byProvider = (provider: string) => (isProfileLocalCredential(provider) ? local : shared);
 	return {
 		close() {
 			shared.close();
@@ -30,6 +53,8 @@ export function profileCredentialStore(
 			shared.acknowledgeLocalChanges();
 			local.acknowledgeLocalChanges();
 		},
+		unlockSealedCredentials: provider => byProvider(provider).unlockSealedCredentials(provider),
+		hasSealedCredentials: provider => byProvider(provider).hasSealedCredentials(provider),
 		listAuthCredentials(provider) {
 			if (provider)
 				return isProfileLocalCredential(provider)
@@ -59,8 +84,7 @@ export function profileCredentialStore(
 			isProfileLocalCredential(provider)
 				? local.upsertAuthCredential(provider, item).then(localRows)
 				: shared.upsertAuthCredential(provider, item),
-		deleteAuthCredentials: (provider, cause) =>
-			(isProfileLocalCredential(provider) ? local : shared).deleteAuthCredentials(provider, cause),
+		deleteAuthCredentials: (provider, cause) => byProvider(provider).deleteAuthCredentials(provider, cause),
 		updateAuthCredential: (id, item) => byId(id).updateAuthCredential(Math.abs(id), item),
 		deleteAuthCredential: (id, cause) => byId(id).deleteAuthCredential(Math.abs(id), cause),
 		tryDisableAuthCredentialIfMatches: (id, ...args) =>
@@ -88,9 +112,14 @@ export function profileCredentialStore(
 			for (const block of blocks) block.credentialId = -block.credentialId;
 			return blocks;
 		},
-		getCache: (key, options) => local.getCache(`shared:${key}`, options),
-		setCache: (key, value, expires) => local.setCache(`shared:${key}`, value, expires),
-		deleteCachePrefix: prefix => local.deleteCachePrefix(`shared:${prefix}`),
+		getCache: (key, options) => local.getCache(cacheKey(key), options),
+		setCache: (key, value, expires) => local.setCache(cacheKey(key), value, expires),
+		deleteCachePrefix: (prefix, except) => local.deleteCachePrefix(cacheKey(prefix), except?.map(cacheKey)),
+		listCacheKeys(prefix) {
+			const keys = local.listCacheKeys(cacheKey(prefix));
+			for (let i = 0; i < keys.length; i++) keys[i] = keys[i]!.slice(CACHE_NAMESPACE.length);
+			return keys;
+		},
 		cleanExpiredCache: () => local.cleanExpiredCache(),
 		recordUsageSnapshots: entries => local.recordUsageSnapshots(entries),
 		listUsageHistory: query => local.listUsageHistory(query),

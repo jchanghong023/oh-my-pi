@@ -204,6 +204,8 @@ export interface SessionContext {
 	 * next live turn's prompt-cache miss is explained. Only set in transcript mode.
 	 */
 	nextCacheMissExplained?: boolean;
+	/** First message after the latest `/clear` when the transcript also includes cleared history. */
+	liveTranscriptStart?: number;
 }
 
 /** Lists session model strings to try when restoring, in fallback order. */
@@ -618,6 +620,7 @@ export function buildBranchContext(
 	// 3. Emit messages after compaction
 	const messages: AgentMessage[] = [];
 	const cacheMissExplainedAt: boolean[] = [];
+	let liveTranscriptStart: number | undefined;
 	let pendingReset = false;
 	let currentMode = "none";
 	let lastAssistantModel: string | undefined;
@@ -738,6 +741,7 @@ export function buildBranchContext(
 		// the same compaction point and supersedes its source entry below.
 		for (let index = 0; index < path.length; index++) {
 			const entry = path[index];
+			if (index === resetBoundaryIdx) liveTranscriptStart = messages.length;
 			handleEntryResetTracking(entry);
 			if (entry.type === "compaction") {
 				const replacement = path[index + 1];
@@ -1118,6 +1122,7 @@ export function buildBranchContext(
 			options?.transcript && options.diagnosticTranscript ? messages.map(diagnosticTranscriptMessage) : messages,
 		cacheMissExplainedAt: options?.transcript ? cacheMissExplainedAt : undefined,
 		nextCacheMissExplained: options?.transcript ? pendingReset : undefined,
+		...(liveTranscriptStart !== undefined ? { liveTranscriptStart } : {}),
 		thinkingLevel,
 		configuredThinkingLevel,
 		hasSavedThinkingEntry,

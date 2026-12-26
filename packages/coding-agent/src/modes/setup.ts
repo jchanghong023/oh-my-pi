@@ -13,7 +13,7 @@ import { CURRENT_SETUP_VERSION } from "../config/setup-version";
 import { presentFullscreen } from "../ui/apps/fullscreen";
 import { changedDefaultScene } from "../ui/setup/scenes/changed-default";
 import { StartupSplash } from "../ui/setup/splash";
-import type { GlyphPreset, SetupHost, SetupScene, ThemeLook } from "../ui/setup/types";
+import type { SetupHost, SetupScene, ThemeLook } from "../ui/setup/types";
 import { ALL_SCENES, SetupWizard, wizardFocus } from "../ui/setup/wizard";
 import {
 	acknowledgeDefaultChange,
@@ -37,6 +37,7 @@ import {
 	cfgMotionResolved,
 	cfgSetupVersion,
 	cfgSymbolPreset,
+	cfgSymbolPresetOverride,
 	cfgThemeDark,
 	cfgThemeLight,
 } from "./settings";
@@ -77,19 +78,19 @@ const SCENE_APPLIES: Record<string, () => boolean | Promise<boolean>> = {
 /** Bind application preferences and runtime effects to the setup presentation. */
 export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 	const modelSource = createModelBrowserSource(ctx.settings, model => ctx.session.effectiveServiceTier(model));
-	const configuredLook = (): ThemeLook => ({
+	const startPreset = cfgSymbolPresetOverride.get(ctx.settings);
+	const startLook: ThemeLook = {
 		theme: getCurrentThemeName() ?? "dark",
-		symbols: cfgSymbolPreset.get(ctx.settings) as GlyphPreset,
+		symbols: startPreset ?? "unicode",
 		colorBlind: cfgColorBlindMode.get(ctx.settings),
-	});
-	const startLook = configuredLook();
+	};
 	return {
 		get composerShape() {
 			return cfgComposerShape.get(ctx.settings);
 		},
 		composerPreviewStatus: ctx.statusLine,
 		get symbolPreset() {
-			return cfgSymbolPreset.get(ctx.settings) as GlyphPreset;
+			return cfgSymbolPresetOverride.get(ctx.settings) ?? "unicode";
 		},
 		get colorBlindMode() {
 			return cfgColorBlindMode.get(ctx.settings);
@@ -102,7 +103,7 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 			return ctx.session.modelRegistry.authStorage;
 		},
 		agentDir: getAgentDir(),
-		previewSymbolPreset: preset => void setSymbolPreset(preset ?? (cfgSymbolPreset.get(ctx.settings) as GlyphPreset)),
+		previewSymbolPreset: preset => void setSymbolPreset(preset ?? cfgSymbolPresetOverride.get(ctx.settings)),
 		saveSymbolPreset: preset => {
 			cfgSymbolPreset.set(ctx.settings, preset);
 		},
@@ -113,17 +114,17 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 		previewTheme: async look => {
 			if (look === null) {
 				await endThemePreview();
-				await setSymbolPreset(startLook.symbols);
+				await setSymbolPreset(startPreset);
 				await setColorBlindMode(startLook.colorBlind);
 				return;
 			}
 			await previewTheme(look.theme);
-			await setSymbolPreset(look.symbols);
+			await setSymbolPreset(look.symbols === startLook.symbols ? startPreset : look.symbols);
 			await setColorBlindMode(look.colorBlind);
 		},
 		applyTheme: async look => {
 			await setTheme(look.theme);
-			await setSymbolPreset(look.symbols);
+			await setSymbolPreset(cfgSymbolPresetOverride.get(ctx.settings));
 			await setColorBlindMode(look.colorBlind);
 		},
 		saveTheme: (slot, name) => {

@@ -180,6 +180,28 @@ export function resolveCacheRoot(profile, offline = offlineFromEnv()) {
 	return ensurePrivateCacheRoot(profileRoot, uid) ? profileRoot : undefined;
 }
 
+/** Validate an existing descendant of the private profile root before using it as a cache target. */
+export function resolveRuntimeCachePath(root, relative, fallback, access = "write") {
+	const target = path.join(root, relative);
+	const uid = process.geteuid?.();
+	let entry = root;
+	try {
+		for (const part of relative.split(path.sep)) {
+			entry = path.join(entry, part);
+			const stat = fs.lstatSync(entry);
+			const file = entry === target && (part.endsWith(".db") || part.endsWith(".json"));
+			if (stat.uid !== uid || (file ? !stat.isFile() : !stat.isDirectory())) return fallback;
+			const required = (file ? 0o400 : 0o500) | (access === "read-only" ? 0 : 0o200);
+			if ((stat.mode & required) !== required) return fallback;
+			if (access !== "write" && (stat.mode & 0o022) !== 0) return fallback;
+			if (access === "private-write" && entry === target && (stat.mode & 0o777) !== required) return fallback;
+		}
+	} catch (error) {
+		if (error?.code !== "ENOENT") return fallback;
+	}
+	return target;
+}
+
 /** An existing migrated XDG root for this profile, or `undefined`. */
 function resolveXdgRoot(value, profile) {
 	if (!value) return undefined;
@@ -268,8 +290,11 @@ export function resolveNativeDirs() {
 	}
 
 	const cacheRoot = resolveCacheRoot(profile);
+	const grammarsDir = cacheRoot
+		? resolveRuntimeCachePath(cacheRoot, path.join("natives", "grammars"), path.join(persistent.nativesDir, "grammars"))
+		: undefined;
 	return {
-		nativesDir: cacheRoot ? path.join(cacheRoot, "natives") : persistent.nativesDir,
+		nativesDir: grammarsDir ? path.dirname(grammarsDir) : persistent.nativesDir,
 		addonCacheDir: persistent.addonCacheDir,
 	};
 }

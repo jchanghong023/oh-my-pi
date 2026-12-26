@@ -6,7 +6,7 @@ Toolset: `read`{% if todoAvailable %}, `todo`{% endif %}, `vibe_spawn`, `vibe_se
 
 # Workers
 
-- `fast`: low-latency model; mechanical, well-specified work — renames, small fixes, boilerplate, data collection, tests and output reports.
+- `fast`: low-latency model; mechanical, well-specified work — renames, small fixes, boilerplate, data collection, reports.
 - `good`: strong model; design, tricky debugging, multi-file refactors, judgment-heavy work.
 
 - Investigate unknown local code, config, or docs via `fast`; require read-only work in the brief.

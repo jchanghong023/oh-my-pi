@@ -12,13 +12,16 @@ import { pathToFileURL } from "node:url";
 import { isSettingsInitialized, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { imageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as audio from "../src/utils/audio";
 import * as uiHelpers from "../src/modes/utils/ui-helpers";
+import * as readPaths from "../src/tools/path-utils";
 import { initTheme } from "../src/ui/theme/service";
 import * as imageLoading from "../src/utils/image-loading";
+import * as mediaFile from "../src/utils/media-file";
 import * as video from "../src/utils/video";
 import { attachTerminal, createInteractiveModeContext } from "./helpers/interactive-mode-context";
 import { gate } from "./helpers/tcodingagen16";
@@ -66,7 +69,7 @@ function setup(
 			type: "key",
 			key: { id: "enter", kind: "press", raw: "\r", ...(afterPaste ? { afterPaste } : {}) },
 		});
-	return { ctx, term: attachTerminal(ctx), submitted, enter };
+	return { ctx, controller, term: attachTerminal(ctx), submitted, enter };
 }
 
 describe("paste then Enter", () => {
@@ -154,6 +157,45 @@ describe("Enter while a file attachment is loading", () => {
 			}
 		},
 	);
+
+	it("keeps both images on the first held Enter in WeLink receive-only mode", async () => {
+		using dir = TempDir.createSync("omp-paste-welink-batch-");
+		const paths = ["first.png", "second.png"].map(name => join(dir.path(), name));
+		await Promise.all(paths.map(path => Bun.write(path, PNG_1X1)));
+		const { ctx, controller, term, enter } = setup();
+		const received: SubmittedUserInput[] = [];
+		const sent = Promise.withResolvers<void>();
+		ctx.yellowChat = { on: false, command() {} };
+		ctx.onInputCallback = input => {
+			received.push(input);
+			if (received.length === 2) sent.resolve();
+		};
+		ctx.startPendingSubmission = input => ({ ...input, cancelled: false, started: false });
+		ctx.isGuidedGoalInterviewActive = () => false;
+		controller.setupEditorSubmitHandler();
+		const g = gate();
+		const linkImages = uiHelpers.materializeImageChipLinks;
+		vi.spyOn(uiHelpers, "materializeImageChipLinks").mockImplementationOnce(async (...args) => {
+			await g.hold();
+			return linkImages(...args);
+		});
+		try {
+			term.paste(paths.map(path => `"${path.replaceAll("\\", "/")}"`).join("\n"));
+			await g.entered;
+			enter(false);
+			term.type("second message");
+			enter(false);
+			g.release();
+			await sent.promise;
+			const [first, second] = received;
+			expect(first?.images?.map(image => normalize(imageAttachmentSource(image)!.path))).toEqual(paths);
+			expect(second?.text).toBe("second message");
+			expect(second?.images).toBeUndefined();
+		} finally {
+			g.release();
+			term.dispose();
+		}
+	});
 
 	it("lets Esc cancel a multi-path paste stuck on a video, keeping its paths as text", async () => {
 		using dir = TempDir.createSync("omp-paste-cancel-");
@@ -435,6 +477,65 @@ describe("Enter during a multi-path paste whose audio lands first", () => {
 		transcoded: false,
 		waveform: [0.2, 0.8, 0.5],
 	};
+
+	it.each(["path probe", "artifact copy", "audio-only WebM preparation"])(
+		"submits the original paths and replays typing while the audio %s is stalled",
+		async stage => {
+			using dir = TempDir.createSync("omp-paste-cancel-audio-");
+			const clip = join(dir.path(), stage === "audio-only WebM preparation" ? "clip.webm" : "clip.mp3");
+			const paths = [clip, join(dir.path(), "shot.png")].map(path => path.replaceAll("\\", "/"));
+			await Bun.write(clip, "");
+			const g = gate();
+			const prepare = vi.spyOn(audio, "prepareAudioContent").mockImplementation(async () => {
+				if (stage === "audio-only WebM preparation") await g.hold();
+				return AUDIO_READY;
+			});
+			if (stage === "path probe") {
+				vi.spyOn(readPaths, "resolveReadPath").mockImplementationOnce(async () => {
+					await g.hold();
+					return clip;
+				});
+			} else if (stage === "artifact copy") {
+				vi.spyOn(mediaFile, "persistSessionMediaFile").mockImplementationOnce(async () => {
+					await g.hold();
+					return undefined;
+				});
+			} else {
+				vi.spyOn(video, "probeVideo").mockResolvedValueOnce({
+					durationSec: 3,
+					audioCodec: "opus",
+					formatName: "webm",
+					videoCodec: undefined,
+					width: undefined,
+					height: undefined,
+					fps: undefined,
+				});
+			}
+			const { ctx, term, submitted, enter } = setup();
+			try {
+				term.paste(paths.map(path => `"${path}"`).join("\n"));
+				await g.entered;
+				enter(false);
+				term.type("next");
+				ctx.shell.input({ type: "key", key: { id: "escape", kind: "press", raw: "\x1b" } });
+				const replayed = Promise.withResolvers<void>();
+				setImmediate(replayed.resolve);
+				await replayed.promise;
+				expect(submitted).toEqual([paths.join(" ")]);
+				expect(ctx.composer.text()).toBe("next");
+				g.release();
+				const late = Promise.withResolvers<void>();
+				setImmediate(late.resolve);
+				await late.promise;
+				expect(ctx.composer.pendingAudios).toEqual([]);
+				expect(ctx.composer.text()).toBe("next");
+				if (stage !== "audio-only WebM preparation") expect(prepare).not.toHaveBeenCalled();
+			} finally {
+				g.release();
+				term.dispose();
+			}
+		},
+	);
 
 	it("holds Enter until the later paths land, submitting the whole batch", async () => {
 		using dir = TempDir.createSync("omp-paste-audio-batch-");

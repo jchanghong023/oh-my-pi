@@ -1,22 +1,22 @@
-import { afterEach, beforeAll, describe, expect, it, setSystemTime } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall, Usage } from "@oh-my-pi/pi-ai";
 import { setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import {
-	CompactDock,
-	type CompactDockContext,
-	compactIconWidth,
-} from "@oh-my-pi/pi-coding-agent/modes/interactive/compact-dock";
+import { CompactDock, compactIconWidth } from "@oh-my-pi/pi-coding-agent/modes/interactive/compact-dock";
 import type { InteractiveModeContext, PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AsyncJobSnapshot, AsyncJobSnapshotItem } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
-import { createRoot, jsx, resolveChildren } from "@oh-my-pi/pi-tui";
+import { ASK_TIMED_OUT_UNANSWERED } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
+import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
+import { createRoot, jsx, resolveChildren, signal } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
+import { disposeStatusLines, statusLine, statusSession } from "../helpers/session-status-line";
 import "../../src/ui/styles/dock/compact";
 import type { CompactRowTerm } from "../../src/ui/styles/dock/compact";
 import { initTheme } from "../../src/ui/theme/service";
@@ -64,6 +64,7 @@ function makeDock(options: {
 	awaited?: string[];
 	abortedTail?: boolean;
 	messages?: readonly unknown[];
+	todos?: () => TodoPhase[];
 	waitLabel?: () => string | undefined;
 	prepare?: (context: TestContext) => void;
 }): { dock: CompactDock; context: TestContext } {
@@ -75,18 +76,20 @@ function makeDock(options: {
 			getAsyncJobSnapshot: () => options.jobs?.() ?? snapshot([]),
 			hasAbortedToolCallTail: options.abortedTail ?? false,
 			activeToolExecutionUpdates: () => [],
+			...(options.todos && { getTodoPhases: options.todos }),
 			agent: {
 				state: { messages: options.messages ?? [assistant], streamMessage: null, pendingToolCalls: new Set() },
 			},
 		} as never,
 	});
 	context.setToolActivity("compact");
-	options.prepare?.(context);
-	const statusLine = context.statusLine as unknown as {
-		activityState(): { running: boolean; awaiting: boolean };
-	};
-	statusLine.activityState = () => ({ running: false, awaiting: false });
-	const dock = new CompactDock(context as unknown as CompactDockContext, options.waitLabel);
+	const dockContext = Object.assign(context, {
+		collabGuest: context.collabGuest,
+		statusLine: statusLine(statusSession()),
+		transcriptContext: () => ({ messages: context.viewSession.agent.state.messages }),
+	});
+	options.prepare?.(dockContext);
+	const dock = new CompactDock(dockContext, options.waitLabel);
 	dock.setActive(true);
 	return { dock, context };
 }
@@ -121,6 +124,14 @@ function finish(pending: TestTool, options: { details?: unknown; isError?: boole
 
 beforeAll(() => {
 	initTheme();
+});
+beforeEach(async () => {
+	resetSettingsForTest();
+	await Settings.init({ inMemory: true });
+});
+afterEach(() => {
+	disposeStatusLines();
+	resetSettingsForTest();
 });
 
 /** Paint compact rows through the registered terminal look at one width. */
@@ -245,6 +256,98 @@ describe("CompactDock six-row content", () => {
 		expect(tools.map(row => row.icon)).toEqual(["status.success", "status.error", "status.success"]);
 		expect(tools[2]?.text).toContain("echo 5");
 		expect(tools[0]?.tool?.took).toBeDefined();
+	});
+
+	it("keeps mixed edits between two updates from being counted as one kind of edit", () => {
+		const { dock, context } = makeDock({});
+		finish(presentTool(context, "edit", { path: "a.ts" }), { details: { op: "update", path: "a.ts" } });
+		finish(presentTool(context, "edit", { path: "b.ts" }), {
+			details: {
+				perFileResults: [
+					{ op: "update", path: "b.ts" },
+					{ op: "delete", path: "c.ts" },
+				],
+			},
+		});
+		finish(presentTool(context, "edit", { path: "d.ts" }), { details: { op: "update", path: "d.ts" } });
+		const tools = dock.render(120).filter(row => row.tag === "tool");
+		expect(tools.map(row => [row.tool?.name, row.tool?.file?.path])).toEqual([
+			["edit", "d.ts"],
+			["edit", "b.ts"],
+			["edit", "a.ts"],
+		]);
+	});
+
+	it("uses newest call order across history pages, even when calls are still running or finish out of order", () => {
+		const { dock, context } = makeDock({});
+		context.keybindings.setUserBindings({ "app.tools.activity": "up" });
+		const calls = Array.from({ length: 6 }, (_, index) =>
+			presentTool(context, "bash", { command: `echo ${index + 1}` }, 1),
+		);
+		for (const call of calls) call.setExecutionStarted(call.call!.id, 10);
+		for (const [index, call] of [calls[5]!, calls[4]!, calls[2]!, calls[1]!].entries()) {
+			call.updateResult({ content: [], isError: false }, false, call.call!.id, 20 + index);
+		}
+		expect(dock.handleKey("up")).toBe(true);
+		const page = () => dock.render(120).map(row => row.text);
+		expect(page()).toEqual(["echo 6", "echo 5", "echo 4", "echo 3"]);
+		expect(dock.handleKey("end")).toBe(true);
+		expect(page()).toEqual(["echo 2", "echo 1"]);
+		calls[0]!.updateResult({ content: [], isError: false }, false, calls[0]!.call!.id, 30);
+		expect(page()).toEqual(["echo 2", "echo 1"]);
+		expect(dock.handleKey("home")).toBe(true);
+		expect(page()).toEqual(["echo 6", "echo 5", "echo 4", "echo 3"]);
+		expect(dock.handleKey("escape")).toBe(true);
+		expect(dock.render(120).some(row => row.tag === "omp")).toBe(true);
+	});
+
+	it("uses the Bash job's running and terminal rows rather than duplicating its tool summary", () => {
+		const shell = job("background");
+		let jobs = snapshot([shell]);
+		const { dock, context } = makeDock({ runActive: true, jobs: () => jobs });
+		const bash = presentTool(context, "bash", { command: shell.label });
+		finish(bash, { details: { async: { jobId: shell.id, state: "running" } } });
+		expect(
+			dock
+				.render(120)
+				.slice(2)
+				.map(row => [row.tag, row.icon]),
+		).toEqual([["bg", undefined]]);
+		expect(dock.handleKey("f4")).toBe(true);
+		expect(dock.render(120)[0]).toMatchObject({
+			icon: "status.pending",
+			text: expect.stringContaining("已转入后台"),
+		});
+		expect(dock.handleKey("escape")).toBe(true);
+
+		jobs = snapshot([], [{ ...shell, status: "failed", endTime: 30 }]);
+		bash.updateResult(
+			{ content: [], isError: true, details: { async: { jobId: shell.id, state: "failed" } } },
+			false,
+			bash.call!.id,
+			30,
+		);
+		expect(
+			dock
+				.render(120)
+				.slice(2)
+				.map(row => [row.tag, row.icon]),
+		).toEqual([["failed", "status.error"]]);
+	});
+
+	it("shows failures that finished before the user switched to compact", () => {
+		let jobs = snapshot([]);
+		const { dock, context } = makeDock({ runActive: true, jobs: () => jobs });
+		dock.setActive(false);
+		context.setToolActivity("detailed");
+		const failed = { ...job("offline-job", "failed"), endTime: 30 };
+		jobs = snapshot([], [failed]);
+		context.setToolActivity("compact");
+		dock.setActive(true);
+		expect(dock.render(120).find(row => row.tag === "failed")).toMatchObject({
+			icon: "status.error",
+			text: expect.stringContaining("#offline-job"),
+		});
 	});
 
 	it("lists awaited jobs first, then running jobs, and reports the overflow", () => {
@@ -518,6 +621,19 @@ describe("CompactDock tool summaries", () => {
 		expect(cancelledRow?.iconRunning).toBe(false);
 	});
 
+	it("distinguishes an unanswered ask timeout (including restored results) from a submitted default", () => {
+		const { dock, context } = makeDock({});
+		const args = { html: '<form><input name="transport" required></form>' };
+		finish(presentTool(context, "ask", args), { details: { answers: [], timedOutUnanswered: true } });
+		finish(presentTool(context, "ask", args), { details: { answers: [] }, text: ASK_TIMED_OUT_UNANSWERED });
+		finish(presentTool(context, "ask", args), {
+			details: { answers: [{ name: "transport", answer: "rail" }], timedOut: true },
+		});
+		const asks = dock.render(120).filter(row => row.tool?.name === "ask");
+		expect(asks.map(row => row.icon)).toEqual(["status.success", "status.error", "status.error"]);
+		expect(asks.slice(1).map(row => row.text)).toEqual(["超时，未作答", "超时，未作答"]);
+	});
+
 	it("shows an empty-output success while hidden presenters and interrupted waits stay out", () => {
 		const { dock, context } = makeDock({});
 		const visible = presentTool(context, "bash", { command: "echo kept" });
@@ -550,6 +666,131 @@ describe("CompactDock tool summaries", () => {
 	});
 });
 
+describe("CompactDock todo layout", () => {
+	function paintTodo(context: TestContext): string[] {
+		const env = staticEnvironment(loadThemeSync("dark"));
+		return createRoot(dispose => {
+			try {
+				const node = jsx("col", { role: "omp.hud.todo", term: { todo: context.hud.todo } });
+				const [root] = resolveChildren(node)();
+				return root ? paintNode(env, root, 120).rows.map(stripEscapes) : [];
+			} finally {
+				dispose();
+			}
+		});
+	}
+
+	it("keeps todo details ahead of diff preview when the terminal is one row shorter", () => {
+		const height = signal(31);
+		const messages: AgentMessage[] = [{ role: "user", content: "Fix the parser", timestamp: 1 }];
+		const { dock, context } = makeDock({
+			messages,
+			prepare: ctx => {
+				vi.spyOn(ctx.shell, "size").mockImplementation(() => ({ columns: 120, rows: height() }));
+				vi.spyOn(ctx.shell, "rowsBelow").mockReturnValue(12);
+			},
+		});
+		context.hud.todo.phases.set([
+			{
+				name: "Parser",
+				tasks: [
+					{ content: "Inspect the lexer", status: "completed" },
+					{ content: "Fix parse errors", status: "in_progress" },
+					{ content: "Run parser tests", status: "pending" },
+				],
+			},
+		]);
+		const edit = {
+			type: "tool_execution_end",
+			toolCallId: "diff",
+			toolName: "edit",
+			isError: false,
+			result: { content: [], details: { path: "parser.ts", op: "update", diff: "@@ -1 +1 @@\n-old\n+new\n" } },
+		} as const;
+		dock.noteDiffArrival(edit);
+		dock.observe(edit);
+		expect(paintTodo(context).join("\n")).toContain("Run parser tests");
+		height.set(30); // The seven-row todo tree still fits in the remaining eight rows.
+		expect(paintTodo(context).join("\n")).toContain("Run parser tests");
+	});
+
+	it("folds to a delegated in-progress task instead of an earlier pending task", () => {
+		const { dock, context } = makeDock({
+			prepare: ctx => {
+				vi.spyOn(ctx.shell, "size").mockReturnValue({ columns: 120, rows: 22 });
+			},
+		});
+		context.hud.todo.phases.set([
+			{
+				name: "Parser",
+				tasks: [
+					{ content: "Inspect the lexer", status: "pending" },
+					{ content: "Review the parser", status: "pending" },
+				],
+			},
+		]);
+		context.hud.todo.descriptions.set(["Review the parser"]);
+		expect(paintTodo(context).join("\n")).toContain("Review the parser");
+		expect(paintTodo(context).join("\n")).not.toContain("Inspect the lexer");
+		context.setToolActivity("detailed");
+		dock.setActive(false);
+		expect(paintTodo(context).join("\n")).toContain("Inspect the lexer");
+	});
+
+	it("lands End on the last task when its page has no room for the decorative tail", () => {
+		const { dock, context } = makeDock({
+			prepare: ctx => {
+				vi.spyOn(ctx.shell, "size").mockReturnValue({ columns: 120, rows: 22 });
+				vi.spyOn(ctx.shell, "rowsBelow").mockReturnValue(19);
+			},
+		});
+		context.hud.todo.phases.set([
+			{
+				name: "Parser",
+				tasks: ["First item", "Second item", "Last item"].map(content => ({ content, status: "pending" })),
+			},
+		]);
+		context.hud.todo.expanded.set(true);
+		expect(paintTodo(context).join("\n")).toContain("First item");
+		expect(dock.handleKey("end")).toBe(true);
+		expect(paintTodo(context).join("\n")).toContain("Last item");
+	});
+});
+
+describe("Bash todo progress in the dock", () => {
+	it.each(["detailed", "concise", "clean", "compact"] as const)(
+		"refreshes %s as soon as a Bash todo command commits, without reapplying the same snapshot",
+		async mode => {
+			const phases: TodoPhase[] = [{ name: "Plan", tasks: [{ content: "New item", status: "pending" }] }];
+			const { context } = makeDock({ todos: () => phases });
+			context.setToolActivity(mode);
+			const controller = new EventController(context);
+			const command = { tool: "todo", mode: "execute", exitCode: 0, inner: { op: "append", phases: [] } };
+			const frame = {
+				type: "tool_execution_update" as const,
+				toolCallId: "ongoing-bash",
+				toolName: "bash",
+				args: {},
+				partialResult: {
+					content: [],
+					details: { toolCommands: [command], async: { jobId: "running", state: "running" } },
+				},
+			};
+			await controller.handleEvent(frame);
+			expect(context.setTodos).toHaveBeenCalledWith(phases);
+			await controller.handleEvent(frame);
+			await controller.handleEvent({
+				type: "tool_execution_end",
+				toolCallId: frame.toolCallId,
+				toolName: frame.toolName,
+				result: { content: [], details: { toolCommands: [command] } },
+				isError: false,
+			});
+			expect(context.setTodos).toHaveBeenCalledTimes(1);
+		},
+	);
+});
+
 describe("CompactDock thinking summary", () => {
 	const reasoning = (thinking: string): AssistantMessage => ({
 		...assistant,
@@ -559,9 +800,9 @@ describe("CompactDock thinking summary", () => {
 	it("keeps a complete recent sentence or both ends rather than a lone wrapped word", () => {
 		const { dock } = makeDock({ messages: [reasoning(`${"Long explanation ".repeat(8)}blocking.`)] });
 		expect(dock.render(60)[0]?.text).toMatch(/^Long explanation.* … .*blocking\.$/);
-		dock.restore([reasoning(`${"Existing context ".repeat(6)}done. Checking the final change.`)]);
+		dock.restore({ messages: [reasoning(`${"Existing context ".repeat(6)}done. Checking the final change.`)] });
 		expect(dock.render(60)[0]?.text).toBe("Checking the final change.");
-		dock.restore([reasoning("上一步已完成。\n正在检查配置文\n件。")]);
+		dock.restore({ messages: [reasoning("上一步已完成。\n正在检查配置文\n件。")] });
 		expect(dock.render(60)[0]?.text).toBe("正在检查配置文件。");
 	});
 	it("keeps only valid streamed summaries while thinking bodies are hidden", () => {
@@ -618,12 +859,12 @@ describe("CompactDock thinking summary", () => {
 		});
 		const summary = () => dock.render(120).find(row => row.tag === "think")?.text;
 		expect(summary()).toBeUndefined();
-		dock.restore(history);
+		dock.restore({ messages: history });
 		expect(summary()).toBe("Newest on the original path.");
 
 		history.splice(1);
 		dock.resetActivity(true);
-		dock.restore(history);
+		dock.restore({ messages: history });
 		expect(summary()).toBe("Inspecting the compact state.");
 	});
 });
@@ -651,7 +892,7 @@ describe("CompactDock branch replay", () => {
 		const fresh: AgentMessage[] = [{ role: "user", content: "Fresh request", timestamp: 10 }, freshAssistant];
 		(context.viewSession.agent.state as { messages: readonly AgentMessage[] }).messages = fresh;
 		dock.resetActivity(true);
-		dock.restore(fresh);
+		dock.restore({ messages: fresh });
 
 		const rows = dock.render(120);
 		expect(rows.find(row => row.tag === "omp")?.text).toContain("已完成");
@@ -672,7 +913,7 @@ describe("CompactDock branch replay", () => {
 		} as never);
 		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("失败：boom");
 
-		dock.restore([]);
+		dock.restore({ messages: [] });
 		const rows = dock.render(120);
 		expect(rows.find(row => row.tag === "omp")?.text).toContain("失败：boom");
 		expect(rows.length).toBeGreaterThan(0);
@@ -683,7 +924,7 @@ describe("CompactDock branch replay", () => {
 		dock.observe({ type: "agent_start" });
 		expect(dock.render(120).find(row => row.tag === "omp")?.text).toBe("等待模型响应");
 
-		dock.restore([]);
+		dock.restore({ messages: [] });
 		const rows = dock.render(120);
 		expect(rows.find(row => row.tag === "omp")?.text).toBe("等待模型响应");
 		expect(rows.length).toBeGreaterThan(0);
@@ -734,6 +975,10 @@ describe("CompactDock lifecycle", () => {
 		const omp = dock.render(120).find(row => row.tag === "omp");
 		expect(omp?.text).toContain("正在压缩上下文");
 		expect(omp?.action).toBe("interrupt");
+		context.hud.status.row.set({ kind: "working", spec: { ...spec, interruptKey: undefined } });
+		const unbound = dock.render(120).find(row => row.tag === "omp");
+		expect(unbound?.action).toBe("interrupt");
+		expect(unbound?.text).not.toContain("Esc");
 
 		context.clearWorking("compaction");
 		context.hud.status.row.set(undefined);
@@ -769,6 +1014,17 @@ describe("CompactDock lifecycle", () => {
 		const { dock } = makeDock({ runActive: true, waitLabel: () => "Waiting for advisor review" });
 		const omp = dock.render(120).find(row => row.tag === "omp");
 		expect(omp?.text).toBe("Waiting for advisor review");
+	});
+
+	it("reports interruption without offering an unusable retry to a collaboration guest", () => {
+		const { dock } = makeDock({
+			abortedTail: true,
+			prepare: context => Object.defineProperty(context, "collabGuest", { value: {} }),
+		});
+		dock.observe({ type: "agent_end", messages: [{ ...assistant, stopReason: "aborted" }] });
+		const outcome = dock.render(120).find(row => row.tag === "omp")?.text;
+		expect(outcome).toContain("已中断");
+		expect(outcome).not.toContain("重试");
 	});
 
 	it("reports a failed or interrupted run and the retry hint", () => {

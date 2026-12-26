@@ -24,7 +24,6 @@ import {
 	APP_NAME,
 	getActiveProfile,
 	MIN_BUN_VERSION,
-	normalizeProfileName,
 	profileOwningPath,
 	resolveProfileEnv,
 	setProfile,
@@ -469,6 +468,18 @@ let runningCommand: string | undefined;
 let cliLogger: typeof Logger | undefined;
 let cliPostmortem: typeof Postmortem | undefined;
 
+function resolveCliProfile(explicit?: string): string | undefined {
+	try {
+		return resolveProfileEnv(explicit ?? process.env.OMP_PROFILE, process.env.PI_PROFILE);
+	} catch {
+		// An invalid profile can be pasted text, not a name. Keep it out of the diagnostic.
+		throw new Error(
+			'Invalid OMP profile. Use a name like "work": 1–64 lowercase letters, digits, dots, underscores, or hyphens. ' +
+				"Start with a letter or digit, do not end with a dot, and avoid Windows device names like CON or NUL.",
+		);
+	}
+}
+
 /** Run the CLI with the given argv (no `process.argv` prefix). */
 export async function runCli(argv: string[]): Promise<void> {
 	// `omp zsh|bash|sh [args...]`: the whole argv belongs to the shell (`--help`,
@@ -497,15 +508,15 @@ export async function runCli(argv: string[]): Promise<void> {
 				? profileOwningPath(extracted.resume)
 				: undefined;
 		if (extracted.profile !== undefined) {
-			const requested = normalizeProfileName(extracted.profile);
+			const requested = resolveCliProfile(extracted.profile);
 			if (owner !== undefined && requested !== owner) {
 				throw new Error(
-					`${extracted.resume} belongs to profile "${owner}"; pass --profile ${owner} or drop --profile ${extracted.profile}`,
+					`The session file belongs to profile "${owner}"; pass --profile ${owner} or drop --profile.`,
 				);
 			}
-			setProfile(extracted.profile);
+			setProfile(requested);
 		} else if (owner !== undefined) {
-			const inherited = resolveProfileEnv(process.env.OMP_PROFILE, process.env.PI_PROFILE);
+			const inherited = resolveCliProfile();
 			if (inherited !== undefined && inherited !== owner) {
 				process.stderr.write(`Resuming in profile "${owner}", which owns the session file (not "${inherited}")\n`);
 			}
@@ -519,7 +530,7 @@ export async function runCli(argv: string[]): Promise<void> {
 			// validation here turns `OMP_PROFILE=.. omp --version` into a clean error;
 			// calling setProfile keeps every later path helper on the env-selected
 			// profile instead of the default agent directory.
-			setProfile(resolveProfileEnv(process.env.OMP_PROFILE, process.env.PI_PROFILE));
+			setProfile(resolveCliProfile());
 		}
 		if (extracted.aliasName !== undefined) {
 			// Command boundary: shell/path setup is used only by --alias.
@@ -541,9 +552,10 @@ export async function runCli(argv: string[]): Promise<void> {
 			return;
 		}
 	} catch (error) {
+		// At the process entry, the fatal handler owns the startup report and exit.
+		if (cliPostmortem) throw error;
 		const message = error instanceof Error ? error.message : String(error);
-		if (cliPostmortem) cliPostmortem.writeStartupDiagnostic(message);
-		else process.stderr.write(`Error: ${message}\n`);
+		process.stderr.write(`Error: ${message}\n`);
 		process.exitCode = 1;
 		return;
 	}

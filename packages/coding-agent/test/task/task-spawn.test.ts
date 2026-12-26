@@ -519,6 +519,27 @@ describe("task spawn routing", () => {
 		expect([first.status, third.status]).toEqual(["completed", "completed"]);
 	});
 
+	it("resizes a derived task queue using the live root limit instead of the child's settings", async () => {
+		const runs = mockGatedRuns();
+		const { manager, spawn } = await setup({ "task.maxConcurrency": 2 }, { getAgentId: () => "Child" });
+		let rootLimit = 1;
+		manager.getTaskConcurrencyOverride = () => rootLimit;
+		try {
+			await spawn("First");
+			await pollUntil(() => runs.started.includes("First"));
+			const second = await spawn("Second");
+			expect(second.queued).toBe(true);
+
+			rootLimit = 3;
+			await spawn("Third");
+			await pollUntil(() => runs.started.length === 3);
+			expect(runs.started.sort()).toEqual(["First", "Second", "Third"]);
+		} finally {
+			for (const id of ["First", "Second", "Third"]) runs.release(id);
+			await manager.waitForAll();
+		}
+	});
+
 	it.each([0, 0.5])("runs spawn job bodies unbounded when task.maxConcurrency is %s", async maxConcurrency => {
 		const runs = mockGatedRuns();
 		const { spawn } = await setup({ "task.maxConcurrency": maxConcurrency });

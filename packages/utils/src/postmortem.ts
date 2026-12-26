@@ -889,6 +889,18 @@ let processHandlersInstalled = false;
 /** Set by {@link exitCleanlyOnStopSignals}: SIGINT/SIGTERM exit 0 after cleanup. */
 let stopSignalsAreRequests = false;
 
+const sigintInterceptors = new Set<() => void>();
+
+/** Let an operation handle Ctrl+C and finish unwinding before the CLI exits. */
+export function interceptSigint(handler: () => void): () => void {
+	sigintInterceptors.add(handler);
+	process.on("SIGINT", handler);
+	return () => {
+		process.off("SIGINT", handler);
+		sigintInterceptors.delete(handler);
+	};
+}
+
 /**
  * For a long-running service, SIGINT and SIGTERM are how a supervisor asks it to stop
  * (a restart, `systemctl stop`, `docker stop`), not a failure: after the usual cleanup
@@ -923,6 +935,7 @@ export function installProcessHandlers(): void {
 
 	process
 		.on("SIGINT", async () => {
+			if (sigintInterceptors.size > 0) return;
 			await runCleanup(Reason.SIGINT);
 			exitProcess(stopSignalsAreRequests ? 0 : 130); // 128 + SIGINT (2)
 		})

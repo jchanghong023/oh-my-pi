@@ -187,17 +187,22 @@ function hasCommittedTodo(events: unknown): boolean {
 	);
 }
 
-/** Whether this Bash frame includes a successful, mutating Todo command. */
-function hasBashTodoUpdate(result: unknown): boolean {
-	return toolCommandDispatches("bash", result).some(
-		entry =>
+/** The number of committed Todo commands carried so far by the Bash invocation. */
+function bashTodoUpdateCount(result: unknown): number {
+	let count = 0;
+	for (const entry of toolCommandDispatches("bash", result)) {
+		if (
 			entry.tool === "todo" &&
 			entry.mode === "execute" &&
 			entry.exitCode === 0 &&
 			isRecord(entry.inner) &&
 			entry.inner.op !== "view" &&
-			Array.isArray(entry.inner.phases),
-	);
+			entry.inner.uncommitted === undefined &&
+			Array.isArray(entry.inner.phases)
+		)
+			count++;
+	}
+	return count;
 }
 
 /** Eval status events live on each cell. */
@@ -243,6 +248,9 @@ function exposesRawPartialJson(toolName: string, rawInput: boolean, tool: unknow
 	if (tool === null || typeof tool !== "object" || !("renderCall" in tool)) return false;
 	return typeof tool.renderCall === "function";
 }
+
+/** The viewed run can be stopped during a wait without an aborted assistant message. */
+export type CompactDockEvent = AgentSessionEvent & { readonly stoppedWaiting?: true };
 
 type AgentSessionEventHandlers = {
 	[E in AgentSessionEventKind]: (event: Extract<AgentSessionEvent, { type: E }>) => Promise<void>;
@@ -407,6 +415,7 @@ export class EventController {
 	#workingIntent: string | undefined;
 	/** Returned calls parked for their background job's frames ({@link parksAsBackground}). */
 	#backgroundCallIds = new Set<string>();
+	readonly #seenBashTodoUpdates = new Map<string, number>();
 	/**
 	 * A job's settled frame ({@link isSettledJobFrame}) that landed while its
 	 * call was still executing, keyed by call id: a fast job can settle before
@@ -603,7 +612,7 @@ export class EventController {
 
 	constructor(
 		private ctx: InteractiveModeContext,
-		private readonly observeCompact?: (event: AgentSessionEvent) => void,
+		private readonly observeCompact?: (event: CompactDockEvent) => void,
 		private readonly refreshCompact?: () => void,
 		readonly noteCompactDiffArrival?: (event: AgentSessionEvent) => void,
 	) {
@@ -1783,12 +1792,13 @@ export class EventController {
 		this.#resetToolIntents();
 		this.#clearTurnToolCalls();
 		this.#backgroundCallIds.clear();
+		this.#seenBashTodoUpdates.clear();
 		this.#settledBeforeReturn.clear();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
 		this.#lastAssistantComponent = undefined;
 		this.#turnUsage.reset();
-		this.#pendingRequests.length = 0;
+		this.resetPendingRequestsForReplay();
 		this.#loopPaused = false;
 		this.#lastAgentEndAt = undefined;
 		this.#stepCaption = undefined;
@@ -1853,9 +1863,13 @@ export class EventController {
 			await this.ctx.init();
 		}
 
-		const run = this.#handlers[event.type] as (e: AgentSessionEvent) => Promise<void>;
-		await run(event);
-		this.observeCompact?.(event);
+		const viewedEvent: CompactDockEvent =
+			event.type === "agent_end" && this.ctx.viewSession === this.ctx.session && this.#stoppedWaiting
+				? { ...event, stoppedWaiting: true }
+				: event;
+		const run = this.#handlers[event.type] as (e: CompactDockEvent) => Promise<void>;
+		await run(viewedEvent);
+		this.observeCompact?.(viewedEvent);
 	}
 
 	#setTerminalProgress(active: boolean): void {
@@ -2446,6 +2460,11 @@ export class EventController {
 		this.#turnUsage = tally;
 	}
 
+	/** A full transcript replay will re-register the request rows the open run still owns. */
+	resetPendingRequestsForReplay(): void {
+		this.#pendingRequests.length = 0;
+	}
+
 	/** A replayed reply whose run is still open hands its request row here; the run's end prints its Δ. */
 	inheritPendingRequest(
 		message: AssistantMessage,
@@ -2939,13 +2958,15 @@ export class EventController {
 					const summary = signal<string | undefined>(undefined);
 					// Show the row now (its caption starts here); only its Δ waits for the run's end.
 					const block = presentUsageRow(this.ctx, { ...request, turnElapsedMs: undefined, summary });
-					this.#pendingRequests.push({
-						message: event.message,
-						startedAt: this.#turnUsage.startedAt,
-						request,
-						block,
-						summary,
-					});
+					if (request.items.has("request.delta")) {
+						this.#pendingRequests.push({
+							message: event.message,
+							startedAt: this.#turnUsage.startedAt,
+							request,
+							block,
+							summary,
+						});
+					}
 					this.#stepCaption = { timestamp: event.message.timestamp, summary };
 				}
 			}
@@ -3084,8 +3105,8 @@ export class EventController {
 	): Promise<void> {
 		this.#ensureWorkingLoaderWhileStreaming();
 		const settled = isSettledJobFrame(event.partialResult.details);
+		if (event.toolName === "bash") this.#refreshBashTodos(event.toolCallId, event.partialResult, !settled);
 		if (settled) {
-			this.#refreshBashTodos(event.toolName, event.partialResult);
 			// The files a backgrounded call's job changed ride on its settled frame, not the call's result. Its
 			// frames outlive `/new` and session switches: draw them only for a call this conversation made.
 			const made = this.ctx.viewSession.messages.some(
@@ -3296,7 +3317,9 @@ export class EventController {
 			const details = event.result.details as { op?: string; phases?: TodoPhase[] } | undefined;
 			if (details?.op !== "view" && details?.phases) this.ctx.setTodos(details.phases);
 		}
-		this.#refreshBashTodos(event.toolName, event.result);
+		if (event.toolName === "bash") {
+			this.#refreshBashTodos(event.toolCallId, event.result, asyncJobState(event.result.details) === "running");
+		}
 		if (event.toolName === "eval" && hasNestedTodo(event.result.details)) {
 			this.ctx.setTodos(this.ctx.viewSession.getTodoPhases());
 		}
@@ -3352,12 +3375,14 @@ export class EventController {
 		}
 	}
 
-	#refreshBashTodos(toolName: string, result: unknown): void {
-		if (toolName === "bash" && hasBashTodoUpdate(result)) {
-			// Several Bash jobs can dispatch Todo commands concurrently. The frame is
-			// evidence of a change, not necessarily the latest checklist by paint time.
-			this.ctx.setTodos(this.ctx.viewSession.getTodoPhases());
-		}
+	#refreshBashTodos(callId: string, result: unknown, pending: boolean): void {
+		const seen = this.#seenBashTodoUpdates.get(callId) ?? 0;
+		if (!pending) this.#seenBashTodoUpdates.delete(callId);
+		const count = bashTodoUpdateCount(result);
+		if (count <= seen) return;
+		if (pending) this.#seenBashTodoUpdates.set(callId, count);
+		// Progress frames are cumulative, and concurrent jobs may have newer work.
+		this.ctx.setTodos(this.ctx.viewSession.getTodoPhases());
 	}
 
 	/**
@@ -3378,11 +3403,11 @@ export class EventController {
 		this.ctx.flushPendingCommandOutput();
 	}
 
-	async #handleAgentEnd(event: Extract<AgentSessionEvent, { type: "agent_end" }>): Promise<void> {
+	async #handleAgentEnd(event: Extract<CompactDockEvent, { type: "agent_end" }>): Promise<void> {
 		this.#dropStalePendingReply();
 		const viewIsMain = this.ctx.viewSession === this.ctx.session;
 		// Only main's run waits on outside work; a focused worker's end must not consume that stop.
-		const stoppedWaiting = viewIsMain && this.#stoppedWaiting;
+		const { stoppedWaiting } = event;
 		if (viewIsMain) this.#stoppedWaiting = false;
 		else {
 			this.#viewRunning = false;

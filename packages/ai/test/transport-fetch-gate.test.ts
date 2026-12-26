@@ -1,5 +1,6 @@
 import { expect, it, mock } from "bun:test";
 import { lastDispatchOrigin, transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { withEnv } from "./helpers";
 import { modelFixture } from "./helpers/uai9";
 
 function transportFixture(id: string, onAdmit: () => void) {
@@ -55,7 +56,7 @@ it.each(["init", "request"])("rejects an already-aborted %s signal before admiss
 	}
 });
 
-it("allows only the configured company origin, without URL credentials or redirects", async () => {
+function companyTransport() {
 	const model = modelFixture({
 		id: "chat",
 		api: "anthropic-messages",
@@ -63,19 +64,35 @@ it("allows only the configured company origin, without URL credentials or redire
 		baseUrl: "http://company.test",
 	});
 	const send = mock(async (_input: string | URL | Request, _init?: RequestInit) => new Response("ok"));
-	const fetch = transportFetch(model, send);
-	const response = await fetch("http://company.test/v1/messages", { method: "POST" });
-	expect(await response.text()).toBe("ok");
-	expect(send).toHaveBeenCalledWith("http://company.test/v1/messages", expect.objectContaining({ redirect: "error" }));
+	return { send, fetch: transportFetch(model, send) };
+}
 
-	for (const url of [
-		new URL("http://company.test:8080/v1/messages"),
-		new URL("https://company.test/v1/messages"),
-		new URL("http://fixture@company.test/v1/messages"),
-	]) {
-		await expect(fetch(url, { method: "POST" })).rejects.toThrow("must stay on the configured origin");
-	}
-	expect(send).toHaveBeenCalledTimes(1);
+it("preserves the caller's redirect policy for a custom provider named company in ordinary mode", async () => {
+	await withEnv({ OMP_OFFLINE: undefined }, async () => {
+		const { send, fetch } = companyTransport();
+		const url = "https://company.test/v1/messages";
+		await fetch(url, { method: "POST", redirect: "manual" });
+		expect(send).toHaveBeenCalledWith(url, expect.objectContaining({ redirect: "manual" }));
+	});
+});
+
+it("allows only the configured company origin without URL credentials or redirects in intranet mode", async () => {
+	await withEnv({ OMP_OFFLINE: "1" }, async () => {
+		const { send, fetch } = companyTransport();
+		const url = "http://company.test/v1/messages";
+		const response = await fetch(url, { method: "POST", redirect: "follow" });
+		expect(await response.text()).toBe("ok");
+		expect(send).toHaveBeenCalledWith(url, expect.objectContaining({ redirect: "error" }));
+
+		for (const target of [
+			new URL("http://company.test:8080/v1/messages"),
+			new URL("https://company.test/v1/messages"),
+			new URL("http://fixture@company.test/v1/messages"),
+		]) {
+			await expect(fetch(target, { method: "POST" })).rejects.toThrow("must stay on the configured origin");
+		}
+		expect(send).toHaveBeenCalledTimes(1);
+	});
 });
 
 it("Ascend chat preserves the caller's proxy like other OpenAI-compatible requests", async () => {

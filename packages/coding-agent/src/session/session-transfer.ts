@@ -16,7 +16,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
+	getAgentCacheDir,
 	getBlobsDir,
+	isCompanyOffline,
 	isEnoent,
 	isEnotdir,
 	isRecord,
@@ -27,6 +29,7 @@ import {
 	VERSION,
 } from "@oh-my-pi/pi-utils";
 import type * as Archive from "@oh-my-pi/pi-utils/ar";
+import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import transferArrivedTemplate from "../prompts/session/transfer-arrived.md" with { type: "text" };
 import transferDepartedTemplate from "../prompts/session/transfer-departed.md" with { type: "text" };
 import transferStaleForkTemplate from "../prompts/session/transfer-stale-fork.md" with { type: "text" };
@@ -591,15 +594,30 @@ export async function unpackSession(archivePath: string, options: UnpackSessionO
 		await blobStore.put(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), { hash });
 	}
 
-	const staging = await TempDir.create("omp-session-unpack-");
-	try {
-		const stagedFile = staging.join(`${header.timestamp.replace(/[^\w-]/g, "-")}_${id}.jsonl`);
-		await Bun.write(stagedFile, contents.journal);
-		const stagedArtifacts = stagedFile.slice(0, -".jsonl".length);
-		for (const [relative, bytes] of contents.artifacts) {
-			await Bun.write(path.join(stagedArtifacts, ...relative.split("/")), bytes);
+	const stage = async (dir?: string) => {
+		const prefix = "omp-session-unpack-";
+		if (dir) await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+		const staging = await TempDir.create(dir ? path.join(dir, prefix) : prefix);
+		try {
+			const stagedFile = staging.join(`${header.timestamp.replace(/[^\w-]/g, "-")}_${id}.jsonl`);
+			await Bun.write(stagedFile, contents.journal);
+			const stagedArtifacts = stagedFile.slice(0, -".jsonl".length);
+			for (const [relative, bytes] of contents.artifacts) {
+				await Bun.write(path.join(stagedArtifacts, ...relative.split("/")), bytes);
+			}
+			return { staging, stagedFile };
+		} catch (error) {
+			await staging.remove().catch(() => {});
+			throw error;
 		}
-
+	};
+	// Retry only staging. Placement takes a lease and may replace an existing
+	// session; it must not run twice because a cache write failed.
+	const { staging, stagedFile } =
+		process.platform === "linux" && isCompanyOffline()
+			? await withCacheFallback(getAgentCacheDir(), stage)
+			: await stage();
+	try {
 		const localCopies = await findLocalCopies(id, sessionDir);
 		let diverged = false;
 		for (const file of localCopies) {

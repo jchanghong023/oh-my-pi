@@ -1,7 +1,9 @@
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { stencilCloudTunnelUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
 import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
+import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import { ConfigurationError } from "../error";
 import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
@@ -17,8 +19,8 @@ const lazyCoworkFetch: FetchImpl = async (input, init) => {
 };
 import type { Api, FetchImpl, Model } from "../types";
 import { requestBodySizes } from "./provider-response";
-import { getProxyForProvider, withProxyInit } from "./proxy";
-import { rejectOversize, REQUEST_BODY_LIMIT, type RequestBudget } from "./request-budget";
+import { getProxyForProvider, type SystemProxyRequestInit, withProxyInit } from "./proxy";
+import { dispatchBudgetedPrompt, rejectOversize, REQUEST_BODY_LIMIT, type RequestBudget } from "./request-budget";
 import { hasContentEncoding, wrapFetchForRequestCompression } from "./request-compression";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
 import type * as TunnelFetchModule from "./tunnel-fetch";
@@ -56,6 +58,8 @@ type TransportFetch = FetchImpl & {
 		source?: FetchImpl;
 		beforeDispatch?: () => void;
 		budget?: RequestBudget;
+		pinnedOrigin?: string;
+		directGateway: boolean;
 	};
 };
 
@@ -104,7 +108,7 @@ function limitHttpBody(send: FetchImpl, budget: RequestBudget): FetchImpl {
  * one ({@link deltaTunnelUrl}); budgeted turns skip this optional tunnel.
  *
  * Idempotent: the built fetch is stamped and returned as-is on later passes
- * for the same budget.
+ * for the same budget and gateway routing constraints.
  * `streamSimple` re-enters `stream`, and `streamSimpleRequest` re-enters itself
  * on auth retries, so without the stamp each entry point would add another
  * layer (three PI_REQ_DEBUG dumps for one request).
@@ -116,24 +120,36 @@ export function transportFetch(
 	deltaTunnel?: { sessionId?: string },
 	budget?: RequestBudget,
 ): FetchImpl {
+	const bundledCodeAgent = model.provider === "codeagent" ? getBundledModel(model.provider, model.id) : undefined;
+	const directGateway = bundledCodeAgent !== undefined && bundledCodeAgent.baseUrl === model.baseUrl;
+	if (directGateway && (model.api !== bundledCodeAgent.api || model.transport !== bundledCodeAgent.transport)) {
+		throw new ConfigurationError("The built-in CodeAgent model must use its gateway's Chat Completions transport");
+	}
+	const pinnedOrigin =
+		directGateway || (model.provider === "company" && isCompanyOffline()) ? new URL(model.baseUrl).origin : undefined;
 	const given = fetchImpl as TransportFetch | undefined;
 	const previous = given?.[TRANSPORT_FETCH];
 	if (given && previous) {
 		budget ??= previous.budget;
-		if (previous.budget === budget) return given;
-		// Apply a replacement budget directly, without retaining the stale cap.
+		if (
+			previous.budget === budget &&
+			previous.pinnedOrigin === pinnedOrigin &&
+			previous.directGateway === directGateway
+		) {
+			return given;
+		}
+		// Rebuild from the source rather than retaining stale request constraints.
 		fetchImpl = previous.source;
 		beforeDispatch ??= previous.beforeDispatch;
 	}
 	const direct =
 		fetchImpl ??
 		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
-	const proxyUrl = getProxyForProvider(model.provider);
-	const pinnedOrigin = model.provider === "company" ? new URL(model.baseUrl).origin : undefined;
+	const proxyUrl = directGateway ? undefined : getProxyForProvider(model.provider);
 	// Cowork uses node:https, which does not read the standard proxy variables.
 	const proxyFallback = direct === lazyCoworkFetch ? "standard" : undefined;
 	// The tunnel sits below the debug recorder: PI_REQ_DEBUG still sees whole requests and responses.
-	const tunnelUrl = !budget && deltaTunnel ? deltaTunnelUrl(model) : undefined;
+	const tunnelUrl = !directGateway && !budget && deltaTunnel ? deltaTunnelUrl(model) : undefined;
 	const base =
 		deltaTunnel && tunnelUrl
 			? lazyTunnelFetch(direct, {
@@ -153,10 +169,15 @@ export function transportFetch(
 			if (url.origin !== pinnedOrigin || url.username || url.password) {
 				throw new ConfigurationError(`${model.provider} requests must stay on the configured origin`);
 			}
-			init = { ...init, redirect: "error" };
+			// The CodeAgent gateway uses plaintext HTTP; never let an egress proxy see the employee ID.
+			const routeInit: SystemProxyRequestInit = directGateway
+				? { ...init, redirect: "error", proxy: false }
+				: { ...init, redirect: "error" };
+			init = routeInit;
 		}
 		beforeDispatch?.();
-		if ((init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {
+		const post = (init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST";
+		if (post) {
 			recordDispatchOrigin(model, input);
 		}
 		init = withInferenceUserAgent(input, init);
@@ -164,6 +185,7 @@ export function transportFetch(
 		if (extraCa) init = withExtraCaInit(init, extraCa);
 		if (proxyUrl || proxyFallback) init = withProxyInit(input, init, proxyUrl, proxyFallback);
 		const session = isRequestDebugEnabled() ? await createFetchRequestDebugSession(input, init) : undefined;
+		if (post && budget) dispatchBudgetedPrompt(budget);
 		const response = await base(input, init);
 		const result = session ? await session.wrapResponse(response) : response;
 		const body = init?.body;
@@ -187,7 +209,7 @@ export function transportFetch(
 	const result: TransportFetch = budget
 		? wrapFetchForRequestCompression(limitHttpBody(fetch, budget), model, undefined, budget)
 		: fetch;
-	result[TRANSPORT_FETCH] = { source: fetchImpl, beforeDispatch, budget };
+	result[TRANSPORT_FETCH] = { source: fetchImpl, beforeDispatch, budget, pinnedOrigin, directGateway };
 	return result;
 }
 

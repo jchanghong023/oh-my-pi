@@ -4,7 +4,9 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
+import { setSessionPinned } from "@oh-my-pi/pi-coding-agent/session/session-pins";
 import { createSessionWorktree } from "@oh-my-pi/pi-coding-agent/session/session-worktree";
+import { hashPath } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 import { useTempAgentDir } from "../helpers/session-dirs-3";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
@@ -94,6 +96,45 @@ describe.skipIf(process.platform === "win32")("resume picker across git worktree
 		expect(await pickerIds(repo)).toEqual([moved.id]);
 		expect(await pickerIds(moved.worktree)).toEqual([moved.id]);
 		expect(await pickerIds(numericDir)).toEqual([numeric.getSessionId()]);
+	});
+
+	it("only lists and allows automatic relocation for the corresponding folder of a removed adjacent worktree", async () => {
+		delete process.env.OMP_WORKTREE_DIR;
+		const { worktree } = await sessionMovedByWt("wt/gone");
+		expect(path.dirname(worktree)).toBe(root);
+		const target = path.join(repo, "packages", "api");
+		const corresponding = path.join(worktree, "packages", "api");
+		const foreign = path.join(worktree, "packages-api");
+		for (const dir of [target, corresponding, foreign]) fs.mkdirSync(dir, { recursive: true });
+		const matching = await answeredSession(corresponding);
+		const colliding = await answeredSession(foreign);
+		expect(path.dirname(colliding.getSessionFile()!)).toBe(path.dirname(matching.getSessionFile()!));
+		await $`git worktree remove --force ${worktree} && git worktree prune`.cwd(repo).quiet();
+
+		expect(await pickerIds(target)).toEqual([matching.getSessionId()]);
+		expect(await SessionManager.isStrandedIn({ path: matching.getSessionFile()!, cwd: corresponding }, target)).toBe(
+			true,
+		);
+		expect(await SessionManager.isStrandedIn({ path: colliding.getSessionFile()!, cwd: foreign }, target)).toBe(
+			false,
+		);
+	});
+
+	it("does not mix pinned independent clones into the project's resume picker", async () => {
+		const moved = await sessionMovedByWt("wt/live");
+		for (const [base, name] of [
+			[path.join(root, "independent"), "copy"],
+			[root, "neighbor"],
+		] as const) {
+			const clone = path.join(base, `${name}-${hashPath(repo)}`);
+			fs.mkdirSync(base, { recursive: true });
+			await $`git clone -q ${repo} ${clone}`.cwd(root).quiet();
+			const foreign = await answeredSession(clone);
+			await setSessionPinned(foreign.getSessionId(), true);
+		}
+
+		expect(await pickerIds(repo)).toEqual([moved.id]);
+		expect(await pickerIds(repo, "directory")).toEqual([]);
 	});
 
 	it.each([

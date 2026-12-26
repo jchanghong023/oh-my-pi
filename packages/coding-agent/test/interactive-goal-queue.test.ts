@@ -166,6 +166,46 @@ describe("InteractiveMode /goal-queue command", () => {
 		expect(remoteCommands.some(command => command.name === "goal-queue")).toBe(false);
 	}, 10_000);
 
+	it("does not run a recalled literal goal-queue command or let takeover clear the queue", async () => {
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			responses: [
+				async () => {
+					started.resolve();
+					await finish.promise;
+					return { content: ["The release still needs work."] };
+				},
+				{ content: ["Acknowledged."] },
+			],
+		});
+		h.session.agent.streamFn = mock.stream;
+		await submit(h, "/team");
+		const active = submit(h, `/task-goal set ${ACTIVE}`);
+		const literal = "/goal-queue clear";
+		const waiting = "Verify the rollout plan.";
+		try {
+			await started.promise;
+			await submit(h, `/goal-queue ${waiting}`);
+			h.mode.yellowChat = { on: true, command() {} };
+			await submit(h, literal);
+			expect(h.mode.composer.text()).toBe(literal);
+			pressKey(h.mode.shell, "ctrl+q");
+			expect(h.mode.composer.text()).toBe(literal);
+			h.mode.yellowChat = undefined;
+			await submit(h, `/queue ${literal}`);
+			pressKey(h.mode.shell, "alt+up");
+			await pressSubmit(h);
+			await submit(h, "/goal-queue");
+			await waitForRows(h, /1[.)]\s+Verify the rollout plan\./);
+		} finally {
+			finish.resolve();
+			await active;
+		}
+		await h.session.waitForIdle();
+		expect(requestText(mock.calls.at(-1)!.context)).toContain(literal);
+	}, 10_000);
+
 	it("does not send waiting objectives to the main model, tools, compaction, review, or history", async () => {
 		const inStream = Promise.withResolvers<void>();
 		const releaseStream = Promise.withResolvers<void>();

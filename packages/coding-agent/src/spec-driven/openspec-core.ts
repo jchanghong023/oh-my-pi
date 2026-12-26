@@ -8,25 +8,30 @@ export type { OpenSpecRequest } from "./openspec-request";
 interface OpenSpecCore {
 	runOpenSpec(cwd: string, request: OpenSpecRequest): Promise<unknown>;
 	setPackageSchemasDir(resolveDir: () => string): void;
+	findRepoPlanningRootSync(cwd: string): string | null;
+	getUserSchemasDir(): string;
 }
 
 const activeSchemasDir = new AsyncLocalStorage<string>();
 let openSpecCore: OpenSpecCore | undefined;
 
+export function bundledOpenSpecCore(): OpenSpecCore {
+	// Bun resolves this exact literal to the vendored source in builds and
+	// to the published in-process bundle in npm source installs.
+	return (openSpecCore ??= require("../../scripts/openspec-vendor-entry"));
+}
+
 export async function runBundledOpenSpec(
 	cwd: string,
 	agentDir: string | undefined,
 	request: OpenSpecRequest,
+	checkTargets?: () => void,
 ): Promise<unknown> {
 	const schemasDir = path.join(await getBundledOpenSpecRoot(agentDir), "schemas");
-	if (!openSpecCore) {
-		// Bun resolves this exact literal to the vendored source in builds and
-		// to the published in-process bundle in npm source installs.
-		const core: OpenSpecCore = require("../../scripts/openspec-vendor-entry");
-		// Install one resolver. Parallel sessions can use different agent caches
-		// without changing the schema path observed by in-flight operations.
-		core.setPackageSchemasDir(() => activeSchemasDir.getStore() ?? schemasDir);
-		openSpecCore = core;
-	}
-	return activeSchemasDir.run(schemasDir, openSpecCore.runOpenSpec, cwd, request);
+	checkTargets?.();
+	const core = bundledOpenSpecCore();
+	// Parallel sessions can use different agent caches without changing the
+	// schema path observed by in-flight operations.
+	core.setPackageSchemasDir(() => activeSchemasDir.getStore() ?? schemasDir);
+	return activeSchemasDir.run(schemasDir, core.runOpenSpec, cwd, request);
 }

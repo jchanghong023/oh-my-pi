@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
@@ -10,6 +10,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { lastSessionTransfer, packSession, unpackSession } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
 import { getBlobsDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { readArchiveEntries, writeArchive } from "@oh-my-pi/pi-utils/ar";
+import * as dirPaths from "@oh-my-pi/pi-utils/dirs";
 import { useTempAgentDir } from "./helpers/session-dirs-3";
 import { makeAssistantMessage } from "./session-manager/helpers";
 
@@ -90,6 +91,34 @@ describe("omp session pack/unpack archive", () => {
 		expect(isBlobRef(userImage(after)?.data ?? "")).toBe(true);
 		await resolveBlobRefsInEntries(after, new BlobStore(getBlobsDir()));
 		expect(userImage(after)?.data).toBe(IMAGE_DATA);
+	});
+
+	it("places the complete archive once when offline staging falls back before placement", async () => {
+		const { archive, id } = await packLaptopSession();
+		const blocked = path.join(dirs.dir, "blocked");
+		await Bun.write(blocked, "not a directory");
+		const primary = path.join(blocked, "cache");
+		const fallback = path.join(dirs.dir, "persistent-temp");
+		const profileCache = spyOn(dirPaths, "getAgentCacheDir").mockReturnValue(primary);
+		const fallbackPath = spyOn(dirPaths, "intranetFallbackPath").mockImplementation(file =>
+			file === primary ? fallback : undefined,
+		);
+		const offline = spyOn(dirPaths, "isCompanyOffline").mockReturnValue(true);
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		Object.defineProperty(process, "platform", { ...platform, value: "linux" });
+		try {
+			const result = await unpackSession(archive, { cwd: cloudCwd() });
+			expect(result).toMatchObject({ mode: "created", id });
+			const artifacts = result.sessionFile.slice(0, -".jsonl".length);
+			expect(await Bun.file(path.join(artifacts, "1.bash.log")).text()).toBe("build output");
+			expect(fs.readdirSync(fallback)).toEqual([]);
+			expect(await findSessionFiles(id)).toEqual([result.sessionFile]);
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+			offline.mockRestore();
+			fallbackPath.mockRestore();
+			profileCache.mockRestore();
+		}
 	});
 
 	it("rejects a tampered blob before writing anything", async () => {

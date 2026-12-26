@@ -4,6 +4,7 @@
 import * as path from "node:path";
 import { $env, APP_NAME, prompt } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
+import { parseContextLimit } from "../config/compaction-threshold";
 import type { MotionMode } from "../config/motion-presets";
 import type { ServiceTierOpenAISettingValue } from "../config/service-tier";
 import piSystemPrompt from "../prompts/system/pi.md" with { type: "text" };
@@ -152,6 +153,7 @@ export function validateGoalStartup(
 }
 
 const PARSE_DEPS: ParseDeps = {
+	parseContextLimit,
 	parseThinking: parseCliThinkingLevel,
 	normalizeToolNames,
 	thinkingEfforts: CLI_THINKING_LEVELS,
@@ -235,6 +237,9 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		const hasValue = next !== undefined && next !== PROFILE_BOOTSTRAP_BOUNDARY_ARG;
 		const valueLike = hasValue && (inlineValue || !next.startsWith("-"));
 		if (arg === "--tools") sawToolsFlag = true;
+		if (arg === "--pi" && inlineValue) {
+			throw new CliUsageError("--pi does not accept a value. Use --pi to enable it or omit it to disable it.");
+		}
 		if (arg === "--max-context" && !valueLike)
 			throw new CliUsageError("--max-context requires a token limit (e.g. 30k)");
 

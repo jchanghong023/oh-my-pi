@@ -9,14 +9,16 @@ import {
 	removeMCPServer,
 	setMcpServerEnabled,
 } from "../../mcp/config-writer";
-import { cfgMcpEnableProjectConfig } from "../../mcp/settings";
+import { normalizeMCPTransportError } from "../../mcp/errors";
 import { MCPManager } from "../../mcp/manager";
+import { analyzeAuthError } from "../../mcp/oauth-discovery";
 import {
 	findMcpServerForAuth,
 	MCPOAuthCancelledError,
 	McpReauthRefusalError,
 	reauthorizeMcpServer,
 } from "../../mcp/oauth-reauth";
+import { cfgMcpAllowedServers, cfgMcpEnableProjectConfig } from "../../mcp/settings";
 import type { MCPServerConfig, MCPServerConnection } from "../../mcp/types";
 import { parseCommandArgs } from "../../utils/command-args";
 import { openPath } from "../../utils/open";
@@ -39,17 +41,21 @@ const INVALID_SCOPE = "Invalid --scope value. Use project or user.";
 interface McpConfigEntry {
 	name: string;
 	config: MCPServerConfig;
-	scope: ConfigScope;
+	/** Writable config scope; absent for definitions known only through the manager. */
+	scope?: ConfigScope;
 	enabled: boolean;
 }
 
-/** Configured servers, project first: a project entry (even a disabled one) shadows a same-named user entry. */
-async function readMcpConfigEntries(runtime: SlashCommandRuntime): Promise<McpConfigEntry[]> {
+/** Project entries (including disabled ones) shadow user entries; include live discoveries absent from both. */
+async function readMcpConfigEntries(
+	runtime: Pick<SlashCommandRuntime, "cwd" | "settings" | "sdkMcpManager">,
+	includeDiscovered = true,
+): Promise<McpConfigEntry[]> {
+	const projectConfigEnabled = cfgMcpEnableProjectConfig.get(runtime.settings);
+	const allowed = runtime.sdkMcpManager === undefined ? [] : cfgMcpAllowedServers.get(runtime.settings);
 	const [userConfig, projectConfig] = await Promise.all([
 		readMCPConfigFile(getMCPConfigPath("user", runtime.cwd)),
-		cfgMcpEnableProjectConfig.get(runtime.settings)
-			? readMCPConfigFile(getMCPConfigPath("project", runtime.cwd))
-			: Promise.resolve(null),
+		projectConfigEnabled ? readMCPConfigFile(getMCPConfigPath("project", runtime.cwd)) : Promise.resolve(null),
 	]);
 	const overrideLists = mcpServerOverrideLists(userConfig);
 	const entries = new Map<string, McpConfigEntry>();
@@ -59,16 +65,28 @@ async function readMcpConfigEntries(runtime: SlashCommandRuntime): Promise<McpCo
 	] as const;
 	for (const [scope, servers] of scopes) {
 		for (const name in servers) {
-			if (entries.has(name)) continue;
+			if (entries.has(name) || (allowed.length > 0 && !allowed.includes(name))) continue;
 			const config = servers[name]!;
 			entries.set(name, { name, config, scope, enabled: isMcpServerEnabled(name, config, overrideLists) });
+		}
+	}
+	const manager = runtime.sdkMcpManager;
+	if (includeDiscovered && manager?.getCwd() === runtime.cwd) {
+		for (const name of manager.getAllServerNames()) {
+			if (entries.has(name) || (allowed.length > 0 && !allowed.includes(name))) continue;
+			if (!projectConfigEnabled && manager.getSource(name)?.level === "project") continue;
+			const config = manager.getServerConfig(name);
+			if (config) entries.set(name, { name, config, enabled: isMcpServerEnabled(name, config, overrideLists) });
 		}
 	}
 	return [...entries.values()];
 }
 
-async function getMcpConfiguredServers(runtime: SlashCommandRuntime): Promise<McpConfigEntry[]> {
-	return (await readMcpConfigEntries(runtime)).filter(entry => entry.enabled);
+export async function getMcpConfiguredServers(
+	runtime: Pick<SlashCommandRuntime, "cwd" | "settings" | "sdkMcpManager">,
+	includeDiscovered = true,
+): Promise<McpConfigEntry[]> {
+	return (await readMcpConfigEntries(runtime, includeDiscovered)).filter(entry => entry.enabled);
 }
 
 function parseMcpAddArgs(rest: string): ParsedMcpAddArgs | { error: string } {
@@ -165,25 +183,44 @@ async function listFromServers(
 	runtime: SlashCommandRuntime,
 	noun: "resources" | "prompts",
 	collect: (serverName: string, connection: MCPServerConnection) => Promise<string[]>,
-): Promise<undefined> {
-	const servers = await getMcpConfiguredServers(runtime);
+): Promise<SlashCommandResult> {
+	// Bulk listings probe persisted entries only, not processes that were discovered or mounted at runtime.
+	const servers = await getMcpConfiguredServers(runtime, false);
 	if (servers.length === 0) {
 		await runtime.output("No MCP servers configured.");
 		return;
 	}
 	const lines: string[] = [];
+	const failures: string[] = [];
 	for (const { name, config } of servers) {
 		try {
 			lines.push(...(await withPreparedMcpConnection(runtime, name, config, c => collect(name, c))));
-		} catch {
-			// unreachable server: skip silently
+		} catch (error) {
+			const remote = config.type === "http" || config.type === "sse";
+			const detail = normalizeMCPTransportError(error, { transport: remote ? "http" : "stdio", stage: "receive" });
+			const auth = remote && error instanceof Error && analyzeAuthError(error, config.url);
+			const hint =
+				auth && auth.requiresAuth
+					? `If this server uses OAuth, run /mcp reauth ${name}.`
+					: `Run /mcp test ${name} to check the connection.`;
+			const status =
+				detail.failure === "http_status" && typeof detail.code === "number"
+					? `HTTP ${detail.code}`
+					: auth && auth.requiresAuth
+						? "authorization failed"
+						: `${detail.failure.replaceAll("_", " ")} failure`;
+			failures.push(`${name}: ${status} — ${hint}`);
 		}
+	}
+	if (failures.length > 0) {
+		lines.push(`Could not list ${noun} from:`, ...failures);
+		return usage(lines.join("\n"), runtime);
 	}
 	await runtime.output(lines.length > 0 ? lines.join("\n") : `No ${noun} available on connected servers.`);
 }
 
 async function handleTestCommand(rest: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
-	const name = rest.split(/\s+/)[0]?.trim() ?? "";
+	const name = rest.trim();
 	if (!name) return usage("Usage: /mcp test <name>", runtime);
 	const server = (await getMcpConfiguredServers(runtime)).find(item => item.name === name);
 	if (!server) return usage(`Server "${name}" not found. Run /mcp list to see configured servers.`, runtime);
@@ -238,7 +275,7 @@ async function handleListCommand(runtime: SlashCommandRuntime): Promise<SlashCom
 				: entries
 						.map(
 							({ name, config, scope, enabled }) =>
-								`${name} | ${config.type ?? "stdio"} | ${enabled ? "enabled" : "disabled"} | ${describeServerLocation(config) ?? "(unknown)"} [${scope}]`,
+								`${name} | ${config.type ?? "stdio"} | ${enabled ? "enabled" : "disabled"} | ${describeServerLocation(config) ?? "(unknown)"} [${scope ?? "discovered"}]`,
 						)
 						.join("\n"),
 		);
@@ -252,13 +289,21 @@ async function handleEnableDisableCommand(
 	rest: string,
 	runtime: SlashCommandRuntime,
 ): Promise<SlashCommandResult> {
-	const name = rest.split(/\s+/)[0] ?? "";
+	const name = rest.trim();
 	if (!name) return usage(`Usage: /mcp ${verb} <name>`, runtime);
 	const enabled = verb === "enable";
+	const manager = enabled ? undefined : runtime.sdkMcpManager;
+	const allowed = cfgMcpAllowedServers.get(runtime.settings);
+	if (manager !== undefined && allowed.length > 0 && !allowed.includes(name)) {
+		return usage(`Server "${name}" is not allowed in this session.`, runtime);
+	}
 	try {
-		const entry = (await readMcpConfigEntries(runtime)).find(item => item.name === name);
-		const userPath = getMCPConfigPath("user", runtime.cwd);
-		if (!entry && enabled) {
+		const { cwd, settings } = runtime;
+		const entry = (await readMcpConfigEntries({ cwd, settings, sdkMcpManager: manager })).find(
+			item => item.name === name,
+		);
+		const userPath = getMCPConfigPath("user", cwd);
+		if (!entry && (enabled || manager !== undefined)) {
 			const [disabledList, enabledList] = await Promise.all([
 				readDisabledServers(userPath),
 				readEnabledServers(userPath),
@@ -272,13 +317,18 @@ async function handleEnableDisableCommand(
 			projectPath: cfgMcpEnableProjectConfig.get(runtime.settings)
 				? getMCPConfigPath("project", runtime.cwd)
 				: undefined,
-			sourcePath: entry ? getMCPConfigPath(entry.scope, runtime.cwd) : undefined,
+			sourcePath: entry?.scope ? getMCPConfigPath(entry.scope, runtime.cwd) : undefined,
 			name,
 			enabled,
 		});
-		await runtime.output(
-			`Server "${name}" ${enabled ? "enabled" : "disabled"}${entry ? ` (${entry.scope} config)` : ""}.`,
-		);
+		const appliedLive = manager && (await manager.disconnectDisabledServer(name, cwd));
+		if (appliedLive) await runtime.session.refreshMCPTools(manager.getTools());
+		const scope = entry?.scope ? ` (${entry.scope} config)` : "";
+		const pending =
+			!enabled && manager !== undefined && !appliedLive
+				? " Saved for future connections; any live connection is unchanged."
+				: "";
+		await runtime.output(`Server "${name}" ${enabled ? "enabled" : "disabled"}${scope}.${pending}`);
 	} catch (err) {
 		return usage(`Failed to ${verb} MCP server: ${errorMessage(err)}`, runtime);
 	}

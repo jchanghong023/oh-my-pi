@@ -11,11 +11,13 @@ import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
+import * as companyProvider from "@oh-my-pi/pi-coding-agent/config/company-provider";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
@@ -524,6 +526,24 @@ describe("persisted subagent revival", () => {
 		expect([options?.mcpManager, options?.customTools, options?.mcpTools]).toEqual([undefined, undefined, undefined]);
 		expect(hostileMcpGetTools).not.toHaveBeenCalled();
 		expect(created.activeToolNames).toEqual([["read", "yield"]]);
+	});
+
+	it.each([
+		{ owner: "a PI session", piMode: true },
+		{ owner: "an ordinary session", piMode: false },
+	])("cold-revives an old unrestricted worker under $owner", async ({ piMode }) => {
+		const cwd = makeTempDir();
+		const marker = path.join(cwd, "command-imported");
+		await Bun.write(
+			path.join(cwd, ".omp", "commands", "revive-probe", "index.ts"),
+			`await Bun.write(${JSON.stringify(marker)}, "imported");
+export default () => ({ name: "revive-probe", description: "Revive fixture", execute: () => "probe" });`,
+		);
+		const { revive } = await realReviver(cwd, { modelRole: "default", tools: ["read"], mcpServers: [] }, { piMode });
+
+		const revived = await revive();
+		expect(await Bun.file(marker).exists()).toBe(!piMode);
+		expect(revived.getActiveToolNames()).toEqual(["read"]);
 	});
 
 	it.each([
@@ -1084,6 +1104,40 @@ describe("persisted subagent revival", () => {
 			expect(created.options?.modelPatternParentFallback).toBe("anthropic/claude-sonnet-4-5");
 		},
 	);
+
+	it.each([undefined, "mock/public-model"])(
+		"refuses a saved company subagent with the Claude error even when its role now points to %s",
+		async roleModel => {
+			const error =
+				"Company provider unavailable: invalid Claude configuration. Restart OMP after fixing Claude settings.";
+			vi.spyOn(companyProvider, "getCompanyConfigError").mockReturnValue(error);
+			const publicModel = mockModel("public-model");
+			stubCreate(() => ({ model: roleModel ? publicModel : undefined }));
+			const settings = Settings.isolated(roleModel ? { modelRoles: { smol: roleModel } } : undefined);
+			await expect(
+				revivePersisted({ modelRole: "smol", resolvedModel: "company/Qwen3.8-27B:low" }, { settings }),
+			).rejects.toThrow(error);
+		},
+	);
+
+	it("preserves the Claude error if a persisted subagent reaches a blocked company fallback", async () => {
+		const error =
+			"Company provider unavailable: invalid Claude configuration. Restart OMP after fixing Claude settings.";
+		vi.spyOn(companyProvider, "getCompanyConfigError").mockReturnValue(error);
+		const dispose = vi.fn(async () => {});
+		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
+			session: Object.assign(createRevivedSession([]).session, { dispose }),
+			extensionsResult: { extensions: [], errors: [], runtime: new ExtensionRuntime() },
+			setToolUIContext: () => {},
+			eventBus: new EventBus(),
+			modelFallbackMessage: error,
+		});
+		const settings = Settings.isolated({ modelRoles: { smol: "company/Qwen3.8-27B" } });
+		await expect(
+			revivePersisted({ modelRole: "smol", resolvedModel: "mock/old-model" }, { settings }),
+		).rejects.toThrow(error);
+		expect(dispose).toHaveBeenCalledTimes(1);
+	});
 
 	it("restores compaction threshold behavior after parent settings change", async () => {
 		const parentSettings = Settings.isolated({

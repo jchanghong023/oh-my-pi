@@ -27,6 +27,7 @@ import {
 	cfgStartupSetupWizard,
 	cfgStatusLineCompactThinkingLevel,
 	cfgSteeringTarget,
+	cfgSymbolPreset,
 } from "./settings";
 
 /**
@@ -112,6 +113,10 @@ export const DEFAULT_CHANGES: readonly DefaultChange[] = [
 	}),
 	changed(cfgCompactionMethodOrder, ["remote", "snapcompact", "handoff", "spotlight", "shake", "smolscan", "soft"], {
 		unannounced: "Only swaps two fallback methods; whoever set an order chose it deliberately and keeps it.",
+	}),
+	changed(cfgSymbolPreset, "unicode", {
+		unannounced:
+			"Keep explicitly selected symbols. Automatic preserves the existing fallback for users without a preference.",
 	}),
 	changed(cfgComposerShape, "band", existingForkDefault),
 	changed(cfgStatusLineCompactThinkingLevel, true, existingForkDefault),

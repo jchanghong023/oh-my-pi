@@ -38,6 +38,7 @@ const YIELDING_DEFAULTS: Partial<Record<Keybinding, KeyId | readonly KeyId[]>> =
 	"app.thinking.toggle": "alt+p",
 	"app.plan.toggle": "shift+tab",
 	"app.model.selectTemporary": "ctrl+t",
+	"app.tools.activity": "f4",
 };
 
 /** Chords lowercased (config chords are case-insensitive) and deduplicated, in configured order. */
@@ -181,11 +182,6 @@ export class KeybindingsManager {
 	/** Whether the key event id `id` (a press) is bound to `action`, for models handed bare key ids. */
 	matchesId(id: string, action: Keybinding): boolean {
 		return this.#ids.get(action)?.has(id) ?? false;
-	}
-
-	/** An explicit binding or unbinding for `action`, not a resolved default. */
-	hasUserBinding(action: Keybinding): boolean {
-		return this.#userBindings[action] !== undefined;
 	}
 
 	/** The chords bound to `action`, lowercased as configured, primary first; empty when unbound. */

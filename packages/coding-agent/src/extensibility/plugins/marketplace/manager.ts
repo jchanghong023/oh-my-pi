@@ -10,7 +10,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { isEnoent, logger, pathIsWithin } from "@oh-my-pi/pi-utils";
+import { isCompanyOffline, isEnoent, logger, pathIsWithin } from "@oh-my-pi/pi-utils";
 import { expandTilde } from "../../../tools/path-utils";
 import { linkPluginDirectory } from "../directory-link";
 import { normalizePluginRuntimeConfig, writePluginRuntimeConfig } from "../runtime-config";
@@ -336,6 +336,18 @@ export class MarketplaceManager {
 		const pluginId = buildPluginId(name, marketplace);
 		const instReg = await readInstalledPluginsRegistry(registryPath);
 		const existing = getInstalledPlugin(instReg, pluginId);
+		if (isCompanyOffline() && sourcePath === undefined) {
+			const version = pluginEntry.version;
+			if (
+				existing?.length ||
+				(version &&
+					(await this.#hasInstalledCachePath(
+						getCachedPluginPath(this.#opts.pluginsCacheDir, marketplace, name, version),
+					)))
+			) {
+				throw new Error(`Cannot replace installed plugin "${pluginId}" from an online source in offline mode.`);
+			}
+		}
 		if (existing && existing.length > 0 && !force) {
 			throw new Error(`Plugin "${pluginId}" is already installed. Use force option to reinstall.`);
 		}
@@ -443,6 +455,14 @@ export class MarketplaceManager {
 			// resolves to the same dir, so cachePlugin would clobber it. Reject before
 			// replacing the cache, checking both scopes' installed registries.
 			const prospectiveCachePath = getCachedPluginPath(this.#opts.pluginsCacheDir, marketplace, name, version);
+			if (
+				tempCloneRoot &&
+				!pluginEntry.version &&
+				isCompanyOffline() &&
+				(await this.#hasInstalledCachePath(prospectiveCachePath))
+			) {
+				throw new Error(`Cannot replace installed plugin "${pluginId}" from an online source in offline mode.`);
+			}
 			const registriesToCheck =
 				otherRegistryPath && otherRegistryPath !== registryPath
 					? [targetReg, await readInstalledPluginsRegistry(otherRegistryPath)]
@@ -1168,6 +1188,24 @@ export class MarketplaceManager {
 			return this.#opts.projectInstalledRegistryPath;
 		}
 		return this.#opts.installedRegistryPath;
+	}
+
+	/** A remote install can overwrite an existing copy in the cache shared by all projects. */
+	async #hasInstalledCachePath(cachePath: string): Promise<boolean> {
+		const key = cachePath.toLowerCase();
+		const indexPath = getProjectRegistriesIndexPath(this.#opts.installedRegistryPath);
+		const paths = new Set(await readProjectRegistriesIndex(indexPath));
+		paths.add(path.resolve(this.#opts.installedRegistryPath));
+		if (this.#opts.projectInstalledRegistryPath) {
+			paths.add(path.resolve(this.#opts.projectInstalledRegistryPath));
+		}
+		for (const registryPath of paths) {
+			const { plugins } = await readInstalledPluginsRegistry(registryPath);
+			for (const pluginId in plugins) {
+				if (plugins[pluginId].some(entry => entry.installPath.toLowerCase() === key)) return true;
+			}
+		}
+		return false;
 	}
 
 	/** Records the cwd project registry in the user-level index so cache cleanup run elsewhere sees its installs. */

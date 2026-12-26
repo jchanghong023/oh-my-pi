@@ -731,6 +731,52 @@ describe("resolveModelOverrideWithAuthFallback", () => {
 		);
 	});
 
+	test.each(["@smol", "@smol:low"])(
+		"stops at a bare company ID selected by %s ahead of task fallbacks",
+		async role => {
+			const error = "Company provider unavailable: invalid Claude configuration.";
+			const spy = vi.spyOn(companyProvider, "getCompanyConfigError").mockReturnValue(error);
+			try {
+				const modelRegistry = registry({ deepseek: KEY, "opencode-zen": KEY });
+				const settings = Settings.isolated({
+					modelRoles: { smol: ["deepseek-v4-flash-public:high", TASK] },
+				});
+				await expect(resolveModelOverrideWithAuthFallback([role], PARENT, modelRegistry, settings)).rejects.toThrow(
+					error,
+				);
+				const earlier = await resolveModelOverrideWithAuthFallback(
+					[TASK, "DeepSeek-V4-Flash-public"],
+					PARENT,
+					modelRegistry,
+				);
+				expect(earlier.model).toBe(task);
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
+
+	test.each(["MiniMax-M2.7", "MiniMax-M2.7:high", "MiniMax-M2.7:high:low"])(
+		"preserves the public literal %s when a company role's effort selectors are stacked",
+		async id => {
+			const spy = vi
+				.spyOn(companyProvider, "getCompanyConfigError")
+				.mockReturnValue("Company provider unavailable.");
+			try {
+				const publicModel = mk("deepseek", id);
+				const result = await resolveModelOverrideWithAuthFallback(
+					["@smol:low"],
+					PARENT,
+					registry({ deepseek: KEY, "opencode-zen": KEY }, [publicModel, task, parent]),
+					Settings.isolated({ modelRoles: { smol: ["MiniMax-M2.7:high", TASK] } }),
+				);
+				expect(result.model).toBe(publicModel);
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
+
 	test("skips an authenticated model from a disabled provider", async () => {
 		const result = await resolveModelOverrideWithAuthFallback(
 			[TASK, PARENT],

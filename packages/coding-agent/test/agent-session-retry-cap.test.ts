@@ -2044,6 +2044,7 @@ describe("AgentSession retry delay cap", () => {
 					{ content: ["Invoice 73 was"], stopReason: "length" },
 					{ content: ["overcharged by"], stopReason: "length" },
 					{ content: ["three dollars."] },
+					{ content: ["## Overview\n\n## Findings"] },
 				],
 			},
 			"Review the invoice",
@@ -2057,6 +2058,10 @@ describe("AgentSession retry delay cap", () => {
 				.flatMap(message => message.content.flatMap(block => (block.type === "text" ? [block.text] : []))),
 		).toEqual([outline, "Invoice 73 was", "overcharged by"]);
 		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "three dollars." }]);
+
+		await turn(session, "Return only the two section headings, with no body.");
+		expect(requested).toHaveLength(6);
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "## Overview\n\n## Findings" }]);
 	});
 
 	it("recovers a reasoning-only length stop even if compaction is unavailable", async () => {

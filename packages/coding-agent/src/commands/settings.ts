@@ -51,6 +51,6 @@ export const cfgShareRedactSecrets = register({
 		tab: "interaction",
 		group: "Collab",
 		label: "Share Secret Redaction",
-		description: "Run the secret obfuscator over /share snapshots before upload (uses the secrets.* config)",
+		description: "Hide recognized secrets in built-in /share snapshots before upload, even when Hide Secrets is off",
 	},
 });

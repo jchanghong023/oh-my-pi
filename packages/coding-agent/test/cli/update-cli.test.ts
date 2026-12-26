@@ -323,9 +323,10 @@ describe("runUpdateCommand version source", () => {
 	});
 
 	it.skipIf(cnbHostBinary === undefined)(
-		"reports the CNB build as available when --force --check hits the published timestamp",
+		"checks only CNB metadata despite a saved Canary preference, and rejects explicit Canary",
 		async () => {
 			const ompPath = path.join(await isolatePath(), process.platform === "win32" ? "omp.exe" : "omp");
+			vi.spyOn(cfgUpdateChannel, "get").mockReturnValue("canary");
 			await Bun.write(ompPath, "#!/bin/sh\necho omp/1.0.0\n");
 			await fs.chmod(ompPath, 0o755);
 			const publishedAt = new Date("2026-10-02T00:00:00Z");
@@ -360,6 +361,10 @@ describe("runUpdateCommand version source", () => {
 			expect(logs.some(line => line.includes("New binary available") || line.includes("Forcing reinstall"))).toBe(
 				true,
 			);
+			await expect(runUpdateCommand({ force: true, check: true, channel: "canary" })).rejects.toThrow(
+				"Canary updates are unavailable for CNB standalone OMP",
+			);
+			expect(urlsOf(requests)).toEqual([metadataUrl]);
 		},
 	);
 
@@ -371,7 +376,7 @@ describe("runUpdateCommand version source", () => {
 		{ status: 404, body: "", error: "HTTP 404: file not available" },
 		{ status: 503, body: "", error: "HTTP 503: temporarily unavailable" },
 		{ status: 200, body: "the omp published file", error: "did not report a stable OMP version" },
-		{ cancel: true, status: 200, body: "the omp published file", error: "Update download cancelled" },
+		{ cancel: true, status: 200, body: "the omp published file", error: "Update cancelled by Ctrl+C" },
 		{ stall: true, status: 200, body: "", error: /timed? ?out/i },
 		{ cnb: true, status: 200, body: "not the published file", error: "Download digest mismatch" },
 	])(

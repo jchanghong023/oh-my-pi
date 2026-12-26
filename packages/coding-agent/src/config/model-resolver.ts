@@ -1504,6 +1504,8 @@ export function findUnavailableCompanySelector(
 		settings?: Settings;
 		allowedProvider?: string | null;
 		scopeCatalog?: () => Model<Api>[];
+		/** Live routing candidates used to disambiguate a new bare ID. */
+		bareIdLookup?: ModelLookupRegistry;
 		saved?: boolean;
 	} = {},
 ): { index: number; selector: string; error: string } | undefined {
@@ -1527,11 +1529,30 @@ export function findUnavailableCompanySelector(
 				(!scopedCompanyModels || parseModelPattern(selector, scopedCompanyModels).model !== undefined)
 			);
 		}
-		// Historical sessions can contain bare IDs. New selections still follow normal provider matching.
-		if (!options.saved) return false;
-		const { base } = splitThinkingSuffix(splitSpeedSuffix(selector).base, -1, MAX_THINKING_SUFFIX_OPTIONS);
-		const id = base.toLowerCase();
-		return seedModels(COMPANY_PROVIDER_ID).some(model => model.id.toLowerCase() === id);
+		if (!options.saved && !options.bareIdLookup) return false;
+		const trimmed = selector.trim();
+		const companyModels = scopedCompanyModels ?? seedModels(COMPANY_PROVIDER_ID);
+		const literalId = trimmed.toLowerCase();
+		const candidateIds = [literalId];
+		let candidate = splitSpeedSuffix(trimmed).base;
+		for (;;) {
+			const id = candidate.toLowerCase();
+			if (id !== literalId) candidateIds.push(id);
+			if (companyModels.some(model => model.id.toLowerCase() === id)) break;
+			// Like normal matching, check each literal ID before peeling off
+			// another effort suffix (role expansion can stack them).
+			const { base, level } = splitThinkingSuffix(candidate, -1, MAX_THINKING_SUFFIX_OPTIONS);
+			if (!level) return false;
+			candidate = base;
+		}
+		// Saved bare IDs predate provider-qualified persistence. For new
+		// selections, a literal match at any step keeps normal matching.
+		return (
+			options.saved === true ||
+			!options.bareIdLookup
+				?.getAvailable()
+				.some(model => model.provider !== COMPANY_PROVIDER_ID && candidateIds.includes(lowerModelKeys(model).id))
+		);
 	});
 	return index < 0 ? undefined : { index, selector: selectors[index]!, error };
 }
@@ -2140,6 +2161,7 @@ export async function resolveModelOverrideWithAuthFallback(
 	const companyBlock = findUnavailableCompanySelector(configuredPatterns, {
 		settings,
 		allowedProvider: options?.allowedProvider,
+		bareIdLookup: options?.exactOnly ? undefined : lookupRegistry,
 	});
 	const usablePatterns = companyBlock ? configuredPatterns.slice(0, companyBlock.index) : configuredPatterns;
 	const primary = resolveModelOverride(

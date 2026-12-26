@@ -941,6 +941,8 @@ export interface StreamOptions {
 	maxInFlightRequests?: Record<string, number>;
 	/** Called after the provider slot is acquired, before each model dispatch; throwing refuses that attempt. */
 	beforeDispatch?: () => void;
+	/** @internal Commits the caller's chat inputs after slot acquisition and the dispatch guard, not for probes. */
+	beforePromptDispatch?: () => void;
 	/** @internal Keep the in-flight permit until a provider's bounded terminal drain finishes. */
 	waitForTerminalDrain?: boolean;
 	/**

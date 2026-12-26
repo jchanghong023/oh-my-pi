@@ -1,6 +1,7 @@
 import { getSkillSlashCommandName, parseSkillInvocation } from "./extensibility/skills";
 import type { MCPManager } from "./mcp";
 import { reconnectMcpManagerServer } from "./mcp/oauth-reauth";
+import { ownedSessionMcpManagers } from "./mcp/session-ownership";
 import { createSkillPromptMessage } from "./modes/skill-command";
 import type { AgentSession } from "./session/agent-session";
 import type { PromptOptions } from "./session/agent-session-types";
@@ -12,7 +13,7 @@ import {
 	buildModelRoleCompletions,
 } from "./slash-commands/builtin-completions";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL, lookupBuiltinSlashCommand } from "./slash-commands/builtin-registry";
-import { isTuiOnlyMcpSubcommand } from "./slash-commands/helpers/mcp";
+import { getMcpConfiguredServers, isTuiOnlyMcpSubcommand } from "./slash-commands/helpers/mcp";
 import { parseSlashCommand } from "./slash-commands/helpers/parse";
 import type { SlashCommandSpec, SubcommandDef } from "./slash-commands/types";
 import { createSdkTeamController, type SdkTeamExitConfirmation } from "./work-modes/sdk-team";
@@ -43,7 +44,7 @@ export interface SessionCommandResult {
 export interface SessionCommandsOptions {
 	/** Omit to decline exit while Team has active work. */
 	confirmTeamExit?: SdkTeamExitConfirmation;
-	/** Pass the manager returned by createAgentSession when managing live MCP servers. */
+	/** Pass the session's manager to use it for reauthorization. */
 	mcpManager?: MCPManager;
 }
 
@@ -66,9 +67,15 @@ export async function createSessionCommands(
 ): Promise<SessionCommands> {
 	const team = await createSdkTeamController(session, options.confirmTeamExit, promptUser);
 	const mcpManager = options.mcpManager;
+	const ownedMcpManager = ownedSessionMcpManagers.get(session);
+	const sdkMcpManager = mcpManager && mcpManager !== ownedMcpManager ? null : (ownedMcpManager ?? null);
 	const getCwd = () => session.sessionManager.getCwd();
 	const completeEffort = buildEffortArgumentCompletions(() => session);
 	const completeModelRole = buildModelRoleCompletions(session.settings);
+	const getMcpTestServerNames = async () =>
+		(await getMcpConfiguredServers({ cwd: getCwd(), settings: session.settings, sdkMcpManager })).map(
+			({ name }) => name,
+		);
 	const skillsEnabled = () => session.skillsSettings?.enableSkillCommands === true;
 
 	function availableSubcommands(command: SlashCommandSpec): SubcommandDef[] | undefined {
@@ -133,7 +140,7 @@ export async function createSessionCommands(
 			command.name === "effort"
 				? completeEffort(args)
 				: command.name === "mcp" && subcommands
-					? await buildMcpArgumentCompletions(subcommands, { mcpManager }, getCwd)(args)
+					? await buildMcpArgumentCompletions(subcommands, { mcpManager }, getCwd, getMcpTestServerNames)(args)
 					: subcommands
 						? buildArgumentCompletions(subcommands, { optional: command.subcommandOptional })(args)
 						: command.modelArgument
@@ -207,6 +214,7 @@ export async function createSessionCommands(
 				output: report,
 				refreshCommands: () => {},
 				reloadMcpServers: session.canReloadMCPServers ? () => session.reloadMCPServers() : null,
+				sdkMcpManager,
 				reloadPlugins: restartExtensions => session.reloadSources(restartExtensions),
 				mcpManager,
 				reconnectMcpServer: mcpManager

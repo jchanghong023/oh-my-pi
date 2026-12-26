@@ -2,6 +2,8 @@ import { afterEach, describe, expect, mock, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { closeSessionIndex, recordSessionTitle } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import {
 	computeDefaultSessionDir,
 	computeDefaultSessionDirAsync,
@@ -12,6 +14,7 @@ import {
 	writeTerminalBreadcrumb,
 } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { setSessionPinned } from "@oh-my-pi/pi-coding-agent/session/session-pins";
 import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getTerminalId } from "@oh-my-pi/pi-coding-agent/utils/ttyid";
 import {
@@ -25,6 +28,7 @@ import {
 import * as nativePath from "@oh-my-pi/pi-natives/path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { resolveEquivalentPath } from "@oh-my-pi/pi-utils/dirs";
+import { makeAssistantMessage } from "./session-manager/helpers";
 
 const cleanup: string[] = [];
 const originalAgentDir = getAgentDir();
@@ -349,7 +353,7 @@ describe("worktree session directories", () => {
 		expect(listing.accept(path.join(worktreeDir, "root.jsonl"), worktree)).toBe(true);
 		expect(listing.accept(numericFile, path.join(worktree, "2"))).toBe(false);
 		expect(listing.accept(allocatedFile, allocated)).toBe(true);
-		expect(listing.accept(legacyFile, "")).toBe(true);
+		expect(listing.accept(legacyFile, "")).toBe(false);
 		expect(listing.accept(legacyFile, undefined)).toBe(false);
 
 		const primarySubdir = path.join(repo, "2");
@@ -363,7 +367,109 @@ describe("worktree session directories", () => {
 		expect(fromSubdir.dirs).toContain(numericDir);
 		expect(fromSubdir.accept(numericFile, path.join(worktree, "2"))).toBe(true);
 		expect(fromSubdir.accept(allocatedFile, allocated)).toBe(false);
-		expect(fromSubdir.accept(legacyFile, "")).toBe(true);
+		expect(fromSubdir.accept(legacyFile, "")).toBe(false);
+	});
+
+	test("finds and relocates sessions from a removed worktree after its base is no longer known", async () => {
+		const root = fs.realpathSync(makeTempDir("omp-worktree-old-base-"));
+		const repo = path.join(root, "repo");
+		const oldBase = path.join(root, "old-wt");
+		fs.mkdirSync(repo);
+		fs.mkdirSync(oldBase);
+		await Bun.$`git init -q`.cwd(repo).quiet();
+		await Bun.$`git -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit -q --allow-empty --no-verify -m init`
+			.cwd(repo)
+			.quiet();
+		const source = path.join(oldBase, "linked");
+		const primaryRoot = vcs.git(repo)?.primaryRoot() ?? repo;
+		const worktree = path.join(oldBase, `wt-gone-${hashPath(primaryRoot)}`);
+		await Bun.$`git worktree add -q --detach ${source} HEAD`.cwd(repo).quiet();
+		await Bun.$`git worktree add -q --detach ${worktree} HEAD`.cwd(source).quiet();
+
+		useAgentDir();
+		const primaryDir = sessionDirForCwd(repo);
+		const session = SessionManager.create(worktree);
+		try {
+			session.appendMessage({ role: "user", content: "Work recorded in the old worktree", timestamp: 1 });
+			session.appendMessage(makeAssistantMessage());
+			await session.flush();
+		} finally {
+			await session.close();
+		}
+		await Bun.$`git worktree remove ${worktree}`.cwd(repo).quiet();
+		await Bun.$`git worktree remove ${source}`.cwd(repo).quiet();
+
+		const settings = Settings.isolated({ "worktree.base": path.join(root, "new-wt") });
+		try {
+			const picker = await SessionManager.listForPicker(repo, primaryDir, undefined, "repo", settings);
+			const listed = await picker.complete;
+			expect(listed.map(({ id, cwd }) => [id, cwd])).toEqual([[session.getSessionId(), worktree]]);
+			expect(await SessionManager.isStrandedIn(listed[0], repo, primaryDir, settings)).toBe(true);
+			await (await SessionManager.openRelocated(listed[0].path, worktree, repo, primaryDir)).close();
+			expect((await SessionManager.list(repo, primaryDir)).map(({ id, cwd }) => [id, cwd])).toEqual([
+				[session.getSessionId(), repo],
+			]);
+		} finally {
+			closeSessionIndex();
+		}
+	});
+
+	test("only treats matching folders of known or removed worktrees as siblings", async () => {
+		const root = fs.realpathSync(makeTempDir("omp-worktree-scope-"));
+		const repo = path.join(root, "repo");
+		const target = path.join(repo, "packages", "api");
+		fs.mkdirSync(target, { recursive: true });
+		await Bun.$`git init -q`.cwd(repo).quiet();
+		const hash = hashPath(vcs.git(repo)?.primaryRoot() ?? repo);
+		const removed = path.join(root, `gone-${hash}`);
+		const matching = path.join(removed, "packages", "api");
+		const colliding = path.join(removed, "packages-api");
+		const unrelated = path.join(root, "unrelated", `clone-${hash}`, "packages", "api");
+		const unregisteredNeighbor = path.join(root, `clone-${hash}`, "packages", "api");
+		const sessionsRoot = path.join(root, "sessions");
+		const dir = sessionDirForCwd(target, sessionsRoot);
+		const bucket = sessionDirForCwd(matching, sessionsRoot);
+		expect(bucket).toBe(sessionDirForCwd(colliding, sessionsRoot));
+		fs.mkdirSync(bucket, { recursive: true });
+		for (const folder of [unrelated, unregisteredNeighbor]) {
+			fs.mkdirSync(folder, { recursive: true });
+			fs.mkdirSync(sessionDirForCwd(folder, sessionsRoot), { recursive: true });
+		}
+
+		const listing = await worktreeSessionListing(target, dir);
+		expect(listing.dirs).toContain(bucket);
+		const neighborFile = path.join(sessionDirForCwd(unregisteredNeighbor, sessionsRoot), "session_neighbor.jsonl");
+		const unrelatedFile = path.join(sessionDirForCwd(unrelated, sessionsRoot), "session_unrelated.jsonl");
+		expect(listing.accept(neighborFile, unregisteredNeighbor)).toBe(false);
+		expect(listing.accept(unrelatedFile, unrelated)).toBe(false);
+		const matchingSession = { path: path.join(bucket, "session_matching.jsonl"), cwd: matching };
+		const collidingSession = { path: path.join(bucket, "session_colliding.jsonl"), cwd: colliding };
+		expect(listing.accept(matchingSession.path, matchingSession.cwd)).toBe(true);
+		expect(listing.accept(collidingSession.path, collidingSession.cwd)).toBe(false);
+		expect(await SessionManager.isStrandedIn(matchingSession, target, dir)).toBe(true);
+		expect(await SessionManager.isStrandedIn(collidingSession, target, dir)).toBe(false);
+
+		useAgentDir();
+		try {
+			for (const [id, file, cwd] of [
+				["matching", matchingSession.path, matching],
+				["colliding", collidingSession.path, colliding],
+				["neighbor", neighborFile, unregisteredNeighbor],
+				["unrelated", unrelatedFile, unrelated],
+			] as const) {
+				writeFile(file, `${JSON.stringify({ type: "session", id, cwd, title: id })}\n`);
+				recordSessionTitle(id, id);
+			}
+			await setSessionPinned("unrelated", true);
+			await setSessionPinned("neighbor", true);
+			const picker = await SessionManager.listForPicker(target, dir);
+			expect(picker.sessions.map(session => session.id)).toEqual(["matching"]);
+			expect((await picker.complete).map(session => session.id)).toEqual(["matching"]);
+			const all = await SessionManager.listAllForPicker(new FileSessionStorage(), sessionsRoot);
+			expect((await all.complete).some(session => session.id === "unrelated")).toBe(true);
+		} finally {
+			closeSessionIndex();
+		}
 	});
 });
 

@@ -53,7 +53,7 @@ export function HotkeysSheet(props: HotkeysSheetProps): JSXNode {
 				if (act === "close") props.onClose();
 			}}
 		>
-			{hotkeyGroups(props.keybindings).map((group, index) => (
+			{hotkeyGroups(props.keybindings, "native").map((group, index) => (
 				<section key={`g${index}`} head={group.title} role="omp.hotkeys.group">
 					<table
 						role="omp.hotkeys.table"

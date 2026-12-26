@@ -11,6 +11,7 @@
 bash <<'JCH_IME_ENV'
 set -u
 echo "JCH_IME_PLATFORM: $(uname -srm 2>/dev/null || echo unknown)"
+printf 'JCH_IME_HOST: %s\n' "$(uname -n 2>/dev/null)"
 echo "JCH_IME_DISTRO:"
 sed -n 's/^PRETTY_NAME=//p; s/^NAME=//p; s/^VERSION_ID=//p' /etc/os-release 2>/dev/null | head -3
 printf 'JCH_IME_SESSION: DISPLAY=%s WAYLAND_DISPLAY=%s XDG_SESSION_TYPE=%s XDG_CURRENT_DESKTOP=%s TERM=%s SHELL=%s\n' "${DISPLAY-}" "${WAYLAND_DISPLAY-}" "${XDG_SESSION_TYPE-}" "${XDG_CURRENT_DESKTOP-}" "${TERM-}" "${SHELL-}"
@@ -39,22 +40,22 @@ JCH_IME_ENV
 
 ## 第二步：报告并取得明确确认
 
-在未做任何修改的前提下，向我报告实际结果：系统与发行版、用户与 UID、当前 DISPLAY 及会话类型、父进程（`JCH_IME_PARENT`，不一定是终端模拟器）、IBus 路径与版本、检测到的 IBus 中文组件，以及是否存在当前用户的 IBus daemon。MUST 把 CentOS 7、GNOME Terminal、IBus 1.5.17 和 `libpinyin` 当作待核实参考，而不是本次检测结论。
+在未做任何修改的前提下，向我报告实际结果：主机名（`JCH_IME_HOST`）、系统与发行版、用户与 UID、当前 DISPLAY 及会话类型、父进程（`JCH_IME_PARENT`，不一定是终端模拟器）、IBus 路径与版本、检测到的 IBus 中文组件，以及是否存在当前用户的 IBus daemon。MUST 把 CentOS 7、GNOME Terminal、IBus 1.5.17 和 `libpinyin` 当作待核实参考，而不是本次检测结论。
 
 随后逐项请求我的明确确认：
 
-1. 目标是我当前所在的 Linux 机器、当前用户和当前 `DISPLAY` 的终端会话；
+1. 目标是我原窗口所在的终端会话，且主机名、UID 和 `DISPLAY` 与上面报告的具体值一致；
 2. 允许在该会话执行一次普通 `ibus restart`，并切回中文引擎。同一 daemon 的其他窗口会短暂中断输入，未提交的预编辑文字可能丢失。
 
-只有这些权限都得到我的明确确认后，才能进入第三步。目标有歧义、用户或 DISPLAY 不匹配、权限未确认时，MUST 停留在只读诊断并说明缺少哪项确认，NEVER 尝试恢复或提权。诊断结果和拟执行范围必须先告诉我，不能把“先跑一下看看”当作已授权。正常重启无效时，结束进程、重建 daemon 或任何提权都需要针对具体动作重新确认，不能沿用本次授权。
+只有这些权限都得到我的明确确认后，才能进入第三步。目标不明、主机名、UID 或 DISPLAY 缺失或不匹配、权限未确认时，MUST 停留在只读诊断并说明原因，NEVER 尝试恢复或提权。诊断结果和拟执行范围必须先告诉我，不能把“先跑一下看看”当作已授权。正常重启无效时，结束进程、重建 daemon 或任何提权都需要针对具体动作重新确认，不能沿用本次授权。
 
 ## 第三步：授权后尝试正常恢复
 
-仅在第二步得到明确确认后，使用下面的恢复块。它先重新核对当前 UID、当前 DISPLAY、唯一 daemon、地址文件归属和中文引擎，再请求一次 `ibus restart`、重新发现实时总线并切回、核验 `libpinyin`。`JCH_IME_CONFIRMED=1` 只能在用户明确确认后由本次调用设置；恢复块本身也会在缺少该标记时拒绝操作。
+仅在第二步明确确认后，MUST 用我确认的主机名、UID 和 DISPLAY 替换下方三个占位符，作为正确 shell 引用的字面参数传入。NEVER 在恢复调用中重新读取环境来填参数或覆盖 DISPLAY 来绕过核对。脚本先核对已确认的目标，再检查唯一 daemon、地址文件和中文引擎，最多请求一次 `ibus restart`。目标变化时，MUST 重新只读诊断并取得确认。
 
 ```bash
-JCH_IME_CONFIRMED=1 bash <<'JCH_IME_BASH'
-PYTHONIOENCODING=utf-8 python3 - <<'JCH_IME_PY'
+JCH_IME_CONFIRMED=1 bash -s -- '<已确认主机名>' '<已确认UID>' '<已确认DISPLAY>' <<'JCH_IME_BASH'
+PYTHONIOENCODING=utf-8 python3 - "$@" <<'JCH_IME_PY'
 import os
 import re
 import shutil
@@ -83,10 +84,13 @@ if sys.platform != "linux":
 display = os.environ.get("DISPLAY", "")
 if not display_key(display):
     fail("缺少有效 X11 DISPLAY；请从发生故障的图形终端启动 OMP，不猜测其他会话。")
+host = os.uname().nodename
+uid = os.getuid()
+if not host or sys.argv[1:] != [host, str(uid), display]:
+    fail("当前主机名、UID 或 DISPLAY 与已确认目标不符；未操作输入法。请重新执行只读诊断并确认。")
 ibus = shutil.which("ibus")
 if not ibus:
     fail("未找到 ibus 命令；未安装或切换输入法框架。")
-uid = os.getuid()
 
 
 def daemon_environment(pid):
@@ -128,9 +132,9 @@ else:
             pass
     if not machine_id or not env.get("HOME"):
         fail("无法确定实时 IBus 地址文件；未操作。")
-    host, number = display_key(display).rsplit(":", 1)
+    display_host, number = display_key(display).rsplit(":", 1)
     config = env.get("XDG_CONFIG_HOME") or str(Path(env["HOME"]) / ".config")
-    bus_file = Path(config) / "ibus" / "bus" / (machine_id + "-" + (host or "unix") + "-" + number)
+    bus_file = Path(config) / "ibus" / "bus" / (machine_id + "-" + (display_host or "unix") + "-" + number)
 
 
 def current_bus(expected_pid=None):
@@ -158,7 +162,7 @@ try:
     engines = run(["list-engine", "--name-only"], child_env)
     if engines.returncode or "libpinyin" not in engines.stdout.splitlines():
         fail("当前 IBus 无法连接或没有 libpinyin；未重启，不安装软件。")
-    print("JCH_IME_TARGET: uid=%d pid=%d DISPLAY=%s engine=libpinyin" % (uid, pid, display), flush=True)
+    print("JCH_IME_TARGET: host=%s uid=%d pid=%d DISPLAY=%s engine=libpinyin" % (host, uid, pid, display), flush=True)
     restarted = run(["restart"], child_env)
     if restarted.returncode:
         fail("ibus restart 失败；保留现场，不强制结束进程。")

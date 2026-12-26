@@ -35,6 +35,28 @@ const gateway: StatusFacts = {
 };
 
 describe("status line model segment", () => {
+	it("preserves an explicitly chosen provider and model ID on a 100-column compact footer", () => {
+		const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "unicode" }));
+		const id = "company/payment-confirmation-v2";
+		const facts = { ...gateway, model: { ...gateway.model!, id } };
+		createRoot(dispose => {
+			try {
+				const { preview } = createStatusLine({
+					settings: () => ({
+						segmentOptions: { model: { display: "id", showProvider: true, maxLength: 45 } },
+					}),
+					facts: () => facts,
+					placement: () => ({ bar: "full", gap: false, autocomplete: false }),
+					compactColumns: () => 100,
+				});
+				const [row] = paintNode(env, preview(undefined), 100).rows;
+				expect(Bun.stripANSI(row ?? "")).toContain(`openrouter/${id}`);
+			} finally {
+				dispose();
+			}
+		});
+	});
+
 	const bare: StatusFacts = { ...opus, model: { id: "claude-opus-4-8", name: "Claude Opus 4.8", thinking: true } };
 	const unnamed: StatusFacts = { ...opus, model: { id: "glm-5", name: "glm-5", thinking: false } };
 	const custom: StatusFacts = {

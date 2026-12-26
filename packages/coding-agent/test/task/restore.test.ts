@@ -303,6 +303,152 @@ describe("restoreSession (omp --restore)", () => {
 		await active.close();
 	});
 
+	it.each([false, true])("restores through a one-slot quota (cancel parent: %s)", async cancelParent => {
+		tempDir = TempDir.createSync("pi-restore-queued-");
+		const cwd = tempDir.path();
+		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		const mainFile = main.getSessionFile()!;
+		setSystemTime(new Date("2026-10-12T00:00:00Z"));
+		recordSessionActivation(main);
+		setSystemTime(new Date("2026-10-12T00:01:00Z"));
+		const cut = await writeSubagent(mainFile, cwd, "Cut", cutOff, undefined, "call_cut");
+		await writeSubagent(cut, cwd, "Kid", cutOff, undefined, "call_kid");
+		await main.ensureOnDisk();
+		await main.close();
+		const active = await SessionManager.open(mainFile);
+		setSystemTime();
+
+		const jobs = new AsyncJobManager({ maxRunningJobs: 1 });
+		manager = jobs;
+		const letChildFinish = Promise.withResolvers<void>();
+		const parentStarted = Promise.withResolvers<void>();
+		const letParentSubscribe = Promise.withResolvers<void>();
+		const received: string[] = [];
+		const followUp = vi
+			.spyOn(executorModule, "runSubagentFollowUpTurn")
+			.mockImplementation(async ({ id, signal }) => {
+				if (id === "Kid") {
+					await letChildFinish.promise;
+				} else {
+					parentStarted.resolve();
+					await letParentSubscribe.promise;
+					signal?.throwIfAborted();
+					jobs.registerDeliverySink("Cut", jobId => {
+						received.push(jobId);
+					});
+				}
+				return taskResult(id, id, { agentSource: "user", output: `result from ${id}` });
+			});
+		const restoreTurn = vi.fn(async () => {
+			expect(jobs.getJob("Kid")?.queued).toBe(false);
+			expect(jobs.getJob("Cut")?.queued).toBe(true);
+			expect(jobs.availableSlots).toBe(0);
+			return true;
+		});
+		const session = {
+			sessionManager: active,
+			asyncJobManager: jobs,
+			settings: Settings.isolated(),
+			restoreInterruptedTurn: restoreTurn,
+		} as unknown as AgentSession;
+
+		try {
+			expect(await restoreSession(session)).toEqual({ turn: true, subagents: ["Cut", "Kid"] });
+			expect(restoreTurn).toHaveBeenCalledWith({ call_cut: ["Cut"] });
+			expect(followUp.mock.calls.map(([opts]) => opts.id)).toEqual(["Kid"]);
+			letChildFinish.resolve();
+			await parentStarted.promise;
+			expect(jobs.getJob("Kid")?.resultText).toContain("result from Kid");
+			expect(jobs.isDeliveryPending("Kid")).toBe(true);
+			if (cancelParent) expect(jobs.cancel("Cut")).toBe(true);
+			letParentSubscribe.resolve();
+			await jobs.waitForAll();
+			expect(await jobs.drainDeliveries({ timeoutMs: 1000 })).toBe(true);
+			if (cancelParent) {
+				jobs.registerDeliverySink("Cut", jobId => {
+					received.push(jobId);
+				});
+				expect(await jobs.drainDeliveries({ timeoutMs: 1000 })).toBe(true);
+			}
+			expect(jobs.getJob("Cut")?.status).toBe(cancelParent ? "cancelled" : "completed");
+			expect(received).toEqual(cancelParent ? [] : ["Kid"]);
+		} finally {
+			letChildFinish.resolve();
+			letParentSubscribe.resolve();
+			await active.close();
+		}
+	});
+
+	it("drops a killed queued revival across restarts and admits another immediately when capacity grows", async () => {
+		tempDir = TempDir.createSync("pi-restore-pending-");
+		const cwd = tempDir.path();
+		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		const mainFile = main.getSessionFile()!;
+		setSystemTime(new Date("2026-10-12T00:00:00Z"));
+		recordSessionActivation(main);
+		setSystemTime(new Date("2026-10-12T00:01:00Z"));
+		const children = ["Cut", "Later", "Kid", "Fresh"];
+		for (const id of children) await writeSubagent(mainFile, cwd, id, cutOff, undefined, `call_${id}`);
+		await main.ensureOnDisk();
+		await main.close();
+		setSystemTime();
+
+		const active = await SessionManager.open(mainFile);
+		const jobs = new AsyncJobManager({ maxRunningJobs: 1 });
+		manager = jobs;
+		const letRunningFinish = Promise.withResolvers<void>();
+		const firstTwo = Promise.withResolvers<void>();
+		const started: string[] = [];
+		vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async ({ id }) => {
+			started.push(id);
+			if (started.length === 2) firstTwo.resolve();
+			await letRunningFinish.promise;
+			return taskResult(id, id);
+		});
+		const session = {
+			sessionManager: active,
+			asyncJobManager: jobs,
+			settings: Settings.isolated(),
+			restoreInterruptedTurn: async () => true,
+		} as unknown as AgentSession;
+
+		let killed: string;
+		try {
+			await restoreSession(session);
+			const parked = jobs.getRunningJobs().filter(job => job.queued);
+			expect(parked).toHaveLength(3);
+			const [discarded, waiting, postponed] = parked;
+			killed = discarded!.id;
+			expect(jobs.cancel(killed)).toBe(true);
+			await discarded!.promise;
+			expect(
+				await Bun.file(getAgentTombstonePath(path.join(mainFile.slice(0, -6), `${killed}.jsonl`))).exists(),
+			).toBe(true);
+			jobs.getTaskConcurrencyOverride = () => 2;
+			jobs.notifyTaskConcurrencyChanged();
+			await firstTwo.promise;
+			expect(started[1]).toBe(waiting!.id);
+			expect(jobs.getJob(started[0]!)?.status).toBe("running");
+			expect(postponed?.queued).toBe(true);
+		} finally {
+			// Shutdown leaves the still-queued task eligible for the next restore.
+			const disposal = jobs.dispose();
+			letRunningFinish.resolve();
+			await disposal;
+			await active.close();
+		}
+		const restarted = await createRoot(await SessionManager.open(mainFile));
+		try {
+			const result = await restoreSession(restarted);
+			expect(result.subagents.sort()).toEqual(children.filter(id => id !== killed).sort());
+			const restartedJobs = restarted.asyncJobManager;
+			if (!restartedJobs) throw new Error("Expected the restarted session to own a job manager");
+			await restartedJobs.waitForAll();
+		} finally {
+			await restarted.dispose();
+		}
+	});
+
 	it("keeps the full revival set if recovery stops between child registrations", async () => {
 		tempDir = TempDir.createSync("pi-restore-revival-crash-");
 		const cwd = tempDir.path();

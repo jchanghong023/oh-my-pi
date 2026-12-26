@@ -1,7 +1,7 @@
 /**
  * `omp models` — list (`ls`, default), search (`find <substring>`), and `refresh` available models.
- * `ls`/`find` use the cache when fresh (`online-if-uncached`); only `refresh` forces the network
- * (`online`), the supported replacement for deleting `~/.omp/models.db` when the 24h cache lags.
+ * `ls`/`find` use the cache when fresh (`online-if-uncached`); in ordinary mode `refresh` forces the
+ * network (`online`), the supported replacement for deleting `~/.omp/models.db` when the 24h cache lags.
  */
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
@@ -302,7 +302,9 @@ export async function runModelsCommand({ action, pattern, flags }: ModelsCommand
 	const settings = await Settings.init({ cwd, configFiles: flags.config });
 	// Canonical company-lane init: OMP_OFFLINE only, before the registry composes
 	// provider rows. Runtime role defaults are non-persistent.
-	await initializeModelLane(settings, undefined, warning => process.stderr.write(`${chalk.yellow(warning)}\n`));
+	const intranetMode = await initializeModelLane(settings, undefined, warning =>
+		process.stderr.write(`${chalk.yellow(warning)}\n`),
+	);
 	const authStorage = await discoverAuthStorage(undefined, { settings });
 	const refresh = action === "refresh";
 	// Listing is metadata-only: never run `!command` API keys or headers. Only an
@@ -311,7 +313,11 @@ export async function runModelsCommand({ action, pattern, flags }: ModelsCommand
 	try {
 		const modelRegistry = new ModelRegistry(authStorage);
 		if (refresh && !flags.json && process.stderr.isTTY) {
-			process.stderr.write("Refreshing models from all providers…\n");
+			process.stderr.write(
+				intranetMode
+					? "Online model refresh is disabled in company intranet mode; showing local models only.\n"
+					: "Refreshing models from all providers…\n",
+			);
 		}
 		await modelRegistry.refresh(
 			refresh ? "online" : "online-if-uncached",

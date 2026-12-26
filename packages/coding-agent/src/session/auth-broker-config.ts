@@ -35,7 +35,7 @@ import {
 	readPersistedAuthSettings,
 	resolveAuthBrokerConfig as resolveAuthBrokerConfigShared,
 } from "@oh-my-pi/pi-ai/auth-broker/discover";
-import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
+import { isProfileLocalCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import { setUnpausedProviders } from "@oh-my-pi/pi-ai/oauth";
 import { providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
@@ -170,12 +170,13 @@ export function resolveAuthBrokerConfig(): Promise<AuthBrokerClientConfig | null
  * Where `provider`'s (credential-store id) logins are stored, for the "Credentials saved to …" /
  * "Credential removed from …" lines after login and logout: the auth broker, or this machine's
  * agent.db without a broker, for a `device-bound` provider, or for a provider the broker would
- * not serve (see `HybridAuthCredentialStore`).
+ * not serve (see `HybridAuthCredentialStore`). Local web-tool keys and MCP grants stay in
+ * the current profile's database rather than the shared model login database.
  */
 export async function credentialStoreLabel(provider: string): Promise<string> {
+	if (providerDeviceBound(provider)) return getProfileCredentialDbPath();
 	const broker = await resolveAuthBrokerConfig();
-	if (!broker) return getProfileCredentialDbPath();
-	if (providerDeviceBound(provider)) return getAgentDbPath();
+	if (!broker) return isProfileLocalCredential(provider) ? getAgentDbPath() : getProfileCredentialDbPath();
 	const local = await SqliteAuthCredentialStore.open(getAgentDbPath());
 	try {
 		return local.listBrokerLocalProviders().includes(provider) ? getAgentDbPath() : `auth broker ${broker.url}`;

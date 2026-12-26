@@ -3,10 +3,11 @@
  * action with the keys the user's bindings give it, as markdown tables
  * (Navigation, Editing, Other). Unbound actions read `Disabled`.
  */
+import { keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
 import type { KeybindingsManager } from "../../config/keybindings/keybindings";
-import { keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
+import type { DisplayMode } from "../../modes/settings";
 import { formatKeyHint, formatKeyHints } from "./hints";
 
 /** One piece of a shortcut cell: key alternatives (ids like `ctrl+r`; none: unbound), a typed token (`#<number>`), or prose. */
@@ -31,7 +32,7 @@ function cell(part: HotkeyPart): string {
 }
 
 /** The shortcut groups (Navigation, Editing, Other), built from the effective bindings. */
-export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
+export function hotkeyGroups(keybindings: KeybindingsManager, mode: DisplayMode | "native"): HotkeyGroup[] {
 	const isMac = keyHintPlatform() === "darwin";
 	const act = (action: Keybinding): HotkeyPart => ({ keys: keybindings.keysFor(action) });
 	const keys = (...ids: string[]): HotkeyPart => ({ keys: ids });
@@ -104,12 +105,22 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 				{ keys: [act("app.model.select")], action: "Select model (set roles)" },
 				{ keys: [act("app.plan.toggle")], action: "Toggle plan mode" },
 				{ keys: [act("app.history.search")], action: "Search prompt history" },
-				{ keys: [act("app.tools.expand")], action: "Toggle tool output expansion" },
+				{
+					keys: [act("app.tools.expand")],
+					action:
+						mode === "compact" ? "Expand or collapse this turn's file diffs" : "Toggle tool output expansion",
+				},
+				...(mode === "compact"
+					? [{ keys: [act("app.tools.activity")], action: "Open or close tool records from the input box" }]
+					: []),
 				{ keys: [act("app.btw.fold")], action: "Fold / expand the latest aside or /btw note" },
 				{ keys: [keys("tab")], action: "Fold the newest open aside (empty prompt, Steering Target: aside)" },
 				{
 					keys: [act("app.tools.toggleVisibility")],
-					action: "Cycle display mode (detailed, concise, clean, compact)",
+					action:
+						mode === "native"
+							? "Cycle display mode (detailed, concise, clean)"
+							: "Cycle display mode (detailed, concise, clean, compact)",
 				},
 				{
 					keys: [act("app.links.hint")],
@@ -157,9 +168,9 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 }
 
 /** The hotkey reference as markdown tables, platform- and binding-aware. */
-export function buildHotkeysMarkdown(keybindings: KeybindingsManager): string {
+export function buildHotkeysMarkdown(keybindings: KeybindingsManager, mode: DisplayMode): string {
 	const lines: string[] = [];
-	for (const [index, group] of hotkeyGroups(keybindings).entries()) {
+	for (const [index, group] of hotkeyGroups(keybindings, mode).entries()) {
 		if (index > 0) lines.push("");
 		lines.push(`**${group.title}**`, "| Key | Action |", "|-----|--------|");
 		for (const row of group.rows) lines.push(`| ${row.keys.map(cell).join("")} | ${row.action} |`);

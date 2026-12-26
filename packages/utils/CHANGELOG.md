@@ -10,11 +10,13 @@
 ### Breaking Changes
 
 - The daemon now writes runtime logs to eight fixed files per log directory, one for each level and service (`omp` and `daemon`). Each file holds up to 20 MiB; when the next append would exceed that limit, the daemon retains the latest complete records within the last 10 MiB before appending. On upgrade, inactive legacy logs move to a sibling `logs-legacy/` directory without overwriting existing archives.
-- With `OMP_OFFLINE=1`, error logs stay on the same persistent filesystem as their profile's chats. On Linux, other levels still prefer private shared memory and fall back to `OMP_CONFIG_ROOT` if writing fails.
+- With `OMP_OFFLINE=1`, error logs follow the saved chat's actual persistent filesystem, including when the chat is on another volume or the usual log directory is unavailable. On Linux, other levels still prefer private shared memory and fall back to `OMP_CONFIG_ROOT` if writing fails.
 
 ### Fixed
 
 - Linux 内网模式自动将本人旧版 0750、0755 缓存目录安全收紧至 0700。
+- Shared model logins honor the default profile's relocated agent directory without moving other profiles' data.
+- Runtime logging preserves warning and error delivery when lower-priority messages back up. Rotation keeps the latest complete records and safely reclaims abandoned temporary files from exited local writers.
 
 
 ### Added

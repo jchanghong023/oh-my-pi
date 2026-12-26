@@ -84,6 +84,41 @@ describe("runtime log files", () => {
 		expect(failures).toBe(0);
 	});
 
+	it("counts complete records that fit in the batch before retaining the rotation tail", async () => {
+		const fits = sized("info", MiB, "fits");
+		const overflow = record("info", "overflow");
+		const old = sized("info", 10 * MiB, "old");
+		const stays = sized("info", 9 * MiB, "stays");
+		await fs.mkdir(directory);
+		await Bun.write(file, `${old.line}\n${stays.line}\n`);
+		files.write(source, "omp", [fits, overflow], onFailure);
+		await files.drain();
+		expect((await fs.stat(file)).size).toBe(10 * MiB + Buffer.byteLength(overflow.line) + 1);
+		expect((await readRecords(file)).map(log => log.message.slice(0, 8).replace(/x+$/, ""))).toEqual([
+			"stays",
+			"fits",
+			"overflow",
+		]);
+		expect(failures).toBe(0);
+	});
+
+	it("reclaims a dead local owner's abandoned rotation without removing current logs or an active rotation", async () => {
+		const dead = Bun.spawn([process.execPath, "-e", "process.exit(0)"], { stdout: "ignore" });
+		await dead.exited;
+		const host = Bun.hash(os.hostname()).toString(16);
+		const temp = (owner: number) => `${file}.rotate-${host}-${owner}-${crypto.randomUUID()}.tmp`;
+		const abandoned = temp(dead.pid);
+		const active = temp(process.pid);
+		const unowned = `${file}.${crypto.randomUUID()}.tmp`;
+		await Promise.all([abandoned, active, unowned].map(candidate => Bun.write(candidate, "scratch")));
+		files.write(source, "omp", [record("info", "diagnostic")], onFailure);
+		await files.drain();
+		expect((await fs.readdir(directory)).sort()).toEqual(
+			[file, active, unowned].map(candidate => path.basename(candidate)).sort(),
+		);
+		expect((await readRecords(file)).map(log => log.message)).toEqual(["diagnostic"]);
+	});
+
 	it("compacts when just one byte over, dropping the first line when the tail starts inside Chinese text", async () => {
 		const incoming = record("info", "new");
 		const newest = record("info", "完整");

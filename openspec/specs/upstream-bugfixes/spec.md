@@ -38,6 +38,16 @@ v19.5.1（`1260b67459232c47a4bfacc979d95c929f6e3525`）复核：本次仅对合�
 
 v19.6.0（`f8e5b80af1229795be26731e0904864a0090f3de`）复核：仅对批量粘贴取消与 ACP 显式关闭两条记录做源码对照，未重跑测试。相较上次同步点 `09b153697ccc1e51916f3ac3caddbd1ca632ece9`，上游 `input-controller.ts` 仅新增 `/precise` 的草稿分派，取消粘贴仍立即释放暂存输入，不替代 fork 在路径回退后才重放输入的修复。上游 ACP 关闭仍调用无参 `dropOnCloseIfEmpty()`，未替代 fork 对原始空占位会话文件与标头的校验。两条修复继续保留；其余条目未逐条复核。
 
+##### `/mcp resources` 和 `/mcp prompts` 将服务器失败误报为空
+
+- 基线：`056783de1d6e8d8017e5546f3cbc4aac4753f529`。
+- 症状：已配置的服务器无法连接、拒绝授权或无法返回清单时，共用文本命令会隐去失败；若没有其他条目，就显示没有资源或提示模板，让用户误以为查询成功。本仓新增的 SDK（供其他程序调用 OMP 的接口）复用了该命令，扩大了影响范围。
+- 根因：`listFromServers` 静默跳过逐台服务器的连接或清单查询异常，仅凭收集到的条目数判断是否为空。
+- 本地修复：`packages/coding-agent/src/slash-commands/helpers/mcp.ts` 保留成功返回的条目，按服务器报告失败及安全的状态或类别，并标记命令失败；提示用 `/mcp test <名称>` 排查连接，或在需要授权且使用 OAuth 时用 `/mcp reauth <名称>` 重新授权。不输出远端错误正文、凭据或错误中的 URL；查询都成功但清单为空时仍显示为空。
+- 验证：Windows 定向运行 `bun test packages/coding-agent/test/sdk-mcp-commands.test.ts`，4 通过、0 失败。使用本机进程和本机 HTTP 服务验证两条命令在部分失败时均保留成功条目、报告失败服务器和 HTTP 401，并给出重新授权入口；唯一服务器失败时，资源查询不误报为空，输出不泄露模拟令牌。未执行真实 OAuth。
+- 上游状态：未提交。
+- 移除条件：上游的共用命令同时保留成功条目、明确报告失败并提示连接排查或重新授权，不泄露远端错误正文或凭据；换用上游实现后上述定向回归通过。
+
 ##### Codex 连接建立后遇到 WebSocket 帧错误未切换到 HTTP 流式传输
 
 - 基线：`197d70f47b60a47df7190c43e7ed01b5d1c1247e`。
@@ -222,13 +232,14 @@ v19.4.3（`95ebe3e61d`）包含 `4ca10c01b2`，已在上游将 Shell 请求的 `
 - 基线：`a9fcb2a51b`（v19.4.4，源自 `7e2fb9a67d`）。
 - 症状：多路径粘贴仍在处理时，先按回车、再按 Esc 取消，可能先发出不完整草稿，剩余路径落入下一条草稿。若为等齐路径而一直等待不响应取消的读取（如慢速 NFS），提交和后续输入也会卡住。
 - 根因：取消信号立即释放输入暂存，已排队的回车可能抢在路径回退之前重放；但仅延后重放、等待读取自行结束，也无法保证取消及时生效。
-- 本地修复：`modes/controllers/input-controller.ts` 将图片、视频附件的准备（包括会话附件写入）与更新草稿分开。取消时移除加载占位，将尚未就绪的路径以原始文本保留在当前草稿，再重放已排队的回车和后续输入；不等待未完成的读取或写入，迟到结果不再发布到草稿。视频预览仍受超时约束。
-- 回归验证：`bun test packages/coding-agent/test/input-controller-paste-burst.test.ts`。
+- 本地修复：`modes/controllers/input-controller.ts` 将图片、视频和音频附件的准备（包括音频路径解析和会话附件写入）与更新草稿分开。取消时移除加载占位（含从视频识别为纯音频的 WebM 的两个占位），将尚未就绪的路径以原始文本保留在当前草稿，再重放已排队的回车和后续输入；不等待未完成的路径解析、读取或写入，迟到结果不再发布到草稿。视频预览仍受超时约束。
+- 回归验证：Windows 定向回归包含 `packages/coding-agent/test/input-controller-paste-burst.test.ts`，新旧用例均通过。
   - `includes every canceled path in the waiting submission before replaying later input`：整批路径随本条消息提交，后续输入归入下一条草稿。
   - `submits canceled paths before an unresolved image read finishes and ignores its late result`：图片读取未完成时仍可提交，迟到的读取结果不改变草稿。
   - `submits canceled paths while a clipboard attachment write is pending and ignores its completion`：剪贴板附件写入未完成时仍可提交，迟到的写入结果不改变草稿。
+  - `submits the original paths and replays typing while the audio %s is stalled`：分别暂停音频路径探测、会话附件写入和纯音频 WebM 准备，确认不必等它们完成即可按原始路径提交、重放后续输入，且迟到结果不附加音频或更改草稿；未访问真实共享盘。
 - 上游状态：未提交。
-- 移除条件：上游取消时先移除加载占位并写入整批回退路径，再重放输入；不等待未完成的读取或写入，且迟到结果不影响草稿。视频预览仍有超时。
+- 移除条件：上游取消图片、视频或音频粘贴时，先移除加载占位并写入整批回退路径，再重放输入；不等待未完成的路径解析、读取或写入，且迟到结果不影响草稿。视频预览仍有超时。
 
 ##### 浏览器动作使用过期 ARIA 引用
 

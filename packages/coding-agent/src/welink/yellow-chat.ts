@@ -52,7 +52,11 @@ export class ChatBatch {
 				delivered();
 				return;
 			}
-			await mainChatSender(mode, valid)(input, () => {
+			await mainChatSender(
+				mode,
+				valid,
+				"yellow-welink",
+			)(input, () => {
 				delivered();
 				mode.showStatus("WeLink 收到新消息");
 			});

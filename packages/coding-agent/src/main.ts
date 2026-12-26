@@ -13,8 +13,10 @@ import {
 	directoryIsMissing,
 	getAgentDir,
 	getProjectDir,
+	getSessionsDir,
 	isCompanyOffline,
 	normalizePathForComparison,
+	pathIsWithinLexical,
 	setProjectDir,
 	VERSION,
 } from "@oh-my-pi/pi-utils/dirs";
@@ -142,6 +144,7 @@ import {
 } from "./session/session-listing";
 import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
 import { sessionDirForCwd } from "./session/session-paths";
+import { FileSessionStorage } from "./session/session-storage";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { shouldShowStartupSplash } from "./startup-splash";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
@@ -185,7 +188,6 @@ import {
 	cfgStartupQuiet,
 	cfgStartupSetupWizard,
 	cfgStartupShowSplash,
-	cfgSymbolPreset,
 	cfgThemeDark,
 	cfgThemeLight,
 	cfgTuiImeSafeCursor,
@@ -195,6 +197,7 @@ import {
 	cfgTuiVimMode,
 	cfgTuiMaxFps,
 	cfgTuiMotion,
+	themePreferences,
 } from "./modes/settings";
 import {
 	cfgDefaultThinkingLevel,
@@ -1889,7 +1892,7 @@ export async function runRootCommand(
 				home,
 				getProjectDir(),
 				{
-					mode: parsedArgs.noExtensions ? "explicit-only" : "merge",
+					mode: parsedArgs.pi ? "pi" : parsedArgs.noExtensions ? "explicit-only" : "merge",
 					replace: true,
 				},
 			);
@@ -2033,7 +2036,7 @@ export async function runRootCommand(
 		if (parsedArgs.onlyMcp !== undefined) cfgMcpAllowedServers.override(settingsInstance, parsedArgs.onlyMcp);
 		if (parsedArgs.motion !== undefined) cfgTuiMotion.override(settingsInstance, parsedArgs.motion);
 
-		const symbolPreset = cfgSymbolPreset.get(settingsInstance);
+		const { symbolPreset } = themePreferences(settingsInstance);
 		const colorBlindMode = cfgColorBlindMode.get(settingsInstance);
 		const darkTheme = cfgThemeDark.get(settingsInstance);
 		const lightTheme = cfgThemeLight.get(settingsInstance);
@@ -2726,6 +2729,19 @@ export async function runRootCommand(
 			// Long-lived hosts apply on-disk config edits live (no-op unless this is the persisting global instance).
 			settingsInstance.startWatching();
 			postmortem.register("settings-file-watcher", () => settingsInstance.stopWatching(), { exitOnly: true });
+		}
+
+		// All foreground modes already activate runtime logs at their own ready boundary.
+		if (isCompanyOffline()) {
+			const defaultRoot = path.resolve(getSessionsDir());
+			logger.setRuntimeLogSessionFile(() => {
+				const manager = session.sessionManager;
+				const file = manager.getSessionFile();
+				if (!file || !(manager.getStorage() instanceof FileSessionStorage)) return;
+				const resolved = path.resolve(manager.getCwd(), file);
+				if (!pathIsWithinLexical(defaultRoot, resolved)) return resolved;
+			});
+			session.addDisposer(() => logger.setRuntimeLogSessionFile(undefined));
 		}
 
 		if (isRpcMode(mode)) {

@@ -91,7 +91,7 @@ function resolveTlsOptions(url: URL, options: CoworkTlsOptions | undefined): tls
 		ciphers: options?.ciphers ?? tls.DEFAULT_CIPHERS,
 		// The fork runtime TLS default reaches global fetch through a wrapper, not
 		// an env var, so a Node transport has to opt in explicitly.
-		rejectUnauthorized: options?.rejectUnauthorized ?? getForkRuntimeTlsRejectUnauthorized(),
+		rejectUnauthorized: options?.rejectUnauthorized ?? getForkRuntimeTlsRejectUnauthorized(options?.ca !== undefined),
 		servername: options?.serverName ?? url.hostname,
 	};
 	if (options?.ca !== undefined) resolved.ca = options.ca;

@@ -510,6 +510,8 @@ export interface AsyncJobManagerApi {
 	/** True when the running-job count has reached the configured cap. */
 	readonly atCapacity: boolean;
 	readonly availableSlots: number;
+	/** The root session's live temporary subagent limit, also visible to its descendants. */
+	readonly taskConcurrencyOverride: number | undefined;
 	/** Current generation watermark for a session's passive-delivery cutoff. */
 	readonly latestGeneration: number;
 	retireShellJob(id: string, generation: number): boolean;
@@ -703,6 +705,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/** Session-wide ids already exposed on background/settled jobs; auto slugs never recycle these. */
 	readonly #usedAutoIds = new Set<string>();
 	readonly #deliverySinks = new Map<string, AsyncJobDeliverySink>();
+	#restoringDeliveryOwners?: Map<string, PromiseWithResolvers<AsyncJobDeliverySink | undefined>>;
 	readonly #onJobComplete: AsyncJobManagerOptions["onJobComplete"];
 	readonly #maxRunningJobsOption: AsyncJobManagerOptions["maxRunningJobs"];
 	readonly #retentionMs: number;
@@ -719,7 +722,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	widgets: JobWidgetRegistry | undefined;
 	readonly #settleListeners = new Set<() => void>();
 	readonly #deliverySettleListeners = new Set<() => void>();
-	readonly #changeListeners = new Set<(id: string) => void>();
+	readonly #changeListeners = new Set<(id?: string) => void>();
 
 	/**
 	 * Calls `listener` whenever a job settles (completed, failed or cancelled), so
@@ -754,8 +757,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	onJobsChanged(listener: () => void, ids?: readonly string[]): () => void {
 		const notify = ids
-			? (id: string) => {
-					if (ids.includes(id)) listener();
+			? (id?: string) => {
+					if (id !== undefined && ids.includes(id)) listener();
 				}
 			: listener;
 		this.#changeListeners.add(notify);
@@ -764,7 +767,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		};
 	}
 
-	#notifyJobsChanged(jobId: string): void {
+	/** Recheck admission for queued work when the live session limit changes. */
+	notifyTaskConcurrencyChanged(): void {
+		this.#notifyJobsChanged();
+	}
+
+	#notifyJobsChanged(jobId?: string): void {
 		for (const listener of this.#changeListeners) {
 			try {
 				listener(jobId);
@@ -810,14 +818,18 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#waveHoldMs = options.waveHoldMs ?? defaultWaveHoldMs;
 	}
 
-	/** Only the owning session's temporary /maxconcurrency can raise the shared job budget. */
+	/** Only the owning session can supply the temporary /maxconcurrency value. */
 	getTaskConcurrencyOverride?: () => number | undefined;
+
+	get taskConcurrencyOverride(): number | undefined {
+		return this.getTaskConcurrencyOverride?.();
+	}
 
 	get #maxRunningJobs(): number {
 		const option = this.#maxRunningJobsOption;
 		const value = typeof option === "function" ? option() : option;
 		const configured = Math.min(MAX_RUNNING_JOBS, Math.max(1, Math.floor(value ?? MAX_RUNNING_JOBS)));
-		return Math.max(configured, this.getTaskConcurrencyOverride?.() ?? 0);
+		return Math.max(configured, this.taskConcurrencyOverride ?? 0);
 	}
 
 	/** True when the running-job count has reached the configured cap. */
@@ -1446,6 +1458,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 */
 	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink, notify?: (batch: JobNotify) => void): () => void {
 		this.#deliverySinks.set(ownerId, sink);
+		const restoring = this.#restoringDeliveryOwners?.get(ownerId);
+		if (restoring) {
+			this.#restoringDeliveryOwners?.delete(ownerId);
+			restoring.resolve(sink);
+		}
 		if (notify) this.#notifySinks.set(ownerId, notify);
 		else this.#notifySinks.delete(ownerId);
 		return () => {
@@ -1579,6 +1596,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#disposed = true;
 		this.#clearEvictionTimers();
 		this.#closeJobs(undefined, this.#interactive, ASYNC_JOB_MANAGER_SHUTDOWN_REASON);
+		if (this.#restoringDeliveryOwners) {
+			for (const owner of this.#restoringDeliveryOwners.values()) owner.resolve(undefined);
+			this.#restoringDeliveryOwners.clear();
+		}
 		const timeoutMs = Math.max(options?.timeoutMs ?? 3_000, 0);
 		const deadline = Date.now() + timeoutMs;
 		const jobsSettled = await this.#waitForAllUntil(deadline);
@@ -2163,10 +2184,23 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return this.#onJobComplete;
 	}
 
+	/** Keep child completions pending until their restored owner subscribes or its revival ends. */
+	deferRestoredOwnerDelivery(ownerId: string): () => void {
+		const owners = (this.#restoringDeliveryOwners ??= new Map());
+		const ready = Promise.withResolvers<AsyncJobDeliverySink | undefined>();
+		owners.set(ownerId, ready);
+		return () => {
+			if (owners.get(ownerId) === ready) owners.delete(ownerId);
+			ready.resolve(undefined);
+		};
+	}
+
 	#deliverDelivery(delivery: AsyncJobDelivery): Promise<void> {
 		if (!this.#currentDelivery(delivery)) return Promise.resolve();
-		const sink = this.#resolveDeliverySink(delivery.ownerId);
-		if (!sink) {
+		let sink = this.#resolveDeliverySink(delivery.ownerId);
+		const ownerReady =
+			sink || delivery.ownerId === undefined ? undefined : this.#restoringDeliveryOwners?.get(delivery.ownerId);
+		if (!sink && !ownerReady) {
 			// Dead-letter: owned delivery with no live sink (session disposed or
 			// parked), or unowned delivery with no default sink. Drop it — the
 			// job row keeps its result/error text until retention eviction, so
@@ -2183,6 +2217,17 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			this.#inFlightDeliveries.push(delivery);
 			let delivered = false;
 			try {
+				if (!sink) {
+					sink = await ownerReady?.promise;
+					if (
+						!sink ||
+						sink !== this.#resolveDeliverySink(delivery.ownerId) ||
+						!this.#currentDelivery(delivery) ||
+						this.isDeliverySuppressed(delivery.jobId)
+					) {
+						throw new Error(CLOSED_ASYNC_DELIVERY);
+					}
+				}
 				const receipt = sink(
 					delivery.jobId,
 					delivery.text,

@@ -4,7 +4,7 @@
 
 ### Breaking Changes
 
-- Local model authentication now uses the default profile’s saved logins across profiles. Usage caches and rate limits remain profile-specific.
+- Local profiles share the default profile’s saved model logins, including from a relocated agent directory. Exa keys, usage caches, and rate-limit records remain profile-specific.
 - Removed the `ANTHROPIC_OAUTH_GRANT_TTL_MS` export; read `authPolicyFor("anthropic")?.grantTtlMs` from `@oh-my-pi/pi-catalog/compat/auth` instead
 
 ### Added
@@ -18,12 +18,13 @@
 - Debug logs now show the previous and next credential numbers when a model retries with a different saved login.
 - Ollama, Azure OpenAI Responses, and OpenAI Completions/Responses now default first-event recovery to 900 seconds; explicit first-event timeouts are unchanged.
 - For retry chains that pass an explicit attempt number, the default first-response budget is one minute for attempts 1–3, two minutes for 4–5, five minutes for 6–9, and fifteen minutes for attempt 10 when the provider retries that far; requests that pass no attempt keep the previous default. Explicit first-event timeouts take precedence.
-- Company intranet mode continues to use valid saved credentials without refreshing them over the public network.
+- Company intranet mode uses valid saved credentials without public-network refreshes, including for Vertex and AWS. Valid tokens, signing credentials, and supported local metadata remain usable.
 - On Windows, runtime HTTP requests support the system static proxy when no explicit proxy applies.
-- Node and managed Git requests default to relaxed certificate checks; explicit TLS or Git settings take precedence. Standalone install and update release requests also skip certificate verification while retaining applicable artifact checks.
+- Node and managed Git requests default to relaxed certificate checks unless explicit certificate authorities or verification settings are configured. Standalone release requests still skip certificate verification and retain applicable artifact checks.
 
 ### Fixed
 - With `--max-context`, Codex switches to HTTP streaming on WebSocket failures when safe to replay, then tries WebSocket again on the next request.
+- Bounded prompts are counted as dispatched only after the HTTP body or WebSocket frame passes the local size check.
 - Explicit stream idle timeouts now floor the tiered first-response budget (the larger value wins) on Anthropic and Codex paths, and OpenAI-compatible providers' internal retries now use the tiered first-response budget per attempt.
 - Spotlight gateway credential selection now scans all saved OAuth logins for a Stencil Cloud issuer instead of giving up on the first non-matching login, and company offline mode refuses default public Spotlight requests.
 - Spotlight credential resolution no longer refreshes or disables unrelated Stencil logins.
@@ -32,9 +33,11 @@
 - Direct broker credential recovery cannot start an OAuth refresh in company offline mode. Reading the broker snapshot still works.
 - Windows system proxy routing now honors `ProxyOverride`, including `<local>`, without changing explicit proxy routes.
 - The Spotlight gateway uses a Stencil Cloud login or `STENCIL_CLOUD_API_KEY`. Generic Stencil and inbound gateway keys are not sent to Stencil Cloud.
-- Cross-origin redirects under the Windows system proxy no longer pass session-identifying headers, and redirects now replay supported request bodies from `Request` inputs instead of failing; bodies that cannot be replayed are still refused.
+- Cross-origin redirects under the Windows system proxy forward only `Accept` and the content headers needed for a replayed body, not custom credentials or session headers. Supported bodies from `Request` inputs still replay; unsupported bodies are refused.
 - Bedrock native compaction keeps its default fifteen-minute first-response budget even on models with a shorter idle timeout.
 - Windows now retries a failed system-proxy registry read once in the background, including when a non-fetch transport lookup triggers it, instead of delaying the triggering request.
+- Saved shared logins work on the next request after unlocking the system key store, without a restart or rewriting sealed credentials as plaintext. Refreshing usage preserves the last report while an account is rate-limited.
+- CodeAgent's saved sign-in is used only with the bundled model and its original gateway, without redirects, proxies, or credential-broker sync.
 
 ### Added
 

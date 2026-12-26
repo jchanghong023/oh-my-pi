@@ -28,7 +28,7 @@ it.skipIf(process.platform !== "linux")(
 		const stat = fs.stat;
 		const lookup = vi.spyOn(fs, "stat").mockImplementation(((...args: Parameters<typeof fs.stat>) => {
 			if (args[0] === "/proc/self/exe") args[0] = running;
-			else if (args[0] === process.execPath) args[0] = file;
+			else args[0] = file;
 			return stat(...args);
 		}) as typeof fs.stat);
 		const controller = new AbortController();
@@ -52,6 +52,46 @@ it.skipIf(process.platform !== "linux")(
 		}
 	},
 );
+
+it.skipIf(process.platform !== "linux")("detects a PATH launcher changed before the first check", async () => {
+	await using dir = await TempDir.create("omp-notice-path-");
+	const launcher = dir.join("bin", "omp");
+	const probe = dir.join("probe.ts");
+	await fs.mkdir(dir.join("bin"));
+	await fs.symlink(process.execPath, launcher);
+	await Bun.write(
+		probe,
+		`
+import * as fs from "node:fs/promises";
+import { watchBinaryUpdate } from ${JSON.stringify(`${import.meta.dir}/../src/modes/interactive/binary-update-notice.ts`)};
+let tick;
+globalThis.setInterval = callback => {
+	tick = callback;
+	return { unref() { return this; } };
+};
+const launcher = process.argv[2];
+const controller = new AbortController();
+process.chdir("/");
+watchBinaryUpdate(controller.signal, message => console.log(message));
+await fs.unlink(launcher);
+await fs.symlink("/bin/sh", launcher);
+await tick();
+await fs.unlink(launcher);
+await tick();
+controller.abort();
+`,
+	);
+	const child = Bun.spawn(["/bin/sh", "-c", 'exec omp "$@"', "sh", probe, launcher], {
+		cwd: dir.path(),
+		env: { ...process.env, PATH: "bin", PWD: dir.path(), OMP_OFFLINE: "1", PI_COMPILED: "true" },
+		stdout: "pipe",
+		stderr: "inherit",
+	});
+	const stdout = await new Response(child.stdout).text();
+	expect(await child.exited).toBe(0);
+	expect(stdout).toContain("请尽快重启");
+	expect(stdout).toContain("请暂勿退出");
+});
 
 it.skipIf(process.platform !== "linux")("skips overlapping checks and ignores late results after exit", async () => {
 	const pending = Promise.withResolvers<void>();

@@ -31,7 +31,7 @@ import {
 } from "./agent-plugin-format";
 import { resolveContainedPath } from "./contained-path";
 import { compareSkillOrder, createSourceMeta, listClaudePluginRoots, mergeLoadResults } from "./helpers";
-import { listOmpExtensionRoots } from "./omp-extension-roots";
+import { allowsExtensionPackageSurface, listOmpExtensionRoots } from "./omp-extension-roots";
 
 const PROVIDER_ID = "agent-plugins";
 const DISPLAY_NAME = "Agent Plugins";
@@ -305,6 +305,7 @@ async function loadPluginMCPServers(
 }
 
 async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> {
+	if (!allowsExtensionPackageSurface(ctx, "mcp")) return { items: [] };
 	const candidates = await listCandidateRoots(ctx);
 	const results = await Promise.all(
 		candidates.map(async (candidate): Promise<LoadResult<MCPServer>> => {

@@ -205,6 +205,71 @@ describe("WeLink main chat", () => {
 		expect(h.session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
 	});
 
+	it.each(["queued", "preparing the next request"])(
+		"/stop cancels a group steer while %s without discarding a local steer",
+		async stage => {
+			const started = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
+			const preparing = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const groupText = "补充群消息";
+			const localText = "Keep this local input";
+			const mock = createMockModel({
+				responses: [
+					async () => {
+						started.resolve();
+						await finish.promise;
+						return { content: ["Initial reply"] };
+					},
+					{ content: ["Local reply"] },
+				],
+			});
+			h.session.agent.streamFn = mock.stream;
+			await h.mode.init({ suppressWelcomeIntro: true });
+			const removeHook =
+				stage === "preparing the next request"
+					? h.session.agent.addBeforeModelCall(async context => {
+							if (!JSON.stringify(context.messages).includes(groupText)) return;
+							preparing.resolve();
+							await release.promise;
+						})
+					: undefined;
+			const run = h.session.prompt("Initial task");
+			try {
+				await started.promise;
+				const batch = new ChatBatch();
+				batch.append([{ id: 1, time: 0, text: groupText, files: "" }], 0);
+				await batch.submit(h.mode, h.dir, () => true);
+				expect(batch.messages).toEqual([]);
+				await h.session.sendUserMessage(localText, { deliverAs: "steer" });
+				if (removeHook) {
+					finish.resolve();
+					await preparing.promise;
+				}
+				const stopping = new YellowCommands(["test"]).run(
+					h.mode,
+					{ id: 2, time: 0, text: "/stop", files: "" },
+					false,
+					() => true,
+				);
+				finish.resolve();
+				release.resolve();
+				expect(await stopping).toContain("已中断");
+				await h.term.waitFor(() => mock.calls.length >= 2);
+				await h.session.waitForRunEnd();
+				expect(mock.calls).toHaveLength(2);
+				const sent = JSON.stringify(mock.calls[1].context.messages);
+				expect(sent).toContain(localText);
+				expect(sent).not.toContain(groupText);
+			} finally {
+				removeHook?.();
+				finish.resolve();
+				release.resolve();
+				await run;
+			}
+		},
+	);
+
 	it("moves only to a valid number from this takeover's directory list while idle", async () => {
 		await h.mode.init({ suppressWelcomeIntro: true });
 		const dir = path.join(h.dir, "project");

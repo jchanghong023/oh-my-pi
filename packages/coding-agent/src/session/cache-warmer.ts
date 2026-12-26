@@ -691,6 +691,10 @@ export class CacheWarmer {
 		}
 		this.#run = {
 			...request,
+			// A refresh can reuse the payload, but it cannot commit the original chat inputs.
+			options: request.options.beforePromptDispatch
+				? { ...request.options, beforePromptDispatch: undefined }
+				: request.options,
 			change,
 			tier: entry.tier,
 			refresh,

@@ -1,12 +1,12 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Isolated regression checks for the install.ps1 force-kill wait loop.
+    Isolated Windows installer regression checks (no real install, PATH change, or process stop).
 
 .DESCRIPTION
     Loads only the named functions from install.ps1 via PowerShell AST (the main
-    install/uninstall flow is never executed) and replaces process collaborators
-    with in-process stubs. Run with: pwsh -NoProfile -File scripts/install-tests/install-ps1.test.ps1
+    install/uninstall entrypoint is never executed). Individual functions use
+    stubs and disposable files. Run with: pwsh -NoProfile -File scripts/install-tests/install-ps1.test.ps1
 #>
 $ErrorActionPreference = 'Stop'
 
@@ -64,6 +64,17 @@ $requiredFunctions = @(
     'Request-InstallForceKill'
     'Invoke-InstallStepWithConfirmation'
     'Request-InstallRetry'
+    'Close-RunningOmpBeforeInstall'
+    'Complete-InstallEnvironment'
+    'Get-InstallFileSha256'
+    'Install-Binary'
+    'Move-InstallFile'
+    'Move-InstallFileWithRetry'
+    'Remove-EmptyInstallDirectory'
+    'Set-InstallStage'
+    'Test-InstalledBinaryCurrent'
+    'Uninstall-Binary'
+    'Write-InstallMoveBlockers'
 )
 $definitions = @($bodyAst.FindAll({
     param($node)
@@ -167,10 +178,147 @@ function Test-ForceKillConsentIsPerDirectory {
     Assert-Equal 2 $script:Prompts 'same directory reuses consent; a different directory asks once'
 }
 
+function Test-LateOccupancyRestoresOriginal {
+    param([string]$InstallDir)
+    $old = Join-Path $InstallDir 'omp.exe'
+    [IO.File]::WriteAllText($old, 'old release')
+    $publishedAt = [DateTimeOffset]::Parse('2026-07-24T02:00:00Z').UtcDateTime
+    [IO.File]::SetLastWriteTimeUtc($old, $publishedAt.AddDays(1))
+    $BinaryName = 'omp-test.exe'
+    $CnbHost = 'example.invalid'
+    $Ref = $null
+    $script:InstallForceKillApprovedDirectory = $null
+    $script:Checks = 0
+    $script:Stops = 0
+    $script:TestExecutable = $old
+    function Get-CnbReleaseSource { return @{ repo = 'example/omp'; tag = 'stable' } }
+    function Invoke-InstallWebRequest {
+        param($Uri, $TimeoutSec, $Headers, [switch]$Redirect)
+        if ($Redirect) { return @{ status = 302; location = 'https://example.invalid/download' } }
+        return @{
+            tag_name = 'stable'; assets = @(@{
+                name = $BinaryName; hash_algo = 'sha256'; hash_value = $candidateHash
+                updated_at = $publishedAt
+            })
+        }
+    }
+    function Find-RetainedInstallCandidate {}
+    function Save-InstallBinary {
+        param($Uri, $OutFile)
+        [IO.File]::WriteAllText($OutFile, 'new release')
+    }
+    function Get-CandidateBinaryVersion { return '1.0.0' }
+    function Get-InstallTargetProcesses {
+        if (++$script:Checks -eq 3) {
+            return @{ ProcessId = 12345; ExecutablePath = $script:TestExecutable }
+        }
+    }
+    function Test-InstallPromptAvailable { return $false }
+    function Stop-InstallTargetProcesses { $script:Stops++ }
+    function Clear-InstallAsides { throw 'cancelled replacement must not commit or clean up the old image' }
+
+    # Use trusted fixture metadata, not a download or an executable probe.
+    $fixture = Join-Path $InstallDir 'fixture'
+    [IO.File]::WriteAllText($fixture, 'new release')
+    $candidateHash = Get-InstallFileSha256 $fixture
+    $output = & {
+        try { Install-Binary } catch { Write-Host $_.Exception.Message }
+    } 6>&1
+    $output = $output -join "`n"
+
+    Assert-True ($output.Contains("PID=12345，映像=$old")) 'noninteractive cancellation lists the actual PID and image'
+    Assert-True ($output -match '请先正常退出') 'noninteractive cancellation explains how to retry'
+    Assert-Equal 0 $script:Stops 'late noninteractive cancellation does not attempt to stop processes'
+    Assert-Equal 'old release' ([IO.File]::ReadAllText($old)) 'late cancellation restores the original executable'
+    $candidate = Get-ChildItem -LiteralPath $InstallDir -Filter '.omp.tmp.*.exe' -File
+    Assert-Equal 'new release' ([IO.File]::ReadAllText($candidate.FullName)) 'late cancellation preserves the verified candidate'
+
+    $identity = "https://$CnbHost/example/omp/-/releases/tags/stable"
+    Assert-Equal $publishedAt ([IO.File]::GetLastWriteTimeUtc($candidate.FullName)) 'release marking preserves the publication timestamp'
+    # The failed install above did not overwrite the newer unmarked file.
+    Assert-True (-not (Test-InstalledBinaryCurrent $old $identity $candidateHash $publishedAt)) 'newer file from an unknown source does not block the requested release'
+    Assert-True (Test-InstalledBinaryCurrent $candidate.FullName $identity $candidateHash $publishedAt) 'the same attachment does not require redownloading'
+    if (Get-Item -LiteralPath $candidate.FullName -Stream OmpCnbRelease -ErrorAction SilentlyContinue) {
+        Assert-True (Test-InstalledBinaryCurrent $candidate.FullName $identity ('0' * 64) $publishedAt.AddDays(-1)) 'older metadata from the same recorded release does not revert the installed file'
+    }
+    Assert-True (-not (Test-InstalledBinaryCurrent $candidate.FullName "$identity/other" ('0' * 64) $publishedAt)) 'an equal timestamp from another release cannot suppress installation'
+}
+
+function Test-PathFailureReportsCauseAndWorkaround {
+    function Set-InstallEnvironment { throw 'fixture PATH guard in use' }
+    $output = & { Complete-InstallEnvironment -InstalledPath "C:\test's omp\omp.exe" } 6>&1 | Out-String
+    Assert-True ($output.Contains('fixture PATH guard in use')) 'partial installation reports the specific PATH failure'
+    Assert-True ($output.Contains("& 'C:\test''s omp\omp.exe' --version")) 'partial installation shows a quoted full-path workaround'
+}
+
+function Test-RegisteredPathStillNeedsTerminalRestart {
+    # A prior installer already added this directory to the user's PATH;
+    # the still-open terminal has not inherited that change.
+    function Set-InstallEnvironment { return $false }
+    function Get-Command { param($Name, $CommandType, $ErrorAction) }
+    $output = & { Complete-InstallEnvironment -InstalledPath 'C:\omp\omp.exe' } 6>&1
+    Assert-True (($output -join "`n").Contains('Restart your terminal')) 'repeat install explains why the current terminal still cannot find omp'
+}
+
+function Test-RelativeUninstallUsesPowerShellLocation {
+    param([string]$Sandbox)
+    $InstallDir = 'relative-omp'
+    $dotNetRoot = Join-Path $Sandbox 'dotnet'
+    $shellRoot = Join-Path $Sandbox 'shell'
+    $shellInstall = Join-Path $shellRoot $InstallDir
+    $dotNetInstall = Join-Path $dotNetRoot $InstallDir
+    $null = [IO.Directory]::CreateDirectory($shellInstall)
+    $null = [IO.Directory]::CreateDirectory($dotNetInstall)
+    [IO.File]::WriteAllText((Join-Path $shellInstall 'omp.exe'), 'fixture')
+    function Enter-UninstallLock {
+        param($InstallDirectory)
+        return [IO.File]::Open((Join-Path $InstallDirectory '.omp.install.lock'), 'OpenOrCreate', 'ReadWrite', 'Delete')
+    }
+    function Remove-OmpPath { param($Path) Remove-Item -LiteralPath $Path }
+    function Remove-UpdateLeftovers {}
+    function Test-InstallPathOwnership { return $false }
+    function Clear-InstallAsides {}
+    $oldDotNetRoot = [Environment]::CurrentDirectory
+    Push-Location -LiteralPath $shellRoot
+    try {
+        [Environment]::CurrentDirectory = $dotNetRoot
+        Assert-True (Uninstall-Binary) 'uninstall finds the executable relative to PowerShell location'
+        Assert-True (-not [IO.Directory]::Exists($shellInstall)) 'uninstall removes the now-empty target directory'
+        Assert-True ([IO.Directory]::Exists($dotNetInstall)) 'uninstall leaves the .NET current directory counterpart alone'
+    } finally {
+        [Environment]::CurrentDirectory = $oldDotNetRoot
+        Pop-Location
+    }
+}
+
+function Test-MoveFailureReportsLockingProcess {
+    param([string]$Sandbox)
+    $file = Join-Path $Sandbox 'locked fixture'
+    $stream = [IO.File]::Open($file, 'CreateNew', 'ReadWrite', 'None')
+    function Confirm-InstallAction { return $false }
+    try {
+        $output = & {
+            try { Move-InstallFileWithRetry -Source $file -Destination "$file.moved" -Action 'test move' }
+            catch { Write-Host $_.Exception.Message }
+        } 6>&1 | Out-String
+        Assert-True ($output.Contains("PID=$PID")) 'a sharing violation names the file-holding process even when retry is unavailable'
+        Assert-True ([IO.File]::Exists($file)) 'diagnosing the lock does not modify the locked file'
+    } finally { $stream.Dispose() }
+}
+
 Test-WaitExitsWhenProcessesAreGone
 Test-WaitStopsOnWatchdogRestart
 Test-WaitKeepsRetryingWhileProgressIsMade
 Test-ForceKillConsentIsPerDirectory
+Test-PathFailureReportsCauseAndWorkaround
+Test-RegisteredPathStillNeedsTerminalRestart
+$sandbox = Join-Path ([IO.Path]::GetTempPath()) ("omp-install-check-" + [Guid]::NewGuid().ToString("N"))
+try {
+    $install = [IO.Directory]::CreateDirectory((Join-Path $sandbox 'install')).FullName
+    Test-LateOccupancyRestoresOriginal $install
+    Test-RelativeUninstallUsesPowerShellLocation $sandbox
+    Test-MoveFailureReportsLockingProcess $sandbox
+} finally { Remove-Item -LiteralPath $sandbox -Recurse -Force }
 
 Write-Host ""
 Write-Host "Passed: $script:Passed, Failed: $script:Failed"

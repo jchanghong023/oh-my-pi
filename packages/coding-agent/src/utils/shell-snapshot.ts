@@ -8,7 +8,8 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getSafeProjectCwd, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { getAgentCacheDir, getSafeProjectCwd, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import { quotePosixArgument } from "./shell-quote";
 import fnEnvHelper from "./shell-snapshot-fn-env.sh" with { type: "text" };
 
@@ -199,6 +200,38 @@ fi
 unset __omp_init_pre __omp_init_env`;
 }
 
+/** Replay Modules without depending on a successful user rc snapshot. */
+export async function getOrCreateInitializerSnapshot(initFile: string): Promise<string | null> {
+	const cacheKey = `\0${initFile}`;
+	const cached = cachedSnapshots.get(cacheKey);
+	if (cached) {
+		if (fs.existsSync(cached)) return cached;
+		cachedSnapshots.delete(cacheKey);
+	}
+	const inflight = inflightSnapshots.get(cacheKey);
+	if (inflight) return inflight;
+	const creation = (async () => {
+		try {
+			const target = path.join(getAgentCacheDir(), "shell-snapshots", `init-${crypto.randomUUID()}.sh`);
+			const snapshot = await withCacheFallback(target, async file => {
+				await fs.promises.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+				await fs.promises.writeFile(file, `${initializerApplyBlock(initFile)}\n`, { flag: "wx", mode: 0o600 });
+				return file;
+			});
+			cachedSnapshots.set(cacheKey, snapshot);
+			return snapshot;
+		} catch {
+			return null;
+		}
+	})();
+	inflightSnapshots.set(cacheKey, creation);
+	try {
+		return await creation;
+	} finally {
+		inflightSnapshots.delete(cacheKey);
+	}
+}
+
 function rcFileStamp(rcFile: string): string {
 	try {
 		const stat = fs.statSync(rcFile);
@@ -372,7 +405,7 @@ async function createSnapshot(
 
 postmortem.register("shell-snapshot", () => {
 	for (const snapshotPath of cachedSnapshots.values()) {
-		fs.unlinkSync(snapshotPath);
+		fs.rmSync(snapshotPath, { force: true });
 	}
 	cachedSnapshots.clear();
 });

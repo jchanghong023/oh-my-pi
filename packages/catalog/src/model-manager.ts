@@ -3,6 +3,7 @@ import { logger, VERSION } from "@oh-my-pi/pi-utils";
 import { buildModel } from "./build";
 import { collapseBuiltVariants } from "./compat/collapse";
 import { isRosterManagedModel } from "./compat/providers";
+import { OpenAICompatibleDiscoveryHttpError } from "./discovery/openai-compatible";
 import { applyCatalogMetrics, CatalogMetricsIndex } from "./identity/metrics";
 import { type CacheEntry, forEachInSlices, readCacheForHeaderRestore, writeModelCacheAsync } from "./model-cache";
 import {
@@ -134,6 +135,8 @@ export interface ModelResolutionResult<TApi extends Api = Api> {
 	updatedAt?: number;
 	/** Why the provider's endpoint fetcher threw this call; the models then come from cache, models.dev or bundled data. */
 	fetchError?: string;
+	/** The endpoint answered, but rejected the request's credentials. */
+	fetchAuthRejected?: true;
 }
 
 /**
@@ -559,6 +562,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				? { updatedAt: cache.updatedAt }
 				: {}),
 		...(dynamicFetch?.error !== undefined ? { fetchError: dynamicFetch.error } : {}),
+		...(dynamicFetch?.authRejected ? { fetchAuthRejected: true } : {}),
 	};
 }
 
@@ -588,12 +592,18 @@ async function fetchModelsDev<TApi extends Api, TModelsDevPayload>(
 async function fetchDynamicModels<TApi extends Api>(
 	fetcher: (signal?: AbortSignal) => Promise<readonly ModelSpec<TApi>[] | null>,
 	signal?: AbortSignal,
-): Promise<{ models: DiscoveredModelSet<TApi> | null; error?: string }> {
+): Promise<{ models: DiscoveredModelSet<TApi> | null; error?: string; authRejected?: true }> {
 	try {
 		const models = await fetcher(signal);
 		return { models: models === null ? null : await buildDiscoveredModelSpecs<TApi>(models) };
 	} catch (error) {
-		return { models: null, error: error instanceof Error ? error.message : String(error) };
+		const authRejected =
+			error instanceof OpenAICompatibleDiscoveryHttpError && (error.status === 401 || error.status === 403);
+		return {
+			models: null,
+			error: error instanceof Error ? error.message : String(error),
+			...(authRejected ? { authRejected: true } : {}),
+		};
 	}
 }
 

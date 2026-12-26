@@ -161,6 +161,7 @@ export type AsyncJobManagerProtocol = {
 	freezeProjectJobs: RpcMethod<[ownerId?: string], void>;
 	thawProjectJobs: RpcMethod<[ownerId?: string], void>;
 	availableSlots: RpcMethod<[], number>;
+	taskConcurrencyOverride: RpcMethod<[], number | undefined>;
 	latestGeneration: RpcMethod<[], number>;
 	retireShellJob: RpcMethod<[id: string, generation: number], boolean>;
 	notifyJob: RpcMethod<[batch: JobNotify], void>;

@@ -16,6 +16,7 @@ import {
 import { MarkupHealingScanner } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { SPINNER_FRAMES } from "../modes/view-model/theme/symbols";
 import { $env, isTerminalHeadless, isWsl, logger, prompt } from "@oh-my-pi/pi-utils";
+import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { roleCandidatePool } from "../config/model-roles";
@@ -946,7 +947,7 @@ const terminalTitleRuntime: {
 	unwatchNative: undefined,
 	state: "idle",
 	frame: 0,
-	enabled: true,
+	enabled: !isCompanyOffline(),
 	style: "centered",
 	prefix: "",
 	intervalMs: DEFAULT_TITLE_SPINNER_INTERVAL_MS,
@@ -1101,10 +1102,10 @@ export function setTerminalTitleHandoff(on: boolean): void {
 	emitTerminalTitle();
 }
 
-/** Enable/disable the run-state separator (driven by the `tui.titleState` setting). */
+/** Allow the run-state separator only outside company-intranet mode. */
 export function setTerminalTitleStateEnabled(enabled: boolean): void {
-	terminalTitleRuntime.enabled = enabled;
-	if (enabled && terminalTitleRuntime.state === "working") startTerminalTitleSpinner();
+	terminalTitleRuntime.enabled = enabled && !isCompanyOffline();
+	if (terminalTitleRuntime.enabled && terminalTitleRuntime.state === "working") startTerminalTitleSpinner();
 	else stopTerminalTitleSpinner();
 	emitTerminalTitle();
 }

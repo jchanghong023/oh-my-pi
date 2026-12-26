@@ -54,6 +54,7 @@ function createFocused<V extends object = object, S extends object = object>(
 		},
 		session,
 	});
+	Object.assign(t.ctx.shell, { native: () => false });
 	const controller = new InputController(t.ctx);
 	controller.setupEditorSubmitHandler();
 	const submit = async (text: string) => {
@@ -76,6 +77,15 @@ afterEach(() => {
 });
 
 describe("focused subagent view slash commands", () => {
+	it("switches display locally without prompting the focused worker or leaving the command in the draft", async () => {
+		const setToolActivity = vi.fn();
+		const t = createFocused({}, { setToolActivity });
+		await t.submit("/display detailed");
+		expect(setToolActivity).toHaveBeenCalledWith("detailed");
+		expect(t.view.prompt).not.toHaveBeenCalled();
+		expect(t.editor.text()).toBe("");
+	});
+
 	it("resumes the focused session for . and c", async () => {
 		for (const shortcut of [".", "c"]) {
 			const t = await submitFocused(shortcut);

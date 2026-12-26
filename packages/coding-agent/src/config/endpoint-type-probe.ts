@@ -15,8 +15,10 @@ import { withModelDiscoveryTimeout } from "./model-provider-discovery";
 
 /** Per-GET budget: a reachable engine answers its listing in milliseconds; a slow host stays untyped. */
 const ENDPOINT_PROBE_TIMEOUT_MS = 3_000;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_PROBE_REDIRECTS = 20;
 
-/** One GET as an observation; `undefined` on a transport failure or timeout. */
+/** Observe a GET and its same-origin redirects; an unreachable or blocked route is inconclusive. */
 async function observe(
 	fetch: FetchImpl,
 	url: string,
@@ -24,13 +26,33 @@ async function observe(
 ): Promise<EndpointObservation | undefined> {
 	try {
 		return await withModelDiscoveryTimeout(ENDPOINT_PROBE_TIMEOUT_MS, async signal => {
-			const response = await fetch(url, { headers, signal });
-			const body = await response.text();
-			const observed: Record<string, string> = {};
-			response.headers.forEach((value, name) => {
-				observed[name] = value;
-			});
-			return { status: response.status, headers: observed, body };
+			let target = new URL(url);
+			for (let redirects = 0; ; redirects++) {
+				const response = await fetch(target, { headers, signal, redirect: "manual" });
+				const location = REDIRECT_STATUSES.has(response.status) ? response.headers.get("location") : null;
+				if (location) {
+					void response.body?.cancel().catch(() => {});
+					const next = new URL(location, target);
+					// A provider can use arbitrary credential headers, not just Authorization.
+					if (
+						redirects >= MAX_PROBE_REDIRECTS ||
+						next.origin !== target.origin ||
+						next.protocol !== target.protocol ||
+						next.username ||
+						next.password
+					) {
+						return undefined;
+					}
+					target = next;
+					continue;
+				}
+				const body = await response.text();
+				const observed: Record<string, string> = {};
+				response.headers.forEach((value, name) => {
+					observed[name] = value;
+				});
+				return { status: response.status, headers: observed, body };
+			}
 		});
 	} catch {
 		return undefined;

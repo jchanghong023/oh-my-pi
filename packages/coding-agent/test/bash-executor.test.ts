@@ -105,6 +105,23 @@ function mockModulesInit(probe: () => Promise<void> = () => Promise.resolve()): 
 	);
 }
 
+function useFixtureModulesInit(dir: string): void {
+	const initFile = path.join(dir, "Modules' init.sh");
+	fs.writeFileSync(
+		initFile,
+		[
+			"export OMP_INIT_LOADS=$(( ${OMP_INIT_LOADS:-0} + 1 ))",
+			"module () {",
+			'  if [ "$1" = load ]; then export OMP_TEST_SELECTED_MODULE="$2"; fi',
+			`  printf '%s:%s:%s\\n' "$1" "$OMP_INIT_LOADS" "\${OMP_TEST_SELECTED_MODULE:-none}"`,
+			"}",
+		].join("\n"),
+	);
+	const create = shellSnapshot.getOrCreateInitializerSnapshot;
+	vi.spyOn(piUtils, "getAgentCacheDir").mockReturnValue(dir);
+	vi.spyOn(shellSnapshot, "getOrCreateInitializerSnapshot").mockImplementation(() => create(initFile));
+}
+
 function pinShell(shell: string, env: Record<string, string>, args?: string[]): void {
 	cfgShellPath.set(Settings.instance, shell);
 	mockShellConfig(shell, env, args);
@@ -1014,23 +1031,25 @@ describe("executeBash", () => {
 		},
 	);
 
-	itUnix("keeps a live Modules shell when a later session can use the recovered Bash snapshot", async () => {
+	it("loads Modules once per session even when Bash startup snapshots keep failing", async () => {
 		mockModulesInit();
+		useFixtureModulesInit(tempDir);
 		mockShellConfig(snapshotBash, { HOME: tempDir });
-		const snapshotPath = path.join(tempDir, "recovered.sh");
-		fs.writeFileSync(snapshotPath, "export OMP_RECOVERED_SNAPSHOT=loaded\n");
-		vi.spyOn(shellSnapshot, "getOrCreateSnapshot").mockResolvedValue(snapshotPath).mockResolvedValueOnce(null);
+		vi.spyOn(shellSnapshot, "getOrCreateSnapshot").mockResolvedValue(null);
 		const original = `modules-original-${crypto.randomUUID()}`;
 		const fresh = `modules-fresh-${crypto.randomUUID()}`;
 		try {
-			expect(await run("export OMP_LIVE_STATE=kept", { sessionKey: original })).toMatchObject({ exitCode: 0 });
-			expect(await run('printf "%s\\n" "$OMP_RECOVERED_SNAPSHOT"', { sessionKey: fresh })).toMatchObject({
+			expect(await run("module load demo", { sessionKey: original })).toMatchObject({
 				exitCode: 0,
-				output: "loaded\n",
+				output: "load:1:demo\n",
 			});
-			expect(await run('printf "%s\\n" "$OMP_LIVE_STATE"', { sessionKey: original })).toMatchObject({
+			expect(await run("module list", { sessionKey: original })).toMatchObject({
 				exitCode: 0,
-				output: "kept\n",
+				output: "list:1:demo\n",
+			});
+			expect(await run("module list", { sessionKey: fresh })).toMatchObject({
+				exitCode: 0,
+				output: "list:1:none\n",
 			});
 		} finally {
 			releaseShellSessions(original);
@@ -1038,80 +1057,59 @@ describe("executeBash", () => {
 		}
 	});
 
-	itUnix("keeps one Modules session while the shared initializer briefly stops answering", async () => {
-		let probes = 0;
+	it("keeps the fallback shell's variables and functions after the Modules share recovers", async () => {
+		let readable = false;
 		mockModulesInit(async () => {
-			if (probes++ > 0) throw new Error("shared disk unavailable");
+			if (!readable) throw new Error("shared disk unavailable");
 		});
-		mockShellConfig(snapshotBash, { HOME: tempDir });
-		const snapshotPath = path.join(tempDir, "modules-flapping.sh");
-		fs.writeFileSync(snapshotPath, "export OMP_FLAP_SNAPSHOT=loaded\n");
-		vi.spyOn(shellSnapshot, "getOrCreateSnapshot").mockResolvedValue(snapshotPath);
-		const sessionKey = `modules-flap-${crypto.randomUUID()}`;
-		try {
-			expect(await run("export OMP_LIVE_STATE=kept", { sessionKey })).toMatchObject({ exitCode: 0 });
-			// The probe now fails; the conversation must stay in its loaded shell.
-			expect(await run('printf "%s\\n" "$OMP_LIVE_STATE"', { sessionKey })).toMatchObject({
-				exitCode: 0,
-				output: "kept\n",
-			});
-			// A live Modules session is not probed again.
-			expect(probes).toBe(1);
-		} finally {
-			releaseShellSessions(sessionKey);
-		}
-	});
-
-	itUnix("loads Modules on a later command when the first probe could not read the initializer", async () => {
-		let probes = 0;
-		mockModulesInit(async () => {
-			if (probes++ === 0) throw new Error("shared disk unavailable");
-		});
+		useFixtureModulesInit(tempDir);
 		mockShellConfig(snapshotBash, { HOME: tempDir });
 		const plainPath = path.join(tempDir, "modules-plain.sh");
-		const modulesPath = path.join(tempDir, "modules-loaded.sh");
 		fs.writeFileSync(plainPath, "export OMP_PLAIN_SNAPSHOT=plain\n");
-		fs.writeFileSync(modulesPath, "export OMP_MODULES_SNAPSHOT=modules\n");
-		const built = Promise.withResolvers<void>();
-		vi.spyOn(shellSnapshot, "getOrCreateSnapshot").mockImplementation(async (_shell, _env, _timeoutMs, initFile) => {
-			if (initFile === undefined) await built.promise;
-			return initFile === undefined ? plainPath : modulesPath;
-		});
-		const sessionKey = `modules-recover-${crypto.randomUUID()}`;
+		vi.spyOn(shellSnapshot, "getOrCreateSnapshot").mockImplementation(async (_shell, _env, _timeoutMs, initFile) =>
+			initFile === undefined ? plainPath : null,
+		);
+		const original = `modules-fallback-${crypto.randomUUID()}`;
+		const fresh = `modules-recovered-${crypto.randomUUID()}`;
 		try {
-			// A slow plain snapshot after a failed probe must not spend the command's timeout.
-			const first = run('printf "%s|%s\\n" "$OMP_PLAIN_SNAPSHOT" "$OMP_MODULES_SNAPSHOT"', {
-				sessionKey,
-				timeout: 500,
-			});
-			await Bun.sleep(700);
-			built.resolve();
-			expect(await first).toMatchObject({ exitCode: 0, output: "plain|\n" });
-			// The shared disk answers again: the same conversation still loads Modules.
-			expect(await run('printf "%s\\n" "$OMP_MODULES_SNAPSHOT"', { sessionKey })).toMatchObject({
+			const first = await run(
+				'export OMP_LIVE_STATE=kept; saved () { printf "%s:%s\\n" "$OMP_PLAIN_SNAPSHOT" "$OMP_LIVE_STATE"; }; saved',
+				{ sessionKey: original },
+			);
+			expect(first).toMatchObject({ exitCode: 0, output: "plain:kept\n" });
+			readable = true;
+			expect(await run("module avail", { sessionKey: fresh })).toMatchObject({
 				exitCode: 0,
-				output: "modules\n",
+				output: "avail:1:none\n",
 			});
-			expect(probes).toBe(2);
+			expect(await run("saved", { sessionKey: original })).toMatchObject({ exitCode: 0, output: "plain:kept\n" });
 		} finally {
-			releaseShellSessions(sessionKey);
+			releaseShellSessions(original);
+			releaseShellSessions(fresh);
 		}
 	});
 
-	it("runs an offline non-Bash Agent command even when the Modules initializer is unresponsive", async () => {
-		const probe = Promise.withResolvers<void>();
-		mockModulesInit(() => probe.promise);
-		mockShellConfig(unix ? "/bin/sh" : "cmd.exe", { HOME: tempDir });
-		const sessionKey = `non-bash-modules-${crypto.randomUUID()}`;
+	it("initializes embedded Modules under non-Bash settings without changing the manual shell route", async () => {
+		mockModulesInit();
+		useFixtureModulesInit(tempDir);
+		const external = unix ? writeFakeShell(tempDir, "sh") : undefined;
+		pinShell(external?.shell ?? "cmd.exe", { HOME: tempDir });
+		const embedded = `modules-embedded-${crypto.randomUUID()}`;
+		const manual = `modules-manual-${crypto.randomUUID()}`;
 		try {
-			expect(await run("printf 'non-bash-ok\\n'", { sessionKey, timeout: 1_000 })).toMatchObject({
-				cancelled: false,
+			expect(await run("module avail", { sessionKey: embedded })).toMatchObject({
 				exitCode: 0,
-				output: "non-bash-ok\n",
+				output: "avail:1:none\n",
 			});
+			if (external) {
+				expect(
+					await run('printf "%s\\n" "${OMP_INIT_LOADS:-external}"', { sessionKey: manual, useUserShell: true }),
+				).toMatchObject({ exitCode: 0, output: "external\n" });
+				expect(fs.existsSync(external.marker)).toBe(true);
+			}
 		} finally {
-			probe.resolve();
-			releaseShellSessions(sessionKey);
+			releaseShellSessions(embedded);
+			releaseShellSessions(manual);
 		}
 	});
 
@@ -1178,7 +1176,7 @@ describe("executeBash", () => {
 				expect(result?.timedOut === true).toBe(reason === "timeout");
 				expect(result?.output).not.toContain("unexpected");
 			} finally {
-				capture.resolve(null);
+				capture.resolve("unused-snapshot");
 				await running;
 			}
 		},

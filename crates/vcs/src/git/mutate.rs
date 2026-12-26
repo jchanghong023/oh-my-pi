@@ -641,7 +641,7 @@ impl GitRepo {
 		let repo = self.gix()?;
 		let id = resolve_commit(&repo, start)?;
 		let full = format!("refs/heads/{name}");
-		if force && self.branch_is_checked_out(&full)? {
+		if force && self.branch_checkout_reason(&full)?.is_some() {
 			return Err(Error::backend(
 				"git branch",
 				format!(
@@ -674,7 +674,7 @@ impl GitRepo {
 	pub fn delete_branch(&self, name: &str, force: bool) -> Result<bool> {
 		let repo = self.gix()?;
 		let full = format!("refs/heads/{name}");
-		if self.branch_is_checked_out(&full)? {
+		if self.branch_checkout_reason(&full)?.is_some() {
 			return Ok(false);
 		}
 		let Ok(mut reference) = repo.find_reference(&full) else {
@@ -977,11 +977,8 @@ impl GitRepo {
 			} else {
 				format!("refs/heads/{ref_name}")
 			};
-			if self.branch_is_checked_out(&full)? {
-				return Err(Error::backend(
-					"git worktree add",
-					format!("'{full}' is already checked out"),
-				));
+			if let Some(reason) = self.branch_checkout_reason(&full)? {
+				return Err(Error::backend("git worktree add", format!("'{full}' {reason}")));
 			}
 			if repo
 				.try_find_reference(&full)
@@ -2856,23 +2853,44 @@ fn worktree_admin_name(common: &Path, path: &Path) -> String {
 }
 
 impl GitRepo {
-	/// Whether a worktree of the repository has `full_ref` checked out. A bare
-	/// repository's own `HEAD` checks nothing out, as git's `is_shared_symref`
-	/// skips a bare main worktree.
-	fn branch_is_checked_out(&self, full_ref: &str) -> Result<bool> {
+	/// Why a worktree holds `full_ref`, including refs reserved by a rebase.
+	/// The bare repository itself does not hold a branch.
+	fn branch_checkout_reason(&self, full_ref: &str) -> Result<Option<&'static str>> {
 		let common = &self.info().common_dir;
 		let expected = format!("ref: {full_ref}");
-		let points_at =
-			|head: &Path| fs::read_to_string(head).is_ok_and(|head| head.trim() == expected);
-		if points_at(&common.join("HEAD")) && !self.is_common_repo_bare()? {
-			return Ok(true);
+		let checkout_reason = |dir: &Path| {
+			let head = fs::read_to_string(dir.join("HEAD")).ok()?;
+			if head.trim() == expected {
+				return Some("is already checked out");
+			}
+			if !head.starts_with("ref:")
+				&& ["rebase-merge/head-name", "rebase-apply/head-name"]
+					.iter()
+					.any(|name| {
+						fs::read_to_string(dir.join(name)).is_ok_and(|name| name.trim() == full_ref)
+					}) {
+				return Some("is being rebased; finish or abort the rebase first");
+			}
+			// `rebase --update-refs` records each ref followed by its old and
+			// new object IDs. Finishing the rebase moves those refs too.
+			if fs::read_to_string(dir.join("rebase-merge/update-refs"))
+				.is_ok_and(|state| state.lines().step_by(3).any(|name| name == full_ref))
+			{
+				return Some("will be updated by a rebase; finish or abort the rebase first");
+			}
+			None
+		};
+		if let Some(reason) = checkout_reason(common)
+			&& !self.is_common_repo_bare()?
+		{
+			return Ok(Some(reason));
 		}
 		let Ok(entries) = fs::read_dir(common.join("worktrees")) else {
-			return Ok(false);
+			return Ok(None);
 		};
 		Ok(entries
 			.filter_map(std::result::Result::ok)
-			.any(|entry| points_at(&entry.path().join("HEAD"))))
+			.find_map(|entry| checkout_reason(&entry.path())))
 	}
 }
 

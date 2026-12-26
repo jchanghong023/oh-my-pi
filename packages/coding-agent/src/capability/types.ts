@@ -6,17 +6,17 @@
  * a unified array of MCP servers.
  */
 
-/** Extension sub-discovery mode; `explicit-only` suppresses ambient sources. */
-export type ExtensionRootMode = "merge" | "explicit-only";
+/** `explicit-only` suppresses ambient packages; `pi` limits what packages contribute. */
+export type ExtensionRootMode = "merge" | "explicit-only" | "pi";
 
 /**
  * Session-local extension-root inputs for sub-discovery, threaded as one value
  * so no dimension is lost between the construction-time invocation scope and
  * post-startup reloads. `explicit` are the SDK `additionalExtensionPaths` / CLI
- * `--extension` roots (always active, user-level); `configured` is the live
- * `extensions:` setting (ambient, only in `merge` mode); `configuredLevel` is
- * its provenance as resolved by `Settings` (the authority, never re-derived
- * from `.omp` on disk); `mode` gates the ambient/installed sources.
+ * `--extension` roots (user-level); `configured` is the live `extensions:`
+ * setting; `configuredLevel` is its provenance as resolved by `Settings` (the
+ * authority, never re-derived from `.omp` on disk). `mode` controls which
+ * sources and components discovery may load.
  */
 export interface EffectiveExtensionRoots {
 	explicit: readonly string[];

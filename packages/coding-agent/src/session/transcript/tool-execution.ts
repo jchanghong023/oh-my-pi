@@ -12,6 +12,12 @@ export function asyncJobState(details: unknown): string | undefined {
 	return typeof details.async.state === "string" ? details.async.state : undefined;
 }
 
+/** The background job a tool result or progress frame describes. */
+export function asyncJobId(details: unknown): string | undefined {
+	if (!isRecord(details) || !isRecord(details.async)) return undefined;
+	return typeof details.async.jobId === "string" ? details.async.jobId : undefined;
+}
+
 /** Whether a frame is a background job's last one: it completed, failed or was cancelled. */
 export function isSettledJobFrame(details: unknown): boolean {
 	const state = asyncJobState(details);

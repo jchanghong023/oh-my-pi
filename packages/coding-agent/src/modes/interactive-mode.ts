@@ -201,7 +201,7 @@ import { getEditorCommand, openInEditor } from "../utils/external-editor";
 
 import { resumeCommand } from "../utils/resume-command";
 import { messageHasDisplayableThinking } from "../session/transcript/thinking-display";
-import { calculateTokensPerSecond, type TokenRateReading } from "../utils/token-rate";
+import { calculateAssistantTokensPerSecond, type TokenRateReading } from "../utils/token-rate";
 import {
 	type DialogKind,
 	disposeProgramStatus,
@@ -359,7 +359,7 @@ import {
 	cfgStatusLineSessionAccent,
 	cfgStatusLineShowHookStatus,
 	cfgStatusLineTransparent,
-	cfgSymbolPreset,
+	cfgSymbolPresetOverride,
 	cfgTerminalProgramStatus,
 	cfgTerminalShowImages,
 	cfgTuiHyperlinks,
@@ -535,7 +535,7 @@ import { SessionStatusLine, TASK_GOAL_HOOK_KEY } from "./interactive/status-line
 import type { MessageFaceEnv } from "./interactive/messages";
 import { type DisplayFlags, TranscriptPresenter } from "./interactive/transcript";
 import { TranscriptReplica } from "./interactive/transcript-replica";
-import { WorkingRows } from "./interactive/working";
+import { canRetryInterruptedTail, WorkingRows } from "./interactive/working";
 import { resolveComposerHint } from "./view-model/prompt/composer-hints";
 import { WordCompletionProvider } from "./view-model/prompt/word-completion";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -1042,10 +1042,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (rate && title) return `${rate}  ${title}`;
 		return rate ?? title;
 	}
-	/** The interrupt key id, or undefined while Esc would not cancel a maintenance run (a focused subagent). */
+	/** The bound interrupt key, if it can cancel this maintenance run. */
 	maintenanceInterruptKey(): KeyId | undefined {
 		if (this.focusedAgentId) return undefined;
-		return appInterruptKeys(this.keybindings)[0] ?? "escape";
+		return this.keybindings.keysFor("app.interrupt")[0];
 	}
 	interruptFromPointer(): void {
 		this.#inputController.handleInterrupt({ confirmed: true });
@@ -1937,8 +1937,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			shimmer: () => cfgMotionResolved.get(this.settings).shimmer,
 			trailer: () => this.#workingRowTrailer(),
 			runStartedAt: () => this.viewSession.runStartedAt,
-			retryHintWanted: () =>
-				!this.collabGuest && !this.viewSession.isStreaming && this.viewSession.hasAbortedToolCallTail,
+			retryHintWanted: () => canRetryInterruptedTail(this),
 			retryKey: () => this.keybindings.keysFor("app.retry")[0] ?? "f5",
 		});
 		this.hud.status.onInterrupt = () => this.interruptFromPointer();
@@ -2393,13 +2392,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			cfgAsideHoldLatest.listen(this.settings, hold => {
 				if (!hold) this.#btwController.placeHeldAside();
 			}),
-			// Keep Up/Down with the composer while compact panels handle paging and dismissal.
 			this.interceptInput(
 				event =>
 					event.type === "key" &&
 					event.key.kind !== "release" &&
-					event.key.id !== "up" &&
-					event.key.id !== "down" &&
 					(this.#inputController.cancelPendingImagePasteOnKey(event.key) ||
 						this.#compactDock.handleKey(event.key.id)),
 			),
@@ -2425,7 +2421,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const upgradeGlyphs = (): void => {
 			if (
 				!host.driver.capabilities.glyphs ||
-				cfgSymbolPreset.provenance(settings) !== "default" ||
+				cfgSymbolPresetOverride.get(settings) !== undefined ||
 				currentTheme().symbols.preset !== "unicode"
 			)
 				return;
@@ -4791,17 +4787,18 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	#taskWorkerTokenRate(): number | null {
 		if (this.collabGuest) return null;
-		const rootId = this.session.sessionId;
+		const rootId = this.session.sessionManager.getSessionId();
 		const rootFile = this.session.sessionFile;
 		let total: number | null = null;
 		for (const ref of AgentRegistry.global().list()) {
-			const worker = ref.session;
-			if (ref.kind !== "sub" || !worker?.isStreaming) continue;
+			if (ref.kind !== "sub") continue;
+			const message = ref.session?.agent.state.streamMessage;
+			if (message?.role !== "assistant") continue;
 			// Workpool agents register on the same bus without a parent tool call.
 			if (this.#observerRegistry.getSession(ref.id)?.kind !== "subagent") continue;
 			const workerRoot = ref.history?.rootSessionId;
 			if (workerRoot !== undefined ? workerRoot !== rootId : rootFile && !isSessionTreeRef(ref, rootFile)) continue;
-			const rate = calculateTokensPerSecond(worker.messages, true);
+			const rate = calculateAssistantTokensPerSecond(message, true);
 			if (rate !== null) total = (total ?? 0) + rate;
 		}
 		return total;
@@ -6426,10 +6423,17 @@ export class InteractiveMode implements InteractiveModeContext {
 			);
 			return false;
 		}
+		const generation = this.session.sessionTransitionGeneration;
 		await this.#enterVibeMode({ workModeId });
 		if (!initialPrompt && !input?.richText?.length) return false;
 		const text = initialPrompt ?? "";
 		if (isKnownSkillCommand(this, text, input?.richText)) {
+			const scope = this.#vibeModeOwnerScope;
+			const isStillCurrent = () =>
+				scope !== undefined &&
+				this.#vibeModeOwnerScope === scope &&
+				this.session.sessionTransitionGeneration === generation &&
+				!this.session.isSessionTransitioning;
 			// Claim synchronously: the skill's file read yields before the turn reserves.
 			const prev = this.#vibeSkillTail;
 			this.#vibeSkillInFlight++;
@@ -6437,11 +6441,27 @@ export class InteractiveMode implements InteractiveModeContext {
 				try {
 					await prev;
 					await this.#waitForInFlightSubmission(true);
-					await invokeSkillCommandFromText(this, text, "steer", {
-						images: input?.images,
-						richText: input?.richText,
-						propagateErrors: true,
-					});
+					if (
+						isStillCurrent() &&
+						(await invokeSkillCommandFromText(this, text, "steer", {
+							images: input?.images,
+							richText: input?.richText,
+							propagateErrors: true,
+							isStillCurrent,
+						}))
+					) {
+						return;
+					}
+					await this.session.waitForSessionTransition();
+					const composer = this.composer;
+					composer.field.fieldSelection!.anchor = null;
+					composer.setCursor(0);
+					composer.insertRichText(
+						[`/${workModeId ?? "vibe"} `, input?.richText ?? text, composer.text() ? "\n\n" : ""],
+						input?.images,
+						input?.imageLinks,
+					);
+					this.showStatus("Work-mode skill did not run; returned to the draft.", feedback.hint);
 				} finally {
 					this.#vibeSkillInFlight--;
 				}
@@ -8202,7 +8222,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	renderSessionContext(sessionContext: SessionContext, options?: RenderSessionContextOptions): void {
 		for (const message of sessionContext.messages) this.noteDisplayableThinkingContent(message);
 		this.#uiHelpers.renderSessionContext(sessionContext, options);
-		this.#compactDock.restore(sessionContext.messages);
+		this.#compactDock.restore(sessionContext);
 	}
 
 	/** Build a session context in bounded chunks so terminal input runs between event-loop turns. */
@@ -8213,7 +8233,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	): Promise<void> {
 		for (const message of sessionContext.messages) this.noteDisplayableThinkingContent(message);
 		await this.#uiHelpers.renderSessionContextIncrementally(sessionContext, options, renderChunk);
-		this.#compactDock.restore(sessionContext.messages);
+		this.#compactDock.restore(sessionContext);
 	}
 
 	/** Park main before viewing an agent; reconcile optimistic prompts from durable history on return. */
@@ -8232,7 +8252,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			onCommit: context => {
 				if (options?.resetCompactActivity)
 					this.#compactDock.resetActivity(options.resetCompactActivity === "branch");
-				this.#compactDock.restore(context.messages);
+				this.#compactDock.restore(context);
 				options?.onCommit?.(context);
 			},
 		});
@@ -8252,21 +8272,27 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	truncateTranscriptFromMessage(message: AgentMessage): boolean {
-		if (!this.#uiHelpers.truncateTranscriptFromMessage(message)) return false;
+		const context = this.#uiHelpers.truncateTranscriptFromMessage(message);
+		if (!context) return false;
 		this.#compactDock.resetActivity(true);
-		this.#compactDock.restore();
+		this.#compactDock.restore(context);
 		this.#reconcileWithTranscript();
 		return true;
 	}
 
+	transcriptContext(): SessionContext {
+		return this.#uiHelpers.transcriptContext();
+	}
+
 	transcriptMessages(): readonly AgentMessage[] {
-		return this.#uiHelpers.transcriptMessages();
+		return this.transcriptContext().messages;
 	}
 
 	keepTranscriptPrefix(shown: readonly AgentMessage[]): boolean {
-		if (!this.#uiHelpers.keepTranscriptPrefix(shown)) return false;
+		const context = this.#uiHelpers.keepTranscriptPrefix(shown);
+		if (!context) return false;
 		this.#compactDock.resetActivity();
-		this.#compactDock.restore();
+		this.#compactDock.restore(context);
 		this.#reconcileWithTranscript();
 		return true;
 	}
@@ -8390,15 +8416,57 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async handleDeleteCommand(): Promise<void> {
-		await this.#replaceSession(beforeReplace => this.#commandController.handleDeleteCommand(beforeReplace));
+		const file = this.sessionManager.getSessionFile();
+		const sessionId = this.sessionManager.getSessionId();
+		const confirm = file !== undefined && (this.vibeModeEnabled || this.#vibeModeEntry !== undefined);
+		if (confirm) {
+			const yes = await this.showHookConfirm(
+				"Delete current session?",
+				"This will stop the work-mode workers and permanently delete this session and its attachments.",
+				{ initialIndex: 1 },
+				{ kind: "user" },
+			);
+			if (!yes || this.sessionManager.getSessionId() !== sessionId) return;
+		}
+		await this.#replaceSession(beforeReplace => this.#commandController.handleDeleteCommand(beforeReplace), {
+			file,
+			sessionId,
+			confirmed: confirm,
+		});
 	}
 
-	async #replaceSession(transition: (beforeReplace: () => Promise<void>) => Promise<void>): Promise<void> {
+	async #replaceSession(
+		transition: (beforeReplace: () => Promise<void>) => Promise<void>,
+		deletion?: { file: string | undefined; sessionId: string; confirmed: boolean },
+	): Promise<void> {
 		await this.session.withQueueDrainPaused(async () => {
 			if (this.#vibeModeEntry) await this.#vibeModeEntry.promise;
+			if (
+				deletion?.confirmed &&
+				(this.session.isSessionTransitioning ||
+					this.sessionManager.getSessionId() !== deletion.sessionId ||
+					this.sessionManager.getSessionFile() !== deletion.file)
+			) {
+				this.showWarning("Delete cancelled because the session is changing.");
+				return;
+			}
 			await transition(async () => {
 				await this.prepareSessionSwitch();
+				// The transition can queue behind a concurrent switch after the user confirms.
+				if (
+					deletion &&
+					(this.sessionManager.getSessionId() !== deletion.sessionId ||
+						this.sessionManager.getSessionFile() !== deletion.file ||
+						(deletion.file && (this.vibeModeEnabled || this.#vibeModeEntry) && !deletion.confirmed))
+				) {
+					throw new Error("Delete cancelled because the current session or work mode changed.");
+				}
+				const registry = VibeSessionRegistry.global();
+				const scope = deletion?.file
+					? (this.#vibeModeOwnerScope ?? registry.ownerScope(vibeParentSession(this.session)))
+					: undefined;
 				await this.#exitVibeMode();
+				if (scope) await registry.waitForWorkerTeardown(scope);
 			});
 		});
 	}

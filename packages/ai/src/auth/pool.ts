@@ -186,7 +186,14 @@ export class CredentialPool implements CredentialsApi {
 	 * while that poll is still reloading waits for its reload (and then polls
 	 * again) instead of returning `false` over a half-reloaded pool.
 	 */
-	async poll(): Promise<boolean> {
+	async poll(unlockProviders?: Iterable<string>): Promise<boolean> {
+		if (unlockProviders && this.#store.unlockSealedCredentials) {
+			for (const provider of unlockProviders) {
+				if (this.#closed) return false;
+				await this.#store.unlockSealedCredentials(provider);
+			}
+			if (this.#closed) return false;
+		}
 		const inFlight = this.#externalReload;
 		if (inFlight) {
 			const reloaded = await inFlight;

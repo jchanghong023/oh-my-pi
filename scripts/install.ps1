@@ -547,6 +547,28 @@ function Get-InstallFileSha256 {
     }
 }
 
+function Test-InstalledBinaryCurrent {
+    param([string]$Path, [string]$ReleaseIdentity, [string]$ExpectedHash, [DateTime]$PublishedAt, [switch]$Exact)
+
+    Set-InstallStage "installed_time"
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    if (-not $Exact) {
+        if ([IO.File]::GetLastWriteTimeUtc($Path) -lt $PublishedAt) { return $false }
+        # This stream follows the file on rename and disappears on replacement
+        # by another installer. Unknown provenance requires comparing bytes.
+        $installedRelease = Get-Content -LiteralPath $Path -Stream OmpCnbRelease -TotalCount 1 -ErrorAction SilentlyContinue
+        if ($installedRelease -ceq $ReleaseIdentity) { return $true }
+    }
+    Set-InstallStage "installed_sha256"
+    try {
+        $installedHash = Get-InstallFileSha256 -Path $Path
+        return [string]::Equals($installedHash, $ExpectedHash, [StringComparison]::OrdinalIgnoreCase)
+    } catch [IO.IOException], [UnauthorizedAccessException] {
+        # If the current contents cannot be verified, attempt replacement.
+        return $false
+    }
+}
+
 # Older installers already leave verified downloads under this name. Match
 # their bytes against the current release rather than trusting the filename.
 function Find-RetainedInstallCandidate {
@@ -755,13 +777,6 @@ function Set-InstallEnvironment {
         Exit-InstallPathGuard $guard
     }
 
-    # An omp earlier on PATH (a previous `bun install -g`, Scoop, ...) keeps
-    # winning over this install: $InstallDir is appended to PATH, not prepended.
-    $Active = Get-Command omp -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($Active -and $Active.Source -ne [System.IO.Path]::GetFullPath((Join-Path $InstallDir "omp.exe"))) {
-        Write-Host "[WARN] 'omp' still resolves to $($Active.Source); remove that install or move $InstallDir ahead of it on PATH." -ForegroundColor Yellow
-    }
-
     return $needsRestart
 }
 
@@ -772,7 +787,13 @@ function Complete-InstallEnvironment {
 
     try {
         $needsRestart = Set-InstallEnvironment
-        if ($needsRestart) {
+        # PATH is persisted for new terminals, not refreshed in the caller.
+        # An earlier application (e.g. Scoop or bun) can also shadow this one.
+        $active = Get-Command omp -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($active -and $active.Source -ne $InstalledPath) {
+            Write-Host "[WARN] 'omp' still resolves to $($active.Source); remove that install or move $InstallDir ahead of it on PATH." -ForegroundColor Yellow
+        }
+        if ($needsRestart -or -not $active) {
             Write-Host "Restart your terminal, then run 'omp' to get started!"
         } else {
             Write-Host "Run 'omp' to get started!"
@@ -781,7 +802,8 @@ function Complete-InstallEnvironment {
     } catch {
         $literal = "'" + $InstalledPath.Replace("'", "''") + "'"
         Write-Host ""
-        Write-Host "[WARN] omp is installed at $InstalledPath, but adding it to PATH did not complete." -ForegroundColor Yellow
+        Write-Host "[WARN] omp is installed at $InstalledPath, but configuring PATH did not complete." -ForegroundColor Yellow
+        Write-Host "PATH error: $($_.Exception.GetBaseException().Message)"
         Write-Host "Run it by full path now, then fix the PATH error and add $InstallDir to your user PATH:"
         Write-Host "& $literal --version"
         return $false
@@ -843,11 +865,11 @@ function Request-InstallForceKill {
     $reused = [string]::Equals($script:InstallForceKillApprovedDirectory, $installDirectory, [StringComparison]::OrdinalIgnoreCase)
     $approved = $reused
     $promptAvailable = Test-InstallPromptAvailable
+    Write-Host ""
+    foreach ($target in $Targets) {
+        Write-Host "[占用] 正在运行 PID=$($target.ProcessId)，映像=$($target.ExecutablePath)"
+    }
     if ($reused -or $promptAvailable) {
-        Write-Host ""
-        foreach ($target in $Targets) {
-            Write-Host "[占用] 正在运行 PID=$($target.ProcessId)，映像=$($target.ExecutablePath)"
-        }
         Write-Host "只会结束安装目录 $installDirectory 内的 OMP 进程。"
     }
     if ($reused) {
@@ -968,11 +990,89 @@ function Wait-InstallTargetProcessesExit {
     }
 }
 
+# Restart Manager identifies file users, including non-OMP programs. It is
+# diagnostic only; termination still uses the directory/image checks above.
+function Write-InstallMoveBlockers {
+    param([string]$Source, [string]$Destination)
+    try {
+        if (-not ("OmpInstallRestartManager" -as [type])) {
+            Add-Type -TypeDefinition @"
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class OmpInstallRestartManager {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct ProcessInfo {
+        public uint ProcessId;
+        public System.Runtime.InteropServices.ComTypes.FILETIME StartTime;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
+        public string ApplicationName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
+        public string ServiceName;
+        public uint ApplicationType, ApplicationStatus, SessionId;
+        public int Restartable;
+    }
+
+    [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int RmStartSession(out uint session, int flags, StringBuilder key);
+    [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int RmRegisterResources(uint session, uint fileCount, string[] files,
+        uint applicationCount, System.IntPtr applications, uint serviceCount, System.IntPtr services);
+    [DllImport("rstrtmgr.dll", ExactSpelling = true)]
+    private static extern int RmGetList(uint session, out uint needed, ref uint count,
+        [Out] ProcessInfo[] processes, ref uint rebootReasons);
+    [DllImport("rstrtmgr.dll", ExactSpelling = true)]
+    private static extern int RmEndSession(uint session);
+
+    public static ProcessInfo[] GetProcesses(string[] files) {
+        uint session;
+        int error = RmStartSession(out session, 0, new StringBuilder(33));
+        if (error != 0) throw new Win32Exception(error);
+        try {
+            error = RmRegisterResources(session, (uint)files.Length, files, 0, System.IntPtr.Zero, 0, System.IntPtr.Zero);
+            if (error != 0) throw new Win32Exception(error);
+            ProcessInfo[] list = null;
+            for (int attempt = 0; attempt < 4; attempt++) {
+                uint needed, count = list == null ? 0 : (uint)list.Length, reasons = 0;
+                error = RmGetList(session, out needed, ref count, list, ref reasons);
+                if (error == 0) {
+                    System.Array.Resize(ref list, (int)count);
+                    return list;
+                }
+                if (error != 234) throw new Win32Exception(error); // ERROR_MORE_DATA
+                list = new ProcessInfo[needed];
+            }
+            throw new Win32Exception(error);
+        } finally {
+            RmEndSession(session);
+        }
+    }
+}
+"@
+        }
+        $files = @($Source)
+        if ([IO.File]::Exists($Destination)) { $files += $Destination }
+        $blockers = [OmpInstallRestartManager]::GetProcesses($files)
+        if (-not $blockers.Count) {
+            Write-Host "[占用] Windows 未识别到占用这些文件的程序；请检查文件权限或解除占用后重试。" -ForegroundColor Yellow
+        }
+        foreach ($blocker in $blockers) {
+            $name = if ($blocker.ApplicationName) { $blocker.ApplicationName } else { $blocker.ServiceName }
+            Write-Host "[占用] 正在使用文件 PID=$($blocker.ProcessId)，程序=$name" -ForegroundColor Yellow
+        }
+    } catch {
+        if ($_.Exception -is [System.Management.Automation.PipelineStoppedException]) { throw }
+        Write-Host "[占用] 无法查询文件占用程序：$($_.Exception.GetBaseException().Message)" -ForegroundColor Yellow
+    }
+}
+
 function Move-InstallFileWithRetry {
     param(
         [Parameter(Mandatory = $true)][string]$Source,
         [Parameter(Mandatory = $true)][string]$Destination,
-        [Parameter(Mandatory = $true)][string]$Action
+        [Parameter(Mandatory = $true)][string]$Action,
+        [switch]$Rollback
     )
     $installDirectory = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Destination))
     while ($true) {
@@ -981,9 +1081,15 @@ function Move-InstallFileWithRetry {
             return
         } catch {
             if ($_.Exception -is [System.Management.Automation.PipelineStoppedException]) { throw }
-            $reason = "无法${Action}：从 '$Source' 移动到 '$Destination' 失败。$($_.Exception.GetBaseException().Message)"
-            if (-not (Request-InstallRetry $reason)) { throw }
-            Close-RunningOmpBeforeInstall -InstallDirectory $installDirectory -Destination $Destination
+            $errorDetail = $_.Exception.GetBaseException()
+            Write-Host "无法${Action}：从 '$Source' 移动到 '$Destination' 失败。$($errorDetail.Message)" -ForegroundColor Yellow
+            if (($errorDetail.HResult -band 0xffff) -in 5, 32, 33) {
+                Write-InstallMoveBlockers -Source $Source -Destination $Destination
+            }
+            if (-not (Confirm-InstallAction "处理上述问题后，是否重试？[y/n]")) { throw }
+            if (-not $Rollback) {
+                Close-RunningOmpBeforeInstall -InstallDirectory $installDirectory -Destination $Destination
+            }
         }
     }
 }
@@ -1054,10 +1160,11 @@ function Install-Binary {
         throw "Invalid release tag: $ReleaseTag"
     }
     $refPath = [Uri]::EscapeDataString($ReleaseTag)
+    $releaseIdentity = "$ReleaseBase/tags/$refPath"
     Set-InstallStage "release_metadata"
     Write-Host "Fetching CNB release $ReleaseTag..."
     try {
-        $Release = Invoke-InstallWebRequest -Uri "$ReleaseBase/tags/$refPath" -TimeoutSec 60 -Headers @{ Accept = "application/vnd.cnb.api+json" }
+        $Release = Invoke-InstallWebRequest -Uri $releaseIdentity -TimeoutSec 60 -Headers @{ Accept = "application/vnd.cnb.api+json" }
     } catch {
         $failureFields = Get-InstallFailureFields $_
         if ($failureFields.http_status -eq 404) {
@@ -1126,23 +1233,7 @@ function Install-Binary {
         }
     }
 
-    $alreadyInstalled = $false
-    if ($Ref) {
-        Set-InstallStage "installed_sha256"
-        if (Test-Path -LiteralPath $OutPath -PathType Leaf) {
-            try {
-                $installedHash = Get-InstallFileSha256 -Path $OutPath
-                $alreadyInstalled = [string]::Equals($installedHash, $expectedHash, [StringComparison]::OrdinalIgnoreCase)
-            } catch [IO.IOException], [UnauthorizedAccessException] {
-                # If the current contents cannot be verified, attempt replacement.
-            }
-        }
-    } else {
-        Set-InstallStage "installed_time"
-        $alreadyInstalled = (Test-Path -LiteralPath $OutPath -PathType Leaf) -and
-            [IO.File]::GetLastWriteTimeUtc($OutPath) -ge $updatedAt
-    }
-    if ($alreadyInstalled) {
+    if (Test-InstalledBinaryCurrent -Path $OutPath -ReleaseIdentity $releaseIdentity -ExpectedHash $expectedHash -PublishedAt $updatedAt -Exact:([bool]$Ref)) {
         Write-Host "omp is already up to date at $OutPath"
         # A previous update can leave its old image locked by a live session.
         # Retry cleanup even when no new download is needed.
@@ -1190,6 +1281,14 @@ function Install-Binary {
 
         $null = Get-CandidateBinaryVersion -TargetPath $TmpPath
         $verified = $true
+        try {
+            Set-Content -LiteralPath $TmpPath -Stream OmpCnbRelease -Value $releaseIdentity -Encoding Ascii -ErrorAction Stop
+        } catch {
+            if ($_.Exception -is [System.Management.Automation.PipelineStoppedException]) { throw }
+            # Some volumes do not support alternate streams. The next
+            # install can still recognize the attachment by its SHA-256.
+            Write-Host "[WARN] Could not record the release on $TmpPath; later installs will verify its contents instead." -ForegroundColor Yellow
+        }
         if ([IO.File]::GetLastWriteTimeUtc($TmpPath) -ne $updatedAt) {
             Set-InstallStage "candidate_timestamp"
             Invoke-InstallStepWithConfirmation { [IO.File]::SetLastWriteTimeUtc($TmpPath, $updatedAt) } "设置临时文件 '$TmpPath' 的发布时间"
@@ -1213,26 +1312,29 @@ function Install-Binary {
             }
             Move-InstallFileWithRetry -Source $TmpPath -Destination $OutPath -Action "替换 OMP 可执行文件"
             $installed = $true
+            Set-InstallStage "recheck_running_omp"
+            Close-RunningOmpBeforeInstall -InstallDirectory $InstallDir -Destination $OutPath
         } catch {
             $swapFailure = $_
-            $failedStage = "atomic_replace"
-            if ($renamedAside) {
-                try {
-                    Set-InstallStage "rollback"
-                    Move-InstallFileWithRetry -Source $OldPath -Destination $OutPath -Action "恢复旧版 OMP"
-                    $renamedAside = $false
-                } catch {
-                    # Rollback failed too: the aside is the only old copy
-                    # and the fresh download is the other recovery path.
-                    $rollbackFailed = $true
-                    $failedStage = "rollback"
-                    throw
+            $failedStage = $script:InstallStage
+            try {
+                Set-InstallStage "rollback"
+                if ($installed) {
+                    Move-InstallFileWithRetry -Source $OutPath -Destination $TmpPath -Action "收回尚未完成安装的新版 OMP" -Rollback
+                    $installed = $false
                 }
+                if ($renamedAside) {
+                    Move-InstallFileWithRetry -Source $OldPath -Destination $OutPath -Action "恢复旧版 OMP" -Rollback
+                    $renamedAside = $false
+                }
+            } catch {
+                # Keep both verified files, even if one cannot be moved back.
+                $rollbackFailed = $true
+                $failedStage = "rollback"
+                throw
             }
             throw
         }
-        Set-InstallStage "recheck_running_omp"
-        Close-RunningOmpBeforeInstall -InstallDirectory $InstallDir -Destination $OutPath
         # Best-effort cleanup of the renamed-aside binary and stale asides from
         # earlier installs. A still-running omp keeps its image locked, so its
         # aside simply survives until the next install.
@@ -1297,6 +1399,10 @@ function Install-Binary {
                     Write-Host "旧版文件保留在：$OldPath"
                     Write-Host "请正常退出占用安装目标的程序，然后用以下命令恢复旧版："
                     $guardLiteral = "'" + $rollbackGuard.Replace("'", "''") + "'"
+                    if ($installed) {
+                        $candidateLiteral = "'" + $TmpPath.Replace("'", "''") + "'"
+                        Write-Host "[IO.File]::Move($targetLiteral, $candidateLiteral)"
+                    }
                     Write-Host "try { [IO.File]::Move($oldLiteral, $targetLiteral); Remove-Item -LiteralPath $guardLiteral -Force } catch { throw }"
                 } elseif (-not $installed -and $verified -and (Test-Path -LiteralPath $OutPath -PathType Leaf)) {
                     Write-Host "原安装仍可使用：$OutPath"
@@ -1428,6 +1534,7 @@ function Remove-EmptyInstallDirectory {
 # $InstallDir and adds it to the user PATH; undo both only when the current
 # Windows account recorded ownership. Returns whether omp.exe was there.
 function Uninstall-Binary {
+    $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
     $exe = Join-Path $InstallDir "omp.exe"
     if (Test-Path -LiteralPath $exe -PathType Container) {
         throw "Refusing to remove a directory at $exe"

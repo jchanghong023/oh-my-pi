@@ -7,17 +7,13 @@
  * `share.redactSecrets`.
  */
 
-import { getAgentDir, isEnoent } from "@oh-my-pi/pi-utils";
+import { isEnoent } from "@oh-my-pi/pi-utils";
 import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { shareHelp as commandHelp } from "../cli/command-help";
 import { Settings } from "../config/settings";
-import { shareSession } from "../export/share";
-import { buildSecretObfuscator } from "../secrets";
+import { shareConfiguredSession } from "../export/share";
 import { resolveResumableSession } from "../session/session-listing";
 import { SessionManager } from "../session/session-manager";
-
-import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "../secrets/settings";
-import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "./settings";
 
 export default class Share extends Command {
 	static description = commandHelp.description;
@@ -57,28 +53,9 @@ export default class Share extends Command {
 			process.exitCode = 1;
 			return;
 		}
-		// Settings resolve against the session's own project so its
-		// share.redactSecrets/secrets.enabled policy governs, not the invoking cwd's.
-		const cwd = sm.getCwd();
-		const settings = await Settings.loadReadOnly({ cwd });
-		const mode = cfgSecretsEnabled.get(settings);
-		const obfuscator =
-			cfgShareRedactSecrets.get(settings) && isSecretsPasteEnabled(mode)
-				? await buildSecretObfuscator({
-						cwd,
-						agentDir: getAgentDir(),
-						includeScanner: isSecretsScannerEnabled(mode),
-					})
-				: undefined;
-
-		const result = await shareSession(sm, {
-			serverUrl: cfgShareServerUrl.get(settings),
-			store: flags.gist ? "gist" : cfgShareStore.get(settings),
-			obfuscator,
-		});
-		const lines = [`Share URL: ${result.url}`];
-		if (result.gistUrl) lines.push(`Gist: ${result.gistUrl}`);
-		if (result.truncated) lines.push("Note: large content was trimmed to fit the share size limit.");
-		console.log(lines.join("\n"));
+		// Settings resolve against the saved session's project, not the invoking cwd.
+		const settings = await Settings.loadReadOnly({ cwd: sm.getCwd() });
+		const result = await shareConfiguredSession(sm, settings, { store: flags.gist ? "gist" : undefined });
+		console.log(result.status);
 	}
 }

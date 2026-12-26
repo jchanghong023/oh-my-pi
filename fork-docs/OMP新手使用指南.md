@@ -98,7 +98,7 @@ omp --welink
 
 ```tcsh
 chmod 755 ./omp-linux-x64
-echo "alias omp '$cwd/omp-linux-x64'" >> ~/.cshrc
+printf 'alias omp \047"%s/omp-linux-x64"\047\n' "$cwd" >> ~/.cshrc
 source ~/.cshrc
 omp --version
 ```
@@ -147,13 +147,14 @@ omp
 }
 ```
 
-如果要使用 Ascend 模型，请先设置 Windows 用户环境变量 `ASCEND_API_KEY`。如果要使用 CodeAgent，启动 OMP 后输入 `/login`，选择 **CodeAgent**，输入工号并确认，再用 `/model` 选择 `codeagent/deepseek-v4.1-flash-1017`。
 **启动**。重开终端，进入项目目录。
 
 ```powershell
 omp --version
 omp
 ```
+
+**登录模型服务**。使用 Ascend 时，输入 `/login`，选择 **Ascend** 并输入 API Key，再用 `/model` 选择 Ascend 型号。使用 CodeAgent 时，在 `/login` 里选择 **CodeAgent**，输入工号并确认，再用 `/model` 选择 `codeagent/deepseek-v4.1-flash-1017`。
 
 **更新**。在 PowerShell 里用 `omp update --check` 检查版本。更新前退出其他 OMP 会话。如果开启了 WeLink 后台转发，先用 `omp yellow-welink stop` 停止转发，再运行 `omp update`。更新后按需重新开启转发。
 
@@ -208,14 +209,14 @@ omp
 | 调整并行任务数 | `/maxconcurrency` 可查看或临时调整当前会话同时工作的助手数量，不影响其他会话。 |
 | 精简模式 | `omp --pi` 只保留读写文件、执行命令、分派任务和等待结果等基础能力。 |
 | 限制上下文和单次请求 | 例如用 `omp --max-context 200k` 启动。主、子助手的上下文最多为 200,000 token，每次请求的图文共用 100,000 字节预算。不会修改原图。 |
-| 终端显示 | 按 `Ctrl+Shift+O` 在四种显示模式间切换。可以只看对话，也可以查看任务进度、文件改动或完整操作记录。 |
+| 终端显示 | 按 `Ctrl+Shift+O` 切换显示模式：普通文本终端有四档；Tern 原生界面只有 `detailed`、`concise`、`clean` 三档，没有 `compact`。 |
 | 个人工作流 | 内置需求追问、模块和接口设计、按依赖顺序运行 C Shell 脚本并核对日志的技能。 |
 
 ### 对上游已有功能的改进
 
 - **安装与启动**。Windows 和 Linux x64 提供独立版，默认跳过设置向导。红区适配 CentOS 7 和旧终端，支持读取内网页面、查询公司知识库和用 `/jchime` 排查中文输入问题。
-- **模型选择**。红区可复用已有的 Claude 登录配置调用公司模型。黄区 Windows 可选 CodeAgent 和 Ascend。使用 CodeAgent 时，在 `/login` 中选择 **CodeAgent** 并输入工号；使用 Ascend 需设置 `ASCEND_API_KEY`。
-- **多个工作环境**。用 `omp --profile work` 单独保存工作设置和对话，同时共用已有的模型登录。注销共享账号会影响其他配置。
+- **模型选择**。红区可复用已有的 Claude 登录配置调用公司模型。黄区 Windows 可用 `/login` 登录 CodeAgent 或 Ascend，再用 `/model` 选型号，见[黄区启动与登录步骤](#5-黄区-windowspowershell)。
+- **多个工作环境**。用 `omp --profile work` 单独保存工作设置和对话。各环境共用默认环境里保存的模型登录；升级前只保存在其他环境的登录仍留在原处，但不会再使用。要继续用这些账号，请用 `/login` 重新登录。任一环境用 `/logout` 注销共享账号，其他环境也不能再用这份登录。
 - **多语言记忆**。选择 Mnemopi 记忆后，默认支持跨语言检索，例如用中文找回英文记录。
 - **切换项目分支**。`/wt` 优先复用已有工作目录。切换时，未提交的改动留在原目录，不会随对话一起搬走。
 - **Vibe 分工**。主助手负责拆分任务、分派工作、汇总结果和验收。打开子助手的对话可以查看完整任务和最终回复。
@@ -277,14 +278,14 @@ omp
 | 查找历史对话 | `/resume` 默认显示当前项目，按 `Tab` 查看所有项目 |
 | 给对话改名 | 例如 `/rename 登录问题排查` |
 | 回到之前的对话位置 | 清空输入框后连按两次 `Esc`，选错可用 `Undo` 撤销 |
-| 查看或切换对话分支 | `/tree` |
+| 查看或切换对话分支 | `/tree`。选中以前的问题时，如果已有未发送的文字或图片，仍会切换历史位置，但会保留草稿，不把旧问题填入输入框。 |
 | 保留原对话，另试一种方案 | `/fork` 复制当前对话，在副本里继续聊 |
 | 复制对话中的文字或代码 | `/copy` |
 | 把对话保存为本地网页 | `/export`。分享前请检查是否包含敏感信息 |
 | 查看当前对话占用了多少上下文 | `/context` |
 | 对话太长，保留重点继续聊 | 等任务结束后输入 `/compact` |
 | 让模型从头开始，保留当前会话的历史记录 | `/clear` |
-| 删除当前对话及其附件 | `/delete`。只想另开对话时请用 `/new` |
+| 删除当前对话及其附件 | `/delete`。在 `/vibe`、`/solution`、`/team` 或 `/requirements` 中删除已保存的对话时，确认后才会退出工作模式、停止助手，再删除对话并开启新对话。只想另开对话时请用 `/new`。 |
 
 ### 设置与常见问题
 
@@ -293,5 +294,6 @@ omp
 | 查看当前快捷键 | `/hotkeys` |
 | 打开设置 | `/settings` |
 | 终端显示错乱时重新绘制界面 | `Alt+L` |
-| 重启 OMP | `/restart` |
+| 退出后重新打开 OMP | 输入 `/exit`，然后在终端运行 `omp --continue` 接着上次聊，或用 `omp --resume` 选择已保存的对话。本 Fork 没有内置 `/restart`。 |
 | 查看使用量统计 | 在终端运行 `omp stats` |
+| 管理以前保存的问题报告 | 本 Fork 不会自动记录或上报问题。用 `omp grievances` 查看历史报告，或显式运行 `omp grievances push` 手动上传；旧的 `dev.autoqa`、`PI_AUTO_QA` 只控制是否允许手动上传。 |

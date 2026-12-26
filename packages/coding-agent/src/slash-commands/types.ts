@@ -80,6 +80,8 @@ export interface SlashCommandRuntime {
 	refreshCommands: () => Promise<void> | void;
 	/** SDK-owned MCP reload; `null` means unsupported, `undefined` keeps the host's existing dispatch. */
 	reloadMcpServers?: (() => Promise<MCPLoadResult | undefined>) | null;
+	/** The manager owned by this SDK session; `null` means only persisted configuration is manageable. */
+	sdkMcpManager?: MCPManager | null;
 	/** Refresh plugin state. `/reload` also restarts extension instances; marketplace changes leave them running. */
 	reloadPlugins: (restartExtensions?: boolean) => Promise<ExtensionReloadResult | null | void>;
 	/**

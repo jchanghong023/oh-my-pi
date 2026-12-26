@@ -30,6 +30,7 @@ import {
 	scanSkillsFromDir,
 } from "./helpers";
 
+import { allowsExtensionPackageSurface, type ExtensionPackageSurface } from "./omp-extension-roots";
 import { resolvePluginStdioPaths, substitutePluginRoot } from "./substitute-plugin-root";
 
 const PROVIDER_ID = "claude-plugins";
@@ -44,19 +45,22 @@ const PRIORITY = 70; // Below claude.ts (80) so project .claude/ overrides win
  */
 async function allowedRoots(
 	ctx: LoadContext,
-	surface: "skills" | "mcp" | "other",
+	surface: ExtensionPackageSurface,
 ): Promise<{ roots: ClaudePluginRoot[]; warnings: string[] }> {
+	if (!allowsExtensionPackageSurface(ctx, surface)) return { roots: [], warnings: [] };
 	const { roots, warnings } = await listClaudePluginRoots(ctx.home, ctx.cwd);
-	const flags = await Promise.all(roots.map(root => legacyProviderAllowed(root.path, surface)));
+	const legacySurface = surface === "rules" ? "other" : surface;
+	const flags = await Promise.all(roots.map(root => legacyProviderAllowed(root.path, legacySurface)));
 	return { roots: roots.filter((_, i) => flags[i]), warnings };
 }
 
-/** Run `load` on every plugin root allowed for non-skill/MCP components; results merge in root order after the root-listing warnings. */
+/** Load legacy components in root order, preserving root-listing warnings. */
 async function loadPerRoot<T>(
 	ctx: LoadContext,
+	surface: "rules" | "other",
 	load: (root: ClaudePluginRoot) => Promise<LoadResult<T>>,
 ): Promise<LoadResult<T>> {
-	const { roots, warnings } = await allowedRoots(ctx, "other");
+	const { roots, warnings } = await allowedRoots(ctx, surface);
 	return mergeLoadResults([{ items: [], warnings }, ...(await Promise.all(roots.map(root => load(root))))]);
 }
 
@@ -317,7 +321,7 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 // =============================================================================
 
 async function loadRules(ctx: LoadContext): Promise<LoadResult<Rule>> {
-	return loadPerRoot(ctx, root =>
+	return loadPerRoot(ctx, "rules", root =>
 		loadFilesFromDir<Rule>(ctx, path.join(root.path, "rules"), PROVIDER_ID, root.scope, {
 			extensions: ["md", "mdc"],
 			origin: root.origin,
@@ -332,7 +336,7 @@ async function loadRules(ctx: LoadContext): Promise<LoadResult<Rule>> {
 // =============================================================================
 
 async function loadSlashCommands(ctx: LoadContext): Promise<LoadResult<SlashCommand>> {
-	return loadPerRoot(ctx, async root => {
+	return loadPerRoot(ctx, "other", async root => {
 		const { dirs: commandsDirs, warnings: resolveWarnings } = await resolvePluginDir(root, {
 			manifestKeys: ["commands", "slash-commands"],
 			fallback: "commands",
@@ -393,7 +397,7 @@ async function loadSlashCommands(ctx: LoadContext): Promise<LoadResult<SlashComm
 
 async function loadHooks(ctx: LoadContext): Promise<LoadResult<Hook>> {
 	const hookTypes = ["pre", "post"] as const;
-	return loadPerRoot(ctx, async root =>
+	return loadPerRoot(ctx, "other", async root =>
 		mergeLoadResults(
 			await Promise.all(
 				hookTypes.map(hookType =>
@@ -422,7 +426,7 @@ async function loadHooks(ctx: LoadContext): Promise<LoadResult<Hook>> {
 // =============================================================================
 
 async function loadTools(ctx: LoadContext): Promise<LoadResult<CustomTool>> {
-	return loadPerRoot(ctx, root =>
+	return loadPerRoot(ctx, "other", root =>
 		loadFilesFromDir<CustomTool>(ctx, path.join(root.path, "tools"), PROVIDER_ID, root.scope, {
 			extensions: ["ts", "js"],
 			origin: root.origin,

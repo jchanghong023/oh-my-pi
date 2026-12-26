@@ -46,6 +46,7 @@ CANDIDATE_VERIFIED=false
 SOURCE_TMP_DIR=""
 REUSED_CANDIDATE=""
 EXPECTED_DIGEST=""
+SOURCE_RECORD_TMP=""
 
 # Match the application's lexical path normalization without resolving symlinks.
 normalize_absolute_path() (
@@ -85,6 +86,7 @@ install_finish() {
         SOURCE_TMP_DIR=""
     fi
     if [ -n "$SMOKE_STDERR" ]; then rm -f -- "$SMOKE_STDERR" || :; fi
+    if [ -n "$SOURCE_RECORD_TMP" ]; then rm -f -- "$SOURCE_RECORD_TMP" || :; fi
     if [ -n "$TMP_BINARY" ]; then
         if [ "$CANDIDATE_VERIFIED" != true ]; then
             rm -f "$TMP_BINARY" || :
@@ -559,6 +561,21 @@ is_glibc_x64_host() {
     return 1
 }
 
+# Bind the source record to the same file installed by this script so an
+# external replacement cannot inherit its source.
+installed_binary_identity() {
+    stat -Lc '%d:%i:%s:%y:%Y' -- "$1"
+}
+
+record_install_source() {
+    # A missing or stale record only costs a digest comparison on the next run.
+    if SOURCE_RECORD_TMP="$(mktemp "${INSTALL_DIR}/.omp.source.XXXXXX")" &&
+        printf '%s\n%s\n' "$RELEASE_URL" "$1" >"$SOURCE_RECORD_TMP" &&
+        mv -fT -- "$SOURCE_RECORD_TMP" "${INSTALL_DIR}/.omp.install-source"; then
+        SOURCE_RECORD_TMP=""
+    fi
+}
+
 # Install a binary published by the fork on CNB.
 install_binary() {
     OS="$(uname -s)"
@@ -633,21 +650,17 @@ install_binary() {
     BEIJING_TIME=$(LC_ALL=C TZ=UTC-8 date -d "@$UPDATED_EPOCH" '+%Y-%m-%dT%H:%M:%S')
     echo "Published binary time: ${BEIJING_TIME%T*} ${BEIJING_TIME#*T} (Beijing time, UTC+08:00)"
     already_installed=false
-    if [ -z "$REF" ]; then
-        if [ -f "${INSTALL_DIR}/omp" ] && [ -x "${INSTALL_DIR}/omp" ]; then
-            INSTALLED_EPOCH=$(stat -Lc '%Y' -- "${INSTALL_DIR}/omp")
-            if [ "$UPDATED_EPOCH" -le "$INSTALLED_EPOCH" ]; then
+    if [ -f "${INSTALL_DIR}/omp" ] && [ -x "${INSTALL_DIR}/omp" ]; then
+        # Time alone cannot compare releases from an unrelated source. For
+        # an explicit ref, always match the exact attachment instead.
+        if [ -n "$REF" ] ||
+            { INSTALLED_ID="$(installed_binary_identity "${INSTALL_DIR}/omp" 2>/dev/null)" &&
+                [ "$UPDATED_EPOCH" -le "${INSTALLED_ID##*:}" ]; }; then
+            if [ -z "$REF" ] && [ -f "${INSTALL_DIR}/.omp.install-source" ] &&
+                INSTALLED_SOURCE="$(cat "${INSTALL_DIR}/.omp.install-source" 2>/dev/null)" &&
+                [ "$INSTALLED_SOURCE" = "$(printf '%s\n%s' "$RELEASE_URL" "$INSTALLED_ID")" ]; then
                 already_installed=true
-            fi
-        fi
-    fi
-    if [ "$already_installed" != true ]; then
-        if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
-            echo "sha256sum or shasum is required to verify the downloaded omp binary." >&2
-            exit 1
-        fi
-        if [ -n "$REF" ] && [ -f "${INSTALL_DIR}/omp" ] && [ -x "${INSTALL_DIR}/omp" ]; then
-            if CHECKSUM="$(file_sha256 "${INSTALL_DIR}/omp" 2>/dev/null)" && [ "$CHECKSUM" = "$EXPECTED_DIGEST" ]; then
+            elif CHECKSUM="$(file_sha256 "${INSTALL_DIR}/omp" 2>/dev/null)" && [ "$CHECKSUM" = "$EXPECTED_DIGEST" ]; then
                 already_installed=true
             fi
         fi
@@ -657,32 +670,10 @@ install_binary() {
         report_path_hint
         return
     fi
-
-    # Resolve CNB's signed download separately to validate its HTTPS URL.
-    if ASSET_RESPONSE=$(curl -q -fgsS --proto '=https' --insecure --connect-timeout 10 --max-time 60 \
-        --output /dev/null --write-out '%{http_code}\n%{redirect_url}' "$CNB_RELEASES/download/$REF_PATH/$BINARY"); then
-        ASSET_HTTP_STATUS="${ASSET_RESPONSE%%[!0-9]*}"
-        BINARY_URL="${ASSET_RESPONSE#*
-}"
-    else
-        asset_exit="$?"
-        echo "Failed to resolve the CNB binary download (curl exit $asset_exit, HTTP ${ASSET_RESPONSE%%[!0-9]*})." >&2
-        exit "$asset_exit"
+    if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+        echo "sha256sum or shasum is required to verify the downloaded omp binary." >&2
+        exit 1
     fi
-    ASSET_AUTHORITY="${BINARY_URL#https://}"
-    case "$BINARY_URL" in *[[:space:][:cntrl:]\\]*) BINARY_URL="" ;; esac
-    case "${ASSET_AUTHORITY%%[/?#]*}" in ""|*@*) BINARY_URL="" ;; esac
-    case "$ASSET_HTTP_STATUS:$BINARY_URL" in
-        302:https://?*) ;;
-        *)
-            echo "CNB did not return a valid HTTPS binary download redirect." >&2
-            exit 1
-            ;;
-    esac
-
-    CURL_INFO="$(curl --version 2>/dev/null)" || CURL_INFO=""
-    CURL_VERSION="$(printf '%s\n' "$CURL_INFO" | awk 'NR==1 {print $2}')"
-    CURL_VERSION="${CURL_VERSION%%-*}"
 
     # Fresh installs may not have the target directory yet; create it before
     # writing the temporary download or the final binary.
@@ -712,19 +703,38 @@ install_binary() {
         fi
     done
 
-    # Download binary. --progress-bar shows a live bar with speed on a TTY;
-    # without -s, curl also prints the concrete failure reason (HTTP status or
-    # network error) itself, which we augment with URL and target below.
-    #
-    # Prefer --fail-with-body (curl >= 7.76) so an HTTP error keeps the server's
-    # response body; --fail discards it. Fall back to --fail when the version
-    # cannot be probed.
-    if [ -n "$CURL_VERSION" ] && version_ge "$CURL_VERSION" "7.76.0"; then
-        CURL_FAIL_FLAG="--fail-with-body"
-    else
-        CURL_FAIL_FLAG="-f"
-    fi
     if [ -z "$REUSED_CANDIDATE" ]; then
+        # Only resolve CNB's signed download when no verified local copy matched.
+        if ASSET_RESPONSE=$(curl -q -fgsS --proto '=https' --insecure --connect-timeout 10 --max-time 60 \
+            --output /dev/null --write-out '%{http_code}\n%{redirect_url}' "$CNB_RELEASES/download/$REF_PATH/$BINARY"); then
+            ASSET_HTTP_STATUS="${ASSET_RESPONSE%%[!0-9]*}"
+            BINARY_URL="${ASSET_RESPONSE#*
+}"
+        else
+            asset_exit="$?"
+            echo "Failed to resolve the CNB binary download (curl exit $asset_exit, HTTP ${ASSET_RESPONSE%%[!0-9]*})." >&2
+            exit "$asset_exit"
+        fi
+        ASSET_AUTHORITY="${BINARY_URL#https://}"
+        case "$BINARY_URL" in *[[:space:][:cntrl:]\\]*) BINARY_URL="" ;; esac
+        case "${ASSET_AUTHORITY%%[/?#]*}" in ""|*@*) BINARY_URL="" ;; esac
+        case "$ASSET_HTTP_STATUS:$BINARY_URL" in
+            302:https://?*) ;;
+            *)
+                echo "CNB did not return a valid HTTPS binary download redirect." >&2
+                exit 1
+                ;;
+        esac
+
+        CURL_INFO="$(curl --version 2>/dev/null)" || CURL_INFO=""
+        CURL_VERSION="$(printf '%s\n' "$CURL_INFO" | awk 'NR==1 {print $2}')"
+        CURL_VERSION="${CURL_VERSION%%-*}"
+        # --fail-with-body (curl >= 7.76) keeps the server's HTTP error body.
+        if [ -n "$CURL_VERSION" ] && version_ge "$CURL_VERSION" "7.76.0"; then
+            CURL_FAIL_FLAG="--fail-with-body"
+        else
+            CURL_FAIL_FLAG="-f"
+        fi
         echo "Downloading ${BINARY}..."
         if ! curl -q -g "$CURL_FAIL_FLAG" --proto '=https' --insecure --connect-timeout 10 --speed-limit 1024 --speed-time 30 --progress-bar "$BINARY_URL" -o "$TMP_BINARY"; then
             echo ""
@@ -761,6 +771,7 @@ install_binary() {
     fi
     CANDIDATE_VERIFIED=true
     retry_install_step "Could not set the release timestamp on $TMP_BINARY." touch -m -d "@$UPDATED_EPOCH" -- "$TMP_BINARY"
+    CANDIDATE_ID="$(installed_binary_identity "$TMP_BINARY" 2>/dev/null)" || CANDIDATE_ID=""
 
     # Treat omp as the exact destination, never as a directory to move into.
     # mv replaces the directory entry, so any running omp keeps the old inode;
@@ -778,6 +789,7 @@ install_binary() {
             exit "$replace_exit"
         fi
     done
+    if [ -n "$CANDIDATE_ID" ]; then record_install_source "$CANDIDATE_ID"; fi
 
     echo ""
     echo "✓ Installed omp to ${INSTALL_DIR}/omp"
@@ -1083,6 +1095,9 @@ uninstall_omp() {
         removed=1
     fi
     remove_update_leftovers "${INSTALL_DIR}/omp"
+    if [ -f "${INSTALL_DIR}/.omp.install-source" ] || [ -L "${INSTALL_DIR}/.omp.install-source" ]; then
+        rm -f -- "${INSTALL_DIR}/.omp.install-source"
+    fi
     if uninstall_bun_package; then
         removed=1
     fi

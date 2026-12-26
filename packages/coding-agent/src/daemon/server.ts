@@ -16,7 +16,12 @@ import {
 	setProcessName,
 	withTimeout,
 } from "@oh-my-pi/pi-utils";
-import { normalizeProfileName, type RuntimeLogSource, runtimeLogSource } from "@oh-my-pi/pi-utils/dirs";
+import {
+	normalizeProfileName,
+	type RegisteredLogSession,
+	type RuntimeLogSource,
+	runtimeLogSource,
+} from "@oh-my-pi/pi-utils/dirs";
 import type { RuntimeLogRecord } from "@oh-my-pi/pi-utils/logger";
 import { RuntimeLogFiles } from "@oh-my-pi/pi-utils/logger/runtime-files";
 import { daemonBuildId } from "./build";
@@ -40,6 +45,7 @@ import {
 	DAEMON_IDLE_EXIT_GRACE_ENV,
 	DAEMON_IDLE_EXIT_GRACE_MS,
 	DAEMON_PROTOCOL_VERSION,
+	DAEMON_REGISTERED_LOG_SESSIONS_CAP,
 	DAEMON_RESUME_ENV,
 	DAEMON_RESUME_LEASE_GRACE_ENV,
 	DAEMON_RESUME_LEASE_GRACE_MS,
@@ -189,10 +195,31 @@ function parseLogSource(value: unknown, pid: number): RuntimeLogSource | undefin
 	}
 }
 
-function parseLogBatch(frame: string, pid: number): RuntimeLogRecord[] | undefined {
+function parseLogBatch(
+	frame: string,
+	pid: number,
+	offline: boolean,
+): { records: RuntimeLogRecord[]; session?: RegisteredLogSession } | undefined {
 	if (Buffer.byteLength(frame) + 1 > DAEMON_RUNTIME_LOGS_MAX_FRAME_BYTES) return;
 	try {
-		const records: unknown = JSON.parse(frame.slice(DAEMON_RUNTIME_LOGS_PREFIX.length));
+		const body: unknown = JSON.parse(frame.slice(DAEMON_RUNTIME_LOGS_PREFIX.length));
+		let records: unknown = body;
+		let session: RegisteredLogSession | undefined;
+		if (isRecord(body)) {
+			const ref = body.session;
+			if (
+				!offline ||
+				!isRecord(ref) ||
+				typeof ref.key !== "string" ||
+				!/^[0-9a-f]{7}$/.test(ref.key) ||
+				typeof ref.digest !== "string" ||
+				!/^[0-9a-f]{64}$/.test(ref.digest)
+			) {
+				return;
+			}
+			session = { key: ref.key, digest: ref.digest };
+			records = body.records;
+		}
 		if (!Array.isArray(records) || !records.length) return;
 		for (const record of records) {
 			if (!isRecord(record) || typeof record.line !== "string" || /[\r\n]/.test(record.line)) return;
@@ -210,7 +237,7 @@ function parseLogBatch(frame: string, pid: number): RuntimeLogRecord[] | undefin
 				return;
 			}
 		}
-		return records as RuntimeLogRecord[];
+		return { records: records as RuntimeLogRecord[], session };
 	} catch {
 		// Best-effort one-way traffic: bad batches do not get a response.
 	}
@@ -394,7 +421,11 @@ class Daemon {
 				const welcome: DaemonWelcome = {
 					v: DAEMON_PROTOCOL_VERSION,
 					daemon: { pid: process.pid, build: daemonBuildId(), startedAt: this.#startedAt },
-					caps: { ...this.#units.caps(), [DAEMON_RUNTIME_LOGS_CAP]: DAEMON_RUNTIME_LOGS_VERSION },
+					caps: {
+						...this.#units.caps(),
+						[DAEMON_RUNTIME_LOGS_CAP]: DAEMON_RUNTIME_LOGS_VERSION,
+						[DAEMON_REGISTERED_LOG_SESSIONS_CAP]: 1,
+					},
 				};
 				state.connection.send(JSON.stringify(welcome));
 			} catch (error) {
@@ -405,8 +436,9 @@ class Daemon {
 		}
 		if (line.startsWith(DAEMON_RUNTIME_LOGS_PREFIX)) {
 			if (!this.#closing && state.logSource) {
-				const records = parseLogBatch(line, state.client.pid);
-				if (records) this.#logFiles.write(state.logSource, "omp", records, state.logStorageFailed);
+				const batch = parseLogBatch(line, state.client.pid, state.logSource.offline);
+				if (batch)
+					this.#logFiles.write(state.logSource, "omp", batch.records, state.logStorageFailed, batch.session);
 			}
 			return;
 		}

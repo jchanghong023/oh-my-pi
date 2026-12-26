@@ -608,6 +608,46 @@ describe("InteractiveMode vibe mode toggle", () => {
 		}
 	});
 
+	it("returns a delayed initial work-mode skill to the draft after /new", async () => {
+		const { mode, session, term } = h;
+		await mode.init({ suppressWelcomeIntro: true });
+		const skillPath = path.join(h.dir, "slow.md");
+		await Bun.write(skillPath, "---\nname: slow\n---\nOnly run from the original work mode.\n");
+		mode.skillCommands.set("skill:slow", {
+			name: "slow",
+			description: "",
+			filePath: skillPath,
+			baseDir: h.dir,
+			source: "test",
+		});
+		const reading = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const build = session.buildUserSkillPrompt.bind(session);
+		vi.spyOn(session, "buildUserSkillPrompt").mockImplementation(async (...args) => {
+			reading.resolve();
+			await release.promise;
+			return build(...args);
+		});
+		const dispatched = vi.spyOn(session, "promptCustomMessage");
+		const audio = { type: "audio" as const, mimeType: "audio/mpeg", data: "AAAA" };
+		const initial = submitCommand("/requirements /skill:slow original request");
+		try {
+			await reading.promise;
+			await submitCommand("/new");
+			mode.composer.setText("newer draft");
+			mode.composer.attachAudio(audio, { link: "newer-recording.mp3" });
+		} finally {
+			release.resolve();
+			await initial;
+		}
+		expect(dispatched).not.toHaveBeenCalled();
+		expect(session.sessionManager.buildSessionContext().messages).toEqual([]);
+		expect(mode.composer.text()).toStartWith("/requirements /skill:slow original request\n\nnewer draft");
+		expect(mode.composer.pendingAudios).toEqual([audio]);
+		expect(mode.composer.pendingAudioLinks).toEqual(["newer-recording.mp3"]);
+		await term.waitFor(rows => rows.some(row => row.includes("returned to the draft")));
+	});
+
 	it.each(["/new", "/delete"] as const)("%s respects work mode in a --no-session conversation", async command => {
 		const sessionManager = SessionManager.inMemory(h.dir);
 		const { mode, session, term } = openMode(["read", "todo"], undefined, { sessionManager });
@@ -641,7 +681,11 @@ describe("InteractiveMode vibe mode toggle", () => {
 			const sessionFile = await persistVibe(h, undefined, workModeId);
 			const sessionId = h.session.sessionId;
 
-			await submitCommand("/delete");
+			const deletion = submitCommand("/delete");
+			await h.term.waitFor(rows => rows.some(row => row.includes("Delete current session?")));
+			h.term.press("up");
+			h.term.press("enter");
+			await deletion;
 
 			expect(await Bun.file(sessionFile).exists()).toBe(false);
 			expect(h.session.sessionId).not.toBe(sessionId);
@@ -663,7 +707,9 @@ describe("InteractiveMode vibe mode toggle", () => {
 		const entering = h.mode.handleVibeModeCommand();
 		const deleting = h.mode.handleDeleteCommand();
 		try {
-			await ticks();
+			await h.term.waitFor(rows => rows.some(row => row.includes("Delete current session?")));
+			h.term.press("up");
+			h.term.press("enter");
 			expect(await Bun.file(sessionFile).exists()).toBe(true);
 		} finally {
 			activation.resolve();
@@ -672,6 +718,117 @@ describe("InteractiveMode vibe mode toggle", () => {
 
 		expect(await Bun.file(sessionFile).exists()).toBe(false);
 		expect(h.session.getVibeModeState()).toBeUndefined();
+	});
+
+	it.each([
+		{ scenario: "the current Team", resume: false },
+		{ scenario: "a Team just resumed after switching away", resume: true },
+	])("/delete confirms first and waits for late worker cleanup in $scenario", async ({ resume }) => {
+		h.authStorage.keys.setRuntime(h.model.provider, "test-key");
+		const manager = new AsyncJobManager({});
+		const fixture = openMode(["read", "todo"], undefined, { ownedAsyncJobManager: manager });
+		const { mode, session, term } = fixture;
+		const started = Promise.withResolvers<void>();
+		const endTurn = Promise.withResolvers<void>();
+		const cleanup = Promise.withResolvers<void>();
+		const registry = VibeSessionRegistry.global();
+		registry.setTeardownGraceForTesting(10);
+		using _worker = vi.spyOn(executor, "runSubprocess").mockImplementation(async options => {
+			started.resolve();
+			await endTurn.promise;
+			options.onCleanupDeferred?.(cleanup.promise);
+			return finishedVibeRun(options);
+		});
+
+		let deletion: Promise<void> | undefined;
+		try {
+			const file = await persistVibe(fixture, undefined, "team");
+			const artifact = path.join(session.sessionManager.getArtifactsDir()!, "note.txt");
+			await Bun.write(artifact, "Keep this until deletion can safely complete.");
+			const id = session.sessionId;
+			const parent = vibeParent(manager, {
+				cwd: h.dir,
+				getAgentId: () => session.getAgentId() ?? null,
+				getSessionId: () => id,
+				getSessionFile: () => file,
+				sessionManager: session.sessionManager,
+			});
+			const { jobId } = await registry.spawn(parent, { cli: "fast", prompt: "Run the job" });
+			await started.promise;
+
+			const cancelled = mode.handleDeleteCommand();
+			await term.waitFor(rows => rows.some(row => row.includes("Delete current session?")), 1500);
+			term.press("enter"); // No is the safe default.
+			await cancelled;
+			expect(manager.getJob(jobId)?.status).toBe("running");
+			expect(mode.vibeModeEnabled).toBe(true);
+			expect(await Bun.file(file).exists()).toBe(true);
+
+			if (resume) {
+				expect(await session.switchSession(await storedSession("none"))).toBe(true);
+				expect(manager.getJob(jobId)?.status).toBe("cancelled");
+				expect(await session.switchSession(file)).toBe(true);
+				expect(mode.vibeModeEnabled).toBe(true);
+			}
+
+			await term.waitFor(rows => !rows.some(row => row.includes("Delete current session?")), 1500);
+			deletion = mode.handleDeleteCommand();
+			await term.waitFor(rows => rows.some(row => row.includes("Delete current session?")), 1500);
+			term.press("up");
+			term.press("enter");
+			await term.waitFor(() => !mode.vibeModeEnabled, 1500);
+			await term.settle();
+			expect(manager.getJob(jobId)?.status).toBe("cancelled");
+			expect(await Bun.file(file).exists()).toBe(true);
+			expect(session.sessionId).toBe(id);
+
+			endTurn.resolve();
+			await manager.getJob(jobId)?.promise;
+			expect(await Bun.file(file).exists()).toBe(true);
+			expect(await Bun.file(artifact).exists()).toBe(true);
+			cleanup.resolve();
+			await deletion;
+			expect(session.sessionId).not.toBe(id);
+			expect(await Bun.file(file).exists()).toBe(false);
+			expect(await Bun.file(artifact).exists()).toBe(false);
+		} finally {
+			endTurn.resolve();
+			cleanup.resolve();
+			pressKey(mode.shell, "escape");
+			await deletion;
+			await close(fixture);
+		}
+	});
+
+	it("/delete does not transfer confirmation to a replacement session", async () => {
+		const oldFile = await persistVibe();
+		const { mode, session, term } = h;
+		const switching = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const warning = vi.spyOn(mode, "showWarning");
+		const flush = session.sessionManager.flush.bind(session.sessionManager);
+		vi.spyOn(session.sessionManager, "flush").mockImplementationOnce(async () => {
+			switching.resolve();
+			await release.promise;
+			await flush();
+		});
+		const deleting = mode.handleDeleteCommand();
+		await term.waitFor(rows => rows.some(row => row.includes("Delete current session?")), 1500);
+		const replacing = mode.handleNewCommand();
+		try {
+			await switching.promise;
+			pressKey(mode.shell, "up");
+			pressKey(mode.shell, "enter");
+			await deleting;
+		} finally {
+			release.resolve();
+			await replacing;
+		}
+
+		expect(warning).toHaveBeenCalledWith("Delete cancelled because the session is changing.");
+		expect(session.sessionFile).not.toBe(oldFile);
+		expect(await Bun.file(session.sessionFile!).exists()).toBe(true);
+		expect(await Bun.file(oldFile).exists()).toBe(true);
 	});
 
 	it("keeps vibe mode and tools active after a real storage failure, then allows a retry", async () => {
@@ -1344,8 +1501,14 @@ describe("InteractiveMode vibe mode toggle", () => {
 
 			if (veto) {
 				const source = session.sessionFile!;
-				for (const replace of [() => mode.handleNewCommand(), () => mode.handleDeleteCommand()]) {
-					await replace();
+				for (const command of ["/new", "/delete"]) {
+					const replacing = command === "/new" ? mode.handleNewCommand() : mode.handleDeleteCommand();
+					if (command === "/delete") {
+						await term.waitFor(rows => rows.some(row => row.includes("Delete current session?")), 1500);
+						term.press("up");
+						term.press("enter");
+					}
+					await replacing;
 					expect(session.sessionFile).toBe(source);
 					expect(await Bun.file(source).exists()).toBe(true);
 					expect(mode.vibeModeEnabled).toBe(true);

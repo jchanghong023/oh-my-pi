@@ -1,11 +1,14 @@
 import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import {
 	isIntranetStorageError,
 	localDay,
 	type LogService,
+	type RegisteredLogSession,
 	runtimeLogFilename,
+	type RuntimeLogPaths,
 	type RuntimeLogSource,
 	runtimeLogPaths,
 } from "../dirs";
@@ -21,6 +24,9 @@ const QUEUE_LIMIT = { debug: 20 * MiB, info: 25 * MiB, warn: 35 * MiB, error: 40
 const LEVELS = ["debug", "info", "warn", "error"] as const;
 const NEWLINE = 10;
 const NO_FOLLOW = constants.O_NOFOLLOW ?? 0;
+const ROTATION_HOST = Bun.hash(os.hostname()).toString(16);
+const ROTATION_TEMP =
+	/^(?:debug|info|warn|error)_(?:omp|daemon)\.log\.rotate-([0-9a-f]+)-(\d+)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/;
 
 interface QueuedRecord {
 	line: string;
@@ -106,7 +112,7 @@ async function retainedTail(file: fs.FileHandle, size: number): Promise<Buffer> 
 }
 
 async function replaceFile(filename: string, retained: Buffer, batch: Buffer): Promise<void> {
-	const temp = `${filename}.${crypto.randomUUID()}.tmp`;
+	const temp = `${filename}.rotate-${ROTATION_HOST}-${process.pid}-${crypto.randomUUID()}.tmp`;
 	const file = await fs.open(temp, "wx", 0o600);
 	try {
 		try {
@@ -140,11 +146,13 @@ async function appendBatch(filename: string, batch: Buffer, progress: { committe
 			throw errno("Runtime log is not the expected regular file", "ELOOP");
 		}
 		const size = await completeSize(file, stat.size);
-		if (size + batch.length <= MAX_FILE_BYTES) {
-			if (size !== stat.size) await file.truncate(size);
+		const room = MAX_FILE_BYTES - size;
+		const fitting = batch.length <= room ? batch.length : room > 0 ? batch.lastIndexOf(NEWLINE, room - 1) + 1 : 0;
+		if (size !== stat.size) await file.truncate(size);
+		if (fitting > 0) {
 			let written = 0;
 			try {
-				await writeExactly(file, batch, size, offset => {
+				await writeExactly(file, batch.subarray(0, fitting), size, offset => {
 					written = offset;
 				});
 				progress.committed = written;
@@ -155,14 +163,16 @@ async function appendBatch(filename: string, batch: Buffer, progress: { committe
 				if (progress.committed !== written) await file.truncate(size + progress.committed).catch(() => {});
 				throw error;
 			}
-			return;
 		}
-		retained = await retainedTail(file, size);
+		if (fitting === batch.length) return;
+		// Retain the tail as it exists immediately before the first overflowing
+		// record. The rest of the batch fits after that single rotation.
+		retained = await retainedTail(file, size + fitting);
 	} finally {
 		await file.close();
 	}
 	// Close the source handle before replacing it (also required on Windows).
-	await replaceFile(filename, retained, batch);
+	await replaceFile(filename, retained, batch.subarray(progress.committed));
 	progress.committed = batch.length;
 }
 
@@ -171,7 +181,11 @@ const PROCESS_AUDIT = /^\.omp\.(\d+)-audit\.json$/;
 const SHARED_LOG = /^omp\.(\d{4}-\d{2}-\d{2})\.log(?:\.\d+)?(?:\.gz)?$/;
 const SHARED_AUDIT = /^\.[0-9a-f]{8,}-audit\.json$/;
 
-async function archiveLegacyLogs(directory: string): Promise<void> {
+export function isLegacyRuntimeLog(name: string): boolean {
+	return PROCESS_LOG.test(name) || SHARED_LOG.test(name);
+}
+
+async function prepareExistingLogs(directory: string): Promise<void> {
 	// Shared, PID-less files from the winston era have no owner to probe. Keep
 	// the old conservative five-local-day window for these files and audits.
 	const cutoff = new Date();
@@ -183,6 +197,16 @@ async function archiveLegacyLogs(directory: string): Promise<void> {
 	for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
 		if (!entry.isFile()) continue;
 		const name = entry.name;
+		const rotation = ROTATION_TEMP.exec(name);
+		if (rotation) {
+			const pid = Number(rotation[2]);
+			// Shared storage can also hold active rotations from other hosts or
+			// daemon instances. Reclaim only confirmed dead local owners.
+			if (rotation[1] === ROTATION_HOST && pid > 0 && pid <= 0x7fffffff && !isPidAlive(pid)) {
+				await fs.unlink(path.join(directory, name)).catch(() => {});
+			}
+			continue;
+		}
 		const owner = PROCESS_LOG.exec(name) ?? PROCESS_AUDIT.exec(name);
 		const day = SHARED_LOG.exec(name)?.[1];
 		const pid = owner ? Number(owner[1]) : undefined;
@@ -233,7 +257,7 @@ export class RuntimeLogFiles {
 	readonly #pending = { debug: new Set<Lane>(), info: new Set<Lane>(), warn: new Set<Lane>(), error: new Set<Lane>() };
 	readonly #files = new Map<string, Promise<void>>();
 	readonly #fallbacks = new Map<string, string>();
-	readonly #paths = new Map<string, Promise<{ directory: string; fallback?: string }>>();
+	readonly #paths = new Map<string, Promise<RuntimeLogPaths>>();
 	readonly #prepared = new Set<string>();
 	readonly #migrationStarted = new Set<string>();
 	readonly #migrations = new Set<Promise<void>>();
@@ -244,11 +268,13 @@ export class RuntimeLogFiles {
 		service: LogService,
 		records: readonly RuntimeLogRecord[],
 		onFailure: () => void,
+		registeredSession?: RegisteredLogSession,
 	): void {
 		for (const record of records) {
 			const { level } = record;
 			const filename = runtimeLogFilename(level, service);
-			const key = `${source.profile ?? ""}/${source.offline}/${filename}`;
+			const session = level === "error" ? registeredSession : undefined;
+			const key = `${source.profile ?? ""}/${source.offline}/${filename}/${session?.digest ?? ""}`;
 			let lane = this.#lanes.get(key);
 			let { line } = record;
 			let bytes = Buffer.byteLength(line) + 1;
@@ -258,7 +284,7 @@ export class RuntimeLogFiles {
 			}
 			if ((lane?.bytes ?? 0) + bytes > MAX_LANE_BYTES || !this.#reserve(level, bytes)) continue;
 			if (!lane) {
-				const work = Promise.resolve().then(() => this.#run(source, key, filename));
+				const work = Promise.resolve().then(() => this.#run(source, key, filename, session));
 				lane = { level, pending: [], bytes: 0, work };
 				this.#lanes.set(key, lane);
 			}
@@ -296,7 +322,12 @@ export class RuntimeLogFiles {
 		this.#bytes -= bytes;
 	}
 
-	async #run(source: RuntimeLogSource, key: string, filename: string): Promise<void> {
+	async #run(
+		source: RuntimeLogSource,
+		key: string,
+		filename: string,
+		registeredSession: RegisteredLogSession | undefined,
+	): Promise<void> {
 		const lane = this.#lanes.get(key)!;
 		try {
 			while (lane.pending.length) {
@@ -317,7 +348,7 @@ export class RuntimeLogFiles {
 					batch[offset - 1] = NEWLINE;
 				}
 				try {
-					await this.#writeBatch(source, lane.level, key, filename, batch);
+					await this.#writeBatch(source, lane.level, key, filename, batch, registeredSession);
 				} catch {
 					for (const onFailure of new Set(records.map(record => record.onFailure))) {
 						try {
@@ -343,15 +374,16 @@ export class RuntimeLogFiles {
 		key: string,
 		filename: string,
 		batch: Buffer,
+		registeredSession: RegisteredLogSession | undefined,
 	): Promise<void> {
 		const failover = this.#fallbacks.get(key);
 		let paths = this.#paths.get(key);
 		if (!failover && !paths) {
-			paths = runtimeLogPaths(source, level);
-			this.#paths.set(key, paths);
+			paths = runtimeLogPaths(source, level, registeredSession);
+			if (!registeredSession) this.#paths.set(key, paths);
 		}
-		const { directory, fallback } = failover
-			? { directory: failover, fallback: undefined }
+		const { directory, fallback, sessionFallback }: RuntimeLogPaths = failover
+			? { directory: failover }
 			: await paths!.catch(error => {
 					this.#paths.delete(key);
 					throw error;
@@ -361,10 +393,14 @@ export class RuntimeLogFiles {
 			await this.#append(directory, filename, batch, progress);
 		} catch (error) {
 			this.#paths.delete(key);
-			if (!fallback || !isIntranetStorageError(error)) throw error;
-			this.#fallbacks.set(key, fallback);
+			if (!isIntranetStorageError(error)) throw error;
+			const recovery = sessionFallback
+				? (await runtimeLogPaths(source, level, registeredSession, true)).directory
+				: fallback;
+			if (!recovery || recovery === directory) throw error;
+			if (fallback) this.#fallbacks.set(key, fallback);
 			if (progress.committed < batch.length) {
-				await this.#append(fallback, filename, batch.subarray(progress.committed), { committed: 0 });
+				await this.#append(recovery, filename, batch.subarray(progress.committed), { committed: 0 });
 			}
 		}
 	}
@@ -380,7 +416,7 @@ export class RuntimeLogFiles {
 					this.#prepared.add(directory);
 					if (!this.#migrationStarted.has(directory)) {
 						this.#migrationStarted.add(directory);
-						const migration = archiveLegacyLogs(directory)
+						const migration = prepareExistingLogs(directory)
 							.catch(() => {})
 							.finally(() => this.#migrations.delete(migration));
 						this.#migrations.add(migration);

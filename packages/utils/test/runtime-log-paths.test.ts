@@ -46,14 +46,14 @@ describe("runtime log destinations", () => {
 			root.dir,
 			`
 			const source = d.runtimeLogSource();
-			const errors = await d.runtimeLogPaths(source, 'error');
-			const work = await d.runtimeLogPaths({profile:'work', offline:true}, 'error');
+			const { directory: errors } = await d.runtimeLogPaths(source, 'error');
+			const { directory: work } = await d.runtimeLogPaths({profile:'work', offline:true}, 'error');
 			const rejected = await d.runtimeLogPaths({profile:'../outside', offline:true}, 'error').then(()=>false,()=>true);
 			console.log(JSON.stringify({errors,work,rejected}));`,
 		);
 		expect(actual).toEqual({
-			errors: { directory: path.join(root.dir, "logs") },
-			work: { directory: path.join(root.dir, "profiles", "work", "logs") },
+			errors: path.join(root.dir, "logs"),
+			work: path.join(root.dir, "profiles", "work", "logs"),
 			rejected: true,
 		});
 	});
@@ -76,6 +76,48 @@ describe("runtime log destinations", () => {
 			`console.log(JSON.stringify(await d.runtimeLogPaths(d.runtimeLogSource(), 'error').then(()=>null,e=>e.code)))`,
 		);
 		expect(["EEXIST", "ENOTDIR", "EPERM"]).toContain(failure);
+	});
+
+	it("keeps errors on the usable session volume when the configuration logs path is a file", async () => {
+		await using root = await privateRoot();
+		await Bun.write(path.join(root.dir, "logs"), "not a directory");
+		const actual = await probe(
+			root.dir,
+			`
+			import * as path from "node:path";
+			import { RuntimeLogFiles } from ${JSON.stringify(writerUrl)};
+			const files = new RuntimeLogFiles();
+			const line = JSON.stringify({ level:'error', message:'survived' });
+			for (const service of ["omp","daemon"]) files.write(d.runtimeLogSource(),service,[{level:'error',line}],()=>{});
+			await files.drain();
+			console.log(JSON.stringify({
+				broken: await Bun.file(path.join(d.getConfigRootDir(),'logs')).text(),
+				messages: await Promise.all(["omp","daemon"].map(async service =>
+					JSON.parse(await Bun.file(path.join(d.getSessionsDir(),'logs','error_'+service+'.log')).text()).message))
+			}));`,
+		);
+		expect(actual).toEqual({ broken: "not a directory", messages: ["survived", "survived"] });
+	});
+
+	it("preserves errors on the same session volume when the configuration log opens unsuccessfully", async () => {
+		await using root = await privateRoot();
+		const blockedLog = path.join(root.dir, "logs", "error_omp.log");
+		await fs.mkdir(blockedLog, { recursive: true });
+		const actual = await probe(
+			root.dir,
+			`
+			import * as path from "node:path";
+			import { RuntimeLogFiles } from ${JSON.stringify(writerUrl)};
+			const files = new RuntimeLogFiles();
+			const line = JSON.stringify({ level:'error', message:'preserved' });
+			let failures = 0;
+			files.write(d.runtimeLogSource(),"omp",[{level:'error',line}],()=>failures++);
+			await files.drain();
+			const persisted = await Bun.file(path.join(d.getSessionsDir(),'logs','error_omp.log')).text();
+			console.log(JSON.stringify({ message: JSON.parse(persisted).message, failures }));`,
+		);
+		expect(actual).toEqual({ message: "preserved", failures: 0 });
+		expect((await fs.stat(blockedLog)).isDirectory()).toBe(true);
 	});
 
 	it("persists both services' errors after shared logs disappear and falls back on a failed warn write", async () => {
@@ -127,7 +169,7 @@ describe("runtime log destinations", () => {
 	});
 
 	it("keeps error logs on a separately mounted session volume", async () => {
-		const other = process.platform === "win32" ? process.env.LOCALAPPDATA : "/mnt/f";
+		const other = process.platform === "win32" ? process.cwd() : "/mnt/f";
 		if (!other || !(await fs.stat(other).catch(() => undefined))?.isDirectory()) return;
 		await using root = await privateRoot();
 		if (
@@ -141,10 +183,38 @@ describe("runtime log destinations", () => {
 		await fs.symlink(volume.dir, sessions, "junction");
 		const actual = await probe(
 			root.dir,
-			`const {directory}=await d.runtimeLogPaths(d.runtimeLogSource(), 'error'); console.log(JSON.stringify({directory,read:await d.getRuntimeLogDirs()}))`,
+			`
+			import * as path from "node:path";
+			import { RuntimeLogFiles } from ${JSON.stringify(writerUrl)};
+			const custom = ${JSON.stringify(path.join(volume.dir, "selected"))};
+			const file = path.join(custom, "unmaterialized.jsonl");
+			const key = d.hashPath(file);
+			const digest = Bun.CryptoHasher.hash("sha256", file, "hex");
+			const source = d.runtimeLogSource();
+			await Bun.write(path.join(d.getCustomSessionFilesDir(), key), file);
+			await Bun.write(path.join(custom, "keep"), "session volume exists");
+			const writer = new RuntimeLogFiles();
+			for (const [service, ref] of [["daemon", undefined], ["omp", {key, digest}]]) {
+				const line = JSON.stringify({ level:"error", message:service });
+				writer.write(source, service, [{level:"error",line}], () => {}, ref);
+			}
+			await writer.drain();
+			const defaultDir = path.join(d.getSessionsDir(), "logs");
+			const customDir = d.getRegisteredSessionLogsDir(custom, d.getConfigRootDir());
+			console.log(JSON.stringify({
+				read: await d.getRuntimeLogDirs(),
+				defaultDir,
+				customDir,
+				daemon: JSON.parse(await Bun.file(path.join(defaultDir,"error_daemon.log")).text()).message,
+				omp: JSON.parse(await Bun.file(path.join(customDir,"error_omp.log")).text()).message,
+				materialized: await Bun.file(file).exists(),
+			}));`,
 		);
-		expect(actual.directory).toBe(path.join(sessions, "logs"));
-		expect(actual.read).toContain(actual.directory);
-		expect(await fs.realpath(actual.directory)).toBe(await fs.realpath(path.join(volume.dir, "logs")));
+		expect(actual.defaultDir).toBe(path.join(sessions, "logs"));
+		expect(actual.read).toContain(actual.defaultDir);
+		expect(await fs.realpath(actual.defaultDir)).toBe(await fs.realpath(path.join(volume.dir, "logs")));
+		expect((await fs.stat(actual.customDir)).dev).toBe((await fs.stat(volume.dir)).dev);
+		expect(actual).toMatchObject({ daemon: "daemon", omp: "omp", materialized: false });
+		expect(await fs.lstat(path.join(root.dir, "logs")).catch(() => undefined)).toBeUndefined();
 	});
 });

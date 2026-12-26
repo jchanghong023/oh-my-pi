@@ -11,6 +11,7 @@
 import { flattenLine, formatCount, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
+import { isUnansweredAskTimeout } from "../../tools/details/ask";
 import {
 	cardQuestion,
 	type FormAnswer,
@@ -37,8 +38,9 @@ import { NoteText } from "./run";
 export interface AskDetails {
 	readonly answers?: unknown;
 	readonly notes?: unknown;
-	/** The deadline submitted the form's current values instead of the user; unset when a timeout left a required field empty. */
+	/** The deadline submitted the form's current values instead of the user. */
 	readonly timedOut?: boolean;
+	readonly timedOutUnanswered?: boolean;
 }
 
 interface AskArgs {
@@ -343,10 +345,7 @@ export const askPresenter: ToolPresenter<AskArgs, AskDetails> = {
 		const notes = detailsNotes(result.details);
 		const passwords = passwordNames(form);
 		const timedOut = result.details?.timedOut === true;
-		// No answers: a deadline submitted nothing. Legacy results mark that with `timedOut`; current
-		// ones leave it unset on a result whose text says the ask timed out unanswered.
-		const unansweredTimeout =
-			answers.length === 0 && (timedOut || resultText(result).includes("timed out before the user answered"));
+		const unansweredTimeout = answers.length === 0 && isUnansweredAskTimeout(result.details, resultText(result));
 		const notesOf = (answer: FormAnswer): OptionNote[] =>
 			notes.filter(note => note.name === answer.name && note.question === answer.question);
 		return {

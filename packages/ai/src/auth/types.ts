@@ -962,8 +962,9 @@ export interface CredentialsApi {
 	/**
 	 * Reload state after another process commits to the backing store, then
 	 * notify snapshot consumers even when only credential blocks changed.
+	 * Optionally retry the local vault for sealed logins of the listed providers first.
 	 */
-	poll(): Promise<boolean>;
+	poll(unlockProviders?: Iterable<string>): Promise<boolean>;
 	/**
 	 * Force the backing store to revalidate its credential snapshot, then
 	 * reload. Remote broker stores re-fetch the snapshot; local stores are

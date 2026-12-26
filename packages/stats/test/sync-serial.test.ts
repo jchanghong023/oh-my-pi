@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { refreshRollups, smokeTestSyncWorker, syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
-import { currentDb, initDb, readDailyActivity } from "@oh-my-pi/omp-stats/db";
+import { closeDb, currentDb, initDb, readDailyActivity } from "@oh-my-pi/omp-stats/db";
+import * as dbPaths from "@oh-my-pi/omp-stats/db-paths";
 import { getOverallStats } from "@oh-my-pi/omp-stats/rollup";
 import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
@@ -113,10 +114,32 @@ describe("stats sync serial mode", () => {
 	});
 });
 
+it("does not count another config root's requests in the same intranet profile", async () => {
+	const temp = sandbox.current()!;
+	const shared = temp.join("shared");
+	const legacy = path.join(shared, "stats.db");
+	vi.spyOn(dirs, "getStatsDbPath").mockReturnValue(legacy);
+	vi.spyOn(dirs, "intranetFallbackPath").mockImplementation(file => {
+		if (path.dirname(file) === shared) return path.join(dirs.getConfigRootDir(), path.basename(file));
+	});
+	const config = vi.spyOn(dirs, "getConfigRootDir").mockReturnValue(temp.join("first"));
+	const sessions = vi.spyOn(dirs, "getSessionsDir").mockReturnValue(temp.join("first", "sessions"));
+
+	await writeSessionFile();
+	await syncAllSessions({ workers: 1 });
+	expect(getOverallStats().totalRequests).toBe(1);
+	closeDb();
+
+	config.mockReturnValue(temp.join("second"));
+	sessions.mockReturnValue(temp.join("second", "sessions"));
+	await syncAllSessions({ workers: 1 });
+	expect(getOverallStats().totalRequests).toBe(0);
+});
+
 describe("stats storage fallback", () => {
 	function mockFallback() {
 		const primary = sandbox.current()!.join("shared", "stats.db");
-		vi.spyOn(dirs, "getStatsDbPath").mockReturnValue(primary);
+		vi.spyOn(dbPaths, "preferredStatsDbPath").mockReturnValue(primary);
 		const fallback = sandbox.current()!.join("persistent", "stats.db");
 		vi.spyOn(dirs, "intranetFallbackPath").mockImplementation(file => (file === primary ? fallback : undefined));
 		return { primary, fallback };

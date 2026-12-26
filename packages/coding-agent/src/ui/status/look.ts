@@ -56,6 +56,8 @@ export type LookPiece = TextPiece | IconPiece | StatusesPiece | BrandPiece;
 /** A segment's terminal look. */
 export type SegLook = {
 	readonly pieces: readonly LookPiece[];
+	/** Extra pieces that yield as a unit before any of the main pieces. */
+	readonly optionalTail?: readonly LookPiece[];
 	/** Which end gives way when the segment is cut (default `end`). */
 	readonly truncate?: "start" | "end";
 	/** Seed of the session accent (`sessionAccent` tokens). */

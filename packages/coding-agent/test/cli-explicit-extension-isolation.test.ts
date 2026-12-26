@@ -9,6 +9,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { closeExtensionParseCacheForTests } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
+import { loadAllExtensions } from "@oh-my-pi/pi-coding-agent/modes/components/extensions/state-manager";
 import { createSessionCommands } from "@oh-my-pi/pi-coding-agent/sdk-commands";
 import { loadSessionExtensions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -115,6 +116,8 @@ test("--pi keeps package rules and manual skills without executing extensions or
 	const skill = kit.dir.join("project", "local-package", "skills", "package-probe", "SKILL.md");
 	const explicitSkill = kit.dir.join("explicit-skill", "SKILL.md");
 	const packageLoaded = kit.dir.join("package-module-loaded");
+	const packageHook = path.join(root, "hooks", "pre", "read.sh");
+	const projectHook = path.join(cwd, ".omp", "hooks", "pre", "edit.sh");
 	const rule = "PACKAGE_RULE_PROBE";
 	const projectContext = "PROJECT_CONTEXT_PROBE";
 	const appendPrompt = "APPEND_PROMPT_PROBE";
@@ -125,6 +128,11 @@ test("--pi keeps package rules and manual skills without executing extensions or
 	await Promise.all([
 		Bun.write(kit.dir.join("project", "AGENTS.md"), projectContext),
 		Bun.write(kit.dir.join("project", ".omp", "APPEND_SYSTEM.md"), appendPrompt),
+		Bun.write(kit.dir.join("project", ".omp", "settings.json"), JSON.stringify({ extensions: [root] })),
+		Bun.write(kit.dir.join("project", ".omp", "commands", "native-file-probe.md"), "Local command"),
+		Bun.write(path.join(root, "commands", "package-file-probe.md"), "Extension package command"),
+		Bun.write(packageHook, "#!/bin/sh\nexit 0\n"),
+		Bun.write(projectHook, "#!/bin/sh\nexit 0\n"),
 		Bun.write(
 			module,
 			`import { writeFileSync } from "node:fs";
@@ -175,11 +183,19 @@ export default api => api.registerCommand("package-probe", { handler: async () =
 				hasUI: true,
 				contextFiles: undefined,
 				skills: undefined,
+				slashCommands: undefined,
 				preloadedExtensions,
 				bindProcessState: false,
 			});
 			const commands = await createSessionCommands(session);
 			expect(await commands.complete("/skill:package")).toMatchObject([{ value: "/skill:package-probe " }]);
+			const names = session.slashCommands.map(command => command.name);
+			expect(names).toContain("native-file-probe");
+			expect(names.includes("package-file-probe")).toBe(!pi);
+			const dashboard = await loadAllExtensions(cwd, [], session.effectiveExtensionRoots);
+			for (const hookPath of [packageHook, projectHook]) {
+				expect(dashboard.find(row => row.path === hookPath)?.state).toBe(pi ? undefined : "active");
+			}
 			const systemPrompt = session.systemPrompt.join("\n");
 			for (const text of [rule, projectContext, appendPrompt]) expect(systemPrompt).toContain(text);
 			expect(session.extensionRunner?.getCommand("package-probe") !== undefined).toBe(!pi);
@@ -204,6 +220,8 @@ export default api => api.registerCommand("package-probe", { handler: async () =
 			expect(mock.calls[1]?.context.messages.some(message => message.role === "toolResult")).toBe(true);
 
 			await session.refreshProjectScope();
+			await session.reloadSources(true);
+			expect(session.slashCommands.map(command => command.name)).not.toContain("package-file-probe");
 			expect(await commands.complete("/skill:package")).toMatchObject([{ value: "/skill:package-probe " }]);
 			expect(await Bun.file(packageLoaded).exists()).toBe(false);
 			await commands.submit("Continue inspecting the project.");

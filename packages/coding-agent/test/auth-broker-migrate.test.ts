@@ -4,7 +4,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { runAuthBrokerCommand } from "@oh-my-pi/pi-coding-agent/cli/auth-broker-cli";
-import { getAgentDbPath, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import {
+	__saveDirsForTests,
+	getAgentDbPath,
+	getProfileCredentialDbPath,
+	removeWithRetries,
+	setAgentDir,
+	setProfile,
+} from "@oh-my-pi/pi-utils";
 import { captureStdout, saveEnv, startTestBroker, type TestBroker } from "./helpers/t-coding-agen-41";
 
 const TEAM_ORG = "org-team-1111";
@@ -35,6 +42,7 @@ describe("auth-broker migrate", () => {
 	let agentDir = "";
 	let brokerDir = "";
 	let restoreEnv: () => void;
+	let restoreDirs: () => void;
 	let broker: TestBroker;
 
 	/** Stores `row` on the broker as its newer copy, then makes the broker serve it. */
@@ -44,7 +52,8 @@ describe("auth-broker migrate", () => {
 	}
 
 	beforeEach(async () => {
-		restoreEnv = saveEnv(["OMP_AUTH_BROKER_URL", "OMP_AUTH_BROKER_TOKEN"]);
+		restoreDirs = __saveDirsForTests();
+		restoreEnv = saveEnv(["OMP_AUTH_BROKER_URL", "OMP_AUTH_BROKER_TOKEN", "OMP_CONFIG_ROOT"]);
 		agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-migrate-client-"));
 		brokerDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-migrate-broker-"));
 		setAgentDir(agentDir);
@@ -58,6 +67,39 @@ describe("auth-broker migrate", () => {
 		await removeWithRetries(agentDir);
 		await removeWithRetries(brokerDir);
 		restoreEnv();
+		restoreDirs();
+	});
+
+	test("a named profile plans its active shared login instead of obsolete or private logins", async () => {
+		process.env.OMP_CONFIG_ROOT = path.join(agentDir, "config-root");
+		setProfile("work");
+		await seedLocal("openai-codex", { refresh: "old-work-login" });
+		const shared = await SqliteAuthCredentialStore.open(getProfileCredentialDbPath());
+		try {
+			await shared.upsertAuthCredential("anthropic", oauth({ refresh: "shared-login" }));
+			await shared.upsertAuthCredential("google-ai-ultra", oauth({ refresh: "device-bound" }));
+			await shared.upsertAuthCredential("codeagent", { type: "api_key", key: "local-test-id" });
+			await shared.upsertAuthCredential(
+				"mcp_oauth:profile:default:https://example.invalid",
+				oauth({ refresh: "private" }),
+			);
+		} finally {
+			shared.close();
+		}
+
+		const plan = JSON.parse(
+			await captureStdout(() =>
+				runAuthBrokerCommand({
+					action: "migrate",
+					flags: { fromLocal: true, includeOauth: true, dryRun: true, json: true },
+				}),
+			),
+		);
+		expect(plan.plan.map((entry: { provider: string }) => entry.provider)).toEqual(["anthropic"]);
+		expect(plan.skipped.map((entry: { provider: string }) => entry.provider)).toEqual([
+			"google-ai-ultra",
+			"codeagent",
+		]);
 	});
 
 	test("rerun skips an already-migrated org-only row instead of re-uploading a stale refresh token", async () => {

@@ -46,6 +46,8 @@ interface InjectedRoot {
 /** Extension sub-discovery mode; re-exported alias of {@link ExtensionRootMode}. */
 export type OmpExtensionRootMode = ExtensionRootMode;
 
+export type ExtensionPackageSurface = "skills" | "rules" | "mcp" | "other";
+
 interface InvocationRootScope {
 	/** Raw SDK spellings, resolved against the LoadContext that performs discovery. */
 	paths: readonly string[];
@@ -66,6 +68,18 @@ const invocationRootScope = new AsyncLocalStorage<InvocationRootScope>();
 
 let injectedCliRoots: InjectedRoot[] = [];
 let injectedCliRootMode: OmpExtensionRootMode = "merge";
+
+function extensionRootMode(ctx: LoadContext): OmpExtensionRootMode {
+	return ctx.extensionRoots?.mode ?? invocationRootScope.getStore()?.mode ?? injectedCliRootMode;
+}
+
+export function isPiExtensionDiscovery(ctx: LoadContext): boolean {
+	return extensionRootMode(ctx) === "pi";
+}
+
+export function allowsExtensionPackageSurface(ctx: LoadContext, surface: ExtensionPackageSurface): boolean {
+	return surface === "skills" || surface === "rules" || !isPiExtensionDiscovery(ctx);
+}
 
 export interface InjectOmpExtensionCliRootOptions {
 	/**
@@ -259,17 +273,19 @@ async function isDirectory(p: string): Promise<boolean> {
  * 1. Explicit lane — `explicit` roots (SDK `additionalExtensionPaths` / CLI
  *    `--extension`). Always active, always user-level.
  * 2. Configured lane — the effective `extensions:` setting, added only in
- *    `merge` mode. Its provenance (`configuredLevel`) is carried from
+ *    `merge` and `pi` modes. Its provenance (`configuredLevel`) is carried from
  *    `Settings` (the authority that merges every project provider, incl.
  *    `.claude/settings.json`, and honors overlays/overrides), never re-derived
  *    from a partial `.omp` disk scan; scopeless callers read the persisted
  *    `.omp` config, which supplies its own level.
  * 3. Installed npm/link plugins under `<plugins>/node_modules/`, added only in
- *    `merge` mode. Marketplace installs load via the `claude-plugins` provider.
+ *    `merge` and `pi` modes. Marketplace installs load via `claude-plugins`.
  *
  * `explicit-only` mode (an SDK `disableExtensionDiscovery` session) contributes
  * the explicit lane alone — no ambient `extensions:`, installed plugins, or
  * disk config — identically inside and outside the construction scope.
+ * PI uses the same roots as `merge`, but package providers admit only skills
+ * and rules; task agent definitions are discovered separately.
  *
  * Only entries that resolve to a directory on disk are returned; file
  * entrypoints contribute zero sub-discovery surface and are filtered out.
@@ -286,9 +302,8 @@ export async function listOmpExtensionRoots(ctx: LoadContext): Promise<OmpExtens
 			: injectedCliRoots.map(root =>
 					root.relativePath ? { ...root, path: path.resolve(ctx.cwd, root.relativePath) } : root,
 				);
-	const rootMode: OmpExtensionRootMode = ctx.extensionRoots?.mode ?? scopedRoots?.mode ?? injectedCliRootMode;
 	let candidates: InjectedRoot[] = explicitSeed;
-	if (rootMode === "merge") {
+	if (extensionRootMode(ctx) !== "explicit-only") {
 		const installedPlugins = await listInstalledPluginRoots(ctx);
 		// Configured lane. When a session supplies the effective value (reload
 		// struct or invocation-scoped snapshot), its provenance came from

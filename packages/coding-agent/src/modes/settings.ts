@@ -112,15 +112,20 @@ export const cfgSymbolPreset = register({
 	id: "symbolPreset",
 	prepaint: true,
 	type: "enum",
-	values: ["unicode", "nerd", "ascii"] as const,
-	default: "unicode",
+	values: ["auto", "unicode", "nerd", "ascii"] as const,
+	default: "auto",
 	ui: {
 		tab: "appearance",
 		group: "Theme",
 		label: "Symbol Preset",
-		description: "Glyph set for icons and symbols (Unicode, Nerd Font, or ASCII)",
+		description: "Glyph set for icons and symbols",
 		options: [
-			{ value: "unicode", label: "Unicode", description: "Standard symbols (default)" },
+			{
+				value: "auto",
+				label: "Automatic",
+				description: "Use the theme preset, or compatible Unicode on the intranet",
+			},
+			{ value: "unicode", label: "Unicode", description: "Standard Unicode symbols" },
 			{
 				value: "nerd",
 				label: "Nerd Font",
@@ -130,7 +135,8 @@ export const cfgSymbolPreset = register({
 		],
 	},
 });
-effect(cfgSymbolPreset, setSymbolPreset);
+export const cfgSymbolPresetOverride = cfgSymbolPreset.map(preset => (preset === "auto" ? undefined : preset));
+effect(cfgSymbolPresetOverride, setSymbolPreset);
 
 export const cfgColorBlindMode = register({
 	id: "colorBlindMode",
@@ -149,7 +155,7 @@ effect(cfgColorBlindMode, setColorBlindMode);
 /** The theme preferences `settings` holds, for standalone commands that start the theme themselves. */
 export function themePreferences(settings: Settings): ThemePreferences {
 	return {
-		symbolPreset: cfgSymbolPreset.get(settings),
+		symbolPreset: cfgSymbolPresetOverride.get(settings),
 		colorBlindMode: cfgColorBlindMode.get(settings),
 		dark: cfgThemeDark.get(settings),
 		light: cfgThemeLight.get(settings),

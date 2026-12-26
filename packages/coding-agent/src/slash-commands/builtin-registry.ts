@@ -45,7 +45,7 @@ export type { BuiltinSlashCommand, SubcommandDef } from "./types";
 export type BuiltinSlashCommandRuntime = TuiSlashCommandRuntime;
 
 export interface TuiBuiltinSlashCommand
-	extends BuiltinSlashCommand, Pick<SlashCommand, "runInline" | "getInlineArgumentCompletions"> {
+	extends BuiltinSlashCommand, Pick<SlashCommand, "runInline" | "inlineAvailable" | "getInlineArgumentCompletions"> {
 	getArgumentCompletions?: (prefix: string) => AutocompleteItem[] | null | Promise<AutocompleteItem[] | null>;
 	getInlineHint?: (argumentText: string) => string | null;
 	getAutocompleteDescription?: () => string | undefined;
@@ -72,6 +72,41 @@ for (const command of BUILTIN_SLASH_COMMAND_REGISTRY) {
 }
 
 export const BUILTIN_SLASH_COMMAND_RESERVED_NAMES: ReadonlySet<string> = new Set(BUILTIN_SLASH_COMMAND_LOOKUP.keys());
+
+// A builtin is not necessarily a control: /queue, /btw, and others submit work.
+const WELINK_LOCAL_CONTROLS: Record<string, true> = {
+	changelog: true,
+	context: true,
+	display: true,
+	effort: true,
+	exit: true,
+	"forget-approvals": true,
+	hotkeys: true,
+	jobs: true,
+	model: true,
+	pause: true,
+	quit: true,
+	resume: true,
+	session: true,
+	settings: true,
+	stats: true,
+	switch: true,
+	tree: true,
+	usage: true,
+};
+
+export function isWeLinkLocalControl(name: string, args: string): boolean {
+	const command = BUILTIN_SLASH_COMMAND_LOOKUP.get(name);
+	return (
+		command !== undefined &&
+		Object.hasOwn(WELINK_LOCAL_CONTROLS, command.name) &&
+		(!args || command.allowArgs === true)
+	);
+}
+
+function canRunInlineDuringWeLink(ctx: InteractiveModeContext, name: string, args: string): boolean {
+	return !ctx.yellowChat?.on || isWeLinkLocalControl(name, args);
+}
 
 /** Builtin command metadata used for slash-command autocomplete and help text. */
 export const BUILTIN_SLASH_COMMAND_DEFS: ReadonlyArray<BuiltinSlashCommand> = BUILTIN_SLASH_COMMAND_REGISTRY.map(
@@ -162,11 +197,14 @@ export function buildTuiBuiltinSlashCommands(
 		const spec = BUILTIN_SLASH_COMMAND_LOOKUP.get(cmd.name)!;
 		if (runInline && spec.inline) {
 			item.runInline = () => runInline(cmd.name);
+			const available = () => canRunInlineDuringWeLink(runtime.ctx, cmd.name, "");
+			item.inlineAvailable = available;
 			const complete = inlineArgumentCompleter(spec, runtime);
 			if (complete) {
 				item.getInlineArgumentCompletions = prefix => {
 					const { ctx } = runtime;
 					if (ctx.collabGuest && !COLLAB_GUEST_ALLOWED_COMMANDS[cmd.name]) return null;
+					if (!available()) return null;
 					const choices = complete(prefix);
 					if (!choices) return null;
 					const focused = ctx.focusedAgentId && !ctx.approvalOwnsComposer;
@@ -178,7 +216,11 @@ export function buildTuiBuiltinSlashCommands(
 							value: argument,
 							label: choice.label,
 							description: choice.description,
-							inlineAction: { accept: "pick", run: () => runInline(cmd.name, argument) },
+							inlineAction: {
+								accept: "pick",
+								run: () => runInline(cmd.name, argument),
+								available: () => canRunInlineDuringWeLink(ctx, cmd.name, argument),
+							},
 						});
 					}
 					return rows.length ? rows : null;
@@ -239,6 +281,7 @@ async function dispatchBuiltinSlashCommand(
 	if (parsed.args.length > 0 && !command.allowArgs) return false;
 	if (runtime.inline) {
 		if (!command.inline || command.name !== parsed.name) return false;
+		if (!canRunInlineDuringWeLink(runtime.ctx, parsed.name, parsed.args)) return false;
 		if (parsed.args) {
 			const choices = inlineArgumentCompleter(command, runtime)?.(parsed.args);
 			if (!choices?.some(choice => choice.value.trimEnd() === parsed.args)) return false;
