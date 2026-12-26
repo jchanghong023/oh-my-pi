@@ -1,5 +1,6 @@
 import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import type { Settings } from "../config/settings";
+import type { ExtensionReloadResult } from "../extensibility/extensions/runner";
 import type { SlashCommandIconName } from "../modes/view-model/theme/symbols";
 import type { InteractiveModeContext, SubmittedUserInput } from "../modes/types";
 import type { ShowStatusOptions } from "../modes/view-model/chrome/status-notice";
@@ -79,8 +80,8 @@ export interface SlashCommandRuntime {
 	refreshCommands: () => Promise<void> | void;
 	/** SDK-owned MCP reload; `null` means unsupported, `undefined` keeps the host's existing dispatch. */
 	reloadMcpServers?: (() => Promise<MCPLoadResult | undefined>) | null;
-	/** Reload plugin state (caches, skills, slash commands, project registries) and re-emit available commands. */
-	reloadPlugins: () => Promise<void>;
+	/** Refresh plugin state. `/reload` also restarts extension instances; marketplace changes leave them running. */
+	reloadPlugins: (restartExtensions?: boolean) => Promise<ExtensionReloadResult | null | void>;
 	/**
 	 * Keep the host's prompt turn open until the session goes idle. ACP only: its prompt turn owns
 	 * the event subscription, so work a command merely schedules (`/retry`) would otherwise stream

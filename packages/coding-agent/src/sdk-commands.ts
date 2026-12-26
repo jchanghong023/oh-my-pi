@@ -1,4 +1,3 @@
-import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "./discovery/helpers";
 import { getSkillSlashCommandName, parseSkillInvocation } from "./extensibility/skills";
 import type { MCPManager } from "./mcp";
 import { reconnectMcpManagerServer } from "./mcp/oauth-reauth";
@@ -16,7 +15,6 @@ import { BUILTIN_SLASH_COMMANDS_INTERNAL, lookupBuiltinSlashCommand } from "./sl
 import { isTuiOnlyMcpSubcommand } from "./slash-commands/helpers/mcp";
 import { parseSlashCommand } from "./slash-commands/helpers/parse";
 import type { SlashCommandSpec, SubcommandDef } from "./slash-commands/types";
-import { refreshAgentDiscovery } from "./task";
 import { createSdkTeamController, type SdkTeamExitConfirmation } from "./work-modes/sdk-team";
 
 export interface SessionCommand {
@@ -209,13 +207,7 @@ export async function createSessionCommands(
 				output: report,
 				refreshCommands: () => {},
 				reloadMcpServers: session.canReloadMCPServers ? () => session.reloadMCPServers() : null,
-				reloadPlugins: async () => {
-					const cwd = getCwd();
-					const projectPath = await resolveActiveProjectRegistryPath(cwd);
-					clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
-					await refreshAgentDiscovery(cwd, session.effectiveExtensionRoots);
-					await session.refreshSkillsAndCommands();
-				},
+				reloadPlugins: restartExtensions => session.reloadSources(restartExtensions),
 				mcpManager,
 				reconnectMcpServer: mcpManager
 					? async (name, selected) => {
