@@ -1033,7 +1033,7 @@ export class Validator {
       if (alreadyReported.has(entryPath)) continue;
 
       try {
-        await buildUpdatedSpec(update, changeName, { silent: true });
+        await buildUpdatedSpec(update, changeName);
       } catch (error) {
         // Only the thrown preconditions, which carry no errno. A filesystem
         // error says nothing about whether the delta applies, and `validate

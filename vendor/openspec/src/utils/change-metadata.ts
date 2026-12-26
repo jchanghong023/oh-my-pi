@@ -327,45 +327,7 @@ export type SkipSpecsMarker = MetadataMarker;
  * yields invalidReason so callers can say why.
  */
 export function readSkipSpecsMarker(changeDir: string): MetadataMarker {
-  return readBooleanMarker(changeDir, 'skip_specs');
-}
-
-/**
- * Non-throwing read of the retire_capabilities marker, with exactly the
- * semantics `readSkipSpecsMarker` documents above.
- *
- * Gates the one archive action that removes a file from `openspec/specs/`: when
- * a change's REMOVED entries take a capability's last requirement, archive
- * deletes the emptied main spec rather than aborting on a spec it cannot write
- * (#1302). Declared rather than inferred because the delete is recoverable only
- * from git, so it is the author's call.
- */
-export function readRetireCapabilitiesMarker(changeDir: string): MetadataMarker {
-  return readBooleanMarker(changeDir, 'retire_capabilities');
-}
-
-/**
- * Shared implementation for the boolean change-metadata markers, keyed by field
- * name. One body rather than two, so a marker can never drift into honoring
- * metadata the other rejects - the whole point of the contract described above.
- */
-/**
- * A marker that cannot be honored, with its reason made safe to print.
- *
- * Every reason quotes something the author wrote - a schema name, a parser
- * message carrying one, a filesystem error carrying a path - and callers print
- * it straight to a terminal (`omp openspec archive`, `omp openspec validate`). A raw CR
- * could forge a line of its own and an ESC could redraw the screen, so control
- * characters never leave this function.
- */
-function unhonorable(reason: string): MetadataMarker {
-  return { declared: false, invalidReason: reason.replace(/[\u0000-\u001f\u007f]/g, '?') };
-}
-
-function readBooleanMarker(
-  changeDir: string,
-  key: 'skip_specs' | 'retire_capabilities'
-): MetadataMarker {
+  const key = 'skip_specs';
   let raw: string;
   try {
     raw = fs.readFileSync(path.join(changeDir, METADATA_FILENAME), 'utf-8');
@@ -433,4 +395,17 @@ function readBooleanMarker(
     return unhonorable(`${where}${first.message}`);
   }
   return { declared: false };
+}
+
+/**
+ * A marker that cannot be honored, with its reason made safe to print.
+ *
+ * Every reason quotes something the author wrote - a schema name, a parser
+ * message carrying one, a filesystem error carrying a path - and callers print
+ * it straight to a terminal (`omp openspec archive`, `omp openspec validate`). A raw CR
+ * could forge a line of its own and an ESC could redraw the screen, so control
+ * characters never leave this function.
+ */
+function unhonorable(reason: string): MetadataMarker {
+  return { declared: false, invalidReason: reason.replace(/[\u0000-\u001f\u007f]/g, '?') };
 }

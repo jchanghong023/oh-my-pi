@@ -5,7 +5,6 @@
  * Includes both artifact instructions and apply instructions.
  */
 
-import type { Ora } from 'ora';
 import path from 'path';
 import * as fs from 'fs';
 import {
@@ -22,18 +21,12 @@ import { describeInstructionsCall } from '../../core/change-status-policy.js';
 import { OpenSpecError } from '../../core/errors.js';
 import { getChangeDir } from '../../core/planning-home.js';
 import {
-  resolveRootForCommand,
   toPlanningHome,
   toRootOutput,
   type ResolvedOpenSpecRoot,
   type RootOutput,
 } from '../../core/root-selection.js';
-import {
-  escapeEnvelopeAttribute,
-  escapeEnvelopeTags,
-  sanitizeInline,
-} from '../../utils/text.js';
-import { loadOperationLifecycle, type OperationLifecycleFields } from '../../core/lifecycle.js';
+import { loadOperationLifecycle } from '../../core/lifecycle.js';
 import { loadOperationInputs, readProjectConfig, type ProjectConfig } from '../../core/project-config.js';
 import {
   validateChangeExists,
@@ -46,24 +39,6 @@ import {
 import { parseLocatedTaskLines, type ParsedTask } from '../../utils/task-progress.js';
 import { METADATA_FILENAME } from '../../utils/change-metadata.js';
 import { findUnreadDeltaFiles } from '../../utils/spec-discovery.js';
-
-// -----------------------------------------------------------------------------
-// Types
-// -----------------------------------------------------------------------------
-
-export interface InstructionsOptions {
-  change?: string;
-  schema?: string;
-  json?: boolean;
-}
-
-export interface ApplyInstructionsOptions {
-  change?: string;
-  schema?: string;
-  json?: boolean;
-}
-
-export type ArchiveInstructionsOptions = ApplyInstructionsOptions;
 
 interface RootedInstructions {
   root: RootOutput;
@@ -135,192 +110,6 @@ export async function loadArtifactInstructions(
     throw error;
   }
 }
-
-export async function instructionsCommand(
-  artifactId: string | undefined,
-  options: InstructionsOptions
-): Promise<void> {
-  // Resolve the local project before starting progress output.
-  const root = await resolveRootForCommand({ json: options.json });
-  if (!root) {
-    return;
-  }
-
-  let spinner: Ora | undefined;
-  if (!options.json) {
-    const { default: ora } = await import('ora');
-    spinner = ora('Generating instructions...').start();
-  }
-
-  const instructions = await loadArtifactInstructions(root, artifactId, options.change, options.schema)
-    .finally(() => spinner?.stop());
-  if (options.json) {
-    console.log(JSON.stringify(instructions, null, 2));
-    return;
-  }
-
-  printInstructionsText(instructions, instructions.dependencies.some((d) => !d.done));
-}
-
-export function printInstructionsText(instructions: ArtifactInstructions, isBlocked: boolean): void {
-  const {
-    artifactId,
-    changeName,
-    schemaName,
-    changeDir,
-    resolvedOutputPath,
-    description,
-    instruction,
-    context,
-    rules,
-    template,
-    dependencies,
-    unlocks,
-  } = instructions;
-
-  // Opening tag. The change name is a directory name read from disk, and the
-  // read path rejects only separators and NUL - a quote in it would otherwise
-  // close the attribute and forge siblings on this tag.
-  console.log(
-    `<artifact id="${escapeEnvelopeAttribute(artifactId)}"` +
-      ` change="${escapeEnvelopeAttribute(changeName)}"` +
-      ` schema="${escapeEnvelopeAttribute(schemaName)}">`
-  );
-  console.log();
-
-  if (instructions.warnings) {
-    for (const warning of instructions.warnings) {
-      console.log('<warning>');
-      console.log(escapeEnvelopeTags(warning));
-      console.log('</warning>');
-      console.log();
-    }
-  }
-
-  // Artifacts skipped via skip_specs get no creation directive: emitting the
-  // task/template anyway would prompt an agent to write spec files that
-  // validate then rejects as conflicting with the marker.
-  if (instructions.skipped) {
-    console.log('<warning>');
-    console.log(instructions.warning ?? 'This artifact is skipped (skip_specs is set in .openspec.yaml).');
-    console.log('</warning>');
-    console.log();
-    console.log('</artifact>');
-    return;
-  }
-
-  // Warning for blocked artifacts
-  if (isBlocked) {
-    const missing = dependencies.filter((d) => !d.done).map((d) => d.id);
-    console.log('<warning>');
-    console.log('This artifact has unmet dependencies. Complete them first or proceed with caution.');
-    console.log(`Missing: ${missing.join(', ')}`);
-    console.log('</warning>');
-    console.log();
-  }
-
-  // Task directive
-  console.log('<task>');
-  console.log(
-    `Create the ${escapeEnvelopeTags(artifactId)} artifact for change "${escapeEnvelopeTags(changeName)}".`
-  );
-  console.log(escapeEnvelopeTags(description));
-  console.log('</task>');
-  console.log();
-
-  // Project context (AI constraint - do not include in output)
-  if (context) {
-    console.log('<project_context>');
-    console.log('<!-- This is background information for you. Do NOT include this in your output. -->');
-    console.log(escapeEnvelopeTags(context));
-    console.log('</project_context>');
-    console.log();
-  }
-
-  // Rules (AI constraint - do not include in output)
-  if (rules && rules.length > 0) {
-    console.log('<rules>');
-    console.log('<!-- These are constraints for you to follow. Do NOT include this in your output. -->');
-    for (const rule of rules) {
-      // Flattened so a newline cannot forge a sibling bullet, but never
-      // truncated: these are instructions an agent has to follow in full.
-      console.log(`- ${escapeEnvelopeTags(sanitizeInline(rule, Infinity))}`);
-    }
-    console.log('</rules>');
-    console.log();
-  }
-
-  // Dependencies (files to read for context)
-  if (dependencies.length > 0) {
-    console.log('<dependencies>');
-    console.log('Read the current contents of these files before creating this artifact (re-read them from disk even if you saw them earlier - they may have been edited):');
-    console.log();
-    for (const dep of dependencies) {
-      // A dependency satisfied via skip_specs has no files by design: telling
-      // the agent to read them (or calling them "done") would send it hunting
-      // for spec files that must not exist.
-      if (dep.skipped) {
-        console.log(`<dependency id="${dep.id}" status="skipped">`);
-        console.log(`  <description>Skipped: the change declares skip_specs, so this artifact has no files to read.</description>`);
-        console.log('</dependency>');
-        continue;
-      }
-      const status = dep.done ? 'done' : 'missing';
-      const fullPath = path.join(changeDir, dep.path);
-      console.log(`<dependency id="${dep.id}" status="${status}">`);
-      console.log(`  <path>${fullPath}</path>`);
-      console.log(`  <description>${escapeEnvelopeTags(dep.description)}</description>`);
-      console.log('</dependency>');
-    }
-    console.log('</dependencies>');
-    console.log();
-  }
-
-  // Output location
-  console.log('<output>');
-  console.log(`Write to: ${resolvedOutputPath}`);
-  console.log('</output>');
-  console.log();
-
-  // Instruction (guidance)
-  if (instruction) {
-    console.log('<instruction>');
-    console.log(escapeEnvelopeTags(instruction.trim()));
-    console.log('</instruction>');
-    console.log();
-  }
-
-  // Template
-  console.log('<template>');
-  console.log('<!-- Use this as the structure for your output file. Fill in the sections. -->');
-  // Copied verbatim into the artifact file, so its `<!-- ... -->` comments and
-  // `<placeholder>` markers must survive - only the envelope's own closing
-  // tags are neutralized.
-  console.log(escapeEnvelopeTags(template.trim()));
-  console.log('</template>');
-  console.log();
-
-  // Success criteria placeholder
-  console.log('<success_criteria>');
-  console.log('<!-- To be defined in schema validation rules -->');
-  console.log('</success_criteria>');
-  console.log();
-
-  // Unlocks
-  if (unlocks.length > 0) {
-    console.log('<unlocks>');
-    console.log(`Completing this artifact enables: ${unlocks.join(', ')}`);
-    console.log('</unlocks>');
-    console.log();
-  }
-
-  // Closing tag
-  console.log('</artifact>');
-}
-
-// -----------------------------------------------------------------------------
-// Apply Instructions Command
-// -----------------------------------------------------------------------------
 
 interface LocatedTask extends ParsedTask {
   sourcePath: string;
@@ -660,103 +449,6 @@ export async function loadApplyInstructions(
   });
 }
 
-export async function applyInstructionsCommand(options: ApplyInstructionsOptions): Promise<void> {
-  // Resolve the local project before starting progress output.
-  const root = await resolveRootForCommand({ json: options.json });
-  if (!root) {
-    return;
-  }
-
-  let spinner: Ora | undefined;
-  if (!options.json) {
-    const { default: ora } = await import('ora');
-    spinner = ora('Generating apply instructions...').start();
-  }
-
-  const instructions = await loadApplyInstructions(root, options.change, options.schema)
-    .finally(() => spinner?.stop());
-  if (options.json) {
-    console.log(JSON.stringify(instructions, null, 2));
-    return;
-  }
-
-  printApplyInstructionsText(instructions);
-}
-
-export function printApplyInstructionsText(instructions: ApplyInstructions): void {
-  const { changeName, schemaName, contextFiles, progress, tasks, state, missingArtifacts, warnings, instruction } = instructions;
-
-  console.log(`## Apply: ${changeName}`);
-  console.log(`Schema: ${schemaName}`);
-  console.log();
-
-  // Warning for blocked state
-  if (state === 'blocked' && missingArtifacts) {
-    console.log('### ⚠️ Blocked');
-    console.log();
-    console.log(`Missing artifacts: ${missingArtifacts.join(', ')}`);
-    if (
-      instructions.missingPrerequisites &&
-      instructions.missingPrerequisites.length > missingArtifacts.length
-    ) {
-      console.log(
-        `Not created yet, in build order: ${instructions.missingPrerequisites.join(', ')}`
-      );
-    }
-    console.log();
-  }
-
-  if (warnings && warnings.length > 0) {
-    console.log('### ⚠️ Warnings');
-    console.log();
-    for (const warning of warnings) {
-      console.log(`- ${warning}`);
-    }
-    console.log();
-  }
-
-  // Context files (dynamically from schema)
-  const contextFileEntries = Object.entries(contextFiles);
-  if (contextFileEntries.length > 0) {
-    console.log('### Context Files');
-    for (const [artifactId, filePaths] of contextFileEntries) {
-      for (const filePath of filePaths) {
-        console.log(`- ${artifactId}: ${filePath}`);
-      }
-    }
-    console.log();
-  }
-
-  // Progress (only show if we have tracking)
-  if (progress.total > 0 || tasks.length > 0) {
-    console.log('### Progress');
-    if (state === 'all_done') {
-      console.log(`${progress.complete}/${progress.total} complete ✓`);
-    } else {
-      console.log(`${progress.complete}/${progress.total} complete`);
-    }
-    console.log();
-  }
-
-  // Tasks
-  if (tasks.length > 0) {
-    console.log('### Tasks');
-    for (const task of tasks) {
-      const checkbox = task.done ? '[x]' : '[ ]';
-      console.log(`- ${checkbox} ${task.description}`);
-    }
-    console.log();
-  }
-
-  // Instruction
-  console.log('### Instruction');
-  console.log(instruction);
-  console.log();
-
-  printOperationInputsText(instructions);
-  printLifecycleText(instructions);
-}
-
 export async function loadArchiveInstructions(
   root: ResolvedOpenSpecRoot,
   change?: string
@@ -770,38 +462,6 @@ export async function loadArchiveInstructions(
   });
 }
 
-export async function archiveInstructionsCommand(
-  options: ArchiveInstructionsOptions
-): Promise<void> {
-  const root = await resolveRootForCommand({ json: options.json });
-  if (!root) {
-    return;
-  }
-
-  let spinner: Ora | undefined;
-  if (!options.json) {
-    const { default: ora } = await import('ora');
-    spinner = ora('Loading archive inputs...').start();
-  }
-
-  const instructions = await loadArchiveInstructions(root, options.change)
-    .finally(() => spinner?.stop());
-  if (options.json) {
-    console.log(JSON.stringify(instructions, null, 2));
-    return;
-  }
-
-  printArchiveInstructionsText(instructions);
-}
-
-export function printArchiveInstructionsText(instructions: ArchiveInstructions): void {
-  console.log(`## Archive Inputs: ${instructions.changeName}`);
-  console.log();
-  printWarnings(instructions.warnings);
-  printOperationInputsText(instructions);
-  printLifecycleText(instructions);
-}
-
 export function loadCreateInstructions(root: ResolvedOpenSpecRoot): CreateInstructions & RootedInstructions {
   const { projectConfig, warnings } = readInstructionConfig(root);
   const context = projectConfig?.context;
@@ -809,97 +469,4 @@ export function loadCreateInstructions(root: ResolvedOpenSpecRoot): CreateInstru
     ...(context?.trim() ? { context } : {}),
     ...loadOperationLifecycle(root, 'create'),
   });
-}
-
-/**
- * Creation inputs need no change, only the project's context and lifecycle.
- */
-export async function createInstructionsCommand(
-  options: Pick<InstructionsOptions, 'json'>
-): Promise<void> {
-  // Like `openspec context`, report a missing root instead of resolving an
-  // implicit one: create workflows use this read as their project check.
-  const root = await resolveRootForCommand({
-    json: options.json,
-    failurePayload: { root: null },
-    allowImplicitRoot: false,
-  });
-  if (!root) {
-    return;
-  }
-
-  const instructions = loadCreateInstructions(root);
-
-  if (options.json) {
-    console.log(JSON.stringify(instructions, null, 2));
-    return;
-  }
-
-  console.log('## Create Inputs');
-  console.log();
-  printWarnings(instructions.warnings);
-  printOperationInputsText(instructions);
-  printLifecycleText(instructions);
-}
-
-function printWarnings(warnings?: string[]): void {
-  if (!warnings?.length) return;
-  console.log('### Warnings');
-  for (const warning of warnings) console.log(`- ${warning}`);
-  console.log();
-}
-
-function printLifecycleText(fields: OperationLifecycleFields): void {
-  if (fields.lifecycleError) {
-    console.log('### Lifecycle Config Error');
-    for (const issue of fields.lifecycleError.issues) {
-      console.log(`- ${issue}`);
-    }
-    console.log(`Fix: ${fields.lifecycleError.fix}`);
-    console.log();
-    return;
-  }
-  if (!fields.lifecycle) {
-    return;
-  }
-  console.log('### Lifecycle Actions');
-  for (const checkpoint of ['before', 'completed'] as const) {
-    for (const action of fields.lifecycle[checkpoint] ?? []) {
-      console.log(`- ${checkpoint}: ${action.id} (${action.mode}): ${sanitizeInline(action.title, Infinity)}`);
-      if (action.description) {
-        console.log(`  ${sanitizeInline(action.description, Infinity)}`);
-      }
-      for (const line of action.instructions.split('\n')) {
-        console.log(`  | ${line}`);
-      }
-    }
-  }
-  console.log();
-  console.log(fields.lifecycle.handling);
-  console.log();
-}
-
-function printOperationInputsText(inputs: {
-  context?: string;
-  operationGuidance?: string[];
-}): void {
-  if (inputs.context) {
-    console.log('### Project Context (required instruction input)');
-    // Printed verbatim on purpose. Escaping a leading `#` would also fire inside
-    // fenced code (`# install deps`), so heading forgery is not guarded here.
-    console.log(inputs.context);
-    console.log();
-  }
-
-  if (inputs.operationGuidance && inputs.operationGuidance.length > 0) {
-    console.log('### Operation Guidance (advisory)');
-    for (const guidance of inputs.operationGuidance) {
-      console.log(`- ${sanitizeInline(guidance, Infinity)}`);
-    }
-    console.log();
-  }
-
-  if (!inputs.context && !inputs.operationGuidance) {
-    console.log('No project context or operation guidance configured.');
-  }
 }

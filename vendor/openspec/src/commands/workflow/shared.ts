@@ -20,14 +20,6 @@ import type { OperationLifecycleFields } from '../../core/lifecycle.js';
 // Types
 // -----------------------------------------------------------------------------
 
-export interface ChangeCommandStatus {
-  severity: 'error' | 'warning';
-  code: string;
-  message: string;
-  target?: string;
-  fix?: string;
-}
-
 export interface TaskItem {
   id: string;
   description: string;
@@ -81,32 +73,6 @@ export interface ArchiveInstructions extends OperationLifecycleFields {
 export interface CreateInstructions extends OperationLifecycleFields {
   /** Current project background from the selected root. */
   context?: string;
-}
-
-// -----------------------------------------------------------------------------
-// Constants
-// -----------------------------------------------------------------------------
-
-export { DEFAULT_SCHEMA } from './default-schema.js';
-
-// -----------------------------------------------------------------------------
-// Utility Functions
-// -----------------------------------------------------------------------------
-
-export function printJson(payload: unknown): void {
-  console.log(JSON.stringify(payload, null, 2));
-}
-
-export function statusFromError(error: unknown): ChangeCommandStatus {
-  if (error instanceof OpenSpecError) {
-    return { ...error.diagnostic, severity: 'error' };
-  }
-
-  return {
-    severity: 'error',
-    code: 'change_error',
-    message: error instanceof Error ? error.message : String(error),
-  };
 }
 
 /**

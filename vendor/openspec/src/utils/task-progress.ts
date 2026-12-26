@@ -224,10 +224,6 @@ export function resolveTaskFilesForChange(
 export interface TaskProgressDetail extends TaskProgress {
   /**
    * Task files that exist but could not be read (any error other than ENOENT).
-   * `getTaskProgressForChange` discards this list to preserve its behavior;
-   * callers that must fail loudly on an unreadable tasks file — e.g.
-   * `omp openspec validate --archived` — read it so an unreadable file is never
-   * silently counted as "no tasks" (#205).
    */
   unreadable: string[];
 }
@@ -280,32 +276,6 @@ export async function getTaskProgressDetailForChange(
     completed += progress.completed;
   }
   return { total, completed, unreadable };
-}
-
-/**
- * The task-completion counter `status`, `list`, and `archive` share. Delegates
- * to `getTaskProgressDetailForChange` and drops the `unreadable` detail, so its
- * returned totals are unchanged. Throws only on the same malformed/unsafe-schema
- * glob-resolution path as that function (existing behavior; callers guard it as
- * they did before).
- */
-export async function getTaskProgressForChange(
-  changesDir: string,
-  changeName: string,
-  projectRoot: string
-): Promise<TaskProgress> {
-  const { total, completed } = await getTaskProgressDetailForChange(
-    changesDir,
-    changeName,
-    projectRoot
-  );
-  return { total, completed };
-}
-
-export function formatTaskStatus(progress: TaskProgress): string {
-  if (progress.total === 0) return 'No tasks';
-  if (progress.completed === progress.total) return '✓ Complete';
-  return `${progress.completed}/${progress.total} tasks`;
 }
 
 

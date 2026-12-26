@@ -97,24 +97,3 @@ export function toPlanningHome(root: ResolvedOpenSpecRoot): PlanningHome {
     defaultSchema: root.defaultSchema,
   };
 }
-
-export async function resolveRootForCommand(
-  options: {
-    json?: boolean;
-    failurePayload?: Record<string, unknown>;
-    allowImplicitRoot?: boolean;
-  } = {}
-): Promise<ResolvedOpenSpecRoot | null> {
-  try {
-    return await resolveOpenSpecRoot({ allowImplicitRoot: options.allowImplicitRoot });
-  } catch (error) {
-    if (options.json && isRootSelectionError(error)) {
-      console.log(JSON.stringify(
-        { ...(options.failurePayload ?? {}), status: [error.diagnostic] }, null, 2
-      ));
-      process.exitCode = 1;
-      return null;
-    }
-    throw error;
-  }
-}

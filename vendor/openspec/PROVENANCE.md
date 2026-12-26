@@ -27,8 +27,10 @@
 
 ## OMP 进程内移植边界
 
-上面的命令行前缀是移植时的历史记录。当前 OMP 通过 `src/core/omp.ts` 调用 `runOpenSpec` 和 `setPackageSchemasDir`，不提供独立的 `omp openspec` 子命令。保留该入口直接和间接依赖的完整文件（含类型、动态导入及中文提示词），以及全部 `skills/`、`schemas/` 和 `LICENSE`。
+上面的命令行前缀是移植时的历史记录。当前 OMP 通过 `src/core/omp.ts` 调用 `runOpenSpec` 和 `setPackageSchemasDir`，不提供独立的 `omp openspec` 子命令。保留该入口直接和间接依赖的实现（含类型、动态导入及中文提示词），以及全部 `skills/`、`schemas/` 和 `LICENSE`。
 
-不再复制独立命令行入口、Shell 补全、遥测、版本检查、仅独立命令使用的处理器和辅助文件，以及未使用的导出入口和多选提示。对应移除本包对 `@inquirer/core`、`commander`、`cross-spawn` 和 `diff` 的直接依赖。`commands/workflow/` 中的 `omp-instructions.ts`、`instructions.ts`、`shared.ts` 和 `default-schema.ts` 仍供内置工具使用。
+不再复制独立命令行入口、Shell 补全、遥测、版本检查、仅独立命令使用的处理器和辅助文件，以及未使用的导出入口和多选提示。共享文件中移除独立命令的初始化、列表、归档交互、规格写入和指引打印逻辑。`commands/workflow/` 保留 `omp-instructions.ts`、`instructions.ts` 和 `shared.ts` 的内置工具路径。验证仍在内存中试合并规格；正式规格由技能通过编辑工具同步，归档只预检或移动变更目录。
+
+本包不再直接依赖 `@inquirer/core`、`@inquirer/prompts`、`chalk`、`commander`、`cross-spawn`、`diff` 和 `ora`。
 
 更新来源时，检出目标提交，按新版本重新追踪上述入口的依赖，不要按旧文件名机械排除。保留本地适配、全部技能和流程资源、许可证及 workspace 配置，同步更新来源版本和锁文件，并验证标准流程与 `fast` 流程的创建、实施指引、校验和归档。
