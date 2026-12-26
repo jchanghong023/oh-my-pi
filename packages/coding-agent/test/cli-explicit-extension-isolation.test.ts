@@ -150,7 +150,12 @@ export default api => api.registerCommand("package-probe", { handler: async () =
 	try {
 		setProjectDir(cwd);
 		for (const pi of [true, false]) {
-			const settings = Settings.isolated({ extensions: [root], "skills.enableSkillCommands": true, skillful: true });
+			const settings = Settings.isolated({
+				extensions: [root],
+				"skills.enableSkillCommands": true,
+				"ask.enabled": true,
+				skillful: true,
+			});
 			const resolved = await options(
 				settings,
 				"--skill",
@@ -167,6 +172,7 @@ export default api => api.registerCommand("package-probe", { handler: async () =
 				cwd,
 				settings,
 				eventBus,
+				hasUI: true,
 				contextFiles: undefined,
 				skills: undefined,
 				preloadedExtensions,
@@ -181,6 +187,7 @@ export default api => api.registerCommand("package-probe", { handler: async () =
 			if (!pi) {
 				expect(systemPrompt).toContain(skillDescription);
 				expect(session.extensionRunner?.getCommand("explicit-probe")).toBeDefined();
+				expect(session.getEnabledToolNames()).toContain("ask");
 				continue;
 			}
 

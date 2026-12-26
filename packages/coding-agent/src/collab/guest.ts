@@ -65,7 +65,6 @@ export const COLLAB_GUEST_ALLOWED_COMMANDS: Record<string, true> = {
 	exit: true,
 	quit: true,
 };
-
 /**
  * How long the guest waits for the host's small `welcome` frame before giving
  * up on the join. The welcome carries metadata only (`entryCount`, header,

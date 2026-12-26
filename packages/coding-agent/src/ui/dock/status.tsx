@@ -84,14 +84,9 @@ export class StatusHudModel {
 	});
 
 	/** Whether the text terminal's status row draws anything (the editor gap closes under it). */
-	readonly occupied: Accessor<boolean> = () => {
-		if (this.compact()) return this.todo?.compact() === true && this.todo.window() !== undefined;
-		return (
-			this.current() !== undefined ||
-			this.idleTrailer() !== undefined ||
-			(this.todo?.compact() === true && this.todo.window() !== undefined)
-		);
-	};
+	readonly occupied: Accessor<boolean> = () =>
+		(!this.compact() && (this.current() !== undefined || this.idleTrailer() !== undefined)) ||
+		(this.todo?.compact() === true && this.todo.window() !== undefined);
 }
 
 /** See the module docs. */

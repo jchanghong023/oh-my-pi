@@ -40,13 +40,6 @@ export const COMPANY_OFFLINE_ROLE_DEFAULTS: Readonly<Record<string, string>> = {
 
 let chatModels: Model[] | undefined;
 
-/** Prepare the shared offline snapshot before any model registry consumes it. */
-export async function initializeCompanyModelLane(offline: boolean): Promise<string | undefined> {
-	await setCompanyOfflineEnabled(offline);
-	if (!offline) return undefined;
-	return getCompanyConfigError();
-}
-
 const restoreCompanyRoleDefaults = new WeakMap<Settings, () => void>();
 
 /**
@@ -56,20 +49,20 @@ const restoreCompanyRoleDefaults = new WeakMap<Settings, () => void>();
  * model selection always win; defaults are never persisted.
  */
 export async function initializeModelLane(
-	settings?: Settings,
+	settings: Settings,
 	offline: boolean = isCompanyOffline(),
 	onWarning?: (message: string) => void,
 ): Promise<boolean> {
-	const companyError = await initializeCompanyModelLane(offline);
+	await setCompanyOfflineEnabled(offline);
+	const companyError = offline ? getCompanyConfigError() : undefined;
 	if (companyError) onWarning?.(companyError);
-	if (settings) {
-		const restore = restoreCompanyRoleDefaults.get(settings);
-		if (!offline || companyError || !canUseCompanyModels(settings)) {
-			restoreCompanyRoleDefaults.delete(settings);
-			restore?.();
-		} else if (!restore) {
-			restoreCompanyRoleDefaults.set(settings, settings.installModelRoleDefaults(COMPANY_OFFLINE_ROLE_DEFAULTS));
-		}
+
+	const restore = restoreCompanyRoleDefaults.get(settings);
+	if (!offline || companyError || !canUseCompanyModels(settings)) {
+		restoreCompanyRoleDefaults.delete(settings);
+		restore?.();
+	} else if (!restore) {
+		restoreCompanyRoleDefaults.set(settings, settings.installModelRoleDefaults(COMPANY_OFFLINE_ROLE_DEFAULTS));
 	}
 	return offline;
 }

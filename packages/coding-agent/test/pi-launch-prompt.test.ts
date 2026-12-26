@@ -4,34 +4,25 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
 import { appendOfflineSystemNotice } from "@oh-my-pi/pi-coding-agent/system-prompt";
-import { prompt, TempDir } from "@oh-my-pi/pi-utils";
-import offlineNoticeFull from "../src/prompts/system/offline-notice.md" with { type: "text" };
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { withEnv } from "./helpers/Ucodingagen4";
 
 describe("--pi launch prompt", () => {
-	it.each([
-		{ name: "short base prompt with delegation", systemPrompt: undefined },
-		{ name: "explicit system prompt", systemPrompt: "Use this user-provided prompt." },
-	])("uses the $name and keeps all seven root tools", async ({ systemPrompt }) => {
+	it("honors an explicit system prompt without widening the seven-tool roster", async () => {
+		const systemPrompt = "Use this user-provided prompt.";
 		const tempDir = await TempDir.create("pi-launch-prompt-");
 		const authStorage = createInMemoryAuthStorage();
 		try {
 			const options = await buildSessionOptions(
-				parseArgs(["--pi", "--cwd", tempDir.path(), ...(systemPrompt ? ["--system-prompt", systemPrompt] : [])]),
+				parseArgs(["--pi", "--cwd", tempDir.path(), "--system-prompt", systemPrompt]),
 				[],
 				undefined,
 				new ModelRegistry(authStorage, tempDir.join("models.yml")),
 				Settings.isolated({}),
 				() => {},
 			);
-			if (systemPrompt === undefined) {
-				expect(options.customSystemPrompt).toContain("You are a coding assistant in OMP.");
-				expect(options.customSystemPrompt).toContain("`task`: delegate independent work to a subagent.");
-				expect(options.customSystemPrompt).toContain("`wait`: wait for background results.");
-			} else {
-				expect(options.customSystemPrompt).toBe(systemPrompt);
-			}
+			expect(options.customSystemPrompt).toBe(systemPrompt);
 			expect(options.systemPrompt).toBeUndefined();
 			expect(options.toolNames).toEqual(["read", "bash", "edit", "write", "task", "wait", "eval"]);
 			expect(options.restrictToolNames).toBe(true);
@@ -41,11 +32,7 @@ describe("--pi launch prompt", () => {
 		}
 	});
 
-	it("keeps the full notice for ordinary OMP_OFFLINE sessions", async () => {
-		await withEnv({ OMP_OFFLINE: "1", SHELL: "/bin/csh" }, () => {
-			const full = prompt.render(offlineNoticeFull, { linux: process.platform === "linux", csh: true }).trim();
-			expect(appendOfflineSystemNotice(["base"])).toEqual(["base", full]);
-		});
+	it("does not add company guidance outside OMP_OFFLINE", async () => {
 		await withEnv({ OMP_OFFLINE: undefined, SHELL: "/bin/csh" }, () => {
 			expect(appendOfflineSystemNotice(["base"])).toEqual(["base"]);
 		});

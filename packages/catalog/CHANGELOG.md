@@ -2,21 +2,10 @@
 
 ## [Unreleased]
 
-### Added
-
-- The built-in Windows Ascend provider now offers `qwen4-35b-a3b` and `glm-5.3-flash`, both with a 200K-token context window.
-
 ### Changed
 
 - 内网 DeepSeek 4.1 Flash、GLM-5.3、Qwen3.8-27B 和两款 Qwen3.6 改用 Chat Completions，按各模型支持的档位选择推理强度。Qwen3.8 仅提供 `low`、`medium`、`xhigh`。
 - CodeAgent now uses the provider ID `codeagent` and offers a 409600-token context window, up to 49152 output tokens, and `low`, `high`, and `max` thinking.
-
-### Fixed
-
-- 内网模型 Deepseek-v4.1-Flash 和 Qwen3.6-27B-public 的上下文窗口分别扩大到 548,576 和 262,144 token，Qwen3.6-35B-A3B 的窗口下调至网关上限 149,826 token。
-- OpenCode Go 的 `beam-contributor` 不再因 Slint 预览工具要求文件路径和源码二选一而拒绝整轮请求。
-- Linux 内网模型缓存数据库无法在共享内存中创建或写入时，改用个人持久缓存。
-- The built-in Windows Ascend endpoint requires HTTPS with certificate verification; it no longer sends a bearer over plain HTTP.
 
 ### Added
 
@@ -27,6 +16,9 @@
 
 ### Fixed
 
+- 内网模型 Deepseek-v4.1-Flash 和 Qwen3.6-27B-public 的上下文窗口分别扩大到 548,576 和 262,144 token，Qwen3.6-35B-A3B 的窗口下调至网关上限 149,826 token。
+- OpenCode Go 的 `beam-contributor` 不再因 Slint 预览工具要求文件路径和源码二选一而拒绝整轮请求。
+- Linux 内网模型缓存数据库无法在共享内存中创建或写入时，改用个人持久缓存。
 - Added Devin plan-status ACU usage fields to the bundled Devin protocol schema ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
 
 ## [19.8.14] - 2026-12-24

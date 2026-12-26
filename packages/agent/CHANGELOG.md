@@ -5,10 +5,9 @@
 ### Added
 
 - `AgentTool.effect` can now determine a call's effect from its prepared arguments, and `QueuedMessagePreparation.before` can insert context immediately before each queued message.
-
-### Changed
-
-- `AgentTool.bindApprovalTargets` is back to the simple synchronous form; the async approval-binding scope and its disposable cleanup were removed.
+- `Agent.carryWireTools()` redefines declared tools where the provider supports it, keeping the declared specs in `WireTools.superseded`
+- Added `transformSideProviderContext`, a provider-context transform for requests built outside the loop ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
+- Context estimates count the audio and video a model is sent ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 
 ### Fixed
 
@@ -16,15 +15,6 @@
 - Queued input withdrawn during request preparation no longer reaches the model or transcript, and other messages in the batch are prepared again with only the input still being delivered.
 - Replacing pending queues from a preview snapshot now cancels only uncommitted claims, keeping already-dequeued deliveries tracked so withdrawn messages never send and aborted deliveries return to the queue.
 - Fixed `scan` budget wrap-up failing with HTTP 400 on OpenCode Go after tool calls.
-
-### Added
-
-- `Agent.carryWireTools()` redefines declared tools where the provider supports it, keeping the declared specs in `WireTools.superseded`
-- Added `transformSideProviderContext`, a provider-context transform for requests built outside the loop ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
-- Context estimates count the audio and video a model is sent ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
-
-### Fixed
-
 - Soft compaction rejects blank history or turn summaries before they can replace the original conversation ([#24351](https://github.com/can1357/oh-my-pi/pull/24351) by [@iFwu](https://github.com/iFwu)).
 
 ## [19.8.13] - 2026-12-24

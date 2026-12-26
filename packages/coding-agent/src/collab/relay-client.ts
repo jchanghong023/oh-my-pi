@@ -654,15 +654,18 @@ export class CollabSocket {
 		this.#retryMissingRoom = false;
 		const ws = this.#ws;
 		this.#ws = null;
-		const prepared =
-			ws?.readyState === WebSocket.OPEN
-				? this.#pendingSends.flatMap(pending => (pending.preparedEnvelope ? [pending.preparedEnvelope] : []))
-				: undefined;
+		const prepared = this.#pendingSends.flatMap(pending =>
+			pending.preparedEnvelope ? [pending.preparedEnvelope] : [],
+		);
 		this.#discardPendingSends();
 		if (ws) {
 			try {
-				// Send prepared envelopes (typically a final `bye`) before the close frame.
-				if (prepared) for (const envelope of prepared) ws.send(envelope);
+				// Closing is terminal, so backpressure no longer matters: every
+				// prepared envelope (typically a final `bye`) enters the socket buffer
+				// ahead of the close frame.
+				if (ws.readyState === WebSocket.OPEN) {
+					for (const envelope of prepared) ws.send(envelope);
+				}
 				ws.close(1000);
 			} catch {
 				// already closing/closed

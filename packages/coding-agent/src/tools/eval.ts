@@ -388,6 +388,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		if (this.#proxyExecutor) return this.#proxyExecutor(params, signal);
 		const session = this.session;
 		if (!session) throw new ToolError("Eval tool requires a session when not using proxy executor");
+
 		noteEvalPreludesNamed(params.code, params.language, session);
 		const excludeWebP = webpExclusionForModel(session.getActiveModel?.());
 		const language: EvalLanguage = params.language === "py" ? "python" : params.language;

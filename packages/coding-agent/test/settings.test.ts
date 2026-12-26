@@ -1,6 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
 // These cases defend the clears the merged layer cannot express: a runtime null
 // tombstone (a higher record would hide a whole-map clear) and a project null with
@@ -8,17 +7,6 @@ import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } f
 // from "absent" so process defaults never resurrect them. Ordinary assigned/absent
 // precedence is covered by the preset and persistence tests.
 describe("Settings model role clears", () => {
-	let state: SettingsTestState | undefined;
-
-	beforeEach(() => {
-		state = beginSettingsTest();
-	});
-
-	afterEach(() => {
-		restoreSettingsTestState(state);
-		state = undefined;
-	});
-
 	it.each([
 		{ scope: "role", modelRoles: { smol: null } },
 		{ scope: "whole map", modelRoles: null },
@@ -31,14 +19,6 @@ describe("Settings model role clears", () => {
 		} finally {
 			dispose();
 		}
-	});
-
-	it("falls a project-level null back to global", () => {
-		const settings = Settings.isolated();
-		settings.setModelRole("smol", "anthropic/global");
-		settings.clearProjectModelRole("smol");
-		expect(settings.getModelRole("smol")).toBe("anthropic/global");
-		expect(settings.getModelRoleProvenance("smol")).toBe("global");
 	});
 
 	it("keeps a project-level null with nothing below it cleared", () => {

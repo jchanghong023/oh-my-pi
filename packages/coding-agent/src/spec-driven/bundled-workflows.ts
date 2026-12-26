@@ -12,8 +12,8 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { isCompiledBinary } from "@oh-my-pi/pi-utils/env";
 import type * as FileLock from "@oh-my-pi/pi-utils/file-lock";
-import { isPackagedBuild } from "../utils/packaged-runtime";
 import { embeddedBundledWorkflowArchive } from "./bundled-workflows-archive";
 
 export const BUNDLED_OPENSPEC_DIR = "openspec";
@@ -45,7 +45,7 @@ export function bundledWorkflowArchiveDigest(bytes: Uint8Array): string {
 
 /** Resolve the absolute OpenSpec resource directory in the checkout or agent cache. */
 export async function getBundledOpenSpecRoot(agentDir?: string): Promise<string> {
-	if (!isPackagedBuild()) return resolveSourceRoot(agentDir);
+	if (!isCompiledBinary() && !process.env.PI_BUNDLED) return resolveSourceRoot(agentDir);
 
 	const archive = embeddedBundledWorkflowArchive;
 	if (!archive) throw new Error("Bundled workflow resources are missing from this build; rebuild omp.");

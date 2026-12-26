@@ -227,7 +227,7 @@ async function approvePreludeInvocation(
 							approvalId: crypto.randomUUID(),
 							toolCallId: context.toolCallId,
 							...(context.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
-							toolName: subject.name,
+							toolName: definition.name,
 							...(resolved.reason ? { reason: resolved.reason } : {}),
 							approvalMode: mode,
 							safetyChecks: false,
@@ -237,7 +237,7 @@ async function approvePreludeInvocation(
 				: null,
 		}),
 	);
-	if (context.context?.hasUI === false || !context.context?.ui) {
+	if (!ui) {
 		throw new Error(
 			`Eval prelude "${definition.name}" requires approval but no interactive UI is available.\n` +
 				`Set tools.approval.${definition.name}: allow or use an interactive UI to approve the call.`,

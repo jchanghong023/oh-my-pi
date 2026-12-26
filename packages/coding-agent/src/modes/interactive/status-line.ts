@@ -800,9 +800,8 @@ export class SessionStatusLine implements StatusLineModel {
 					: "priority"
 				: undefined;
 
-		const displayed = model && statusModel(model);
 		return {
-			...(displayed ? { model: displayed } : {}),
+			...(model ? { model: statusModel(model) } : {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
 			...(session.isAutoThinking ? { autoThinking: true } : {}),
 			...(session.isAutoThinking && session.autoResolvedThinkingLevel()

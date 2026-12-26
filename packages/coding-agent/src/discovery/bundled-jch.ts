@@ -32,54 +32,25 @@ const DISPLAY_NAME = "JCH Skills";
 const DESCRIPTION = "Bundled JCH design interview, deep-module design, serial C Shell execution, and web API analysis";
 const PRIORITY = 1;
 
-interface BundledJchResource {
-	/** Path relative to the materialized resource root, using `/` separators. */
-	readonly path: string;
-	readonly content: string;
-}
+const SKILLS = Object.entries({
+	"jch-grill-me": { "SKILL.md": grillMeSkill },
+	"jch-codebase-design": {
+		"SKILL.md": codebaseDesignSkill,
+		"DEEPENING.md": codebaseDesignDeepening,
+		"DESIGN-IT-TWICE.md": codebaseDesignDesignItTwice,
+		LICENSE: codebaseDesignLicense,
+	},
+	"jch-run-csh-serial": { "SKILL.md": runCshSerialSkill },
+	"jch-web-api": { "SKILL.md": webApiSkill },
+});
 
-interface BundledJchSkill {
-	readonly name: string;
-	readonly directory: string;
-	readonly markdown: string;
-	readonly resources: readonly BundledJchResource[];
-}
-
-const SKILLS: readonly BundledJchSkill[] = [
-	{
-		name: "jch-grill-me",
-		directory: "jch-grill-me",
-		markdown: grillMeSkill,
-		resources: [{ path: "jch-grill-me/SKILL.md", content: grillMeSkill }],
-	},
-	{
-		name: "jch-codebase-design",
-		directory: "jch-codebase-design",
-		markdown: codebaseDesignSkill,
-		resources: [
-			{ path: "jch-codebase-design/SKILL.md", content: codebaseDesignSkill },
-			{ path: "jch-codebase-design/DEEPENING.md", content: codebaseDesignDeepening },
-			{ path: "jch-codebase-design/DESIGN-IT-TWICE.md", content: codebaseDesignDesignItTwice },
-			{ path: "jch-codebase-design/LICENSE", content: codebaseDesignLicense },
-		],
-	},
-	{
-		name: "jch-run-csh-serial",
-		directory: "jch-run-csh-serial",
-		markdown: runCshSerialSkill,
-		resources: [{ path: "jch-run-csh-serial/SKILL.md", content: runCshSerialSkill }],
-	},
-	{
-		name: "jch-web-api",
-		directory: "jch-web-api",
-		markdown: webApiSkill,
-		resources: [{ path: "jch-web-api/SKILL.md", content: webApiSkill }],
-	},
-];
+const RESOURCES = SKILLS.flatMap(([name, files]) =>
+	Object.entries(files).map(([file, content]) => ({ path: `${name}/${file}`, content })),
+);
 
 /** Content digest versions the cache: changed embedded text lands in a fresh directory. */
 const RESOURCE_VERSION = new Bun.CryptoHasher("sha256")
-	.update(SKILLS.flatMap(skill => skill.resources.map(resource => `${resource.path}\n${resource.content}`)).join("\n"))
+	.update(RESOURCES.map(resource => `${resource.path}\n${resource.content}`).join("\n"))
 	.digest("hex")
 	.slice(0, 16);
 
@@ -105,13 +76,11 @@ function prepareResources(root: string): Promise<string> {
 
 /** Cheap self-heal check: every embedded resource file still exists. */
 async function allResourcesPresent(root: string): Promise<boolean> {
-	for (const skill of SKILLS) {
-		for (const resource of skill.resources) {
-			try {
-				if (!(await fs.stat(path.join(root, ...resource.path.split("/")))).isFile()) return false;
-			} catch {
-				return false;
-			}
+	for (const resource of RESOURCES) {
+		try {
+			if (!(await fs.stat(path.join(root, resource.path))).isFile()) return false;
+		} catch {
+			return false;
 		}
 	}
 	return true;
@@ -127,24 +96,22 @@ async function writeResources(root: string): Promise<string> {
 	)
 		return root;
 	await fs.mkdir(root, { recursive: true });
-	for (const skill of SKILLS) {
-		for (const resource of skill.resources) {
-			const target = path.join(root, ...resource.path.split("/"));
-			await fs.mkdir(path.dirname(target), { recursive: true });
-			// Publish each resource through a staged sibling so a concurrent first
-			// run or `skill://` read never observes a partially written file.
-			await writeFileAtomically(target, resource.content, 0o644);
-		}
+	for (const resource of RESOURCES) {
+		const target = path.join(root, resource.path);
+		await fs.mkdir(path.dirname(target), { recursive: true });
+		// Publish each resource through a staged sibling so a concurrent first
+		// run or `skill://` read never observes a partially written file.
+		await writeFileAtomically(target, resource.content, 0o644);
 	}
 	await writeFileAtomically(marker, RESOURCE_VERSION, 0o644);
 	return root;
 }
 
-function buildSkill(root: string, entry: BundledJchSkill): Skill {
-	const filePath = path.join(root, entry.directory, "SKILL.md");
-	const { frontmatter, body } = parseFrontmatter(entry.markdown, { source: filePath });
+function buildSkill(root: string, name: string, markdown: string): Skill {
+	const filePath = path.join(root, name, "SKILL.md");
+	const { frontmatter, body } = parseFrontmatter(markdown, { source: filePath });
 	return {
-		name: entry.name,
+		name,
 		path: filePath,
 		content: body,
 		frontmatter: frontmatter as SkillFrontmatter,
@@ -164,7 +131,7 @@ export async function loadBundledJchSkills(ctx: LoadContext): Promise<LoadResult
 	const root = getBundledJchResourceRoot(ctx.agentDir ?? getAgentDir());
 	try {
 		await prepareResources(root);
-		return { items: SKILLS.map(entry => buildSkill(root, entry)) };
+		return { items: SKILLS.map(([name, files]) => buildSkill(root, name, files["SKILL.md"])) };
 	} catch (error) {
 		return {
 			items: [],

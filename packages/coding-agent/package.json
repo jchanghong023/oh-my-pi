@@ -54,9 +54,6 @@
 	"type": "module",
 	"main": "./src/index.ts",
 	"types": "./src/index.ts",
-	"imports": {
-		"#openspec-vendor": "./scripts/openspec-vendor-selector.js"
-	},
 	"exports": {
 		".": {
 			"types": "./src/index.ts",

@@ -15,8 +15,8 @@ interface BinaryTarget extends NativeEmbedTarget {
 
 const repoRoot = path.join(import.meta.dir, "..");
 const binariesDir = path.join(repoRoot, "packages", "coding-agent", "binaries");
-// Worker threads re-enter the binary's single CLI host entry.
 const entrypoint = path.join(repoRoot, "packages", "coding-agent", "src", "cli.ts");
+// Worker threads re-enter the binary's single CLI host entry.
 const { values: args } = parseArgs({
 	options: {
 		"dry-run": { type: "boolean" },

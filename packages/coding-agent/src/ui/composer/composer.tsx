@@ -2688,11 +2688,8 @@ export class Composer {
 			}
 			// Nothing typed after a mention's `@` or scope token: Tab and Shift+Tab walk its scopes, until
 			// a row is highlighted by hand, which Tab then picks.
-			if (key.id === "shift+tab") {
-				if (this.cycleMentionScopeBackward()) return true;
-			} else if (tab && !open.chosen && this.#cycleMentionScope(open, 1)) {
+			if (((tab && !open.chosen) || key.id === "shift+tab") && this.#cycleMentionScope(open, tab ? 1 : -1))
 				return true;
-			}
 		}
 		// A scope that lists nothing has no row to move to or accept: its other keys are the draft's.
 		if (open && open.items.length > 0) {

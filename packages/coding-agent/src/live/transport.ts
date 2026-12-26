@@ -83,7 +83,7 @@ export function hasCodexLogin(authStorage: AuthStorage): boolean {
 export async function resolveLiveProvider(choice: LiveProviderChoice, authStorage: AuthStorage): Promise<LiveProvider> {
 	if (choice !== "auto") return choice;
 	if (hasCodexLogin(authStorage)) return "codex";
-	if (await new StencilCredential("generic", authStorage).resolve()) return "stencil";
+	if (await new StencilCredential(authStorage).resolve()) return "stencil";
 	throw new Error(
 		`Live voice needs an OpenAI Codex login (/login) or a Stencil account; ${StencilCredential.missingMessage}`,
 	);
@@ -110,7 +110,7 @@ export async function stencilSocketHeaders(
 	authStorage: AuthStorage,
 	sessionId: string,
 ): Promise<Record<string, string>> {
-	const token = await new StencilCredential("generic", authStorage).resolve();
+	const token = await new StencilCredential(authStorage).resolve();
 	if (!token) throw new Error(`${STENCIL_LIVE_LABEL}: ${StencilCredential.missingMessage}`);
 	return {
 		Authorization: `Bearer ${token}`,

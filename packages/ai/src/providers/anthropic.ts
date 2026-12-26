@@ -855,7 +855,7 @@ async function* iterateAnthropicEvents(
 	if (!response.body) {
 		throw new AIError.AnthropicStreamEnvelopeError("Attempted to iterate over an Anthropic response with no body");
 	}
-	const reportEnvelopeAnomaly = (detail: string): void =>
+	const reportAnthropicEnvelopeAnomaly = (detail: string): void =>
 		reportAnthropicEnvelopeAnomalyAt(detail, diagnostics, "sse_decode");
 
 	let sawMessageStart = false;
@@ -888,14 +888,14 @@ async function* iterateAnthropicEvents(
 			const event = JSON.parse(sse.data) as RawMessageStreamEvent;
 			if (row) capture?.decoded(row, event);
 			if (event.type !== sse.event) {
-				reportEnvelopeAnomaly("SSE event name does not match the event payload type");
+				reportAnthropicEnvelopeAnomaly("SSE event name does not match the event payload type");
 			}
 			if (event.type === "message_start") sawMessageStart = true;
 			else if (event.type === "message_stop") sawMessageEnd = true;
 			else if (event.type === "message_delta" && event.delta?.stop_reason) sawTerminalDelta = true;
 			yield event;
 		} catch {
-			reportEnvelopeAnomaly("could not parse the SSE event payload");
+			reportAnthropicEnvelopeAnomaly("could not parse the SSE event payload");
 		}
 	}
 }
@@ -1555,7 +1555,7 @@ const streamAnthropicOnce = (
 	(async () => {
 		const startTime = performance.now();
 		const envelopeDiagnostics: AnthropicEnvelopeDiagnostics = { startedAt: startTime };
-		const reportEnvelopeAnomaly = (detail: string): void =>
+		const reportAnthropicEnvelopeAnomaly = (detail: string): void =>
 			reportAnthropicEnvelopeAnomalyAt(detail, envelopeDiagnostics, "stream_consume");
 		let firstTokenTime: number | undefined;
 
@@ -2081,9 +2081,9 @@ const streamAnthropicOnce = (
 						try {
 							const input = parseJsonWithRepair(partialJson);
 							if (isRecord(input)) block.block.input = input;
-							else reportEnvelopeAnomaly("server_tool_use input is not a JSON object");
+							else reportAnthropicEnvelopeAnomaly("server_tool_use input is not a JSON object");
 						} catch {
-							reportEnvelopeAnomaly("server_tool_use input is not valid JSON");
+							reportAnthropicEnvelopeAnomaly("server_tool_use input is not valid JSON");
 						}
 					}
 					clearStreamingPartialJson(block);
@@ -2095,7 +2095,7 @@ const streamAnthropicOnce = (
 					// Keep malformed calls non-fatal, but never execute their auto-closed previews.
 					block.arguments = parseToolCallArguments(finalJson);
 					if (isRecord(block.arguments) && "__parseError" in block.arguments) {
-						reportEnvelopeAnomaly("tool_use arguments are not valid JSON");
+						reportAnthropicEnvelopeAnomaly("tool_use arguments are not valid JSON");
 					}
 					clearStreamingPartialJson(block);
 					pushToolCallEvent({ type: "toolcall_end", contentIndex, toolCall: block, partial: output });
@@ -2481,7 +2481,7 @@ const streamAnthropicOnce = (
 							if (sawMessageStart) {
 								// A transparent reconnect spliced a fresh envelope onto the stream:
 								// keep the original message; replayed blocks are dropped below.
-								reportEnvelopeAnomaly("duplicate message_start event");
+								reportAnthropicEnvelopeAnomaly("duplicate message_start event");
 								sawSplicedEnvelope = true;
 								continue;
 							}
@@ -2499,7 +2499,7 @@ const streamAnthropicOnce = (
 								setAnthropicUsageCounts(output.usage, startMessage.usage);
 								applyWireUsage(startMessage.usage);
 							} else {
-								reportEnvelopeAnomaly("message_start missing usage");
+								reportAnthropicEnvelopeAnomaly("message_start missing usage");
 							}
 							continue;
 						}
@@ -2522,17 +2522,17 @@ const streamAnthropicOnce = (
 						if (!ANTHROPIC_MESSAGE_EVENTS.has(event.type)) continue;
 						if (sawTerminalEnvelope) {
 							// E.g. a spliced reconnect's second envelope must not overwrite the completed message.
-							reportEnvelopeAnomaly(`received ${event.type} after terminal stop signal`);
+							reportAnthropicEnvelopeAnomaly(`received ${event.type} after terminal stop signal`);
 							continue;
 						}
 
 						if (event.type === "content_block_start") {
 							if (openBlocks.has(event.index)) {
-								reportEnvelopeAnomaly(`duplicate content_block_start index ${event.index}`);
+								reportAnthropicEnvelopeAnomaly(`duplicate content_block_start index ${event.index}`);
 								continue;
 							}
 							if (sawSplicedEnvelope && closedBlockIndexes.has(event.index)) {
-								reportEnvelopeAnomaly(
+								reportAnthropicEnvelopeAnomaly(
 									`replayed content_block_start index ${event.index} after duplicate message_start`,
 								);
 								openBlock(event.index, "ignored");
@@ -2540,7 +2540,7 @@ const streamAnthropicOnce = (
 							}
 							const contentBlock = event.content_block;
 							if (!contentBlock?.type) {
-								reportEnvelopeAnomaly("content_block_start missing content_block payload");
+								reportAnthropicEnvelopeAnomaly("content_block_start missing content_block payload");
 								continue;
 							}
 							if (!firstTokenTime) firstTokenTime = performance.now();
@@ -2550,7 +2550,7 @@ const streamAnthropicOnce = (
 								// client): replay needs it to tell the two models' reasoning apart.
 								const fallback = parseAnthropicFallbackWireBlock(contentBlock);
 								if (!fallback) {
-									reportEnvelopeAnomaly("fallback content_block missing model refs");
+									reportAnthropicEnvelopeAnomaly("fallback content_block missing model refs");
 									openBlock(event.index, "ignored");
 									continue;
 								}
@@ -2615,20 +2615,22 @@ const streamAnthropicOnce = (
 						} else if (event.type === "content_block_delta") {
 							const open = openBlocks.get(event.index);
 							if (!open) {
-								reportEnvelopeAnomaly(`received content_block_delta for unopened index ${event.index}`);
+								reportAnthropicEnvelopeAnomaly(
+									`received content_block_delta for unopened index ${event.index}`,
+								);
 								continue;
 							}
 							if (open.kind === "ignored") continue;
 							const delta = event.delta;
 							if (!delta?.type) {
-								reportEnvelopeAnomaly("content_block_delta missing delta payload");
+								reportAnthropicEnvelopeAnomaly("content_block_delta missing delta payload");
 								continue;
 							}
 							const block = blocks[open.contentIndex];
 							const contentIndex = open.contentIndex;
 							if (delta.type === "text_delta") {
 								if (block?.type !== "text") {
-									reportEnvelopeAnomaly(`received text_delta for ${open.kind} block`);
+									reportAnthropicEnvelopeAnomaly(`received text_delta for ${open.kind} block`);
 									continue;
 								}
 								streamedReplayUnsafeContent = true;
@@ -2636,7 +2638,7 @@ const streamAnthropicOnce = (
 								stream.push({ type: "text_delta", contentIndex, delta: delta.text, partial: output });
 							} else if (delta.type === "thinking_delta") {
 								if (block?.type !== "thinking") {
-									reportEnvelopeAnomaly(`received thinking_delta for ${open.kind} block`);
+									reportAnthropicEnvelopeAnomaly(`received thinking_delta for ${open.kind} block`);
 									continue;
 								}
 								streamedReplayUnsafeContent = true;
@@ -2648,7 +2650,7 @@ const streamAnthropicOnce = (
 									continue;
 								}
 								if (block?.type !== "toolCall") {
-									reportEnvelopeAnomaly(`received input_json_delta for ${open.kind} block`);
+									reportAnthropicEnvelopeAnomaly(`received input_json_delta for ${open.kind} block`);
 									continue;
 								}
 								streamedReplayUnsafeContent = true;
@@ -2669,7 +2671,7 @@ const streamAnthropicOnce = (
 								});
 							} else if (delta.type === "signature_delta") {
 								if (block?.type !== "thinking") {
-									reportEnvelopeAnomaly(`received signature_delta for ${open.kind} block`);
+									reportAnthropicEnvelopeAnomaly(`received signature_delta for ${open.kind} block`);
 									continue;
 								}
 								streamedReplayUnsafeContent = true;
@@ -2683,14 +2685,14 @@ const streamAnthropicOnce = (
 						} else if (event.type === "content_block_stop") {
 							const open = openBlocks.get(event.index);
 							if (!open) {
-								reportEnvelopeAnomaly(`received content_block_stop for unopened index ${event.index}`);
+								reportAnthropicEnvelopeAnomaly(`received content_block_stop for unopened index ${event.index}`);
 								continue;
 							}
 							openBlocks.delete(event.index);
 							if (open.kind === "ignored") continue;
 							const block = blocks[open.contentIndex];
 							if (open.kind !== "compaction" && (!block || block.type !== open.kind)) {
-								reportEnvelopeAnomaly(`content_block_stop kind mismatch for index ${event.index}`);
+								reportAnthropicEnvelopeAnomaly(`content_block_stop kind mismatch for index ${event.index}`);
 								continue;
 							}
 							closedBlockIndexes.add(event.index);
@@ -2709,7 +2711,7 @@ const streamAnthropicOnce = (
 							);
 							const rawStopReason = delta?.stop_reason;
 							if (rawStopReason) {
-								output.stopReason = mapStopReason(rawStopReason, reportEnvelopeAnomaly);
+								output.stopReason = mapStopReason(rawStopReason, reportAnthropicEnvelopeAnomaly);
 								sawTerminalEnvelope = true;
 								// On-demand compaction ends with no ordinary assistant content.
 								if (rawStopReason === "compaction") {
@@ -2775,9 +2777,11 @@ const streamAnthropicOnce = (
 						throw new AIError.AnthropicStreamEnvelopeError("stream ended before message_stop");
 					}
 					// A stop_reason arrived, only the trailing frame is missing: best-effort.
-					if (!sawMessageStop) reportEnvelopeAnomaly("stream ended before message_stop");
+					if (!sawMessageStop) reportAnthropicEnvelopeAnomaly("stream ended before message_stop");
 					for (const [openIndex, open] of openBlocks) {
-						reportEnvelopeAnomaly(`stream ended with an unterminated ${open.kind} block at index ${openIndex}`);
+						reportAnthropicEnvelopeAnomaly(
+							`stream ended with an unterminated ${open.kind} block at index ${openIndex}`,
+						);
 						if (open.kind === "ignored" || open.contentIndex < 0) continue;
 						const danglingBlock = blocks[open.contentIndex];
 						if (danglingBlock) finalizeStreamBlock(danglingBlock, open.contentIndex);

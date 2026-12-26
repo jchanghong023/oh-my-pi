@@ -356,7 +356,6 @@ export function wrap(text: string, width: number): string[] {
  * An empty line stays one empty row.
  */
 export function wrapChars(text: string, width: number): string[] {
-	width = Math.floor(width);
 	if (width <= 0) return [];
 	if (text === "") return [""];
 	const rows: string[] = [];

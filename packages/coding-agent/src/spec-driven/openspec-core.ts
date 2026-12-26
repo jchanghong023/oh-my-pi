@@ -22,7 +22,7 @@ export async function runBundledOpenSpec(
 	if (!openSpecCore) {
 		// Bun resolves this exact literal to the vendored source in builds and
 		// to the published in-process bundle in npm source installs.
-		const core: OpenSpecCore = require("#openspec-vendor");
+		const core: OpenSpecCore = require("../../scripts/openspec-vendor-entry");
 		// Install one resolver. Parallel sessions can use different agent caches
 		// without changing the schema path observed by in-flight operations.
 		core.setPackageSchemasDir(() => activeSchemasDir.getStore() ?? schemasDir);

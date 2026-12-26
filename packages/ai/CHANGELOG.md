@@ -1,13 +1,10 @@
 # Changelog
 
 ## [Unreleased]
+
 ### Breaking Changes
 
 - Local model authentication now uses the default profile’s saved logins across profiles. Usage caches and rate limits remain profile-specific.
-- Removed the auth gateway's unused embedded-host credential resolver and assistant tool-turn retention options (`credentials.resolve`/`resolver`, `preserveAssistantToolTurns`); embedders that set them must migrate.
-
-### Breaking Changes
-
 - Removed the `ANTHROPIC_OAUTH_GRANT_TTL_MS` export; read `authPolicyFor("anthropic")?.grantTtlMs` from `@oh-my-pi/pi-catalog/compat/auth` instead
 
 ### Added
@@ -21,7 +18,6 @@
 - Debug logs now show the previous and next credential numbers when a model retries with a different saved login.
 - Ollama, Azure OpenAI Responses, and OpenAI Completions/Responses now default first-event recovery to 900 seconds; explicit first-event timeouts are unchanged.
 - For retry chains that pass an explicit attempt number, the default first-response budget is one minute for attempts 1–3, two minutes for 4–5, five minutes for 6–9, and fifteen minutes for attempt 10 when the provider retries that far; requests that pass no attempt keep the previous default. Explicit first-event timeouts take precedence.
-- Unknown models can again trigger automatic thinking-capability probes without an opt-in setting.
 - Company intranet mode continues to use valid saved credentials without refreshing them over the public network.
 - On Windows, runtime HTTP requests support the system static proxy when no explicit proxy applies.
 - Node and managed Git requests default to relaxed certificate checks; explicit TLS or Git settings take precedence. Standalone install and update release requests also skip certificate verification while retaining applicable artifact checks.

@@ -51,7 +51,6 @@ import {
 	SOURCE_PATHS,
 	scanSkillsFromDir,
 } from "./helpers";
-import "./bundled-jch";
 
 const PROVIDER_ID = "native";
 const DISPLAY_NAME = "OMP";

@@ -311,7 +311,7 @@ export class SpotlightClient {
 		this.#cloud = URL.parse(this.url)?.origin === SPOTLIGHT_CLOUD_ORIGIN;
 		this.#credential =
 			options.credential ??
-			new StencilCredential(this.#cloud ? "spotlight-cloud" : "spotlight-gateway", options.credentialStorage);
+			new StencilCredential(options.credentialStorage, this.#cloud ? "spotlight-cloud" : "spotlight-gateway");
 		this.#ownsCredential = options.credential === undefined;
 		this.#fetch = options.fetch ?? fetch;
 		this.#allowRequest = options.allowRequest ?? (() => true);

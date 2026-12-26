@@ -222,7 +222,7 @@ async function searchWithStencil(
 ): Promise<ParallelSearchResult | undefined> {
 	let token: string | null;
 	try {
-		token = await new StencilCredential("generic", authStorage).resolve();
+		token = await new StencilCredential(authStorage).resolve();
 	} catch (error) {
 		// A failed refresh or an unreachable Tern leaves the search to Parallel itself.
 		logger.debug("parallel: no Stencil credential for search", { error: errorMessage(error) });

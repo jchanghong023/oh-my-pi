@@ -8,50 +8,18 @@
  */
 export function parseCommandArgs(argsString: string, options?: { strict?: boolean }): string[] {
 	const args: string[] = [];
-	scanCommandArgs(argsString, options?.strict ?? false, value => args.push(value));
-	return args;
-}
-
-interface CommandArgument {
-	value: string;
-	/** Inclusive offset in the original input, including any opening quote. */
-	start: number;
-	/** Exclusive offset in the original input, including any closing quote. */
-	end: number;
-}
-
-/** Parse in default mode and retain each argument's raw span for slicing the input. */
-export function parseCommandArgsWithSpans(argsString: string): CommandArgument[] {
-	const args: CommandArgument[] = [];
-	scanCommandArgs(argsString, false, (value, start, end) => args.push({ value, start, end }));
-	return args;
-}
-
-function scanCommandArgs(
-	argsString: string,
-	strict: boolean,
-	emit: (value: string, start: number, end: number) => void,
-): void {
 	let current = "";
 	let inQuote: string | null = null;
-	let start = -1;
+	let started = false;
 
 	for (let i = 0; i < argsString.length; i++) {
 		const char = argsString[i];
-		if (!inQuote && (char === " " || char === "\t")) {
-			if (current || (strict && start !== -1)) emit(current, start, i);
-			current = "";
-			start = -1;
-			continue;
-		}
-
-		const started = start !== -1;
-		if (!started) start = i;
-		if (strict && char === "\\" && inQuote !== "'") {
+		if (options?.strict && char === "\\" && inQuote !== "'") {
 			const next = argsString[i + 1];
 			if (next === undefined) throw new Error("Incomplete command escape.");
 			if (inQuote === null || next === '"' || next === "\\" || next === "$" || next === "`") {
 				current += next;
+				started = true;
 				i++;
 				continue;
 			}
@@ -62,19 +30,32 @@ function scanCommandArgs(
 			} else {
 				current += char;
 			}
-		} else if ((char === '"' || char === "'") && strict) {
+		} else if ((char === '"' || char === "'") && options?.strict) {
 			inQuote = char;
+			started = true;
 		} else if ((char === '"' || char === "'") && (!started || current.endsWith("="))) {
 			const close = findClosingQuote(argsString, i);
 			current += close === -1 ? char : argsString.slice(i + 1, close);
+			started = true;
 			if (close !== -1) i = close;
+		} else if (char === " " || char === "\t") {
+			if (current || (options?.strict && started)) {
+				args.push(current);
+			}
+			current = "";
+			started = false;
 		} else {
 			current += char;
+			started = true;
 		}
 	}
 
-	if (strict && inQuote) throw new Error("Unterminated command quote.");
-	if (current || (strict && start !== -1)) emit(current, start, argsString.length);
+	if (options?.strict && inQuote) throw new Error("Unterminated command quote.");
+	if (current || (options?.strict && started)) {
+		args.push(current);
+	}
+
+	return args;
 }
 
 /** Index of the quote matching `argsString[open]` that ends an argument, or -1 when none does. */

@@ -225,9 +225,9 @@ function completionModelLookup(session: ToolSession, registry: ModelRegistry): M
  * applies when its owner fails. `seen` dedupes by model plus effective
  * reasoning; `expanded` bounds the walk to one visit per raw selector and
  * inherited effort, so the same model reached at another effort still walks
- * its own descendants. `allowMissingPrimary` lets the concrete primary stand in when a
- * role assignment is too unqualified to parse as a chain primary. `roleHint` is the tier,
- * valid only for the root expansion:
+ * its own descendants. `allowMissingPrimary` lets the concrete primary
+ * stand in when a role assignment is too unqualified to parse as a chain
+ * primary. `roleHint` is the tier, valid only for the root expansion:
  * nested candidates resolve their own exact/wildcard/role chain so a leaf
  * cannot jump back into the root tier chain and reorder its siblings.
  */
@@ -362,9 +362,9 @@ function appendRetryFallbacks(
 	roleHint: string,
 	candidates: CompletionCandidate[],
 ): void {
-	const primary = candidates[0]!;
 	const retry = cfgRetry.get(session.settings);
 	if (!retry.enabled || !retry.modelFallback) return;
+	const primary = candidates[0]!;
 	const level = primaryLevel === AUTO_THINKING ? undefined : primaryLevel;
 	const inheritPrimary = shouldDisableReasoning(level) || toReasoningEffort(level) !== undefined;
 
@@ -469,8 +469,7 @@ async function executeCompletion(
 				},
 			]
 		: undefined;
-	const sessionId = session.getSessionId?.() ?? undefined;
-	const telemetry = resolveTelemetry(session.getTelemetry?.(), sessionId);
+	const telemetry = resolveTelemetry(session.getTelemetry?.(), session.getSessionId?.() ?? undefined);
 	const systemPrompt = system ? [system] : ["You are a helpful assistant."];
 	// Each fallback that issues a model request consumes one retry attempt,
 	// mirroring session recovery. Keyless candidates are skipped without
@@ -498,8 +497,10 @@ async function executeCompletion(
 		attempts.push(attempt);
 		try {
 			signal.throwIfAborted();
-			// The session id preserves sticky OAuth selection (#5325).
-			if (!(await registry.getApiKey(model, sessionId, { signal }))) {
+			// Forward the session id so session-sticky OAuth credentials
+			// resolve (see #5325); without it a usable fallback looks keyless.
+			const apiKey = await registry.getApiKey(model, session.getSessionId?.() ?? undefined, { signal });
+			if (!apiKey) {
 				attempt.outcome = "no-credentials";
 				lastError = new ToolError(
 					`completion() has no API key for ${formatModelString(model)}. Configure credentials for this provider or choose another model.`,
@@ -515,7 +516,7 @@ async function executeCompletion(
 					tools,
 				},
 				{
-					apiKey: registry.resolver(model, sessionId),
+					apiKey: registry.resolver(model, session.getSessionId?.() ?? undefined),
 					signal,
 					reasoning: candidate.reasoning,
 					disableReasoning: candidate.disableReasoning,
@@ -528,10 +529,7 @@ async function executeCompletion(
 						session.rawSseDebugBuffer?.recordEvent(event, model);
 					},
 				},
-				{
-					telemetry,
-					oneshotKind: "eval_completion",
-				},
+				{ telemetry, oneshotKind: "eval_completion" },
 			);
 			session.costGate?.record(response.usage.cost.total);
 			journal?.(response, prompt);
@@ -569,11 +567,7 @@ async function executeCompletion(
 	attempt.outcome = "succeeded";
 	return {
 		text: resultText,
-		details: {
-			model: formatModelString(model),
-			tier,
-			structured: Boolean(schema),
-		},
+		details: { model: formatModelString(model), tier, structured: Boolean(schema) },
 	};
 }
 

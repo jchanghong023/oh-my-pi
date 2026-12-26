@@ -602,12 +602,6 @@ export interface ModelRegistryRefreshOptions {
 	keepSuppressedSelectors?: boolean;
 }
 
-/**
- * Fork-owned provider ids. Extension registration throws for them, and
- * models.yml sections are dropped before any override, API key, discovery, or
- * model row is read, so config cannot replace their endpoint or credentials.
- */
-const RESERVED_MODEL_PROVIDER_IDS = new Set([COMPANY_PROVIDER_ID]);
 const ASCEND_PROVIDER_ID = "ascend";
 
 /**
@@ -622,7 +616,7 @@ function withoutReservedProviderSections(config: ModelsConfig): ModelsConfig {
 	if (providers === undefined) return config;
 	let filtered: NonNullable<ModelsConfig["providers"]> | undefined;
 	for (const providerName of Object.keys(providers)) {
-		if (!RESERVED_MODEL_PROVIDER_IDS.has(providerName.trim().toLowerCase())) continue;
+		if (providerName.trim().toLowerCase() !== COMPANY_PROVIDER_ID) continue;
 		filtered ??= { ...providers };
 		delete filtered[providerName];
 	}
@@ -2244,15 +2238,10 @@ export class ModelRegistry {
 		this.#startupCacheResetEpoch++;
 	}
 
-	/** Whether this registry applies client-side model configuration; a broker-backed gateway does not. */
-	#honorsLocalModelConfig(): boolean {
-		return !this.#ignoreLocalModelConfig;
-	}
-
 	/** Ascend's runtime roster is available in Windows ordinary mode. */
 	#includesAscend(): boolean {
 		return (
-			this.#honorsLocalModelConfig() && process.platform === "win32" && !isCompanyOffline() && !isCompanyLaneActive()
+			!this.#ignoreLocalModelConfig && process.platform === "win32" && !isCompanyOffline() && !isCompanyLaneActive()
 		);
 	}
 
@@ -2274,7 +2263,7 @@ export class ModelRegistry {
 	 * lane stays fail-closed (`false`), never broker-authenticated.
 	 */
 	#localCompanyEligibility(): boolean | undefined {
-		if (!this.#honorsLocalModelConfig()) return undefined;
+		if (this.#ignoreLocalModelConfig) return undefined;
 		return this.#companyConfig() !== undefined;
 	}
 
@@ -2285,7 +2274,7 @@ export class ModelRegistry {
 	 * endpoint override can never carry the token off that origin.
 	 */
 	#localCompanyToken(baseUrl?: string): string | undefined {
-		if (!this.#honorsLocalModelConfig()) return undefined;
+		if (this.#ignoreLocalModelConfig) return undefined;
 		const config = this.#companyConfig();
 		if (config === undefined) return undefined;
 		if (baseUrl === undefined) return config.token;
@@ -2294,21 +2283,6 @@ export class ModelRegistry {
 		} catch {
 			return undefined;
 		}
-	}
-
-	/** Provider rows synthesized at runtime instead of read from the bundled catalog. */
-	#runtimeLaneModels(providerFilter?: ReadonlySet<string>): Model<Api>[] {
-		const rows: Model<Api>[] = [];
-		if (this.#localCompanyEligibility() === true) {
-			const company = getCompanyChatModels();
-			if (
-				company.length > 0 &&
-				(!providerFilter || this.#providerFilterIncludes(providerFilter, COMPANY_PROVIDER_ID))
-			) {
-				rows.push(...company);
-			}
-		}
-		return rows;
 	}
 
 	#providerFilterIncludes(providerFilter: ReadonlySet<string>, providerId: string): boolean {
@@ -2647,13 +2621,18 @@ export class ModelRegistry {
 		if (this.#runtimeAuthoritativeProviders.size > 0) {
 			resolvedDefaults = dropProviderModels(resolvedDefaults, this.#runtimeAuthoritativeProviders, "roster");
 		}
-		return this.#mergeResolvedModels(
-			this.#mergeResolvedModels(
-				resolvedDefaults,
-				selectProviderModels(this.#runtimeDiscoveredModels, providerFilter),
-			),
-			this.#runtimeLaneModels(providerFilter),
+		const resolved = this.#mergeResolvedModels(
+			resolvedDefaults,
+			selectProviderModels(this.#runtimeDiscoveredModels, providerFilter),
 		);
+		if (
+			(providerFilter && !this.#providerFilterIncludes(providerFilter, COMPANY_PROVIDER_ID)) ||
+			this.#localCompanyEligibility() !== true
+		) {
+			return resolved;
+		}
+		const company = getCompanyChatModels();
+		return company.length > 0 ? this.#mergeResolvedModels(resolved, company) : resolved;
 	}
 
 	/**
@@ -3329,7 +3308,7 @@ export class ModelRegistry {
 		// send broker bearers to a configured endpoint, install config keys that
 		// shadow broker credentials (bypassing account pooling/refresh/accounting),
 		// or route a pi-native gateway back into itself.
-		if (!this.#honorsLocalModelConfig()) {
+		if (this.#ignoreLocalModelConfig) {
 			return {
 				models: [],
 				overrides: new Map(),
@@ -6302,7 +6281,7 @@ export class ModelRegistry {
 	}
 
 	#registerProvider(providerName: string, config: ProviderConfigInput, sourceId: string | undefined): void {
-		if (RESERVED_MODEL_PROVIDER_IDS.has(providerName.trim().toLowerCase())) {
+		if (providerName.trim().toLowerCase() === COMPANY_PROVIDER_ID) {
 			throw new Error(`Provider "${providerName}" is reserved by this fork and cannot be registered.`);
 		}
 		if (config.streamSimple && !config.api) {

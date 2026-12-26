@@ -24,6 +24,7 @@ import "./agent-plugins";
 import "./agents-md";
 import "./claude-md";
 import "./custom-context-files";
+import "./bundled-jch";
 import "./builtin";
 import "./builtin-defaults";
 import "./claude";

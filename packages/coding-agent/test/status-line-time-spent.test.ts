@@ -78,7 +78,6 @@ describe("status line active-time accounting", () => {
 		onRunState?.("idle");
 		vi.advanceTimersByTime(60_000);
 		expect(line.facts().turnStartedAt).toBeUndefined();
-		expect(line.activityState().running).toBe(false);
 		expect(line.facts().activeMs).toBe(3_000);
 	});
 

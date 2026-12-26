@@ -97,10 +97,9 @@ export class StencilCredential {
 	#storage?: Promise<AuthStorage>;
 	readonly #scope: StencilCredentialScope;
 
-	/** A scope selects which credential resolves; a borrowed store serves stencil.so lookups without being closed. */
-	constructor(scope: StencilCredentialScope = "generic", authStorage?: AuthStorage) {
-		this.#scope = scope;
+	constructor(authStorage?: AuthStorage, scope: StencilCredentialScope = "generic") {
 		this.#borrowed = authStorage;
+		this.#scope = scope;
 	}
 
 	/** The store for stencil.so lookups, opened once and shared by concurrent first calls. */
