@@ -1038,9 +1038,6 @@ async function* observeDecodedAnthropicEvents(
 
 const PROVIDER_MAX_RETRIES = 10;
 
-/** Retries on the default first-event schedule from the shared layered timeout table. */
-const FIRST_EVENT_TIMEOUT_MAX_RETRIES = FIRST_EVENT_TIMEOUT_ATTEMPT_COUNT;
-
 /** Idle-timeout multiple pings may extend the deadline without progress (#4900). */
 const PING_PROGRESS_MAX_IDLE_MULTIPLIER = 3;
 
@@ -1054,50 +1051,23 @@ const THINKING_HEARTBEAT_MAX_MS = 60 * 60_000;
 /** Body drain window after `message_stop`: cancelling earlier makes Bun close the socket instead of pooling it. */
 const ANTHROPIC_POST_STOP_GRACE_MS = 2_500;
 
-/** Fixed stage of the Anthropic stream lifecycle that an envelope anomaly degraded. */
-type AnthropicEnvelopeAnomalyStage = "sse_decode" | "stream_consume";
-
-/** These branches keep the turn alive, so their fixed outcome is always `degraded`. */
-type AnthropicEnvelopeAnomalyResult = "degraded";
-
-/**
- * Request-scoped diagnostics for envelope anomalies. `operationId` is minted
- * locally, so anomalies from one stream attempt can be grouped without logging
- * a provider-issued request id, credential, or account identifier.
- */
 type AnthropicEnvelopeDiagnostics = {
-	readonly operationId: string;
+	operationId?: string;
 	readonly startedAt: number;
 };
 
-function createAnthropicEnvelopeDiagnostics(startedAt: number): AnthropicEnvelopeDiagnostics {
-	return { operationId: crypto.randomUUID(), startedAt };
-}
-
-/**
- * Log a malformed-stream-envelope anomaly without aborting the turn. The strict
- * parser would `throw new AnthropicStreamEnvelopeError(...)` here; we instead
- * surface a warning and let the caller skip the offending event (or finalize what
- * already streamed) so a non-conforming endpoint degrades to best-effort content
- * rather than failing the request.
- *
- * The structured fields stay to the fixed stage/result vocabulary, the anonymous
- * request operation id, and elapsed time; callers pass only protocol metadata
- * (event types, block indexes) as `detail`, never payloads, errors, or ids.
- */
+/** Log skipped events without recording provider payloads, errors or identifiers. */
 function reportAnthropicEnvelopeAnomalyAt(
 	detail: string,
 	diagnostics: AnthropicEnvelopeDiagnostics,
-	stage: AnthropicEnvelopeAnomalyStage,
+	stage: "sse_decode" | "stream_consume",
 ): void {
-	const result: AnthropicEnvelopeAnomalyResult = "degraded";
-	const context = {
-		operationId: diagnostics.operationId,
+	logger.warn(`anthropic: ignoring malformed stream envelope: ${detail}`, {
+		operationId: (diagnostics.operationId ??= crypto.randomUUID()),
 		stage,
-		result,
+		result: "degraded",
 		elapsedMs: Math.round(performance.now() - diagnostics.startedAt),
-	};
-	logger.warn(`anthropic: ignoring malformed stream envelope: ${detail}`, context);
+	});
 }
 
 const THINKING_ENVELOPE_OPEN = "<thinking>";
@@ -1584,7 +1554,7 @@ const streamAnthropicOnce = (
 
 	(async () => {
 		const startTime = performance.now();
-		const envelopeDiagnostics = createAnthropicEnvelopeDiagnostics(startTime);
+		const envelopeDiagnostics: AnthropicEnvelopeDiagnostics = { startedAt: startTime };
 		const reportEnvelopeAnomaly = (detail: string): void =>
 			reportAnthropicEnvelopeAnomalyAt(detail, envelopeDiagnostics, "stream_consume");
 		let firstTokenTime: number | undefined;
@@ -3144,7 +3114,7 @@ const streamAnthropicOnce = (
 						options?.maxHttpAttempts !== undefined
 							? options.maxHttpAttempts - 1
 							: usesDefaultFirstEventTimeout && streamFailureMessage === firstEventTimeoutAbortError.message
-								? FIRST_EVENT_TIMEOUT_MAX_RETRIES
+								? FIRST_EVENT_TIMEOUT_ATTEMPT_COUNT
 								: PROVIDER_MAX_RETRIES;
 					if (activeAbortTracker.wasCallerAbort() || providerRetryAttempt >= retryLimit || !canRetry) {
 						throw streamFailure;

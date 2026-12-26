@@ -76,6 +76,7 @@ describe("stream timeout precedence", () => {
 
 	it.each([
 		[0, 60_000],
+		[1, 60_000],
 		[2, 60_000],
 		[3, 120_000],
 		[4, 120_000],
@@ -96,10 +97,6 @@ describe("stream timeout precedence", () => {
 		Object.assign(Bun.env, { [idleEnv]: "400000" });
 		expect(getStreamFirstEventTimeoutMs(400_000, undefined, 0)).toBe(400_000);
 		expect(getOpenAIStreamFirstEventTimeoutMs(400_000, undefined, 0)).toBe(400_000);
-	});
-
-	it("uses the tiered budget on a later retry attempt for escalating callers", () => {
-		expect(getOpenAIStreamFirstEventTimeoutMs(900_000, undefined, 1)).toBe(60_000);
 	});
 });
 

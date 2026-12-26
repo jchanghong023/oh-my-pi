@@ -123,7 +123,7 @@ export async function quarantineCorruptModelFile(message: string, cacheDir?: str
 export async function defaultLocalModelInitializer(options: LocalModelInitOptions): Promise<LocalEmbeddingModel> {
 	const { FlagEmbedding } = await loadFastembed();
 	return withCacheFallback(options.cacheDir ?? getFastembedCacheDir(), async cacheDir => {
-		const initOptions = { ...options, cacheDir };
+		const initOptions = options.cacheDir === cacheDir ? options : { ...options, cacheDir };
 		const encoder = await withEmbedSessionBudget(cacheDir, async () => {
 			try {
 				return await FlagEmbedding.init(initOptions);
@@ -327,11 +327,7 @@ export function currentEmbeddingModel(): string {
 }
 
 export function isApiModel(modelName: string): boolean {
-	return usesEmbeddingApi(
-		modelName,
-		activeEmbeddingOptions()?.apiUrl ?? $env.MNEMOPI_EMBEDDING_API_URL,
-		$flag("MNEMOPI_EMBEDDINGS_VIA_API"),
-	);
+	return usesEmbeddingApi(modelName, embeddingBaseUrl(), $flag("MNEMOPI_EMBEDDINGS_VIA_API"));
 }
 
 const MODEL_DIMS: Record<string, number> = {
@@ -779,12 +775,9 @@ export async function available(): Promise<boolean> {
 		return active?.allowRemote?.("") === false ? false : providerAvailable(providerOverride);
 	}
 	if (isApiModel(defaultModel())) {
-		if (active?.allowRemote?.(embeddingBaseUrl()) === false) return false;
-		const baseUrl = active?.apiUrl ?? $env.MNEMOPI_EMBEDDING_API_URL;
-		if (baseUrl && !isOfficialOpenRouterEmbeddingUrl(baseUrl)) {
-			return true;
-		}
-		return embeddingKeyConfigured();
+		const baseUrl = embeddingBaseUrl();
+		if (active?.allowRemote?.(baseUrl) === false) return false;
+		return (!!baseUrl && !isOfficialOpenRouterEmbeddingUrl(baseUrl)) || embeddingKeyConfigured();
 	}
 	if (inTestRuntime() || active?.allowLocal?.() === false) {
 		return false;
@@ -795,10 +788,6 @@ export async function available(): Promise<boolean> {
 
 export function availableApi(): boolean {
 	return embeddingKeyConfigured();
-}
-
-function prefixedQuery(text: string): string {
-	return (activeEmbeddingOptions()?.queryPrefix ?? $env.MNEMOPI_EMBEDDING_QUERY_PREFIX ?? "") + text;
 }
 
 /**
@@ -813,10 +802,11 @@ export async function embedQueries(texts: readonly string[]): Promise<EmbeddingR
 	if (embeddingsDisabled()) return vectors;
 	const inputs: string[] = [];
 	const slots: number[] = [];
+	const prefix = activeEmbeddingOptions()?.queryPrefix ?? $env.MNEMOPI_EMBEDDING_QUERY_PREFIX ?? "";
 	for (let index = 0; index < texts.length; index++) {
 		const text = texts[index] ?? "";
 		if (text === "") continue;
-		const input = prefixedQuery(text);
+		const input = prefix + text;
 		const cached = queryCache.get(queryCacheKey(input));
 		if (cached !== undefined) {
 			vectors[index] = cached;

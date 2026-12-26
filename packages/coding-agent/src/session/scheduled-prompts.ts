@@ -171,17 +171,14 @@ export class PromptScheduler {
 
 	/** The transcript entry for exactly this delivery is now durable. */
 	complete(prompt: ScheduledPrompt): void {
-		if (this.isPending(prompt)) this.#remove(prompt);
+		if (!this.isPending(prompt)) return;
+		this.#prompts = this.#prompts.filter(pending => pending !== prompt);
+		this.#persist();
 	}
 
 	/** The editor took these deliveries back; persist their removal without cancelling queues again. */
 	retireRestored(restored: ReadonlySet<ScheduledPrompt>): void {
 		this.#prompts = this.#prompts.filter(prompt => !restored.has(prompt));
-		this.#persist();
-	}
-
-	#remove(prompt: ScheduledPrompt): void {
-		this.#prompts = this.#prompts.filter(pending => pending !== prompt);
 		this.#persist();
 	}
 

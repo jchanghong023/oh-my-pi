@@ -2640,11 +2640,23 @@ export async function compact(
 		return summaryOptions.compressMessages((summaryOptions.convertToLlm ?? defaultConvertToLlm)(history), signal);
 	};
 	let fallbackSummary: string | undefined;
-	let summary: string;
+	const recoverOversizedSummary = async (error: unknown) => {
+		if (!summaryOptions.requestBudget?.rejected || signal?.aborted) throw error;
+		fallbackSummary = await compressHistory();
+		if (!fallbackSummary) throw error;
+		return fallbackSummary;
+	};
 	if (!usedRemoteCompaction && nativeCompactionFailure !== undefined && !summaryOptions.remoteEndpoint) {
 		fallbackSummary = await compressHistory();
 		if (!fallbackSummary)
 			throw new NativeCompactionError(nativeCompactionFailure.error, nativeCompactionFailure.transportRetried);
+	}
+	if (!usedRemoteCompaction && nativeSummary === undefined && !fallbackSummary) await ensureExtraContext();
+
+	// Generate summaries (can be parallel if both needed) and merge into one
+	let summary: string;
+
+	if (fallbackSummary) {
 		summary = fallbackSummary;
 	} else if (nativeSummary !== undefined) {
 		// The API wrote a real summary; it is the entry text. The replayed
@@ -2659,52 +2671,40 @@ export async function compact(
 		// locally then (see remotePreserveReusable).
 		const inputTokens = getCompactionV2PreserveData(preserveData)?.usedTokens ?? 0;
 		summary = formatRemoteCompactionSummary(inputTokens);
-	} else {
-		await ensureExtraContext();
-		try {
-			summary = await summarizeLocally();
-		} catch (error) {
-			if (!summaryOptions.requestBudget?.rejected || signal?.aborted) throw error;
-			fallbackSummary = await compressHistory();
-			if (!fallbackSummary) throw error;
-			summary = fallbackSummary;
-		}
-	}
-
-	async function summarizeLocally(): Promise<string> {
-		if (isSplitTurn && turnPrefixMessages.length > 0) {
-			// Generate both summaries in parallel. The first failure aborts the other
-			// request with that failure as the reason, and compaction throws it only
-			// after both requests have stopped, so no summary request outlives the
-			// compaction that started it. The caller's signal, with its own reason,
-			// still reaches both requests.
-			const splitAbort = new AbortController();
-			const summarySignal = signal ? AbortSignal.any([signal, splitAbort.signal]) : splitAbort.signal;
-			const requests = [
-				messagesToSummarize.length > 0 || previousSummaryForCompaction
-					? generateSummary(
-							messagesToSummarize,
-							model,
-							reserveTokens,
-							apiKey,
-							summarySignal,
-							customInstructions,
-							previousSummaryForCompaction,
-							summaryOptions,
-						)
-					: Promise.resolve("No prior history."),
-				generateTurnPrefixSummary(turnPrefixMessages, model, reserveTokens, apiKey, summarySignal, summaryOptions),
-			] as const;
-			const [historyResult, turnPrefixResult] = await Promise.all(requests).catch(async (error: unknown) => {
+	} else if (isSplitTurn && turnPrefixMessages.length > 0) {
+		// Generate both summaries in parallel. The first failure aborts the other
+		// request with that failure as the reason, and compaction handles the failure
+		// only after both requests have stopped. The caller's signal, with its own
+		// reason, still reaches both requests.
+		const splitAbort = new AbortController();
+		const summarySignal = signal ? AbortSignal.any([signal, splitAbort.signal]) : splitAbort.signal;
+		const requests = [
+			messagesToSummarize.length > 0 || previousSummaryForCompaction
+				? generateSummary(
+						messagesToSummarize,
+						model,
+						reserveTokens,
+						apiKey,
+						summarySignal,
+						customInstructions,
+						previousSummaryForCompaction,
+						summaryOptions,
+					)
+				: Promise.resolve("No prior history."),
+			generateTurnPrefixSummary(turnPrefixMessages, model, reserveTokens, apiKey, summarySignal, summaryOptions),
+		] as const;
+		summary = await Promise.all(requests).then(
+			([historyResult, turnPrefixResult]) =>
+				`${historyResult}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult}`,
+			async (error: unknown) => {
 				splitAbort.abort(error);
 				await Promise.allSettled(requests);
-				throw error;
-			});
-			// Merge into single summary
-			return `${historyResult}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult}`;
-		}
-		if (!messagesToSummarize.length) return previousSummaryForCompaction || "No prior history.";
-		return generateSummary(
+				return recoverOversizedSummary(error);
+			},
+		);
+	} else if (messagesToSummarize.length > 0) {
+		// Generate history summary from messages to summarize
+		summary = await generateSummary(
 			messagesToSummarize,
 			model,
 			reserveTokens,
@@ -2713,7 +2713,13 @@ export async function compact(
 			customInstructions,
 			previousSummaryForCompaction,
 			summaryOptions,
-		);
+		).catch(recoverOversizedSummary);
+	} else if (previousSummaryForCompaction) {
+		// No new messages to summarize, preserve previous summary
+		summary = previousSummaryForCompaction;
+	} else {
+		// No messages and no previous summary
+		summary = "No prior history.";
 	}
 
 	const shortSummary = fallbackSummary

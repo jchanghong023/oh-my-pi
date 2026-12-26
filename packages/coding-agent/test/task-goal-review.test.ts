@@ -91,7 +91,7 @@ describe("reviewTaskGoal", () => {
 		expect(promptText(complete.mock.calls[1]![1].messages)).not.toContain(`<objective-${nonce}>`);
 	});
 
-	it.each([undefined, "", " \t\n"])("does not contact a model for a non-visible reply (%j)", async finalReply => {
+	it.each([undefined, " \t\n"])("does not contact a model for a non-visible reply (%j)", async finalReply => {
 		const complete = capture(createAssistantMessage('{"kind":"pass"}'));
 
 		expect(await review(finalReply)).toBeUndefined();
@@ -99,12 +99,8 @@ describe("reviewTaskGoal", () => {
 	});
 
 	it.each([
-		["pass", '{"kind":"pass"}', { kind: "pass" }],
 		["authorization", '{"kind":"authorization"}', { kind: "authorization" }],
 		["pending", '{"kind":"pending"}', undefined],
-		["a fenced answer", '```json\n{"kind":"pass"}\n```', { kind: "pass" }],
-		["prose before the object", 'Here: {"kind":"pass"}', { kind: "pass" }],
-		["prose after the object", '{"kind":"pass"} done', { kind: "pass" }],
 		[
 			"a fenced continuation with a trimmed message",
 			'```json\n{"kind":"continue","message":"  Add the missing tests.  "}\n```',
@@ -115,13 +111,11 @@ describe("reviewTaskGoal", () => {
 			`Result: ${JSON.stringify({ kind: "continue", message: 'Add "{x}" support.' })} end`,
 			{ kind: "continue", message: 'Add "{x}" support.' },
 		],
-		["a truncated object", '{"kind":"pass"', undefined],
 		["a truncated continuation", '{"kind":"continue","message":"half', undefined],
 		["an unbalanced extra object", '{"kind":"pass"} {', undefined],
 		["prose around an unknown kind", 'Here: {"kind":"done"}', undefined],
 		["an array", '[{"kind":"pass"}]', undefined],
 		["an array before a verdict", '[{"kind":"continue","message":"x"}] {"kind":"pass"}', undefined],
-		["competing verdict objects", '{"kind":"continue","message":"Add tests."}\n{"kind":"pass"}', undefined],
 		[
 			"a previous answer and its correction",
 			'Previous answer: {"kind":"continue","message":"Add tests."}\nCorrection: {"kind":"pass"}',

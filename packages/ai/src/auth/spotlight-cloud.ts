@@ -49,8 +49,7 @@ export async function resolveSpotlightCloudOAuth(
 		) {
 			continue;
 		}
-		if (!isDenied) return candidate;
-		if (!isDenied(candidate.accessToken)) return candidate;
+		if (!isDenied?.(candidate.accessToken)) return candidate;
 		fallback ??= candidate;
 	}
 	// Every eligible login is denied: return the first so the caller can surface its refusal.

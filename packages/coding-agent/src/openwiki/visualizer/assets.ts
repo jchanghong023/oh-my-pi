@@ -66,7 +66,7 @@ async function buildBrowserModules(): Promise<{
 
 /** Resolve the embedded bundle, falling back to source assets in checkouts. */
 export async function loadVisualizerAssets(): Promise<OpenWikiVisualizerAssetBundle> {
-	if (visualizerAssets.clientJs !== "") return visualizerAssets;
+	if (visualizerAssets) return visualizerAssets;
 
 	const [forceGraphJs, markedJs, purifyJs, mermaidJs, font, stylesCss] = await Promise.all([
 		readFile(new URL("force-graph.min.js", VENDOR_DIR), "utf8"),

@@ -863,7 +863,6 @@ export function initLoaderContext(overrides = {}) {
 		candidates,
 		isWorkspaceLoad,
 		nativesDir,
-		addonCacheDir,
 	};
 }
 
@@ -927,7 +926,7 @@ export function loadNative() {
 			// "other builds" include the binary now on disk. Workers would also
 			// repeat the in-use probes (an `lsof` spawn per stale version on macOS).
 			if (Bun.isMainThread) {
-				cleanupStaleNativeVersions({ nativesDir: ctx.addonCacheDir, currentVersion: ctx.packageVersion });
+				cleanupStaleNativeVersions({ nativesDir: path.dirname(ctx.versionedDir), currentVersion: ctx.packageVersion });
 				if (embeddedFile) pruneStaleEmbeddedAddons({ targetDir: ctx.versionedDir, keepHash: embeddedFile.hash });
 			}
 			startupMarker("native:loadNative:done");

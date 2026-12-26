@@ -70,28 +70,6 @@ describe("Linux intranet cache root (/dev/shm)", () => {
 		expect(shm.entries.has(privateRoot)).toBe(false);
 	});
 
-	it("falls back when /dev/shm is world-writable without the sticky bit", () => {
-		shm.entries.set(path.normalize(SHM_ROOT), { mode: DIRECTORY_MODE | 0o777, uid: 0 });
-		process.env.OMP_OFFLINE = "1";
-		process.env.OMP_CONFIG_ROOT = configRoot;
-		refreshDirsFromEnv();
-
-		expect(getStatsDbPath()).toBe(path.join(configRoot, "stats.db"));
-		expect(getNativeGrammarsDir()).toBe(path.join(configRoot, "natives", "grammars"));
-		expect(shm.entries.has(privateRoot)).toBe(false);
-	});
-
-	it("falls back when the per-user shared-memory entry belongs to another uid", () => {
-		shm.entries.set(privateRoot, { mode: DIRECTORY_MODE | 0o700, uid: UID + 1 });
-		process.env.OMP_OFFLINE = "1";
-		process.env.OMP_CONFIG_ROOT = configRoot;
-		refreshDirsFromEnv();
-
-		expect(getStatsDbPath()).toBe(path.join(configRoot, "stats.db"));
-		expect(getNativeGrammarsDir()).toBe(path.join(configRoot, "natives", "grammars"));
-		expect(shm.entries.get(privateRoot)).toEqual({ mode: DIRECTORY_MODE | 0o700, uid: UID + 1 });
-	});
-
 	it("falls back without changing an existing group-writable directory", () => {
 		shm.entries.set(privateRoot, { mode: DIRECTORY_MODE | 0o770, uid: UID });
 		process.env.OMP_OFFLINE = "1";

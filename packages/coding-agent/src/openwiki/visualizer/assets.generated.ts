@@ -1,12 +1,3 @@
-/**
- * Build-time generated asset table for the embedded OpenWiki visualizer.
- *
- * The packaging build replaces this file's exported object with the four pinned
- * UMD blobs, the compiled browser modules and the stylesheet (font inlined).
- * The empty strings below are only a source-tree placeholder: `assets.ts`
- * resolves real bytes from `vendor/openwiki/assets/visualizer/` when running
- * from source. Generated builds read no files at runtime.
- */
 export interface OpenWikiVisualizerAssetBundle {
 	/** Browser ESM (Bun.build) of `client.ts`. */
 	clientJs: string;
@@ -24,12 +15,5 @@ export interface OpenWikiVisualizerAssetBundle {
 	mermaidJs: string;
 }
 
-export const visualizerAssets: OpenWikiVisualizerAssetBundle = {
-	clientJs: "",
-	clientLibJs: "",
-	stylesCss: "",
-	forceGraphJs: "",
-	markedJs: "",
-	purifyJs: "",
-	mermaidJs: "",
-};
+/** Source checkouts read local files; the packaging build replaces this module with the embedded assets. */
+export const visualizerAssets: OpenWikiVisualizerAssetBundle | null = null;

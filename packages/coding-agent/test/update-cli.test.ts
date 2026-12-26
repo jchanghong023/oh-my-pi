@@ -1600,31 +1600,8 @@ describe("update-cli binary replacement", () => {
 		expect(await Bun.file(targetPath).text()).toBe("old");
 	});
 
-	it("keeps the old binary and leaves Windows OMP running when stdin is not interactive", async () => {
-		const targetPath = path.join(await makeTempDir(), "omp.exe");
-		spyOn(windowsProgram, "windowsSystemProgram").mockReturnValue("powershell.exe");
-		const powershell = spyOn(Bun, "spawn").mockImplementation(
-			() =>
-				({
-					stdout: new Blob([JSON.stringify([{ ProcessId: 4242, ExecutablePath: targetPath }])]).stream(),
-					stderr: new Blob().stream(),
-					exited: Promise.resolve(0),
-				}) as never,
-		);
-
-		await withPlatform("win32", () =>
-			withStdinTty(false, async () => {
-				const { result } = await swap(targetPath, "old", true, "", null);
-				await expect(result).rejects.toThrow("Update cancelled");
-			}),
-		);
-
-		expect(powershell).toHaveBeenCalledTimes(1);
-		expect(await Bun.file(targetPath).text()).toBe("old");
-	});
-
-	it("detects a running instance of a standalone target that kept its download name", async () => {
-		const targetPath = path.join(await makeTempDir(), "omp-windows-x64.exe");
+	it.each(["omp.exe", "omp-windows-x64.exe"])("preserves running %s when stdin is not interactive", async name => {
+		const targetPath = path.join(await makeTempDir(), name);
 		spyOn(windowsProgram, "windowsSystemProgram").mockReturnValue("powershell.exe");
 		const powershell = spyOn(Bun, "spawn").mockImplementation(
 			() =>

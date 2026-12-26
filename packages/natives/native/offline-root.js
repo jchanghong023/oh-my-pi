@@ -16,7 +16,7 @@ const DEFAULT_CONFIG_DIR_NAME = ".omp";
 
 const PROFILE_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const WINDOWS_RESERVED_BASENAME_RE = /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\..*)?$/i;
-const LINUX_SHARED_MEMORY_ROOT = "/dev/shm";
+export const LINUX_SHARED_MEMORY_ROOT = "/dev/shm";
 
 function expandDirectory(value) {
 	const dir = value?.trim();
@@ -84,7 +84,7 @@ function resolveNativesDirOverride() {
 }
 
 /** Explicit `OMP_CONFIG_ROOT`; relative paths and Windows current-drive roots are ignored. */
-function resolveConfigRootOverride() {
+export function resolveConfigRootOverride() {
 	const dir = expandDirectory(process.env.OMP_CONFIG_ROOT);
 	return dir && isFullyQualifiedDir(dir) ? normalizePersistentRoot(dir) : undefined;
 }
@@ -104,7 +104,7 @@ export function offlineFromEnv() {
 }
 
 /** Per-user Linux shared-memory root. */
-function resolveLinuxPrivateCacheRoot() {
+export function resolveLinuxPrivateCacheRoot() {
 	if (process.platform !== "linux" || typeof process.getuid !== "function") return undefined;
 	return path.join(LINUX_SHARED_MEMORY_ROOT, `omp-${process.getuid()}`);
 }

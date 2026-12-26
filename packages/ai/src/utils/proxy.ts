@@ -369,28 +369,20 @@ function readWindowsSystemProxy(): WindowsSystemProxy | undefined {
  * system proxy"), so a recovered proxy or a confirmed absence ends the reads.
  * Only a failed read leaves the cache unset for a retry.
  */
-async function readWindowsSystemProxyAsync(): Promise<{
-	failed: boolean;
-	proxy?: WindowsSystemProxy;
-}> {
-	if (windowsSystemProxyCache !== null) return { failed: false, proxy: windowsSystemProxyCache };
-	if (windowsSystemProxyReaderOverride || process.platform !== "win32") {
-		const proxy = readWindowsSystemProxy();
-		// A successful sync read caches (even "no proxy"); a failure leaves `null`.
-		return { failed: windowsSystemProxyCache === null, proxy };
-	}
+async function readWindowsSystemProxyAsync(): Promise<WindowsSystemProxy | undefined> {
+	if (windowsSystemProxyCache !== null) return windowsSystemProxyCache;
+	if (windowsSystemProxyReaderOverride || process.platform !== "win32") return readWindowsSystemProxy();
 	try {
 		const proc = Bun.spawn([windowsSystemProxyRegExe(), "query", INTERNET_SETTINGS_KEY], {
 			stdout: "pipe",
 			stderr: "ignore",
 			timeout: 2000,
 		});
-		if ((await proc.exited) !== 0) return { failed: true };
-		const proxy = parseInternetSettingsProxy(await new Response(proc.stdout).text());
-		return { failed: false, proxy: cacheWindowsSystemProxy(proxy) };
+		if ((await proc.exited) !== 0) return undefined;
+		return cacheWindowsSystemProxy(parseInternetSettingsProxy(await new Response(proc.stdout).text()));
 	} catch (error) {
 		logger.debug("windows system proxy read failed", { error: String(error) });
-		return { failed: true };
+		return undefined;
 	}
 }
 
@@ -787,8 +779,8 @@ export function __resetGlobalProxyFetch(): void {
 
 function retryWindowsSystemProxyRead(): void {
 	if (deferredSystemProxyRead !== undefined) return;
-	deferredSystemProxyRead = readWindowsSystemProxyAsync().then(({ failed, proxy }) => {
-		if (failed || !proxy || (!proxy.http && !proxy.https)) return;
+	deferredSystemProxyRead = readWindowsSystemProxyAsync().then(proxy => {
+		if (!proxy?.http && !proxy?.https) return;
 		installedWindowsSystemProxy = proxy;
 		logger.debug("global system proxy fetch recovered after deferred read", {
 			http: proxy.http ? proxyLogTarget(proxy.http) : undefined,

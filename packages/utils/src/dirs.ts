@@ -22,12 +22,20 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isMainThread } from "node:worker_threads";
-import { resolveCacheRoot } from "@oh-my-pi/pi-natives/offline-root";
+import {
+	LINUX_SHARED_MEMORY_ROOT,
+	offlineFromEnv as isCompanyOffline,
+	resolveCacheRoot,
+	resolveConfigRootOverride,
+	resolveLinuxPrivateCacheRoot,
+} from "@oh-my-pi/pi-natives/offline-root";
 import { expandWindowsLongPath } from "@oh-my-pi/pi-natives/path";
 import packageJson from "../package.json" with { type: "json" };
 import { isEnoent, isEnotdir } from "./fs-error";
 import type { LogLevel } from "./logger";
 import { isBunTestRuntime } from "./test-runtime";
+
+export { isCompanyOffline, resolveConfigRootOverride, resolveLinuxPrivateCacheRoot };
 
 /** App name (e.g. "omp") */
 export const APP_NAME: string = "omp";
@@ -135,61 +143,6 @@ function readProfileFromEnvSafe(): string | undefined {
 	} catch {
 		return undefined;
 	}
-}
-
-/**
- * Company intranet mode, enabled only by OMP_OFFLINE. Truthiness matches the
- * upstream resolver: a trimmed, case-insensitive `1`, `true`, `yes`, or `on`.
- * This is distinct from the one-shot `--offline` model switch.
- */
-export function isCompanyOffline(): boolean {
-	const raw = process.env.OMP_OFFLINE?.trim().toLowerCase();
-	return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
-}
-
-/** Expand a leading `~` to the user's home directory. */
-function expandDirectory(value: string | undefined): string | undefined {
-	const dir = value?.trim();
-	if (!dir) return undefined;
-	if (dir === "~" || dir.startsWith("~/") || dir.startsWith("~\\")) {
-		return os.homedir() + dir.slice(1);
-	}
-	return dir;
-}
-
-/**
- * Only a fully qualified path is a valid persistent-root override. On Windows,
- * `path.isAbsolute` also accepts a path rooted on the current drive, which would
- * silently re-anchor to the launch drive; require a drive or UNC root instead.
- */
-function isFullyQualifiedDir(dir: string): boolean {
-	return path.isAbsolute(dir) && (process.platform !== "win32" || path.parse(dir).root.length > 1);
-}
-
-function normalizePersistentRoot(root: string): string {
-	const normalized = path.normalize(root);
-	return normalized.length > path.parse(normalized).root.length && normalized.endsWith(path.sep)
-		? normalized.slice(0, -1)
-		: normalized;
-}
-
-/**
- * Resolve an explicit OMP_CONFIG_ROOT without touching the filesystem.
- * `~` is expanded; relative paths and Windows current-drive roots are ignored
- * so a stray export cannot silently re-anchor config onto cwd.
- */
-export function resolveConfigRootOverride(): string | undefined {
-	const dir = expandDirectory(process.env.OMP_CONFIG_ROOT);
-	return dir && isFullyQualifiedDir(dir) ? normalizePersistentRoot(dir) : undefined;
-}
-
-/** Linux shared-memory mount hosting the per-user intranet cache roots. */
-const LINUX_SHARED_MEMORY_ROOT = "/dev/shm";
-
-/** Per-user Linux shared-memory root used for intranet caches. */
-export function resolveLinuxPrivateCacheRoot(): string | undefined {
-	if (process.platform !== "linux" || typeof process.getuid !== "function") return undefined;
-	return path.join(LINUX_SHARED_MEMORY_ROOT, `omp-${process.getuid()}`);
 }
 
 /** Map only this profile's intranet runtime files, never a sibling profile or an arbitrary path. */

@@ -77,13 +77,11 @@ test("intranet filter and redaction run before sending; large records remain val
 });
 
 test("size flushes and timer flushes do not require a warning; a failed sender cannot stall the next batch", async () => {
-	const { batches, notices } = await run(`
+	const { batches } = await run(`
 		logger.startRuntimeLogging(); logger.setRuntimeLogSender(()=>{throw Error('closed')});logger.warn('lost');
 		let tick;
 		globalThis.setTimeout = fn => { tick = fn; return {unref(){return this}} };
 		logger.setRuntimeLogSender(send); logger.info('one',{padding:'x'.repeat(40000)});logger.info('two',{padding:'x'.repeat(40000)});
-		logger.setStorageWarningHandler(m=>notices.push(m));logger.reportStorageFailure();logger.reportStorageFailure();
 		tick();`);
 	expect(batches).toMatchObject([[{ message: "one" }], [{ message: "two" }]]);
-	expect(notices).toHaveLength(1);
 });

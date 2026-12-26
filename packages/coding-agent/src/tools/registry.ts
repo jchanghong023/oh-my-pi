@@ -674,7 +674,7 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	task: s => TaskTool.create(s),
 	wait: s => new WaitTool(s),
 	todo: s => new TodoTool(s),
-	web_search: s => (isIntranetDisabledTool("web_search") ? null : new WebSearchTool(s)),
+	web_search: s => (isCompanyOffline() ? null : new WebSearchTool(s)),
 	write: s => new WriteTool(s),
 	memory_edit: MemoryEditTool.createIf,
 	retain: MemoryRetainTool.createIf,
@@ -714,21 +714,6 @@ export interface BuiltinToolPlan {
 
 function canUseTaskTool(session: Pick<ToolSession, "settings" | "taskDepth">): boolean {
 	return canSpawnAtDepth(cfgTaskMaxRecursionDepth.get(session.settings), session.taskDepth ?? 0);
-}
-
-/**
- * Company intranet mode disables external web search through the shared tool
- * registry. One-shot `--offline` does not. The browser prelude stays governed
- * by the session's ordinary `browser.enabled` setting and safety restrictions.
- */
-function isIntranetDisabledTool(name: string): boolean {
-	return name === "web_search" && isCompanyOffline();
-}
-
-/** Pin intranet-disabled web settings off for this session without touching persisted config. */
-function applyIntranetToolRestrictions(session: ToolSession): void {
-	if (!isCompanyOffline()) return;
-	cfgWebSearchEnabled.override(session.settings, false);
 }
 
 /** Whether startup can begin the agent scan for the requested built-in task tool. */
@@ -875,8 +860,7 @@ async function buildBuiltinToolPlan(
 		if (name === "gitlab") return cfgGitlabEnabled.get(session.settings);
 		if (name === "ast_grep") return cfgAstGrepEnabled.get(session.settings);
 		if (name === "ast_edit") return cfgAstEditEnabled.get(session.settings);
-		if (name === "web_search")
-			return !isIntranetDisabledTool("web_search") && cfgWebSearchEnabled.get(session.settings);
+		if (name === "web_search") return !isCompanyOffline() && cfgWebSearchEnabled.get(session.settings);
 		if (name === "security_scan") return cfgSecurityEnabled.get(session.settings);
 		if (name === "think") return externalThinkingActive;
 		if (name === "ask") return cfgAskEnabled.get(session.settings);
@@ -971,7 +955,7 @@ export async function createTools(
 	toolNames?: string[],
 	options?: CreateToolsOptions,
 ): Promise<Tool[]> {
-	applyIntranetToolRestrictions(session);
+	if (isCompanyOffline()) cfgWebSearchEnabled.override(session.settings, false);
 	const restrictToolNames = session.restrictToolNames === true;
 	const { requestedTools, names } = await buildBuiltinToolPlan(session, toolNames, options?.resolveAutoFind);
 	const allTools: Record<string, ToolFactory> = { ...BUILTIN_TOOLS, ...HIDDEN_TOOLS };

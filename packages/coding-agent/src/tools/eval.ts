@@ -394,13 +394,11 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			const requested = params.timeout;
 			const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
 			const timeoutSec =
-				requested === undefined
-					? undefined
-					: requested === 0 && !(maxTimeout > 0)
-						? 0
-						: clampTimeout("eval", requested === 0 ? maxTimeout : requested, maxTimeout);
+				requested === undefined || (requested === 0 && !(maxTimeout > 0))
+					? 0
+					: clampTimeout("eval", requested === 0 ? maxTimeout : requested, maxTimeout);
 			const notice =
-				requested !== undefined && timeoutSec !== undefined && requested !== timeoutSec
+				requested !== undefined && requested !== timeoutSec
 					? formatTimeoutClampNotice(requested, timeoutSec)
 					: undefined;
 			if (notice) {
@@ -409,71 +407,48 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					details: { language: "js" as const, languages: ["js" as const], notice },
 				});
 			}
-			const timeoutResult = (): AgentToolResult<EvalToolDetails | undefined> => {
-				const message = `OpenWiki operation timed out after ${timeoutSec}s.`;
-				const output = notice ? `${notice}\n\n${message}` : message;
-				return {
-					content: [{ type: "text" as const, text: output }],
-					details: {
-						language: "js" as const,
-						languages: ["js" as const],
-						cells: [{ index: 0, code: params.code, output, status: "error" as const }],
-						isError: true,
-						...(notice ? { notice } : {}),
-					},
-					isError: true,
-				};
-			};
-			const deadlineError =
-				timeoutSec !== undefined && timeoutSec > 0
-					? new ToolError(`OpenWiki operation timed out after ${timeoutSec}s.`)
+			signal?.throwIfAborted();
+			const deadline =
+				timeoutSec > 0
+					? {
+							controller: new AbortController(),
+							error: new ToolError(`OpenWiki operation timed out after ${timeoutSec}s.`),
+						}
 					: undefined;
-			let timeoutController: AbortController | undefined;
-			let timer: ReturnType<typeof setTimeout> | undefined;
-			if (deadlineError) {
-				timeoutController = new AbortController();
-				// withTimeout only bounds our wait; the underlying work gets the same deadline.
-				timer = setTimeout(() => timeoutController!.abort(deadlineError), timeoutSec! * 1000);
-			}
-			const signals: AbortSignal[] = [];
-			if (signal) signals.push(signal);
-			if (timeoutController) signals.push(timeoutController.signal);
-			const combined = signals.length > 0 ? AbortSignal.any(signals) : undefined;
 			const execution = runOpenWikiCell(openWikiRequest, {
 				session: this.session,
 				toolCallId,
-				signal: combined,
+				signal:
+					deadline && signal
+						? AbortSignal.any([signal, deadline.controller.signal])
+						: (deadline?.controller.signal ?? signal),
 				context: ctx,
 			});
+			let output: string;
+			let status: "complete" | "error" = "complete";
 			try {
-				// withTimeout does not observe the work when a caller signal is already aborted.
-				if (combined?.aborted) {
-					void execution.catch(() => {});
-					throw combined.reason;
-				}
-				// A scan that cannot observe the signal still cannot hold this call past the deadline.
-				const output = deadlineError
-					? await withTimeout(execution, timeoutSec! * 1000, deadlineError, combined)
+				output = deadline
+					? await withTimeout(execution, timeoutSec * 1000, deadline.error, signal)
 					: await execution;
-				return {
-					content: [{ type: "text" as const, text: output }],
-					details: {
-						language: "js" as const,
-						languages: ["js" as const],
-						cells: [{ index: 0, code: params.code, output, status: "complete" as const }],
-						...(notice ? { notice } : {}),
-					},
-				};
 			} catch (error) {
-				if (deadlineError && (error === deadlineError || combined?.reason === deadlineError)) {
-					// Guarantee the deadline reaches non-cooperative underlying work even if our timer lost the race.
-					timeoutController?.abort(deadlineError);
-					return timeoutResult();
-				}
-				throw error;
-			} finally {
-				if (timer !== undefined) clearTimeout(timer);
+				if (!deadline || error !== deadline.error) throw error;
+				// Bound the wait even if the scan is stalled, and cancel work that can observe the deadline.
+				deadline.controller.abort(deadline.error);
+				output = notice ? `${notice}\n\n${deadline.error.message}` : deadline.error.message;
+				status = "error";
 			}
+			const failure = status === "error" ? { isError: true } : undefined;
+			return {
+				content: [{ type: "text", text: output }],
+				details: {
+					language: "js",
+					languages: ["js"],
+					cells: [{ index: 0, code: params.code, output, status }],
+					...(notice ? { notice } : {}),
+					...failure,
+				},
+				...failure,
+			};
 		}
 		if (this.#proxyExecutor) return this.#proxyExecutor(params, signal);
 		const session = this.session;

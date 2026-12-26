@@ -432,17 +432,13 @@ function initPhases(entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
 	return phases;
 }
 
-/** Returns `shapeError` only for malformed arguments, never for a business conflict such as a duplicate task. */
-function appendItems(
-	phases: TodoPhase[],
-	entry: TodoOpEntryValue,
-	errors: string[],
-): { phases: TodoPhase[]; shapeError: boolean } {
-	if (!entry.items || entry.items.length === 0) {
-		errors.push("Missing items for append operation");
-		return { phases, shapeError: true };
+function appendItems(phases: TodoPhase[], entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
+	if (!entry.items?.length || rejectNonTextTasks(entry.items, errors)) {
+		if (!entry.items?.length) errors.push("Missing items for append operation");
+		// Batch entries share the error list; explain the shape only once.
+		if (!errors.includes(APPEND_SHAPE_HINT)) errors.push(APPEND_SHAPE_HINT);
+		return phases;
 	}
-	if (rejectNonTextTasks(entry.items, errors)) return { phases, shapeError: true };
 
 	// Validate the whole batch before mutating so a failing op reports every
 	// duplicate and leaves nothing half-applied.
@@ -455,7 +451,7 @@ function appendItems(
 		}
 		seen.add(content);
 	}
-	if (hasDuplicate) return { phases, shapeError: false };
+	if (hasDuplicate) return phases;
 
 	// A blank `phase` is how schema-filling models spell "omitted"; both pick the default phase.
 	const requested = entry.phase?.trim() ? entry.phase : undefined;
@@ -473,7 +469,7 @@ function appendItems(
 	for (const content of entry.items) {
 		phase.tasks.push({ content, status: "pending" });
 	}
-	return { phases, shapeError: false };
+	return phases;
 }
 
 function removeTasks(phases: TodoPhase[], entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
@@ -530,13 +526,8 @@ function applyEntry(phases: TodoPhase[], entry: TodoOpEntryValue, errors: string
 		}
 		case "rm":
 			return removeTasks(phases, entry, errors);
-		case "append": {
-			const { phases: next, shapeError } = appendItems(phases, entry, errors);
-			// The hint describes argument shape only: a business conflict keeps its
-			// own reason. A batch shares `errors`, so add the hint at most once.
-			if (shapeError && !errors.includes(APPEND_SHAPE_HINT)) errors.push(APPEND_SHAPE_HINT);
-			return next;
-		}
+		case "append":
+			return appendItems(phases, entry, errors);
 		case "view":
 			return phases;
 	}

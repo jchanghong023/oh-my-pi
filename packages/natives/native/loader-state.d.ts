@@ -66,7 +66,6 @@ export interface NativeLoaderContext {
 	candidates: string[];
 	isWorkspaceLoad: boolean;
 	nativesDir: string;
-	addonCacheDir: string;
 }
 
 export function initLoaderContext(overrides?: InitLoaderContextOverrides): NativeLoaderContext;

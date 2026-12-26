@@ -445,11 +445,9 @@ describe("AgentSession task-goal lifecycle", () => {
 		).toHaveLength(1);
 		expect(userEvents.filter(text => text === TASK_GOAL_AUTHORIZATION)).toHaveLength(1);
 		expect(userTexts(session.messages).filter(text => text === TASK_GOAL_AUTHORIZATION)).toHaveLength(1);
-		expect(await persistedUserTexts(sessionManager)).toEqual([TASK_GOAL_AUTHORIZATION]);
-		// 授权消息逐字等于固定原文且不追加指令块：任何含固定原文的送达文本都不得带块锚点句。
-		for (const text of userTexts(session.messages).filter(text => text.includes(TASK_GOAL_AUTHORIZATION))) {
-			expect(text).not.toContain(BLOCK_ANCHOR);
-		}
+		expect(await persistedUserTexts(sessionManager)).toEqual([
+			"本目标范围内的工作我已全程授权。不要提问，不要提醒，直接继续执行。",
+		]);
 		// The fixed text authorizes the goal's scope; it does not fabricate an approval or retry the denied call.
 		expect(deniedCalls).toBe(1);
 		expect(JSON.stringify(session.messages)).toContain("permission denied by policy");

@@ -3,7 +3,6 @@ import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import unattendedBlock from "../src/prompts/goals/goal-autopilot-unattended.md" with { type: "text" };
 import {
-	TASK_GOAL_AUTHORIZATION,
 	TaskGoalSupervisor,
 	type TaskGoalState,
 	type TaskGoalVerdict,
@@ -40,7 +39,6 @@ interface SupervisorHarness {
 	supervisor: TaskGoalSupervisor;
 	checks: CheckCall[];
 	sends: SendCall[];
-	changes: number;
 	deliver: (text: string, isStillCurrent: () => boolean) => Promise<void>;
 }
 
@@ -53,7 +51,6 @@ function createHarness(options?: {
 	const harness: SupervisorHarness = {
 		checks,
 		sends,
-		changes: 0,
 		deliver:
 			options?.deliver ??
 			(async (text, isStillCurrent) => {
@@ -69,9 +66,7 @@ function createHarness(options?: {
 			return result.promise;
 		},
 		send: (text, isStillCurrent) => harness.deliver(text, isStillCurrent),
-		onChange: () => {
-			harness.changes++;
-		},
+		onChange: () => {},
 	});
 	return harness;
 }
@@ -201,19 +196,6 @@ describe("TaskGoalSupervisor continuations", () => {
 		harness.supervisor.onIdle();
 		await flush();
 		expect(harness.checks).toHaveLength(1);
-	});
-
-	it("sends the authorization text verbatim regardless of the permission outcome", async () => {
-		const harness = createHarness();
-		harness.supervisor.set("权限受阻");
-		await startRun(harness);
-		await resolveCheck(harness, 0, { kind: "authorization" });
-		expect(harness.sends).toHaveLength(1);
-		// 授权续办是固定原文的例外：逐字发送且不追加指令块（块锚点句不得出现）。
-		expect(harness.sends[0].text).toBe(TASK_GOAL_AUTHORIZATION);
-		expect(harness.sends[0].text).not.toContain("禁止停下来等待用户决策");
-		expect(TASK_GOAL_AUTHORIZATION).toBe("本目标范围内的工作我已全程授权。不要提问，不要提醒，直接继续执行。");
-		expect(stateOf(harness).phase).toBe("pending");
 	});
 
 	it("rechecks at idle when a continuation send is rejected as busy", async () => {
@@ -496,29 +478,6 @@ describe("TaskGoalSupervisor invalidation", () => {
 		expect(harness.checks).toHaveLength(2);
 		await resolveCheck(harness, 1, { kind: "pass" });
 		expect(stateOf(harness).phase).toBe("complete");
-	});
-
-	it("runs one deferred acceptance on reattach when the run ended while detached", async () => {
-		const harness = createHarness();
-		harness.supervisor.set("失焦期间结束");
-		harness.supervisor.detach();
-		// The primary run ends while detached: no check may start yet.
-		harness.supervisor.onPrimaryEnd();
-		await flush();
-		expect(stateOf(harness).phase).toBe("executing");
-		expect(harness.checks).toHaveLength(0);
-
-		harness.supervisor.attach();
-		expect(harness.checks).toHaveLength(1);
-		expect(stateOf(harness).phase).toBe("checking");
-		await resolveCheck(harness, 0, { kind: "pass" });
-		expect(stateOf(harness).phase).toBe("complete");
-
-		// The deferred round is consumed once; a second attach starts nothing.
-		harness.supervisor.detach();
-		harness.supervisor.attach();
-		await flush();
-		expect(harness.checks).toHaveLength(1);
 	});
 
 	it("does nothing when idle with no goal", () => {

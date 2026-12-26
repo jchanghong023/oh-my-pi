@@ -10,9 +10,21 @@ export const FIRST_EVENT_TIMEOUT_ATTEMPT_COUNT = FIRST_EVENT_TIMEOUTS_MS.length;
 /** Re-mint persistent race promises every N iterations (see hoisted-racer comment). */
 const RACER_REMINT_INTERVAL = 1024;
 
-/** Default first-event budget by zero-based attempt number. */
-function defaultFirstEventTimeoutMs(attempt: number): number {
-	return FIRST_EVENT_TIMEOUTS_MS[attempt] ?? DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS;
+/** An unspecified or out-of-schedule attempt keeps the legacy budget. */
+function defaultFirstEventTimeoutMs(attempt?: number): number {
+	return attempt === undefined
+		? DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS
+		: (FIRST_EVENT_TIMEOUTS_MS[attempt] ?? DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS);
+}
+
+function firstEventUsesIdleFloor(attempt?: number, fallbackMs?: number, explicitIdle?: boolean): boolean {
+	return (
+		attempt === undefined ||
+		fallbackMs !== undefined ||
+		explicitIdle === true ||
+		$env.PI_STREAM_IDLE_TIMEOUT_MS !== undefined ||
+		$env.PI_OPENAI_STREAM_IDLE_TIMEOUT_MS !== undefined
+	);
 }
 
 function normalizeIdleTimeoutMs(value: string | undefined, fallback: number): number | undefined {
@@ -73,20 +85,11 @@ export function getStreamFirstEventTimeoutMs(
 	attempt?: number,
 	idleTimeoutFloorsFirstEvent?: boolean,
 ): number | undefined {
-	let fallback: number;
-	if (attempt === undefined) {
-		const legacyFallback = fallbackMs ?? DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS;
-		fallback = idleTimeoutMs === undefined ? legacyFallback : Math.max(legacyFallback, idleTimeoutMs);
-	} else if (fallbackMs !== undefined) {
-		fallback = Math.max(fallbackMs, idleTimeoutMs ?? 0);
-	} else {
-		const tierMs = defaultFirstEventTimeoutMs(attempt);
-		const idleFloors =
-			idleTimeoutFloorsFirstEvent === true ||
-			$env.PI_STREAM_IDLE_TIMEOUT_MS !== undefined ||
-			$env.PI_OPENAI_STREAM_IDLE_TIMEOUT_MS !== undefined;
-		fallback = idleFloors ? Math.max(tierMs, idleTimeoutMs ?? 0) : tierMs;
-	}
+	const base = fallbackMs ?? defaultFirstEventTimeoutMs(attempt);
+	const idleFloor = idleTimeoutMs ?? (attempt === undefined ? base : 0);
+	const fallback = firstEventUsesIdleFloor(attempt, fallbackMs, idleTimeoutFloorsFirstEvent)
+		? Math.max(base, idleFloor)
+		: base;
 	return normalizeIdleTimeoutMs($env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS, fallback);
 }
 
@@ -122,9 +125,7 @@ export function getOpenAIStreamFirstEventTimeoutMs(
 	attempt?: number,
 	idleTimeoutFloorsFirstEvent?: boolean,
 ): number | undefined {
-	const fallback =
-		fallbackMs ??
-		(attempt === undefined ? DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS : defaultFirstEventTimeoutMs(attempt));
+	const fallback = fallbackMs ?? defaultFirstEventTimeoutMs(attempt);
 	const openAIFirstEventRaw = $env.PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS;
 	if (openAIFirstEventRaw !== undefined) {
 		return normalizeIdleTimeoutMs(openAIFirstEventRaw, fallback) ?? 0;
@@ -132,20 +133,11 @@ export function getOpenAIStreamFirstEventTimeoutMs(
 	const genericFirstEventRaw = $env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS;
 	const base = normalizeIdleTimeoutMs(genericFirstEventRaw, fallback);
 	if (base === undefined || base <= 0) return 0;
-	if (attempt === undefined) {
-		if (idleTimeoutMs === undefined || idleTimeoutMs <= 0) return base;
-		return Math.max(base, idleTimeoutMs);
-	}
-	if (
-		fallbackMs === undefined &&
-		genericFirstEventRaw === undefined &&
-		idleTimeoutFloorsFirstEvent !== true &&
-		$env.PI_OPENAI_STREAM_IDLE_TIMEOUT_MS === undefined &&
-		$env.PI_STREAM_IDLE_TIMEOUT_MS === undefined
-	) {
-		return base;
-	}
-	return Math.max(base, idleTimeoutMs ?? 0);
+	if (idleTimeoutMs === undefined || idleTimeoutMs <= 0) return base;
+	return genericFirstEventRaw !== undefined ||
+		firstEventUsesIdleFloor(attempt, fallbackMs, idleTimeoutFloorsFirstEvent)
+		? Math.max(base, idleTimeoutMs)
+		: base;
 }
 
 /**

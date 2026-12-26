@@ -778,21 +778,6 @@ function coerceToolResult(raw: unknown): { result: AgentToolResult<unknown>; mal
 const REQUEST_INPUT_WITHDRAWN = Symbol("request input withdrawn");
 
 /**
- * Remove recalled input before it can be reprojected or appear in the transcript.
- */
-function removeWithdrawnInput(config: AgentLoopConfig, inputs: AgentMessage[], ...contexts: AgentMessage[][]): void {
-	const isWithdrawn = config.isWithdrawnQueuedMessage;
-	if (!isWithdrawn) return;
-	const removed = new Set(inputs.filter(isWithdrawn));
-	if (removed.size === 0) return;
-	for (const messages of [inputs, ...contexts]) {
-		for (let i = messages.length - 1; i >= 0; i--) {
-			if (removed.has(messages[i])) messages.splice(i, 1);
-		}
-	}
-}
-
-/**
  * Start an agent loop with a new prompt message.
  * The prompt is added to the context and events are emitted for it.
  */
@@ -1485,8 +1470,20 @@ async function runLoopBody(
 	// `liveAccepted` reached the model inside it, `liveDeferred` did not.
 	let liveAccepted: AgentMessage[] = [];
 	let liveDeferred: AgentMessage[] = [];
-	const removeRecalled = (messages: AgentMessage[]) =>
-		removeWithdrawnInput(config, messages, currentContext.messages, newMessages);
+	const removeRecalled = (inputs: AgentMessage[]) => {
+		const isWithdrawn = config.isWithdrawnQueuedMessage;
+		if (!isWithdrawn) return;
+		let removed: Set<AgentMessage> | undefined;
+		for (const input of inputs) {
+			if (isWithdrawn(input)) (removed ??= new Set()).add(input);
+		}
+		if (!removed) return;
+		for (const messages of [inputs, currentContext.messages, newMessages]) {
+			for (let i = messages.length - 1; i >= 0; i--) {
+				if (removed.has(messages[i])) messages.splice(i, 1);
+			}
+		}
+	};
 	const endAbortedBeforeModel = async (messages: AgentMessage[], turnOpen: boolean): Promise<boolean> => {
 		if (!signal?.aborted || !config.isUndeliveredQueuedMessage) return false;
 		removeRecalled(messages);

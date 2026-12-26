@@ -191,14 +191,15 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 		expect(shm.entries.has(privateRoot)).toBe(false);
 	});
 
-	it("falls back when the per-user shared-memory entry belongs to another uid", () => {
-		shm.entries.set(privateRoot, { mode: DIRECTORY_MODE | 0o700, uid: UID + 1 });
+	it.each([0o700, 0o755])("leaves another user's shared-memory directory untouched (mode %i)", mode => {
+		shm.entries.set(privateRoot, { mode: DIRECTORY_MODE | mode, uid: UID + 1 });
 		process.env.OMP_OFFLINE = "1";
 
 		expect(offlineRoot.resolveNativeDirs()).toEqual({
 			nativesDir: path.join(configRoot, "natives"),
 			addonCacheDir: path.join(configRoot, "natives"),
 		});
+		expect(shm.entries.get(privateRoot)).toEqual({ mode: DIRECTORY_MODE | mode, uid: UID + 1 });
 	});
 
 	it("keeps the persistent root on non-Linux platforms", () => {

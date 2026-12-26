@@ -43,11 +43,12 @@ it("keeps the native loader and grammar installer on the same effective cache ro
 		const loaderUrl = pathToFileURL(path.resolve(import.meta.dir, "../native/loader-state.js")).href;
 		const dirsUrl = pathToFileURL(path.resolve(import.meta.dir, "../../utils/src/dirs.ts")).href;
 		const script = `
+			import { dirname } from "node:path";
 			import { initLoaderContext } from ${JSON.stringify(loaderUrl)};
 			import { getNativeGrammarsDir, setProfile } from ${JSON.stringify(dirsUrl)};
 			const paths = () => {
-				const { addonCacheDir, nativesDir } = initLoaderContext({ isCompiledBinary: true });
-				return [addonCacheDir, nativesDir, getNativeGrammarsDir()];
+				const { versionedDir, nativesDir } = initLoaderContext({ isCompiledBinary: true });
+				return [dirname(versionedDir), nativesDir, getNativeGrammarsDir()];
 			};
 			const resolved = [paths()];
 			if (process.env.TEST_SET_PROFILE) {

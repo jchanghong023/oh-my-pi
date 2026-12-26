@@ -4797,11 +4797,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Whether this agent or a descendant still has a visible background job
-	 * whose native run or cleanup has not returned. Cancelled and queued jobs
-	 * count; a released foreground job stays out of the manager's visible set.
-	 * Lineage follows the agent registry, falling back to the owner recorded on
-	 * the task job that runs a subagent once its registry entry is gone.
+	 * Whether this session's own job tree still has work or cleanup in flight.
+	 * Independent `/tan` branches do not hold up their owner.
 	 */
 	hasUnsettledAsyncJobTree(): boolean {
 		const manager = this.#asyncJobManager;
@@ -8112,19 +8109,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			!this.isBackgroundCompacting &&
 			!this.#maintenance.waitForContextReplacement() &&
 			!this.#wakeSources() &&
-			!this.#hasGoalBlockingJobTree()
+			!this.hasUnsettledAsyncJobTree()
 		);
-	}
-
-	/**
-	 * Unsettled async work of this session's own tree that must settle before the
-	 * next queued goal starts. A `/tan` job carries the owner's own request and
-	 * never holds its run (see {@link #wakeSources}), so an independent side
-	 * discussion must not block the queue; other sessions' jobs never did.
-	 */
-	#hasGoalBlockingJobTree(): boolean {
-		const manager = this.#asyncJobManager;
-		return manager !== undefined && hasUnsettledJobsInTree(manager, this.#agentId, job => job.request !== undefined);
 	}
 
 	/** Dispatch a queued objective as its own turn, never as an idle-drained message or a steer. */

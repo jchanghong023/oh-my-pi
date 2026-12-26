@@ -1571,11 +1571,9 @@ export class AdvisorRuntime {
 					const failedStart = reviewStart();
 					const failedMessages = this.agent.state.messages.slice(failedStart);
 					const terminalFailure = this.#terminalAssistantFailure(failedStart);
+					const rawErrorId = AIError.classify(err);
 					const terminalFailureId =
 						terminalFailure === undefined ? undefined : AIError.classifyMessage(terminalFailure);
-					this.#rollbackFailedTurn(failedStart);
-					logger.debug("advisor turn failed", { err: String(err) });
-					const rawErrorId = AIError.classify(err);
 					const classifierRefusal =
 						(terminalFailure !== undefined && isClassifierRefusal(terminalFailure)) ||
 						(!AIError.is(rawErrorId, AIError.Flag.AccountPolicy) &&
@@ -1591,6 +1589,8 @@ export class AdvisorRuntime {
 						terminalFailureId === undefined ||
 						AIError.retriable(terminalFailureId) ||
 						AIError.is(terminalFailureId, AIError.Flag.ContextOverflow);
+					this.#rollbackFailedTurn(failedStart);
+					logger.debug("advisor turn failed", { err: String(err) });
 					if (classifierRefusal) {
 						// Stripping only recovers when it changes what was sent: a batch
 						// without primary reasoning would be resent byte-for-byte and
