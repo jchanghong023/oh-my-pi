@@ -2136,9 +2136,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#effect(() => {
 			const native = this.shell.native();
 			untrack(() => {
-				if (this.syncDisplayMode(resolveDisplayMode(cfgDisplayToolActivity.get(this.settings), native))) {
-					this.shell.host?.replayHistory();
-				}
+				const previous = this.#displayMode.peek();
+				const changed = this.syncDisplayMode(resolveDisplayMode(cfgDisplayToolActivity.get(this.settings), native));
+				// An adopted first frame has no session history to rebuild.
+				if (changed && previous !== undefined) this.shell.host?.replayHistory();
 			});
 		});
 		this.#inputController = new InputController(this, undefined, this.#uiHelpers);
@@ -2653,6 +2654,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#exitLifetime === null) this.#exitLifetime = undefined;
 
 		this.keybindings = logger.time("InteractiveMode.init:keybindings", () => KeybindingsManager.create());
+		this.#frame.welcomeKeybindings.set(this.keybindings);
 		// Before first paint, so hints the user already learned never flash on.
 		await logger.time("InteractiveMode.init:hintUsage", () => hintUsage.load());
 
@@ -5005,6 +5007,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const phases = this.todoPhases;
 		const persisted = getTodoHudVisibility(owner.sessionManager.getBranch(), phases);
 		this.#todoHudHidden = persisted === "dismissed";
+		if (persisted === "revealed") this.todoExpanded = true;
 		if (persisted || phases.length === 0) return;
 		const tasks = phases.flatMap(phase => phase.tasks);
 		if (tasks.length === 0 || tasks.some(task => !isClosedTodo(task))) return;

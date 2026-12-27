@@ -150,6 +150,7 @@ export function createInputContext<C extends object = object, S extends object =
 		...input.context,
 		shell: {
 			focused: () => focused,
+			native: () => false,
 			input: (event: InputEvent) => input.dispatch(ctx, event),
 			overlays: { open: () => overlayVisible },
 			paste: vi.fn((_text: string) => true),

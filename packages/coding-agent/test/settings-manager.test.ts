@@ -1479,7 +1479,7 @@ describe("Settings", () => {
 			AgentStorage.close();
 			const reloaded = await init();
 
-			expect(cfgSymbolPreset.get(reloaded)).toBe("unicode");
+			expect(cfgSymbolPreset.get(reloaded)).toBe("auto");
 			expect(await Bun.file(getConfigPath()).exists()).toBe(false);
 			expect(fs.existsSync(`${jsonPath}.bak`)).toBe(true);
 		});
@@ -1507,7 +1507,7 @@ describe("Settings", () => {
 			resetSettingsForTest();
 
 			const second = await init();
-			expect(cfgSymbolPreset.get(second)).toBe("unicode");
+			expect(cfgSymbolPreset.get(second)).toBe("auto");
 			expect(cfgSymbolPreset.isConfigured(second)).toBe(false);
 			expect(await Bun.file(getConfigPath()).exists()).toBe(false);
 		});
@@ -1657,7 +1657,7 @@ describe("Settings", () => {
 
 			await Bun.write(projectSettingsJson(), malformedJson);
 			await settings.reloadFromDisk();
-			expect(cfgSymbolPreset.get(settings)).toBe("unicode");
+			expect(cfgSymbolPreset.get(settings)).toBe("auto");
 			expect(warnSpy).toHaveBeenCalledWith(
 				expect.stringContaining(`Settings: [OMP] Failed to parse ${projectSettingsJson()}`),
 			);

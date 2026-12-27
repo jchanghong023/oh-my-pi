@@ -27,11 +27,14 @@ describe("bundled catalog local-endpoint leak guard (regression)", () => {
 	});
 
 	it("contains no loopback or private-network baseUrls", () => {
+		// Fork-owned intranet lane bundled by openspec/specs/model-providers/spec.md.
+		const intranetBundled = "codeagent/deepseek-v4.1-flash-1017: http://10.242.201.214:8317/v1";
 		const offenders: string[] = [];
 		for (const provider of providers) {
 			for (const model of getBundledModels(provider)) {
 				const { id, baseUrl } = model;
 				if (!baseUrl) continue;
+				if (`${provider}/${id}: ${baseUrl}` === intranetBundled) continue;
 				let host: string;
 				try {
 					host = new URL(baseUrl).hostname.toLowerCase();

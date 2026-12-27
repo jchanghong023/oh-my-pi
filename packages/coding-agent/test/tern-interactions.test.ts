@@ -80,6 +80,8 @@ async function withTern(
 			},
 		}),
 	);
+	// The fork defaults to a separate thinking chip; this fixture exercises the nested ring.
+	await Bun.write(path.join(agent, "config.yml"), "statusLine:\n  compactThinkingLevel: true\n");
 	const sessionPath = dir.join("fixture.jsonl");
 	const entries = session?.(dir.path());
 	if (entries) await Bun.write(sessionPath, entries.map(entry => JSON.stringify(entry)).join("\n") + "\n");
@@ -196,9 +198,9 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 			const draft = (text: string) =>
 				visible(".sf-editor", node => node.text === text, `composer draft ${JSON.stringify(text)}`);
 			const replaceDraftLine = async (text: string) => {
-				// Clear the line through the composer: Tern's `type` can mix raw keys
-				// with native edits when replacing a Tern-owned selection.
-				await ctl("key", "Ctrl+u");
+				// Clear through the composer rather than replacing a Tern-owned selection.
+				// Tern names modifier roles: physical Ctrl is `Meta` on Linux and `Ctrl` on macOS.
+				await ctl("key", process.platform === "darwin" ? "Ctrl+u" : "Meta+u");
 				await visible(".sf-editor.empty", () => true, "cleared composer draft");
 				await enterText(text);
 				await draft(text);
@@ -209,8 +211,9 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 			await enterText("discard me");
 			await draft("discard me");
 			await replaceDraftLine("keep @sample-no");
+			// The same file can be visible at a different position before the picker filters.
 			await click(
-				await visible(".pk-row", node => node.text?.includes("sample-note.txt") === true, "file suggestion"),
+				await visible(".pk-row.sel", node => node.text?.includes("sample-note.txt") === true, "file suggestion"),
 			);
 			const kept = "keep @sample-note.txt";
 			await draft(kept);

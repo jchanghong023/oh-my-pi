@@ -17,7 +17,7 @@ import {
 	VERSION,
 } from "@oh-my-pi/pi-utils";
 import { withCacheFallbackSync } from "@oh-my-pi/pi-utils/cache-fallback";
-import { isIntranetStorageError, intranetFallbackPath } from "@oh-my-pi/pi-utils/dirs";
+import { isInitialIntranetFallbackPath, isIntranetStorageError, intranetFallbackPath } from "@oh-my-pi/pi-utils/dirs";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import rules from "./compat/rules.json" with { type: "json" };
 import type { Api, Model } from "./types";
@@ -510,10 +510,10 @@ function useModelCacheFile<T>(
 		}
 	}
 
-	// SQLite never creates the database's parent directory. Intranet mode opens
-	// models.db below a lazily created shared-memory cache root, so ensure the
-	// path exists as the other SQLite stores already do before the first open.
-	fs.mkdirSync(path.dirname(file), { recursive: true });
+	// Create lazily selected intranet cache directories, not custom paths that may have moved.
+	if (file !== resolvedPath || intranetFallbackPath(resolvedPath) || isInitialIntranetFallbackPath(resolvedPath)) {
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+	}
 	return openSqliteDatabaseSync(
 		file,
 		db => {

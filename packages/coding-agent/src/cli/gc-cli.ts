@@ -1704,7 +1704,7 @@ async function cleanupStatsRowsForArchivedSessions(
 		try {
 			if (await pathExists(candidate)) dbPaths.push(candidate);
 		} catch (error) {
-			result.errors.push(`stats cleanup ${candidate}: ${errorMessage(error)}`);
+			result.errors.push(`stats cleanup: ${candidate}: ${errorMessage(error)}`);
 		}
 	}
 	if (dbPaths.length === 0) return;
@@ -1767,7 +1767,7 @@ async function cleanupStatsRowsForArchivedSessions(
 				result.statsRowsDeleted += reconcileStatsRowsForSessions(dbPath, context.plans);
 			});
 		} catch (error) {
-			result.errors.push(`stats cleanup ${dbPath}: ${errorMessage(error)}`);
+			result.errors.push(`stats cleanup: ${dbPath}: ${errorMessage(error)}`);
 		}
 	}
 }

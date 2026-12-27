@@ -7,10 +7,12 @@
 import { untrack } from "@oh-my-pi/pi-tui";
 import type { TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
 import type { InputEvent, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
-import { getProjectDir } from "@oh-my-pi/pi-utils/dirs";
+import { getAgentDir, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
 import { exitProcess } from "@oh-my-pi/pi-utils/postmortem";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { configOverlayPaths, readConfigOverlay } from "../config/config-overlays";
+import { loadKeybindingsConfig } from "../config/keybindings/config-file";
+import { KeybindingsManager } from "../config/keybindings/keybindings";
 import { initTheme } from "../ui/theme/service";
 import { composerBorderColor } from "./interactive/border-color";
 import { AppFrame } from "./interactive/frame";
@@ -101,6 +103,7 @@ function startFrame(options: PrepaintComposerOptions) {
 		appearance: options.appearance ?? cached.appearance,
 	});
 	const preferences = { ...STARTUP_DEFAULTS, ...cached.preferences, ...options.preferences };
+	let keybindings: KeybindingsManager | undefined;
 	const frame = new AppFrame({
 		version: options.version ?? "",
 		shape: preferences.composerShape,
@@ -109,6 +112,8 @@ function startFrame(options: PrepaintComposerOptions) {
 		vim: preferences.vim,
 		autocompleteMaxVisible: preferences.autocompleteMaxVisible,
 		imeSafeCursor: preferences.imeSafeCursor,
+		prepaintKeybindings: () =>
+			(keybindings ??= KeybindingsManager.inMemory(loadKeybindingsConfig(getAgentDir(), { readOnly: true }).config)),
 	});
 	frame.screen.set(preferences.screen);
 	// Nothing would submit yet: the interactive mode lifts this once its pipeline exists.

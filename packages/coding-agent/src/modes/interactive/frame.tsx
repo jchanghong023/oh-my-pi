@@ -36,7 +36,7 @@ import { BlobStore, terminalBlobFiles } from "../../session/blob-store";
 import { takeHibernationWake } from "../../utils/hibernation-wake";
 import { setTerminalSymbolPreset } from "../../ui/theme/service";
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
-import { getKeybindings } from "../../config/keybindings/keybindings";
+import { getKeybindings, type KeybindingsManager } from "../../config/keybindings/keybindings";
 import { configuredProviderIcon, PROVIDER_ICON_SIDE, ternLogo } from "../../config/provider-icons";
 import type { ComposerBarItem } from "../../config/status-line-schema";
 import { Composer, ComposerChips } from "../../ui/composer";
@@ -126,6 +126,8 @@ export interface AppFrameOptions {
 	readonly hardwareCursor?: boolean;
 	/** `tui.imeSafeCursor`: move the box bottom border to its own row at the end of input. */
 	readonly imeSafeCursor?: boolean;
+	/** Supply the prepaint's keymap only if the tip needs a shortcut label. */
+	readonly prepaintKeybindings?: () => KeybindingsManager;
 	/**
 	 * The terminal the frame starts on, whoever starts it (headless hosts and tests hand the
 	 * interactive mode an unstarted frame on in-memory streams); {@link AppFrameStartOptions} add to it.
@@ -209,9 +211,10 @@ export class AppFrame {
 	readonly scrollbar: Signal<boolean> = signal(true);
 	readonly exitTranscript: Signal<boolean> = signal(true);
 	readonly fullscreenMouse: Signal<boolean> = signal(true);
+	readonly welcomeKeybindings = signal<KeybindingsManager | undefined>(undefined);
 	readonly #shape: Signal<string>;
 	readonly #quiet: Signal<boolean>;
-	readonly #welcomeKeysReady = signal(false);
+	readonly #welcomeActionKey: (action: string) => string | undefined;
 	/** Tip rolls, latched when the frame is built so the tip stays put for the session. */
 	readonly #rolls: { readonly nag: number; readonly tip: number };
 
@@ -224,6 +227,11 @@ export class AppFrame {
 		this.#rolls = { nag: Math.random(), tip: Math.random() };
 		this.#shape = signal(options.shape);
 		this.#quiet = signal(options.quiet === true);
+		const prepaintKeybindings = options.prepaintKeybindings;
+		this.#welcomeActionKey = action => {
+			const keybindings = this.welcomeKeybindings() ?? prepaintKeybindings?.();
+			return keybindings ? actionKey(action as Keybinding, keybindings) || undefined : undefined;
+		};
 		this.composer = new Composer({
 			shape: options.shape,
 			vim: options.vim === true,
@@ -585,7 +593,6 @@ export class AppFrame {
 	 * paste and keys go to the composer, then the last click on the predicted bar goes to the session's route.
 	 */
 	releaseStartupInput(options?: { replay: boolean }): void {
-		if (options?.replay) this.#welcomeKeysReady.set(true);
 		const release = this.#startupKeys;
 		const click = this.#startupClick;
 		this.#startupKeys = undefined;
@@ -628,12 +635,7 @@ export class AppFrame {
 									tern: this.shell.native(),
 								});
 							}}
-							keys={() => ({
-								...activeKeyStyle(),
-								action: this.#welcomeKeysReady()
-									? (action: string) => actionKey(action as Keybinding) || undefined
-									: undefined,
-							})}
+							keys={() => ({ ...activeKeyStyle(), action: this.#welcomeActionKey })}
 							introStart={this.welcome.introStart}
 						/>
 						<spacer size="sm" />

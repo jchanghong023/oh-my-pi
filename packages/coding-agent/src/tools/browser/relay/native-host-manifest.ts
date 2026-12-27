@@ -160,8 +160,13 @@ export async function canRunRelayNativeHostLauncher(
 	platform: NodeJS.Platform = process.platform,
 ): Promise<boolean> {
 	try {
-		if (!(await fs.stat(file)).isFile()) return false;
-		if (platform !== "win32") await fs.access(file, fs.constants.X_OK | fs.constants.R_OK);
+		const stat = await fs.stat(file);
+		if (!stat.isFile()) return false;
+		if (platform !== "win32") {
+			// A privileged omp can read an execute-only script, but Chrome's unprivileged shell cannot.
+			if ((stat.mode & 0o444) === 0) return false;
+			await fs.access(file, fs.constants.X_OK | fs.constants.R_OK);
+		}
 		return true;
 	} catch {
 		return false;

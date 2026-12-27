@@ -32,6 +32,7 @@ import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
 import { createAssistantMessage } from "./agent-session-setup";
 import { createSessionDefaults } from "./session-defaults";
 
@@ -130,6 +131,7 @@ export function useMockWorkspace(
 	let savedEnv: Array<string | undefined>;
 	let interactive: boolean | undefined;
 	let temp: TempDir;
+	let daemon: IsolatedDaemon;
 	let manager: AsyncJobManager;
 	beforeEach(async () => {
 		if (options?.headless) interactive = setInteractiveHost(false);
@@ -142,6 +144,7 @@ export function useMockWorkspace(
 		setEnv("HOME", home);
 		vi.spyOn(os, "homedir").mockReturnValue(home);
 		setAgentDir(path.join(home, ".omp", "agent"));
+		daemon = await IsolatedDaemon.create();
 		AgentRegistry.resetGlobalForTests();
 		AgentLifecycleManager.resetGlobalForTests();
 		if (options?.irc) IrcBus.resetGlobalForTests();
@@ -160,6 +163,8 @@ export function useMockWorkspace(
 			AsyncJobManager.setInstance(undefined);
 			await manager.dispose({ timeoutMs: 1_000 });
 		}
+		// Shell file tracking can start a daemon that writes logs under the isolated home.
+		await daemon.dispose();
 		unregisterCustomApis(apiSource);
 		vi.restoreAllMocks();
 		for (const [i, key] of envKeys.entries()) setEnv(key, savedEnv[i]);

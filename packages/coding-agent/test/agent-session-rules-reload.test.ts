@@ -156,6 +156,7 @@ it("/reload tree hands live subagents their parent's current rules, skills and c
 			parentAgentId,
 			parentTaskPrefix: agentId,
 			taskDepth: 1,
+			rootSessionId: main.sessionManager.getSessionId(),
 			excludeAgentsMd: true,
 			...(await parent.inheritableContext()),
 			inheritContext: inherits ? context => context : undefined,

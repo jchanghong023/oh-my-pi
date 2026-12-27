@@ -83,7 +83,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { copyPerCallContextMessage, copySideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
-import { COLLAB_PROMPT_MESSAGE_TYPE, type RichText } from "@oh-my-pi/pi-wire";
+import { COLLAB_PROMPT_MESSAGE_TYPE, flattenRichText, type RichText } from "@oh-my-pi/pi-wire";
 import { readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import { richTextToLlmText } from "../atoms/format";
 import type { SecretObfuscator } from "../secrets/obfuscator";
@@ -808,6 +808,52 @@ function getArrayContentImages(content: UserContentBlock[]): ImageContent[] {
 	}
 	return images ?? [];
 }
+function projectRichTextContent(
+	richText: RichText,
+	content: UserContentBlock[],
+	obfuscator: SecretObfuscator | undefined,
+	steering: boolean,
+): UserContentBlock[] {
+	const media = content.filter(block => block.type === "image" || block.type === "audio" || block.type === "video");
+	const images: ImageContent[] = [];
+	for (const block of media) {
+		if (block.type === "image") images.push(block);
+	}
+	const inlineImages = new Set<number>();
+	const blocks: UserContentBlock[] = [];
+	let pending = "";
+	let steeringPending = steering;
+	const flush = () => {
+		if (!pending) return;
+		const text = steeringPending ? renderSteeringEnvelope(pending) : pending;
+		pending = "";
+		steeringPending = false;
+		blocks.push({ type: "text", text });
+	};
+	for (const part of flattenRichText(richText)) {
+		if (typeof part !== "string" && part.type === "image" && part.inline) {
+			pending += richTextToLlmText([part], { obfuscator });
+			flush();
+			const index = part.n - 1;
+			const image = images[index];
+			if (image && !inlineImages.has(index)) {
+				inlineImages.add(index);
+				blocks.push(image);
+			}
+			continue;
+		}
+		pending += richTextToLlmText([part], { obfuscator });
+	}
+	flush();
+	for (const block of media) {
+		if (block.type === "image") {
+			const index = images.indexOf(block);
+			if (index >= 0 && inlineImages.has(index)) continue;
+		}
+		blocks.push(block);
+	}
+	return blocks;
+}
 
 const richSteeringEnvelopes = new WeakSet<UserMessage>();
 
@@ -1404,16 +1450,22 @@ function convertOneContent(m: AgentMessage, interruptedNext: boolean, obfuscator
 			}
 			const { richText, steering: _steering, ...user } = m;
 			const projected = richTextToLlmText(richText, { obfuscator });
-			const text = richSteeringEnvelopes.has(m) && projected ? renderSteeringEnvelope(projected) : projected;
+			const steering = richSteeringEnvelopes.has(m);
+			const text = steering && projected ? renderSteeringEnvelope(projected) : projected;
+			const hasInlineImage = flattenRichText(richText).some(
+				part => typeof part !== "string" && part.type === "image" && part.inline,
+			);
 			const content: string | UserContentBlock[] =
 				typeof user.content === "string"
 					? text
-					: [
-							{ type: "text" as const, text },
-							...user.content.filter(
-								block => block.type === "image" || block.type === "audio" || block.type === "video",
-							),
-						];
+					: hasInlineImage
+						? projectRichTextContent(richText, user.content, obfuscator, steering)
+						: [
+								{ type: "text" as const, text },
+								...user.content.filter(
+									block => block.type === "image" || block.type === "audio" || block.type === "video",
+								),
+							];
 			const converted = convertMessageToLlm({ ...user, content });
 			return converted ? [converted] : [];
 		}

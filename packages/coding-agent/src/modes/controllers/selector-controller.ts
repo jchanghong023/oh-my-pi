@@ -358,7 +358,7 @@ export class SelectorController {
 	#undoRewindAction: (() => boolean) | undefined;
 
 	constructor(private ctx: InteractiveModeContext) {
-		ctx.composer.addKeyHandler(key => key.id === "alt+u" && (this.#undoRewindAction?.() ?? false));
+		ctx.composer?.addKeyHandler?.(key => key.id === "alt+u" && (this.#undoRewindAction?.() ?? false));
 	}
 
 	/**
@@ -2026,8 +2026,8 @@ export class SelectorController {
 			richText: composer.richText(),
 			images: composer.pendingImages.slice(),
 			links: composer.pendingImageLinks.slice(),
-			audios: composer.pendingAudios.slice(),
-			audioLinks: composer.pendingAudioLinks.slice(),
+			audios: composer.pendingAudios?.slice() ?? [],
+			audioLinks: composer.pendingAudioLinks?.slice() ?? [],
 		};
 	}
 
@@ -2069,14 +2069,15 @@ export class SelectorController {
 				const { before, restored } = draft;
 				const composer = this.ctx.composer;
 				// The composer fills missing image links asynchronously without editing the draft.
+				const pendingAudios = composer.pendingAudios ?? [];
+				const pendingAudioLinks = composer.pendingAudioLinks ?? [];
 				if (
 					composer.pendingImages.length === restored.images.length &&
 					composer.pendingImages.every((image, i) => image === restored.images[i]) &&
 					restored.links.every((link, i) => link === undefined || link === composer.pendingImageLinks[i]) &&
-					composer.pendingAudios.length === restored.audios.length &&
-					composer.pendingAudios.every(
-						(audio, i) =>
-							audio === restored.audios[i] && composer.pendingAudioLinks[i] === restored.audioLinks[i],
+					pendingAudios.length === restored.audios.length &&
+					pendingAudios.every(
+						(audio, i) => audio === restored.audios[i] && pendingAudioLinks[i] === restored.audioLinks[i],
 					) &&
 					Bun.deepEquals(composer.richText(), restored.richText)
 				) {

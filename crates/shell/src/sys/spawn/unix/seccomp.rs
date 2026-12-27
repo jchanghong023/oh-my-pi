@@ -337,9 +337,43 @@ pub(crate) fn supported() -> bool {
 				.is_ok_and(|release| kernel_at_least(&release, MIN_KERNEL))
 			&& std::fs::read_link("/proc/self/cwd").is_ok()
 			&& user_notifications_available()
+			&& listener_installable()
 			&& process_vm_readv_available()
 	});
 	*SUPPORTED
+}
+
+/// `SECCOMP_GET_ACTION_AVAIL` can report user notifications on kernels that
+/// still refuse a listener filter (WSL2 returns `EBUSY`). Probe the real
+/// install in a throwaway thread so the probe's filter never covers the caller.
+fn listener_installable() -> bool {
+	let probe = thread::Builder::new()
+		.name("omp-seccomp-probe".to_owned())
+		.stack_size(64 << 10)
+		.spawn(|| {
+			let filter = [ret(SECCOMP_RET_ALLOW)];
+			let prog = SockFprog { len: 1, filter: filter.as_ptr() };
+			// SAFETY: the filter and program outlive the syscall, and the filter
+			// only allows calls on this short-lived thread.
+			unsafe {
+				if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+					return false;
+				}
+				let listener = libc::syscall(
+					libc::SYS_seccomp,
+					SECCOMP_SET_MODE_FILTER,
+					SECCOMP_FILTER_FLAG_NEW_LISTENER,
+					&raw const prog,
+				) as libc::c_int;
+				if listener < 0 {
+					return false;
+				}
+				libc::close(listener);
+				true
+			}
+		})
+		.ok();
+	matches!(probe.map(|handle| handle.join().unwrap_or(false)), Some(true))
 }
 
 /// The notification supervisor must read the traced process's syscall

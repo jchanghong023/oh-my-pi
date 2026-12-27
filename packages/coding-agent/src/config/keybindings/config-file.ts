@@ -17,10 +17,12 @@ import type { KeyId } from "./key-id";
 /** Action id → the chord or chords the user bound it to (`undefined` keeps the default). */
 export type KeybindingsConfig = Record<string, KeyId | KeyId[] | undefined>;
 
-/** Controls inherited keybinding lookup when creating a manager for a named profile. */
+/** Controls keybinding lookup and migration. */
 export interface KeybindingsCreateOptions {
 	/** Default-profile agent directory whose keybindings are merged before profile-specific bindings. */
 	inheritedAgentDir?: string;
+	/** Do not write migrated bindings back to disk. */
+	readOnly?: boolean;
 }
 
 /** Old unqualified action names → their namespaced ids. */
@@ -204,14 +206,14 @@ function inheritedAgentDirOf(agentDir: string, options: KeybindingsCreateOptions
 /**
  * The user bindings for `agentDir`: its own file over the default profile's
  * (when a named profile is active or `options.inheritedAgentDir` is given).
- * Only `agentDir`'s file is migrated on disk; the inherited one is read-only.
+ * Only `agentDir`'s file is migrated on disk, unless `readOnly` is set.
  */
 export function loadKeybindingsConfig(
 	agentDir: string,
 	options: KeybindingsCreateOptions = {},
 ): { config: KeybindingsConfig; profilePath: string; inheritedPath: string | undefined } {
 	const own = configPaths(agentDir);
-	const profile = loadKeybindingsFile(own.readPath, own.writeBackPath);
+	const profile = loadKeybindingsFile(own.readPath, options.readOnly ? undefined : own.writeBackPath);
 	const inheritedDir = inheritedAgentDirOf(agentDir, options);
 	if (!inheritedDir) return { config: profile.config, profilePath: profile.persistedPath, inheritedPath: undefined };
 	// A named-profile process never writes migration output into the default profile's dir;

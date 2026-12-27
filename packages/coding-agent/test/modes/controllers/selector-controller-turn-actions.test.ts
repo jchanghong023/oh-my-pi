@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { ShowStatusOptions } from "@oh-my-pi/pi-coding-agent/modes/view-model/chrome/status-notice";
@@ -40,13 +41,22 @@ function harness(draft = "") {
 		leaf = id in prompts ? (target.parentId ?? "") : id;
 		return { cancelled: false, editorText: prompts[id] };
 	});
+	const session = {
+		navigateTree,
+		isBusyForSnapshot: false,
+		isSessionTransitioning: false,
+		abortForRewind: async () => {},
+	};
 	const ctx = {
+		settings: Settings.isolated(),
 		sessionManager: {
+			getSessionId: () => "session",
 			getBranch: () => branch,
 			getEntry: (id: string) => branch.find(e => e.id === id),
 			getLeafId: () => leaf,
 		},
-		session: { navigateTree, isBusyForSnapshot: false, abortForRewind: async () => {} },
+		session,
+		viewSession: session,
 		eventController: { resetTranscriptAnchors: () => {} },
 		statusLine: { refresh: () => {} },
 		cancelGoalContinuation: () => {},
@@ -75,6 +85,7 @@ function harness(draft = "") {
 		truncateTranscriptFromMessage: () => false,
 		renderInitialMessages: vi.fn(async () => {}),
 		reloadTodos: vi.fn(async () => {}),
+		shell: { native: () => true },
 		showStatus: (message: string, options?: ShowStatusOptions) => {
 			statuses.push([message, options]);
 			if (message === "Rewind undone") undone.resolve();

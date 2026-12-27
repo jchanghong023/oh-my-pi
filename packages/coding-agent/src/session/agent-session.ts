@@ -7120,7 +7120,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				!ttsrAbortPendingAtAgentEnd &&
 				generation === this.#promptGeneration &&
 				!this.#costGate.check() &&
-				this.#recovery.continueBoundedAnswer(msg)
+				this.#recovery.continueBoundedAnswer(msg, settledMessages)
 			) {
 				maintenanceRoute("bounded-answer-continue");
 				endLoop({ continuing: true });

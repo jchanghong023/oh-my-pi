@@ -561,9 +561,10 @@ export class AgentRegistry implements AgentRegistryApi {
 	detachSession(id: string, expected?: AgentRefExpectation): boolean {
 		const ref = this.#refs.get(id);
 		if (!ref || !this.#matchesExpected(ref, expected)) return false;
-		if (ref.kind === "sub" && ref.session) {
+		const sessionId = ref.session?.sessionManager?.getSessionId?.();
+		if (ref.kind === "sub" && ref.session && sessionId !== undefined && ref.session.instanceKey !== undefined) {
 			ref.detachedSessionIdentity = {
-				id: ref.session.sessionManager.getSessionId(),
+				id: sessionId,
 				instanceKey: ref.session.instanceKey,
 			};
 		}

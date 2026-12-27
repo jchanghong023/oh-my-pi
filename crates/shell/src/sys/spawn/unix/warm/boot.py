@@ -330,6 +330,12 @@ def _omp_warm():
         text.mode = "w" if write else "r"
         return text
 
+    # Linux libffi can keep a descriptor for allocating ctypes callbacks.
+    # Hiding it by closing or replacing it would break later callbacks.
+    # A clean spare has stdio, the control socket, and the listing fd.
+    if not darwin and len(os.listdir("/proc/self/fd")) > 5:
+        return
+
     models = (sys.stdin, sys.stdout, sys.stderr)
     ctl = _socket.socket(fileno=3)
     retitle([b"omp: idle interpreter"])

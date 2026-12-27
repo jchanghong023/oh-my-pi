@@ -34,8 +34,20 @@ async function probe(root: string, source: string, offline = true) {
 	return JSON.parse(stdout);
 }
 
-async function privateRoot(base = os.tmpdir()) {
-	const dir = await fs.mkdtemp(path.join(base, "omp-log-location-"));
+async function persistentTempBase(): Promise<string> {
+	for (const base of [os.tmpdir(), os.homedir(), process.cwd()]) {
+		try {
+			const stats = await fs.statfs(base);
+			if (process.platform !== "linux" || stats.type !== 0x01021994) return base;
+		} catch {
+			// Try the next candidate when the directory is unavailable.
+		}
+	}
+	return os.tmpdir();
+}
+
+async function privateRoot(base?: string) {
+	const dir = await fs.mkdtemp(path.join(base ?? (await persistentTempBase()), "omp-log-location-"));
 	return { dir, [Symbol.asyncDispose]: () => fs.rm(dir, { recursive: true, force: true }) };
 }
 

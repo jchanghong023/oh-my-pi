@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
 import { isEnoent, logger, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
@@ -41,6 +42,19 @@ async function logLines(file: string): Promise<string[]> {
 
 function daemonEnv(root: TempDir, level = "warn"): Record<string, string> {
 	return { OMP_CONFIG_ROOT: root.path(), PI_TEST_RUNTIME: "", OMP_LOG_LEVEL: level, OMP_OFFLINE: "0" };
+}
+
+async function persistentTempBase(): Promise<string> {
+	const temp = os.tmpdir();
+	if (process.platform !== "linux") return temp;
+	// Intranet error logs intentionally reject tmpfs, which may host the OS temp directory.
+	for (const base of [temp, os.homedir(), process.cwd()]) {
+		const stats = await fs.statfs(base).catch(error => {
+			if (!isEnoent(error)) throw error;
+		});
+		if (stats && stats.type !== 0x01021994) return base;
+	}
+	throw new Error("Registered-session log test requires a non-tmpfs volume");
 }
 
 test("routes level, sender PID and session to only the profile bound in the daemon hello", async () => {
@@ -87,7 +101,8 @@ test("routes level, sender PID and session to only the profile bound in the daem
 }, 10_000);
 
 test("routes registered custom-session errors without trusting arbitrary paths or other profiles' markers", async () => {
-	await using root = await TempDir.create("omp-custom-log");
+	const base = await persistentTempBase();
+	await using root = await TempDir.create(path.join(base, "omp-custom-log"));
 	const { daemon } = await TestDaemon.start({ env: daemonEnv(root) });
 	const file = root.join("selected-session", "chat.jsonl");
 	const orphan = root.join("unregistered", "chat.jsonl");
@@ -130,7 +145,7 @@ test("routes registered custom-session errors without trusting arbitrary paths o
 
 		// A second daemon can use the same profile name and session directory without
 		// reading or writing the first daemon's runtime log.
-		await using other = await TempDir.create("omp-custom-log-other");
+		await using other = await TempDir.create(path.join(base, "omp-custom-log-other"));
 		const second = await TestDaemon.start({ env: daemonEnv(other) });
 		try {
 			const config = other.join("profiles", "alpha");

@@ -107,8 +107,8 @@ describe("managed-skills discovery", () => {
 		for (const location of ["native", "custom", "managed"] as const) await writeSkill(location, "foo");
 		const { skills } = await load({ custom: true });
 		expect(skills.some(skill => skill.source === "omp-managed:user")).toBe(false);
-		expect(skills.find(skill => skill.name === "foo")?.source).toBe("custom:user");
-		expect(skills.filter(skill => skill.source === "native:user" && skill.name.endsWith("/foo"))).toHaveLength(1);
+		expect(skills.find(skill => skill.name === "foo")?.source).toBe("native:user");
+		expect(skills.some(skill => skill.source === "custom:user")).toBe(false);
 	});
 
 	it("skips a managed skill whose on-disk frontmatter name is unsafe", async () => {

@@ -12,7 +12,7 @@ import { git, initRepo } from "./helpers/tcodingagen38";
 describe("commit draft output in eval", () => {
 	const sandbox = evalToolSandbox("commit-draft-output");
 	const start = async (language: "js" | "py") => {
-		const session = sandbox.session();
+		const session = sandbox.session({ "commit.enabled": true });
 		const cwd = session.cwd;
 		await initRepo(cwd);
 		const prelude = createCommitPrelude(session);

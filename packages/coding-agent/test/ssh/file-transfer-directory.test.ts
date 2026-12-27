@@ -61,8 +61,11 @@ describe.skipIf(process.platform === "win32")("SSH structured directory transpor
 
 	it("cancels an in-flight directory transfer without returning a partial listing", async () => {
 		const controller = new AbortController();
-		vi.spyOn(connectionManager, "buildRemoteCommand").mockResolvedValue(["--fixture", "sleep 30"]);
+		// Keep the fake SSH command in one process: a fork racing cancellation can leave a sleeper holding stdout.
+		vi.spyOn(connectionManager, "buildRemoteCommand").mockResolvedValue(["--fixture", "exec sleep 30"]);
 		onSpawn = () => controller.abort(new Error("directory transfer cancelled"));
-		await expect(listRemoteDir(target, fixture, { signal: controller.signal })).rejects.toThrow(/cancel|abort/i);
+		await expect(listRemoteDir(target, fixture, { signal: controller.signal })).rejects.toThrow(
+			"directory transfer cancelled",
+		);
 	});
 });

@@ -16,6 +16,7 @@
 - On Linux intranet, grammar installation and loading agree on the persistent fallback when either native or grammar cache directories in shared memory are unavailable.
 - On Windows, direnv preserves separate PATH entries and drive letters when adding or removing directories.
 - PTY launch failures identify the executable that could not be started.
+- Python commands start normally on Linux when preloading would expose extra file descriptors to the script.
 - Built-in `rsync` keeps a completed transfer's result if cancellation arrives after that result is decided.
 - Non-Git isolation patches apply correctly when unchanged files have newer timestamps.
 - Standalone binaries can embed only the requested x64 addon variant; Linux release packages use the glibc 2.17 baseline, Windows the modern addon.

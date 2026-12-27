@@ -131,6 +131,9 @@
 
 ### Fixed
 
+- `omp mv` no longer leaves a recreated source directory when a live session's model cache was stored inside the moved project.
+- OMP identifies a Chrome relay launcher with execute-only permissions even when OMP runs as root.
+- 启动或恢复会话时，不再重复清理终端滚动历史；欢迎页从首屏起按当前配置显示快捷键提示。
 - 直接设置或排队接力的监督目标会保留原文，包括边界空白和模型选择器。
 - 暂停 `/goal-autopilot` 后切回会话，原先启用的 `ask` 可以继续使用。
 - `--max-context` 不再把按要求只列出标题的完整回复当成截断而自动续答。
@@ -146,6 +149,7 @@
 - `--pi` 手动调用技能后可读取该技能的附属文件；恢复需求模式的查证工作者时仍按本次启动的只读知识库权限运行。
  - `--max-context` 下，回答达到输出上限或查完资料只写出多行标题时自动接着回答，无需手动发送“继续”。
 - `--max-context` 自动压缩改用其他方式成功后不再误裁剪下一次请求；持续重试中遇到新错误时仍可按配置切换模型。
+- `omp gc` reports statistics database failures under `stats cleanup:` and identifies the database that could not be cleaned.
 - On Windows, `bun run devNoRust` skips project launchers in `node_modules` and uses the installed OMP executable’s native addon even when several builds share a release version.
 - Write errors identify the target path when it is a directory, including when a batch fails after earlier writes.
 - Live Bash progress no longer resends an unchanged frame after a stale revision read.

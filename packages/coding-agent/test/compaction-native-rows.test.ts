@@ -12,7 +12,7 @@ import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storag
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { FakeTern } from "../../tui/test/native/fake-tern";
-import { cfgDisplayCollapseCompacted } from "../src/modes/settings";
+import { cfgDisplayCollapseCompacted, cfgDisplayToolActivity } from "../src/modes/settings";
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal } from "./helpers/mode-terminal";
 import { nativeShell } from "./helpers/native-shell";
@@ -164,8 +164,8 @@ describe("compaction in Tern", () => {
 
 	it("restores an evicted compact run in collapsed history", async () => {
 		cfgDisplayCollapseCompacted.set(Settings.instance, true);
-		// Concise rows stand in one wrapper node, which Tern evicts whole.
-		mode.toolActivity = "concise";
+		// Tern applies the configured display mode when it connects. Concise rows share one evictable wrapper.
+		cfgDisplayToolActivity.set(session.settings, "concise");
 		const calls = ["first-pattern", "second-pattern"].map((pattern, i) => ({
 			type: "toolCall" as const,
 			id: `grep-${i}`,
