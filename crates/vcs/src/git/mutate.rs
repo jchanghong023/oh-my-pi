@@ -4267,6 +4267,11 @@ mod tests {
 	fn detach_git_dir_does_not_mutate_when_index_snapshot_fails() {
 		use std::os::unix::fs::PermissionsExt;
 
+		// SAFETY: `geteuid` only reads this process's effective user ID.
+		if unsafe { libc::geteuid() } == 0 {
+			eprintln!("skipped: root can read a mode-000 index, so the refusal cannot arise");
+			return;
+		}
 		let (temp, repo) = fixture();
 		let linked = temp.path().join("../linked-unreadable-index");
 		let _ = fs::remove_dir_all(&linked);
