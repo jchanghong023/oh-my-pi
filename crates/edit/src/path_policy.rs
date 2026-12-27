@@ -194,6 +194,37 @@ impl PathPolicy {
 		lexical_absolute(Path::new(&expanded), &self.cwd)
 	}
 
+	/// Reject a `..` after a link before trusting the lexically staged path.
+	fn can_collapse_document_parents(&self, display: &str) -> bool {
+		let expanded = expand_path(display, &self.home_dir);
+		let path = Path::new(&expanded);
+		let parts = path.components();
+		if !parts.clone().any(|part| part == Component::ParentDir) {
+			return true;
+		}
+		let mut current = if path.is_absolute() {
+			PathBuf::new()
+		} else {
+			self.cwd.clone()
+		};
+		for part in parts {
+			if part == Component::ParentDir {
+				let Ok(real) = std::fs::canonicalize(&current) else {
+					return false;
+				};
+				if !same_physical_path(&strip_windows_verbatim_path(real), &current)
+					|| !std::fs::symlink_metadata(&current).is_ok_and(|entry| entry.is_dir())
+				{
+					return false;
+				}
+				current.pop();
+			} else {
+				current.push(part.as_os_str());
+			}
+		}
+		true
+	}
+
 	/// Enforce plan-mode write restrictions: renames and deletes are refused;
 	/// other writes are allowed only for URL targets whose host answer in
 	/// `urls` is plan-writable and for plain paths under
@@ -223,7 +254,9 @@ impl PathPolicy {
 		}
 		let display = unwrap_hashline_header_path(display);
 		let writable = match (self.address(display), document_target) {
-			(Address::Path, Some((mode, Location::Disk(path)))) => self.in_document_root(path, mode),
+			(Address::Path, Some((mode, Location::Disk(path)))) => {
+				self.can_collapse_document_parents(display) && self.in_document_root(path, mode)
+			},
 			(_, Some(_)) => false,
 			(Address::Url(url), None) => urls.get(url.as_ref()).is_some_and(UrlAnswer::plan_writable),
 			(Address::Path, None) => self.in_plan_writable_root(&self.resolve_path(display)),
@@ -281,12 +314,22 @@ impl PathPolicy {
 				return false;
 			};
 			let mut parts = relative.components();
-			let Some(Component::Normal(_)) = parts.next() else {
+			let Some(Component::Normal(ir)) = parts.next() else {
 				return false;
 			};
 			match (mode, parts.next(), parts.next(), parts.next()) {
 				(DocumentMode::Requirements, Some(Component::Normal(name)), None, None) => {
 					fixed_name_eq(name, "requirements.md")
+						&& absolute
+							.parent()
+							.and_then(Path::file_name)
+							.is_some_and(|authored| {
+								authored == ir
+									|| (cfg!(windows)
+										&& authored
+											.as_encoded_bytes()
+											.eq_ignore_ascii_case(ir.as_encoded_bytes()))
+							})
 				},
 				(DocumentMode::Solution, Some(Component::Normal(name)), None, None) => {
 					fixed_name_eq(name, "sr-dependencies.json")
@@ -301,7 +344,10 @@ impl PathPolicy {
 					.any(|fixed| fixed_name_eq(name, fixed)),
 				_ => false,
 			}
-		})
+		}) && match omp_vfs::BlockingFs::native().metadata(&target) {
+			Ok(metadata) => metadata.is_file() && metadata.nlink() == Some(1),
+			Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+		}
 	}
 
 	/// Whether hashline tag recovery may rebind a missing `authored` path onto

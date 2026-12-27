@@ -2,6 +2,7 @@ import { expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { LeanSessionKit } from "../helpers/sdk-lean-session";
 
 const relativeTarget = "docs/areq/draft_A/requirements.md";
@@ -73,6 +74,19 @@ it("uses the Git root for native requirements writes and rejects other roots", a
 		await expect(write.execute("deny-absolute-parent", { path: requested, content: before })).rejects.toThrow(
 			requirementsRefusal,
 		);
+	}
+	const otherDir = path.join(openspec, "nested");
+	await fs.mkdir(otherDir);
+	await fs.symlink(otherDir, path.join(path.dirname(draft), "linked"), linkType);
+	const ambiguous = "../docs/areq/draft_A/linked/../requirements.md";
+	await expect(write.execute("deny-linked-parent-write", { path: ambiguous, content: before })).rejects.toThrow(
+		requirementsRefusal,
+	);
+	if (process.platform !== "win32") {
+		await expect(
+			edit.execute("deny-linked-parent-edit", { input: patch([ambiguous, after.trim(), before.trim()]) }),
+		).rejects.toThrow(requirementsRefusal);
+		expect(await fs.readFile(outside, "utf8")).toBe(before);
 	}
 	expect(await fs.readFile(draft, "utf8")).toBe(after);
 	await expect(fs.access(path.join(openspec, "IR-1"))).rejects.toHaveProperty("code", "ENOENT");
@@ -181,6 +195,99 @@ it.skipIf(process.platform === "win32")(
 		await write.execute("update-archive-looking-draft", { path: draft, content: after });
 		expect(await fs.readFile(kit.dir.join(draft), "utf8")).toBe(after);
 		await expect(fs.access(kit.dir.join("docs/areq/draft.zip"))).rejects.toHaveProperty("code", "ENOENT");
+	},
+);
+
+it.skipIf(process.platform === "win32")(
+	"refuses to save a requirements draft into an archive member address",
+	async () => {
+		await using kit = new LeanSessionKit("@omp-requirements-archive-member-");
+		const archive = kit.dir.join("docs/areq/draft.zip");
+		const member = "review/requirements.md";
+		const draft = `docs/areq/draft.zip:${member}`;
+		await fs.mkdir(path.dirname(archive), { recursive: true });
+		await writeArchive(archive, "zip", [[member, before]]);
+		const session = await kit.start({ hasUI: false, settings: Settings.isolated({ "tools.approvalMode": "yolo" }) });
+		session.setVibeModeState({ enabled: true, workModeId: "requirements" });
+		await session.activateVibeTools(["read"], "requirements");
+		const write = session.getToolByName("write")!;
+		const read = session.getToolByName("read")!;
+
+		expect((await read.execute("read-archive-draft", { path: draft })).content[0]).toMatchObject({
+			text: expect.stringContaining(before.trim()),
+		});
+		await expect(write.execute("refuse-archive-draft", { path: draft, content: after })).rejects.toThrow(
+			"archive members cannot be written",
+		);
+		await expect(fs.access(kit.dir.join("docs/areq/draft.zip:review"))).rejects.toHaveProperty("code", "ENOENT");
+		expect((await read.execute("read-unchanged-archive-draft", { path: draft })).content[0]).toMatchObject({
+			text: expect.stringContaining(before.trim()),
+		});
+	},
+);
+
+it("keeps a requirements save from being redirected to another IR", async () => {
+	await using kit = new LeanSessionKit("@omp-requirements-other-ir-");
+	const requested = "docs/areq/IR-A/requirements.md";
+	const other = kit.dir.join("docs/areq/IR-B");
+	const otherDraft = path.join(other, "requirements.md");
+	await fs.mkdir(other, { recursive: true });
+	await fs.writeFile(otherDraft, before);
+	await fs.symlink(other, kit.dir.join("docs/areq/IR-A"), process.platform === "win32" ? "junction" : "dir");
+	const session = await kit.start({
+		hasUI: false,
+		settings: Settings.isolated({ "tools.approvalMode": "yolo", "edit.mode": "apply_patch" }),
+	});
+	session.setVibeModeState({ enabled: true, workModeId: "requirements" });
+	await session.activateVibeTools(["read"], "requirements");
+	const write = session.getToolByName("write")!;
+	const edit = session.getToolByName("edit")!;
+
+	await expect(write.execute("refuse-redirected-save", { path: requested, content: after })).rejects.toThrow(
+		"resolves to a different IR directory",
+	);
+	expect(await fs.readFile(otherDraft, "utf8")).toBe(before);
+	await expect(
+		edit.execute("refuse-redirected-edit", { input: patch([requested, before.trim(), after.trim()]) }),
+	).rejects.toThrow(requirementsRefusal);
+	expect(await fs.readFile(otherDraft, "utf8")).toBe(before);
+});
+
+it.each(["apply_patch", "magic"] as const)(
+	"refuses hard-linked documents before a %s edit batch is written",
+	async mode => {
+		await using kit = new LeanSessionKit("@omp-requirements-hardlink-");
+		const otherDraft = "docs/areq/IR-B/requirements.md";
+		const outside = kit.dir.join("unrelated.md");
+		await fs.mkdir(path.dirname(kit.dir.join(relativeTarget)), { recursive: true });
+		await fs.mkdir(path.dirname(kit.dir.join(otherDraft)), { recursive: true });
+		await fs.writeFile(outside, before);
+		await fs.link(outside, kit.dir.join(relativeTarget));
+		await fs.writeFile(kit.dir.join(otherDraft), before);
+		const session = await kit.start({
+			hasUI: false,
+			settings: Settings.isolated({ "tools.approvalMode": "yolo", "edit.mode": mode }),
+		});
+		session.setVibeModeState({ enabled: true, workModeId: "requirements" });
+		await session.activateVibeTools(["read"], "requirements");
+		const write = session.getToolByName("write")!;
+		const edit = session.getToolByName("edit")!;
+
+		if (mode === "apply_patch") {
+			await expect(write.execute("refuse-shared-save", { path: relativeTarget, content: after })).rejects.toThrow(
+				"hard links",
+			);
+			expect(await fs.readFile(outside, "utf8")).toBe(before);
+		}
+		const input =
+			mode === "apply_patch"
+				? patch([otherDraft, before.trim(), after.trim()], [relativeTarget, before.trim(), after.trim()])
+				: `# ${otherDraft}\n- Replace the draft.\n# ${relativeTarget}\n- Replace the draft.`;
+		await expect(edit.execute("refuse-shared-edit-batch", { input })).rejects.toThrow(
+			mode === "apply_patch" ? requirementsRefusal : "hard links",
+		);
+		expect(await fs.readFile(kit.dir.join(otherDraft), "utf8")).toBe(before);
+		expect(await fs.readFile(outside, "utf8")).toBe(before);
 	},
 );
 

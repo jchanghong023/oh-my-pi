@@ -43,6 +43,30 @@ function boundCardText(text: string): string {
 	return `${text.slice(0, cut > 0 ? cut : MAX_CHANGE_CARD_CHARS)}\n… (truncated)`;
 }
 
+/** Bounded edit-card diff, also used when a later LSP batch flush formats an edit. */
+export async function editChangePreview(
+	path: string,
+	before: string | Uint8Array,
+	after: string,
+): Promise<Pick<EditToolDetails, "diff" | "diffOmitted" | "firstChangedLine">> {
+	const preview =
+		before.length + after.length <= MAX_DIFF_INPUT_CHARS
+			? await editDiffPreview(
+					normalizeText(typeof before === "string" ? before : new TextDecoder().decode(before)),
+					normalizeText(after),
+					path,
+					MAX_DIFF_LINE_EDITS,
+				)
+			: null;
+	return preview
+		? {
+				diff: boundCardText(preview.diff),
+				diffOmitted: preview.diff.length > MAX_CHANGE_CARD_CHARS || undefined,
+				firstChangedLine: preview.firstChangedLine,
+			}
+		: { diff: "", diffOmitted: true };
+}
+
 /** One changed file's card and the length of its text (diff or written content). */
 interface ChangeCard {
 	dispatch: ToolCommandDispatch;
@@ -63,14 +87,8 @@ async function fileChangeCard({ path, before, after }: FileChange): Promise<Chan
 			chars: content.length,
 		};
 	}
-	const preview =
-		before.length + (after?.length ?? 0) <= MAX_DIFF_INPUT_CHARS
-			? await editDiffPreview(normalizeText(before), normalizeText(after ?? ""), path, MAX_DIFF_LINE_EDITS)
-			: null;
 	const deleted = after === null ? ({ op: "delete" } as const) : {};
-	const inner: EditToolDetails = preview
-		? { diff: boundCardText(preview.diff), firstChangedLine: preview.firstChangedLine, path, ...deleted }
-		: { diff: "", diffOmitted: true, path, ...deleted };
+	const inner: EditToolDetails = { path, ...deleted, ...(await editChangePreview(path, before, after ?? "")) };
 	return {
 		dispatch: { tool: "edit", mode: "execute", exitCode: 0, args: { path, ...deleted }, inner },
 		chars: inner.diff.length,

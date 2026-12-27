@@ -5,12 +5,13 @@ import { type CfgWriteDetails } from "./cfg-render";
 import type { FileDiagnosticsResult } from "./lsp";
 import type { OutputMeta } from "../output-meta-format";
 
-/** The batch's last edit/write records corrections to already emitted write results. */
-export interface FormattedWrite {
-	toolCallId: string;
-	resolvedPath: string;
-	filePreview: Pick<TruncationResult, "content" | "truncated"> | null;
-}
+type WriteFilePreview = Pick<TruncationResult, "content" | "truncated"> | null;
+
+/** The batch's last edit/write records corrections to earlier file previews. */
+export type FormattedWrite = { toolCallId: string; resolvedPath: string } & (
+	| { filePreview: WriteFilePreview }
+	| { diff: string; diffOmitted?: boolean; firstChangedLine?: number }
+);
 
 /** Details returned by the write tool for transcript rendering. */
 export interface WriteToolDetails {
@@ -22,7 +23,7 @@ export interface WriteToolDetails {
 	 * the (possibly cwd-relative) header path in an OSC 8 `file://` hyperlink. */
 	resolvedPath?: string;
 	/** Bounded preview of the final file text. Null denotes a known unchanged write. */
-	filePreview?: FormattedWrite["filePreview"];
+	filePreview?: WriteFilePreview;
 	formattedWrites?: FormattedWrite[];
 	message?: CoordinationDetails;
 	proc?: ProcWriteDetails;

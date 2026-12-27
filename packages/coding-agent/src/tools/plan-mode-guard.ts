@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, realpathSync, type Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
@@ -132,19 +132,19 @@ async function canCollapseDocumentParents(root: string, parts: string[]): Promis
 	}
 }
 
-/** Return the canonical target, or refuse it before any writes in the call. */
+/** Return the checked target and its metadata before any writes in the call. */
 export async function enforceDocumentWrite(
 	session: ToolSession,
 	{ root, mode }: DocumentWriteScope,
 	targetPath: string,
-): Promise<string> {
+): Promise<{ path: string; existing: Stats | undefined }> {
 	if (root !== null) {
 		const router = InternalUrlRouter.instance();
 		const normalized = router.normalize(unwrapHashlineHeaderPath(targetPath));
 		if (!router.canHandle(normalized)) {
 			let resolved: string | undefined;
 			try {
-				resolved = resolveToCwd(normalized, session.cwd);
+				resolved = resolveToCwd(normalized, session.cwd, true);
 			} catch {
 				// A target unavailable to the filesystem path resolver is not writable.
 			}
@@ -157,8 +157,24 @@ export async function enforceDocumentWrite(
 					!(win && parts.some(part => part !== "." && part !== ".." && /:|[. ]$/u.test(part))) &&
 					(!parts.includes("..") || (await canCollapseDocumentParents(parsedRoot, parts)))
 				) {
-					const target = await canonicalWritePath(path.resolve(resolved));
-					if (target && isDocumentWriteTarget(target, root, mode)) return target;
+					const authored = path.resolve(resolved);
+					const target = await canonicalWritePath(authored);
+					if (target && isDocumentWriteTarget(target, root, mode)) {
+						if (
+							mode === "requirements" &&
+							!equalWin32(path.basename(path.dirname(authored)), path.basename(path.dirname(target)))
+						) {
+							throw new ToolError("Requirements mode: the path resolves to a different IR directory.");
+						}
+						const existing = await fs.stat(target).catch(error => {
+							if (!isEnoent(error)) throw error;
+							return undefined;
+						});
+						if (existing?.isFile() && existing.nlink !== 1) {
+							throw new ToolError("Document mode: cannot write a file shared through hard links.");
+						}
+						return { path: target, existing };
+					}
 				}
 			}
 		}

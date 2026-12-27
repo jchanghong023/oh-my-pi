@@ -67,6 +67,7 @@ import { unwrapHashlineHeaderPath } from "./hashline-header-path";
 import { outputMeta } from "./output-meta";
 import { hasColumnTruncationClause, isColumnTruncationNotice } from "./output-meta-format";
 import { formatPathRelativeToCwd, probeLiteralPathExists, resolveToCwd, specialFileKind } from "./path-utils";
+import { resolveArchiveReadPath } from "./read-archive-path";
 import {
 	documentWriteError,
 	enforceDocumentWrite,
@@ -745,9 +746,19 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				if (!policy) await router.write(path, cleanContent);
 			}
 
-			// Restricted modes address only ordinary files, even when an IR or SR name resembles a selector.
-			const documentPath = documentScope ? await enforceDocumentWrite(this.session, documentScope, path) : undefined;
-			const archive = documentPath === undefined ? await this.#resolveArchiveWritePath(path, signal) : null;
+			const documentTarget = documentScope
+				? await enforceDocumentWrite(this.session, documentScope, path)
+				: undefined;
+			// A selector-shaped IR/SR name is legal unless read would route it to an archive member.
+			if (
+				documentTarget !== undefined &&
+				path.includes(":") &&
+				(!path.includes("?") || (await probeLiteralPathExists(path, this.session.cwd)) === "missing") &&
+				(await resolveArchiveReadPath(this.session, path, new Map(), signal))?.archiveSubPath
+			) {
+				throw new ToolError("Document mode: archive members cannot be written.");
+			}
+			const archive = documentTarget === undefined ? await this.#resolveArchiveWritePath(path, signal) : null;
 			if (archive) {
 				const op = archive.exists ? "update" : "create";
 				await enforcePlanModeWrite(this.session, archive.archivePath, { op, signal });
@@ -765,7 +776,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				return result;
 			}
 
-			const sqlite = documentPath === undefined ? await this.#resolveSqliteWritePath(path, signal) : null;
+			const sqlite = documentTarget === undefined ? await this.#resolveSqliteWritePath(path, signal) : null;
 			if (sqlite) {
 				await enforcePlanModeWrite(this.session, sqlite.sqlitePath, { op: "update", signal });
 				emitWriteProgress(cleanBytes, path, sqlite.absolutePath);
@@ -774,15 +785,15 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				return result;
 			}
 
-			if (documentPath === undefined) {
+			if (documentTarget === undefined) {
 				await assertNotReadSelectorMisfire(path, cleanContent, this.session.cwd);
 				await enforcePlanModeWrite(this.session, path, { op: "create", signal });
 			}
-			const absolutePath = documentPath ?? (await resolvePlanPath(this.session, path, signal));
+			const absolutePath = documentTarget?.path ?? (await resolvePlanPath(this.session, path, signal));
 			// A located URL write keeps its URL identity in progress, results, and the hashline header.
 			const displayPath = target ? path : formatPathRelativeToCwd(absolutePath, this.session.cwd);
 
-			const existing = await fs.stat(absolutePath).catch(() => undefined);
+			const existing = documentTarget ? documentTarget.existing : await fs.stat(absolutePath).catch(() => undefined);
 			if (existing?.isDirectory()) {
 				if (target) throw new ToolError(`${target.url.protocol}// URL must resolve to a file: ${path}`);
 				throw new ToolError(`Cannot write '${displayPath}': target is a directory.`);
@@ -822,7 +833,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			emitWriteProgress(writeBytes, displayPath, absolutePath);
 
 			const before = this.session.recordFileChange ? await readSnapshot(absolutePath) : undefined;
-			const filePreview = (text: string): FormattedWrite["filePreview"] => {
+			const filePreview = (text: string) => {
 				if (before?.text === text) return null;
 				const { content, truncated } = truncateHead(text);
 				return { content, truncated: truncated === true };
@@ -896,7 +907,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				batchRequest && {
 					...batchRequest,
 					formattedWrites,
-					writePreview: text => ({ toolCallId, resolvedPath: absolutePath, filePreview: filePreview(text) }),
+					previewAfterFormat: text => ({ toolCallId, resolvedPath: absolutePath, filePreview: filePreview(text) }),
 					onFormatted: (formattedFrom, formatted) => {
 						if (!before) return;
 						this.session.recordFileChange?.({

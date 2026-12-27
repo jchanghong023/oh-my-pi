@@ -163,7 +163,7 @@ export async function writethroughNoop(
 
 interface PendingWritethrough {
 	dst: string;
-	writePreview?: LspWritethroughBatchRequest["writePreview"];
+	previewAfterFormat?: LspWritethroughBatchRequest["previewAfterFormat"];
 	file?: BunFile;
 	changeType: FileChangeType;
 	/**
@@ -191,8 +191,8 @@ export type WritethroughFormatHook = (before: string, after: string) => void;
 interface LspWritethroughBatchRequest {
 	id: string;
 	flush: boolean;
-	/** Earlier writes provide the preview builder; the flushing call collects only changed previews. */
-	writePreview?: (text: string) => FormattedWrite;
+	/** Earlier tools provide the preview builder; the flushing call collects only changed previews. */
+	previewAfterFormat?: (text: string) => FormattedWrite | Promise<FormattedWrite>;
 	formattedWrites?: FormattedWrite[];
 	/** Runs when a flush other than this call's own formats this call's file. */
 	onFormatted?: WritethroughFormatHook;
@@ -757,9 +757,9 @@ async function flushWritethroughBatch(
 		);
 		finalContents.set(entry.dst, diag.finalContent);
 		if (diag.formatted) {
-			// Only refresh the earlier call's preview when its own bytes were formatted.
-			if (entry.writePreview && content === entry.content) {
-				formattedWrites?.push(entry.writePreview(diag.finalContent));
+			// Only refresh a call's preview when its own bytes were formatted.
+			if (formattedWrites && entry.previewAfterFormat && content === entry.content) {
+				formattedWrites.push(await entry.previewAfterFormat(diag.finalContent));
 			}
 			// The requested entry's caller journals its own final bytes from the returned result.
 			if (entry.dst === requestedDst) requestedFormatted = true;
@@ -837,7 +837,7 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 			file,
 			changeType,
 			content,
-			writePreview: batch.writePreview,
+			previewAfterFormat: batch.previewAfterFormat,
 			onFormatted: batch.onFormatted,
 		});
 		if (!batch.flush) {

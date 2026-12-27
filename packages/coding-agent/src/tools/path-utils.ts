@@ -336,8 +336,8 @@ export function isInternalUrlPath(filePath: string): boolean {
  * filesystem root is almost never what they intended. A shell `cd` target is
  * not a tool input: use {@link resolveShellDirectory}.
  */
-export function resolveToCwd(filePath: string, cwd: string): string {
-	return resolveDirectory(filePath, cwd, true);
+export function resolveToCwd(filePath: string, cwd: string, preserveParents = false): string {
+	return resolveDirectory(filePath, cwd, true, preserveParents);
 }
 
 /**
@@ -350,11 +350,15 @@ export function resolveShellDirectory(filePath: string, cwd: string): string {
 	return resolveDirectory(filePath, cwd, false);
 }
 
-function resolveDirectory(filePath: string, cwd: string, aliasWorkspaceRoot: boolean): string {
+function resolveDirectory(filePath: string, cwd: string, aliasWorkspaceRoot: boolean, preserveParents = false): string {
 	const expanded = normalizeWindowsDriveAliasPath(expandPath(filePath));
 	assertNotInternalUrl(expanded, filePath);
 	if (aliasWorkspaceRoot && /^\/+$/.test(expanded)) return cwd;
 	if (path.isAbsolute(expanded)) return expanded;
+	// Document writes check the filesystem entries that `..` would traverse.
+	if (preserveParents && expanded.split(process.platform === "win32" ? /[/\\]/u : "/").includes("..")) {
+		return `${cwd}${path.sep}${expanded}`;
+	}
 	return path.resolve(cwd, expanded);
 }
 

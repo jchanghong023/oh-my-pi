@@ -39,7 +39,7 @@ import {
 	shellDeadlineSeconds,
 } from "@oh-my-pi/pi-ai/providers/cursor-pi-args";
 import { editDiffString } from "@oh-my-pi/pi-natives";
-import { isEnoent, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import { cfgJudgmentAttemptTimeoutMs } from "./config/model-settings";
 import type { Settings } from "./config/settings";
 import { cursorMcpPrefersReplaceEdit, normalizeCursorReplaceArgs } from "./cursor-replace-args";
@@ -479,23 +479,28 @@ async function materializeEdit(
 	const written = await executeNativeTool(withoutEvents(options), "write", toolCallId, { path: pathArg, content });
 	const result: ToolResultMessage = { ...written, toolName: "edit" };
 	if (!written.isError && absolutePath !== undefined) {
-		const writeDetails =
-			typeof written.details === "object" && written.details !== null ? written.details : undefined;
+		const writeDetails = isRecord(written.details) ? written.details : undefined;
 		const resolvedPath =
 			writeDetails && "resolvedPath" in writeDetails && typeof writeDetails.resolvedPath === "string"
 				? writeDetails.resolvedPath
 				: absolutePath;
 		const checkoutNotice = createCheckoutNotice(cwd)?.({ path: resolvedPath, followSymlinks: true });
-		if (before !== undefined) {
-			// `write` restores the file's CRLF and BOM, so compare both sides as `edit` does.
-			const { diff, firstChangedLine } = editDiffString(
-				normalizeToLF(stripBom(before).text),
-				normalizeToLF(stripBom(content).text),
-				resolvedPath,
-			);
+		const preview = writeDetails?.filePreview;
+		if (before !== undefined && preview !== null) {
+			// Compare the final text (not the submitted replacement), using the edit tool's normalization.
+			const finalText = isRecord(preview) && typeof preview.content === "string" ? preview.content : content;
+			const diffOmitted = isRecord(preview) && preview.truncated === true;
+			const { diff, firstChangedLine } = diffOmitted
+				? { diff: "", firstChangedLine: undefined }
+				: editDiffString(
+						normalizeToLF(stripBom(before).text),
+						normalizeToLF(stripBom(finalText).text),
+						resolvedPath,
+					);
 			const details: EditToolDetails = {
 				...writeDetails,
 				diff,
+				diffOmitted: diffOmitted || undefined,
 				firstChangedLine,
 				path: resolvedPath,
 				...(checkoutNotice ? { checkoutNotice } : {}),
@@ -637,7 +642,10 @@ async function executeDelete(
 		fs.rmSync(absolutePath);
 		const sizeText = fileStat.size ? ` (${fileStat.size} bytes)` : "";
 		const message = `Deleted ${pathArg}${sizeText}`;
-		result = { content: [{ type: "text", text: message }], details: { fileSize: fileStat.size } };
+		result = {
+			content: [{ type: "text", text: message }],
+			details: { fileSize: fileStat.size, path: absolutePath, op: "delete", diff: "" },
+		};
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		result = buildToolErrorResult(message);

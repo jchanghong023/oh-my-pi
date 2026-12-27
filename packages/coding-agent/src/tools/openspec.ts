@@ -238,8 +238,11 @@ export class OpenSpecTool implements AgentTool<typeof openSpecSchema, unknown> {
 		const effect = this.effect(parsed);
 		const approvedTargets = isRecord(params) ? this.#approvalTargets.get(params) : undefined;
 		assertPlanModeWritable(this.session, effect);
-		const earlier = earlierCalls(context, signal, OBSERVED_BY[effect]);
-		if (earlier) await earlier;
+		// The approval wrapper waits before binding targets; direct callers still wait here.
+		if (!isRecord(params) || !this.#approvalTargets.has(params)) {
+			const earlier = earlierCalls(context, signal, OBSERVED_BY[effect]);
+			if (earlier) await earlier;
+		}
 		signal?.throwIfAborted();
 		// A mode switch (e.g. ACP) can land while waiting for earlier calls of the batch; recheck live state.
 		assertPlanModeWritable(this.session, effect);

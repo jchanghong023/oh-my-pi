@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { AgentMessage, AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import * as ai from "@oh-my-pi/pi-ai";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
+import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import { CompactFileDiff, type CompactDiffContext } from "@oh-my-pi/pi-coding-agent/modes/compact-file-diff";
 import type { ToolExecutionUpdateEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -246,6 +248,73 @@ describe("CompactFileDiff live rendering", () => {
 		},
 	);
 
+	it("drops a reverted edit from the live and restored batch after a different file flushes formatting", async () => {
+		initTheme();
+		using tmp = TempDir.createSync("compact-format-edit-");
+		const session = toolSession(tmp.path(), {
+			enableLsp: true,
+			settings: Settings.isolated({
+				"lsp.enabled": true,
+				"lsp.formatOnWrite": true,
+				"lsp.diagnosticsOnWrite": false,
+				"lsp.diagnosticsOnEdit": false,
+			}),
+		});
+		const original = "const value = 1;\n";
+		const submitted = "const value=1;\n";
+		await Bun.write(tmp.join("first.ts"), original);
+		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
+		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([
+			[
+				"formatter",
+				{
+					command: "test-formatter",
+					fileTypes: ["ts"],
+					rootMarkers: [],
+					createClient: () => ({
+						format: async (_path, content) => (content === submitted ? original : content),
+						lint: async () => [],
+					}),
+				},
+			],
+		]);
+		const toolCalls = [
+			{ id: "first", name: "edit" },
+			{ id: "last", name: "write" },
+		];
+		const context = (index: number) =>
+			({ toolCall: { batchId: tmp.path(), index, total: 2, toolCalls } }) as AgentToolContext;
+		const messages: AgentMessage[] = [{ role: "user", content: "Edit and write files", timestamp: 1 }];
+		const live = makeDiff(() => 30, messages);
+		const first = await new EditTool(session, "replace").execute(
+			"first",
+			{ path: "first.ts", old_string: original.trim(), new_string: submitted.trim() },
+			undefined,
+			undefined,
+			context(0),
+		);
+		const start = { type: "tool_execution_end", toolCallId: "first", toolName: "edit", result: first } as const;
+		deliver(live, start);
+		messages.push(resultMessage(start, 2));
+		expect(text(live)).toContain("const value=1;");
+		const last = await new WriteTool(session).execute(
+			"last",
+			{ path: "last.ts", content: "const other = 2;" },
+			undefined,
+			undefined,
+			context(1),
+		);
+		const end = { type: "tool_execution_end", toolCallId: "last", toolName: "write", result: last } as const;
+		deliver(live, end);
+		expect(await Bun.file(tmp.join("first.ts")).text()).toBe(original);
+		expect(text(live)).not.toContain("first.ts");
+		expect(text(live)).toContain("const other = 2;");
+		messages.push(resultMessage(end, 3));
+		const replay = makeDiff(() => 30, messages);
+		replay.restore(structuredClone(messages));
+		expect(text(replay)).toBe(text(live));
+	});
+
 	it("distinguishes partial totals from writes and keeps the current file visible while paging", () => {
 		initTheme();
 		let available = 1;
@@ -257,12 +326,14 @@ describe("CompactFileDiff live rendering", () => {
 			result: { content: [], details: { resolvedPath: "second.ts", filePreview: { content: "line\n".repeat(20) } } },
 		});
 		expect(text(diff)).toContain("修改 1 · 写入 1 +1/-1（部分统计）");
+		expect(Bun.stripANSI(diff.render(10)[0]!)).toContain("2 项变更");
 		available = 4;
 		diff.toggle();
 		expect(text(diff)).toContain("first.ts · 1/2");
 		diff.handleKey("end");
 		expect(text(diff)).toContain("second.ts · 2/2 · 21–23/23 · 整批 28–30/30 · PgUp/PgDn · Esc");
 		expect(Bun.stripANSI(diff.render(40).at(-1)!)).toContain("second.ts · 2/2 · 21–23/23 · Esc");
+		expect(Bun.stripANSI(diff.render(20).at(-1)!)).toContain("second.ts");
 	});
 	it("draws the upstream card by default and caps it to the rows", () => {
 		initTheme();
@@ -532,7 +603,10 @@ describe("CompactFileDiff live rendering", () => {
 		expect(text(replay)).toBe(current);
 	});
 
-	it("shows a filename and an omission notice for oversized diffs live and on rebuild", async () => {
+	it.each([
+		["line count", "old\n".repeat(130), "new\n".repeat(130), "已省略差异预览"],
+		["text size", "x".repeat(70 * 1024) + "\n", "new\n", "差异预览已截断"],
+	])("does not total an oversized diff (%s) live or on rebuild", async (_kind, before, after, notice) => {
 		initTheme();
 		const prompt: AgentMessage = { role: "user", content: "Replace the file", timestamp: 1 };
 		const result: ToolResultMessage<BashToolDetails> = {
@@ -542,9 +616,10 @@ describe("CompactFileDiff live rendering", () => {
 			isError: false,
 			content: [],
 			timestamp: 2,
-			details: { changes: [await fileChangeDispatch("large-file.ts", "old\n".repeat(130), "new\n".repeat(130))] },
+			details: { changes: [await fileChangeDispatch("large-file.ts", before, after)] },
 		};
-		const live = makeDiff(() => 10, [prompt]);
+		let rows = 1;
+		const live = makeDiff(() => rows, [prompt]);
 		deliver(live, {
 			type: "tool_execution_end",
 			toolCallId: result.toolCallId,
@@ -552,12 +627,15 @@ describe("CompactFileDiff live rendering", () => {
 			result,
 			isError: false,
 		});
-		const shown = text(live);
-		expect(shown).toContain("large-file.ts");
-		expect(shown).toContain("已省略差异预览");
-		const rebuilt = makeDiff(() => 10, [prompt, result]);
+		const rebuilt = makeDiff(() => rows, [prompt, result]);
 		rebuilt.restore([prompt, result]);
-		expect(text(rebuilt)).toBe(shown);
+		for (const view of [live, rebuilt]) {
+			expect(text(view)).toContain("修改 large-file.ts");
+			expect(text(view)).not.toMatch(/\+\d+\/-\d+/);
+		}
+		rows = 10;
+		expect(text(live)).toContain(notice);
+		expect(text(rebuilt)).toBe(text(live));
 	});
 
 	it("shows nested edits and Bash and Eval filesystem diffs once in live and rebuilt views", async () => {
@@ -691,13 +769,126 @@ describe("CompactFileDiff live rendering", () => {
 			result,
 			isError: false,
 		});
-		expect(text(diff)).toBe("3 项变更 · 写入 3 · Ctrl+O 展开");
+		expect(text(diff)).toBe("3 项变更 · 新增 3 · Ctrl+O 展开");
 		available = 30;
 		expect(text(diff).match(/Write:.*nested-write\.ts/g)).toHaveLength(2);
 		expect(text(diff).match(/Write:.*shell-write\.ts/g)).toHaveLength(1);
 		expect(text(diff)).toContain("NESTED");
 		expect(text(diff)).toContain("APPENDED");
 		expect(text(diff)).toContain("SHELL");
+	});
+
+	it.each(["bash", "eval"] as const)("does not split the batch while %s is pending", async toolName => {
+		initTheme();
+		const messages: AgentMessage[] = [{ role: "user", content: "Change files concurrently", timestamp: 1 }];
+		const live = makeDiff(() => 30, messages);
+		const first = editEvent("first", "before.ts");
+		const pending = { ...editEvent("pending", "pending.ts"), toolName };
+		const later = {
+			...editEvent("later", "after.ts"),
+			toolName,
+			result: { content: [], details: { changes: [await fileChangeDispatch("after.ts", "old\n", "new\n")] } },
+		};
+		declare(live, messages, toolCall(first), toolCall(pending), toolCall(later));
+
+		deliver(live, first);
+		deliver(live, later);
+		expect(text(live)).toMatch(/before\.ts[\s\S]*after\.ts/);
+
+		deliver(live, { ...pending, result: { content: [] } });
+		expect(text(live)).toContain("after.ts");
+		expect(text(live)).not.toContain("before.ts");
+	});
+
+	it("keeps the previous batch after a formatted-away Cursor edit until a native deletion succeeds", async () => {
+		initTheme();
+		using tmp = TempDir.createSync("compact-cursor-");
+		const changes = new FileChanges();
+		const settings = Settings.isolated({
+			"tools.approvalMode": "yolo",
+			"lsp.enabled": true,
+			"lsp.formatOnWrite": true,
+			"lsp.diagnosticsOnWrite": false,
+		});
+		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
+		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([
+			[
+				"formatter",
+				{
+					command: "test-formatter",
+					fileTypes: ["ts"],
+					rootMarkers: [],
+					createClient: () => ({ format: async () => "const value = 1;\n", lint: async () => [] }),
+				},
+			],
+		]);
+		const session = toolSession(tmp.path(), {
+			settings,
+			enableLsp: true,
+			recordFileChange: change => changes.add(change),
+		});
+		const messages: AgentMessage[] = [{ role: "user", content: "Edit, then delete", timestamp: 1 }];
+		let rows = 10;
+		const live = makeDiff(() => rows, messages, [], SessionManager.inMemory(tmp.path()));
+		const cursor = new CursorExecHandlers({
+			cwd: tmp.path(),
+			tools: new Map([["write", new WriteTool(session) as unknown as AgentTool]]),
+			allowDirectFileMutation: true,
+			getToolContext: () => ({ settings }) as AgentToolContext,
+			emitEvent: event => {
+				if (event.type !== "tool_execution_start" && event.type !== "tool_execution_end") return;
+				deliver(live, event);
+			},
+		});
+		const edited = tmp.join("formatted.ts");
+		await Bun.write(edited, "const value = 1;\n");
+		await Bun.write(tmp.join("gone.ts"), "gone\n");
+		deliver(live, editEvent("first", "old-batch.ts"));
+		deliver(live, { ...editEvent("read", "old-batch.ts"), toolName: "read", result: { content: [] } });
+		const result = await cursor.write(
+			{
+				toolCallId: "format",
+				path: edited,
+				fileText: "const value=1\n",
+				returnFileContentAfterWrite: false,
+				fileBytes: new Uint8Array(),
+			},
+			{ editMaterialization: true },
+		);
+		expect(result.isError).toBe(false);
+		expect(await Bun.file(edited).text()).toBe("const value = 1;\n");
+		expect(text(live)).toContain("old-batch.ts");
+		expect(text(live)).not.toContain("formatted.ts");
+
+		const removed = await cursor.delete({ toolCallId: "remove", path: "gone.ts" });
+		expect(removed.isError).toBe(false);
+		expect(text(live)).toMatch(/Delete:.*gone\.ts/);
+		expect(text(live)).not.toContain("old-batch.ts");
+		rows = 1;
+		expect(text(live)).toContain("删除 gone.ts");
+		expect(text(live)).not.toMatch(/\+\d+\/-\d+/);
+	});
+
+	it("restores a confirmed local URL write as submitted text", () => {
+		initTheme();
+		const session = SessionManager.inMemory(process.cwd());
+		const name = "local://notes.md";
+		const target = resolveLocalUrlToPath(name, {
+			getSessionId: () => session.getSessionId(),
+			getArtifactsDir: () => session.getArtifactsDir(),
+		});
+		const messages: AgentMessage[] = [{ role: "user", content: "Save notes", timestamp: 1 }];
+		const replay = makeDiff(() => 10, messages, [], session);
+		const write = {
+			...editEvent("old-write", target),
+			toolName: "write",
+			result: { content: [], details: { resolvedPath: target } },
+		};
+		declare(replay, messages, { ...toolCall(write), arguments: { path: name, content: "Dev notes\n" } });
+		messages.push(resultMessage(write, 3));
+		replay.restore(messages);
+		expect(text(replay)).toMatch(/Write:.*notes\.md[\s\S]*Dev notes/);
+		expect(text(replay)).toContain("提交原文（未记录最终文件内容）");
 	});
 
 	it("expands the diff when another widget holds focus", () => {

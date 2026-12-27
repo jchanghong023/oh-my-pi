@@ -681,7 +681,7 @@ function fileParts(
 		body.push(<NoteText message={`No changes were made${shown ? ` to ${shown}` : ""}.`} />);
 	if (rejected) body.push(<ErrorText message={rejected} />);
 	if (diagnostics) body.push(<DiagnosticsSection diagnostics={diagnostics} />);
-	const stats = diffText ? diffStats(diffText) : { added: 0, removed: 0 };
+	const stats = diffText && !diffNotice ? diffStats(diffText) : { added: 0, removed: 0 };
 
 	const inline =
 		!isError &&
@@ -728,7 +728,7 @@ function fileParts(
 			rename,
 			link,
 			icon: isError ? "error" : state.isPartial ? "success" : "edit",
-			stats: headerDiff ? diffStats(headerDiff) : undefined,
+			stats: headerDiff && !diffNotice ? diffStats(headerDiff) : undefined,
 			body: parts,
 			phase: isError ? "error" : state.isPartial ? "partial" : "success",
 		};

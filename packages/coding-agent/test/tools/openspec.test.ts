@@ -278,45 +278,35 @@ it("lets OpenSpec return project creation instructions without reading a protect
 });
 
 it.each(["OpenSpec root", "working directory"] as const)(
-	"refuses a change when its %s changes while waiting for a predecessor",
+	"refuses a change when its %s changes while awaiting approval",
 	async changed => {
 		await using kit = new LeanSessionKit("@omp-openspec-retarget-");
 		const cwd = kit.dir.join("subdir");
 		await fs.mkdir(cwd);
 		const parent = new OpenSpecTool(toolSession(kit.dir.path(), { agentDir: kit.dir.path() }));
 		expect((await parent.execute("parent-init", { action: "init" })).isError).toBe(false);
-		const session = await kit.start({
+		const { session, setToolUIContext } = await kit.create({
 			cwd,
-			hasUI: false,
-			settings: Settings.isolated({ "tools.restrictedFolders": ["openspec/changes"] }),
+			hasUI: true,
+			settings: Settings.isolated({ "tools.restrictedFolders": [kit.dir.join("openspec/changes")] }),
 			toolNames: ["openspec"],
 		});
-		const tool = session.getToolByName("openspec")!;
-		const context: Pick<AgentToolContext, "toolCall"> = {
-			toolCall: {
-				batchId: "batch",
-				index: 1,
-				total: 2,
-				toolCalls: [{ id: "nested-init", name: "openspec" }],
-				earlierSettled: async () => {
-					if (changed === "working directory") {
-						session.sessionManager.setCwdWithoutRelocation(kit.dir.path());
-					} else {
-						const nested = new OpenSpecTool(toolSession(cwd, { agentDir: kit.dir.path() }));
-						expect((await nested.execute("nested-init", { action: "init" })).isError).toBe(false);
-					}
-				},
-			},
+		const uiContext = createNoOpUIContext(() => false);
+		uiContext.select = async () => {
+			if (changed === "working directory") {
+				session.sessionManager.setCwdWithoutRelocation(kit.dir.path());
+			} else {
+				const nested = new OpenSpecTool(toolSession(cwd, { agentDir: kit.dir.path() }));
+				expect((await nested.execute("nested-init", { action: "init" })).isError).toBe(false);
+			}
+			return "Approve";
 		};
-		await expect(
-			tool.execute(
-				"new-change",
-				{ action: "new_change", change: "new-change" },
-				undefined,
-				undefined,
-				context as AgentToolContext,
-			),
-		).rejects.toThrow("OpenSpec targets changed");
+		setToolUIContext(uiContext, true);
+		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {}, uiContext });
+		const tool = session.getToolByName("openspec")!;
+		await expect(tool.execute("new-change", { action: "new_change", change: "new-change" })).rejects.toThrow(
+			"OpenSpec targets changed",
+		);
 		await expect(fs.access(path.join(cwd, "openspec/changes/new-change"))).rejects.toHaveProperty("code", "ENOENT");
 		await expect(fs.access(kit.dir.join("openspec/changes/new-change"))).rejects.toHaveProperty("code", "ENOENT");
 	},
@@ -393,7 +383,10 @@ it("asks again after approving the same protected OpenSpec preview in Ask and re
 
 it("lets a batched file read see an OpenSpec mutation without waiting on a preview", async () => {
 	await using kit = new LeanSessionKit("@omp-openspec-order-", { keys: ["openai"] });
-	const session = await kit.start({ toolNames: ["openspec", "read"] });
+	const session = await kit.start({
+		settings: Settings.isolated({ "tools.restrictedFolders": ["unrelated"] }),
+		toolNames: ["openspec", "read"],
+	});
 	const openspec = session.getToolByName("openspec")!;
 	const read = session.getToolByName("read")!;
 	const gates = {
@@ -444,11 +437,12 @@ it("lets a batched file read see an OpenSpec mutation without waiting on a previ
 	});
 	session.agent.streamFn = createMockModel({
 		responses: [
-			{ content: [call("init", "openspec", { action: "init" })] },
 			{
 				content: [
+					call("init", "openspec", { action: "init" }),
 					call("create", "openspec", { action: "new_change", change }),
 					call("read-created", "read", { path: `openspec/changes/${change}/.openspec.yaml` }),
+					call("status", "openspec", { action: "status", change }),
 				],
 			},
 			{
@@ -468,13 +462,16 @@ it("lets a batched file read see an OpenSpec mutation without waiting on a previ
 		["init", false],
 		["create", false],
 		["read-created", false],
+		["status", false],
 		["preview", false],
 		["read-during-preview", false],
 	]);
 	expect(resultText(results[2]!)).toContain("schema: spec-driven");
-	expect(JSON.parse(resultText(results[3]!))).toMatchObject({ changed: false });
-	expect(resultText(results[4]!)).toContain(change);
-	expect(completed).toEqual(["init", "create", "read-created", "read-during-preview", "preview"]);
+	expect(JSON.parse(resultText(results[4]!))).toMatchObject({ changed: false });
+	expect(resultText(results[5]!)).toContain(change);
+	expect(completed[0]).toBe("init");
+	expect(completed.indexOf("create")).toBeLessThan(completed.indexOf("read-created"));
+	expect(completed.slice(-2)).toEqual(["read-during-preview", "preview"]);
 });
 
 it("rechecks plan mode when a batch predecessor switches modes while the call waits", async () => {

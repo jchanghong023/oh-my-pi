@@ -1151,7 +1151,7 @@ describe("CursorExecHandlers native delete gating (issue #5680)", () => {
 			const target = await writeFixture("size.txt", content);
 			const result = await del(h, target);
 			expect(result.isError).toBe(false);
-			expect(result.details).toEqual({ fileSize: Buffer.byteLength(content) });
+			expect(result.details).toMatchObject({ fileSize: Buffer.byteLength(content), path: target, op: "delete" });
 			expect(await exists(target)).toBe(false);
 		}
 	});

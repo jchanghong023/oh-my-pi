@@ -50,6 +50,7 @@ import {
 } from "../lsp";
 import { type FileDiagnosticsResult } from "../tools/details/lsp";
 import type { FormattedWrite } from "../tools/details/write";
+import { editChangePreview } from "../tools/file-changes";
 import { notifyWorkspaceWatchedFiles } from "../lsp/client";
 import { FileChangeType } from "../lsp/types";
 import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
@@ -866,7 +867,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 				// the checked path. File-URI encoding preserves the literal name through native expansion.
 				targets = new Map();
 				for (const path of authoredPaths) {
-					const target = await enforceDocumentWrite(this.session, documentScope, path);
+					const { path: target } = await enforceDocumentWrite(this.session, documentScope, path);
 					targets.set(path, `file://${encodeURI(target)}`);
 				}
 			}
@@ -946,7 +947,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 						path: request.path,
 					});
 				}
-				const response = await this.#write(request, current, formattedWrites, signal);
+				const response = await this.#write(toolCallId, request, current, formattedWrites, signal);
 				const notice = resolveCheckoutNotice?.({
 					path: request.path,
 					moveTo: request.moveTo,
@@ -1392,6 +1393,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	}
 
 	async #write(
+		toolCallId: string,
 		request: EditWriteRequest,
 		call: EditCall,
 		formattedWrites: FormattedWrite[],
@@ -1513,6 +1515,13 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 						id: request.lspBatchId,
 						flush: request.flushLsp,
 						formattedWrites,
+						previewAfterFormat: request.flushLsp
+							? undefined
+							: async text => ({
+									toolCallId,
+									resolvedPath: request.path,
+									...(await editChangePreview(request.path, preWriteBytes ?? "", text)),
+								}),
 						onFormatted: (formattedFrom, formatted) =>
 							journal(request.path, formatted, before && { text: formattedFrom }),
 					}
