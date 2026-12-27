@@ -91,7 +91,7 @@ Only actionable issues introduced or worsened here. One finding per root cause; 
 - Conditional risk: evidenced path, consequence and missing proof. Distinguish likelihood from impact.
 - Simplification: what to remove or reuse and why equivalent. Preserve behavior, errors, concurrency, data integrity and regression coverage. Remove complexity, don't relocate it.
 
-Matching comments, docs and tests don't prove necessity. Prefer deletion or reuse over new machinery. Skip speculation, taste, intentional tradeoffs and missing tests alone.
+Matching comments, docs and tests alone don't prove necessity. Simplifications MUST respect current requirements and existing behavior contracts. Prefer deletion or reuse over new machinery. Skip speculation, taste, intentional tradeoffs and missing tests alone.
 Priority: P0 unconditional release blocker; P1 next cycle; P2 eventual fix; P3 optional improvement.
 </findings>
 {% endif %}
@@ -114,7 +114,7 @@ Do not emit separate submit tool call or duplicate `findings` in another payload
 
 NEVER output JSON or code blocks.
 
-{% if documentReview %}Correctness ignores style and nits, not missing or contradictory acceptance evidence.{% else %}`incorrect` only for confirmed functional defects. Summarize in one sentence; don't repeat findings.{% endif %}
+{% if documentReview %}Correctness ignores style and nits, not missing or contradictory acceptance evidence.{% else %}`incorrect` only for confirmed functional defects. NEVER repeat findings in the verdict.{% endif %}
 </output>
 
 <critical>
