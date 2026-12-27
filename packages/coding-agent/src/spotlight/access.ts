@@ -9,6 +9,7 @@ import type { Settings } from "../config/settings";
 import type { AuthStorage } from "../session/auth-storage";
 import { peekStencilAuth, peekStencilAuthTokens, type StencilCredential } from "../stencil/credential";
 import {
+	clearSpotlightDenial,
 	effectiveSpotlightUrl,
 	SPOTLIGHT_CLOUD_ORIGIN,
 	type SpotlightAccess,
@@ -79,6 +80,15 @@ export function createSpotlightClient(settings: Settings, options: CreateSpotlig
 		storage,
 		...(storage && { probeLockPath: `${getAgentDbPath(settings.getAgentDir())}.spotlight-access` }),
 	});
+}
+
+/** Lets an explicit Spotlight request retry the configured endpoint's preferred account despite a cached refusal. */
+export function forgetSpotlightDenial(settings: Settings, authStorage: AuthStorage): void {
+	const url = effectiveSpotlightUrl(cfgSpotlightUrl.get(settings));
+	const scope = URL.parse(url)?.origin === SPOTLIGHT_CLOUD_ORIGIN ? "spotlight-cloud" : "spotlight-gateway";
+	const auth = peekStencilAuth(authStorage, process.env, scope);
+	if (auth.status !== "present" || !auth.token) return;
+	clearSpotlightDenial(url, auth.token, settings.getStorage());
 }
 
 /** What is known, without the network, of whether Spotlight serves a session; see {@link spotlightSessionAccess}. */

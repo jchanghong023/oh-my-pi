@@ -18,6 +18,9 @@
 - Replacing pending queues from a preview snapshot now cancels only uncommitted claims, keeping already-dequeued deliveries tracked so withdrawn messages never send and aborted deliveries return to the queue.
 - Fixed `scan` budget wrap-up failing with HTTP 400 on OpenCode Go after tool calls.
 - Soft compaction rejects blank history or turn summaries before they can replace the original conversation ([#24351](https://github.com/can1357/oh-my-pi/pull/24351) by [@iFwu](https://github.com/iFwu)).
+### Fixed
+
+- Shake and tool-output pruning presets now keep answered `ask` calls and their results ([#24075](https://github.com/can1357/oh-my-pi/issues/24075)).
 
 ## [19.8.13] - 2026-12-24
 

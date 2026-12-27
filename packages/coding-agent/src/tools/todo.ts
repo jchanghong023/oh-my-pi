@@ -370,15 +370,13 @@ function isEncodedContainer(content: string): boolean {
 	}
 }
 
-/** Reject task entries that are not plain text; returns whether any were found. */
-function rejectNonTextTasks(items: readonly string[], errors: string[]): boolean {
+/** Reject task entries that are not plain text, with an optional shape hint per entry. */
+function rejectNonTextTasks(items: readonly string[], errors: string[], shapeHint?: string): boolean {
 	let rejected = false;
 	for (const content of items) {
 		if (!isEncodedContainer(content)) continue;
 		const preview = content.length > 80 ? `${content.slice(0, 80)}…` : content;
-		errors.push(
-			`Task entries must be plain strings, got ${preview}; group tasks into phases with list: [{phase, items: [...]}]`,
-		);
+		errors.push(`Task entries must be plain strings, got ${preview}${shapeHint ? `; ${shapeHint}` : ""}`);
 		rejected = true;
 	}
 	return rejected;
@@ -413,7 +411,7 @@ function initPhases(entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
 	const seenPhases = new Set<string>();
 	const seenTasks = new Set<string>();
 	for (const listEntry of list) {
-		if (rejectNonTextTasks(listEntry.items, errors)) continue;
+		if (rejectNonTextTasks(listEntry.items, errors, INIT_SHAPE_HINT)) continue;
 		const name = listEntry.phase || DEFAULT_INIT_PHASE;
 		if (seenPhases.has(name)) {
 			errors.push(`Duplicate phase "${name}" in init list`);
@@ -593,6 +591,10 @@ function resolveTodoParams(raw: unknown, hasExistingPhases: boolean): TodoOpEntr
 		if (unknown.length > 0) {
 			const names = unknown.map(key => `"${key}"`).join(", ");
 			return `Invalid todo arguments: unknown field ${names}. ${args.op === "init" ? INIT_SHAPE_HINT : APPEND_SHAPE_HINT}`;
+		}
+		// `list` is init-only: ignoring it would drop its tasks. An empty one is a filled-in unused param.
+		if (args.op === "append" && Array.isArray(args.list) && args.list.length > 0) {
+			return `Invalid todo arguments: list is only for init. ${APPEND_SHAPE_HINT}`;
 		}
 	}
 	const direct = todoSchema(args);

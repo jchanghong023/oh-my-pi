@@ -28,6 +28,7 @@ import type { Settings } from "../config/settings";
 import { isProviderEnabled } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { CustomTool } from "../extensibility/custom-tools/types";
+import { inheritableSkills } from "../extensibility/skills";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
@@ -774,11 +775,7 @@ async function refreshSkillsForAutoload(session: ToolSession, agent: AgentDefini
 }
 
 function resolveAutoloadSkills(session: ToolSession, agent: AgentDefinition) {
-	// Skills an extension hid from this session's listing stay hidden (still loadable) in the child's.
-	const hidden = session.hiddenSkillNames;
-	const skills = (session.skills ?? []).map(skill =>
-		hidden?.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill,
-	);
+	const skills = inheritableSkills(session.skills ?? [], session.hiddenSkillNames);
 	const autoloadSkills =
 		!session.piMode && agent.autoloadSkills?.length
 			? agent.autoloadSkills

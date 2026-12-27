@@ -374,6 +374,8 @@ describe("TodoTool lenient argument shapes", () => {
 		// Missing op: inferred for unambiguous shapes.
 		[{ list: [{ phase: "Fixes", items: ["A"] }] }, [], "init", [["Fixes", ["A"]]]],
 		[{ phase: "Work", items: ["Second"] }, work, "append", [["Work", ["First", "Second"]]]],
+		// An empty list is a filled-in unused param.
+		[{ op: "append", phase: "Work", items: ["Second"], list: [] }, work, "append", [["Work", ["First", "Second"]]]],
 		[{ items: ["Only"] }, [], "init", [["Tasks", ["Only"]]]],
 	])("accepts %j", async (args, initial, op, expected) => {
 		const result = await setup(initial).run(args);
@@ -403,6 +405,9 @@ describe("TodoTool lenient argument shapes", () => {
 		[{ op: "append", items: ["Second", "First"] }, ['Task "First" already exists'], false],
 		[{ op: "append", tasks: ["Second"] }, ['unknown field "tasks"'], true],
 		[{ op: "append", items: '["Second"]' }, ["Invalid todo arguments"], true],
+		[{ op: "append", items: ['{"phase":"Verify","items":["A"]}'] }, ["Task entries must be plain strings"], true],
+		// Applying `items` alone would silently drop the tasks in `list`.
+		[{ op: "append", items: ["B"], list: [{ phase: "Verify", items: ["A"] }] }, ["list is only for init"], true],
 	] as const)("errors on %j without changing state", async (args, messages, expectsShapeHint) => {
 		const { session, run } = setup(structuredClone(work));
 		const result = await run(args);
@@ -412,6 +417,7 @@ describe("TodoTool lenient argument shapes", () => {
 		for (const message of messages) expect(feedback).toContain(message);
 		if (expectsShapeHint === undefined) return;
 		if (expectsShapeHint) {
+			expect(feedback).not.toContain("group tasks into phases with list");
 			expect(feedback).toContain('non-empty array of strings in "items"');
 			expect(feedback).toContain('Add "phase"');
 			const example = feedback.match(/\{"op":"append",[^}]+\}/)?.[0];

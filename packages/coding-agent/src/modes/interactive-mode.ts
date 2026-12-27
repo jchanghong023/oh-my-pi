@@ -363,7 +363,6 @@ import {
 	cfgTerminalProgramStatus,
 	cfgTerminalShowImages,
 	cfgTuiHyperlinks,
-	cfgAsideHoldLatest,
 	cfgTuiMaxFps,
 	cfgTuiImeSafeCursor,
 	cfgTuiMaxInlineImages,
@@ -2395,9 +2394,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	#bindShellHost(): void {
 		this.#eventBusUnsubscribers.push(
 			cfgTuiMaxFps.listen(this.settings, () => this.#syncFrameSettings()),
-			cfgAsideHoldLatest.listen(this.settings, hold => {
-				if (!hold) this.#btwController.placeHeldAside();
-			}),
 			this.interceptInput(
 				event =>
 					event.type === "key" &&
