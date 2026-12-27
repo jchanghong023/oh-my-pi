@@ -229,7 +229,6 @@ import {
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleStateEnabled,
 } from "../utils/title-generator";
-import { vibeParentSession } from "../vibe/mode";
 import {
 	aggregateVibeWorkerTokensPerSecond,
 	type VibeOwnerScope,
@@ -5347,6 +5346,21 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
+	#vibeParentSession(): VibeParentSession {
+		return {
+			getAgentId: () => this.session.getAgentId() ?? null,
+			getSessionId: () => this.sessionManager.getSessionId(),
+			getSessionFile: () => this.sessionManager.getSessionFile() ?? null,
+			parentSessionKey: this.session.instanceKey,
+			sessionManager: this.sessionManager,
+			asyncJobManager: this.session.asyncJobManager,
+			settings: this.session.settings,
+			// Restored workers resolve against this session's active model, not the settings default.
+			getActiveModelString: () =>
+				this.session.model ? formatModelStringWithRouting(this.session.model) : undefined,
+		};
+	}
+
 	/** Reconcile mode state from session entries on resume/switch. */
 	async #reconcileModeFromSession(options?: { preserveActiveGoal?: boolean; resumed?: true }): Promise<void> {
 		// Report only the restored result, not the cleared state in between.
@@ -5360,7 +5374,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			? workModeId !== "requirements"
 			: workModeId !== undefined && this.session.restrictToolNames;
 		const restoresVibe = sessionContext.mode === "vibe" && !unsupportedWorkMode && !restrictedWorkMode;
-		const vibeSession = vibeParentSession(this.session);
+		const vibeSession = this.#vibeParentSession();
 		const vibeRegistry = VibeSessionRegistry.global();
 		const targetVibeScope = vibeRegistry.ownerScope(vibeSession);
 		const preserveVibe =
@@ -6525,7 +6539,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		const workModeId = options?.workModeId;
 		const vibeRegistry = VibeSessionRegistry.global();
-		const vibeSession = vibeParentSession(this.session);
+		const vibeSession = this.#vibeParentSession();
 		const ownerScope = vibeRegistry.ownerScope(vibeSession);
 		const previousTools = options?.previousTools ?? this.session.getEnabledToolNames();
 		const activate = async () => {
@@ -6599,7 +6613,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.session.withQueueDrainPaused(async () => {
 			if (this.session.isStreaming || (this.session.settings.maxContext && this.session.isRetrying))
 				await this.session.abort();
-			killed = await VibeSessionRegistry.global().killAll(vibeParentSession(this.session), this.#vibeModeOwnerScope);
+			killed = await VibeSessionRegistry.global().killAll(this.#vibeParentSession(), this.#vibeModeOwnerScope);
 			await this.session.deactivateVibeTools(this.#vibeModePreviousTools ?? []);
 			await this.session.setVibeModeState(undefined);
 		});
@@ -8480,8 +8494,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				}
 				const registry = VibeSessionRegistry.global();
 				let scope = this.#vibeModeOwnerScope;
-				if (deletion)
-					scope = deletion.file ? (scope ?? registry.ownerScope(vibeParentSession(this.session))) : undefined;
+				if (deletion) scope = deletion.file ? (scope ?? registry.ownerScope(this.#vibeParentSession())) : undefined;
 				await this.#exitVibeMode();
 				if (scope) await registry.waitForWorkerTeardown(scope);
 			});

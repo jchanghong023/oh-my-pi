@@ -27,6 +27,7 @@ import {
 	truncateForPrompt,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
+import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
@@ -265,23 +266,25 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 	): Promise<AgentToolResult<TDetails, TParameters>> {
 		const secrets = context?.toolSecrets;
 		if (!secrets && !this.runner.acpToolApprovals) {
-			return this.#execute(toolCallId, params, signal, onUpdate, context);
+			return withToolApprovalScope(() => this.#execute(toolCallId, params, signal, onUpdate, context));
 		}
 		// An ACP card for a call the client never saw needs a terminal update once the call settles.
 		let finishCard: ((status: "completed" | "failed") => void) | undefined;
 		let failed = true;
 		try {
-			const result = await this.#execute(
-				toolCallId,
-				params,
-				signal,
-				secrets && onUpdate
-					? update => secrets.deliverUpdate(update, this.tool.name, safe => onUpdate(safe as typeof update))
-					: onUpdate,
-				context,
-				finish => {
-					finishCard = finish;
-				},
+			const result = await withToolApprovalScope(() =>
+				this.#execute(
+					toolCallId,
+					params,
+					signal,
+					secrets && onUpdate
+						? update => secrets.deliverUpdate(update, this.tool.name, safe => onUpdate(safe as typeof update))
+						: onUpdate,
+					context,
+					finish => {
+						finishCard = finish;
+					},
+				),
 			);
 			const delivered = secrets ? (secrets.transformResult(result, this.tool.name) as typeof result) : result;
 			failed = result.isError === true;

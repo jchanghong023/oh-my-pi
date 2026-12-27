@@ -36,7 +36,7 @@ import { isEexist, isEnoent, isEnotdir } from "./fs-error";
 import type { LogLevel } from "./logger";
 import { isBunTestRuntime } from "./test-runtime";
 
-export { isCompanyOffline, resolveConfigRootOverride, resolveLinuxPrivateCacheRoot };
+export { isCompanyOffline, resolveLinuxPrivateCacheRoot };
 
 /** App name (e.g. "omp") */
 export const APP_NAME: string = "omp";
@@ -1049,12 +1049,6 @@ export function runtimeLogSource(): RuntimeLogSource {
 
 export function runtimeLogFilename(level: LogLevel, service: LogService): string {
 	return `${level}_${service}.log`;
-}
-
-export function getLogPath(level: LogLevel = "info", service: LogService = "omp"): string {
-	const directory =
-		level === "error" && isCompanyOffline() && !isBunTestRuntime() ? dirs.rootSubdir("logs") : getLogsDir();
-	return path.join(directory, runtimeLogFilename(level, service));
 }
 
 /** The daemon may serve another profile whose migrated XDG directories live on a slow mount. */

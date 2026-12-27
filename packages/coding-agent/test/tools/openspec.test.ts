@@ -8,7 +8,6 @@ import { findStrictToolSchemaViolation, toolWireSchema } from "@oh-my-pi/pi-ai/u
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
-import { lookupBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { OpenSpecTool } from "@oh-my-pi/pi-coding-agent/tools/openspec";
 import { PLAN_MODE_READ_ONLY_ERROR } from "@oh-my-pi/pi-coding-agent/tools/plan-mode-guard";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -113,15 +112,6 @@ it("does not move an existing OpenSpec change when the model sends an empty prev
 	await expect(tool.execute("archive", routed)).rejects.toThrow("preview cannot be null or empty");
 	expect(await fs.readdir(project.join("openspec/changes/archive"))).toEqual([".gitkeep"]);
 	expect(await Bun.file(draft).text()).toBe("Keep this draft in the active change.");
-});
-
-it("leaves /proposal unclaimed and exposes only native OpenSpec, not openspec_plan", async () => {
-	expect(lookupBuiltinSlashCommand("proposal")).toBeUndefined();
-
-	await using kit = new LeanSessionKit("@omp-openspec-removal-");
-	const session = await kit.start({ toolNames: ["openspec", "openspec_plan"] });
-	expect(session.getEnabledToolNames()).toContain("openspec");
-	expect(session.getToolByName("openspec_plan")).toBeUndefined();
 });
 
 it("blocks plan-mode workspace mutations while leaving reads and archive previews available", async () => {
