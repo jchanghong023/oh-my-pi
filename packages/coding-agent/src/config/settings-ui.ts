@@ -26,7 +26,7 @@ import { cfgContextFilesExtra } from "../session/context-settings";
 import { cfgTaskPerCallModelAllow } from "../task/settings";
 import { cfgToolsRestrictedFolders } from "../tools/settings";
 import { cfgAuthUnpausedProviders } from "./model-settings";
-import { spotlightDenialReason } from "../spotlight/access";
+import { cfgSpotlightExperimentEnabled } from "../spotlight/settings";
 import { cfgLspLocalBinaries, cfgLspProjectConfig, cfgLspWorkspaceDiagnostics } from "../lsp/settings";
 import { cfgToolsTextToolCalls } from "../session/context-settings";
 import { nativeRendering } from "@oh-my-pi/pi-tui";
@@ -62,10 +62,8 @@ const CONDITIONS: Record<string, () => boolean> = {
 	lspProjectConfigNotProject: whenSettings(s => cfgLspProjectConfig.provenance(s) !== "project"),
 	lspLocalBinariesNotProject: whenSettings(s => cfgLspLocalBinaries.provenance(s) !== "project"),
 	lspWorkspaceDiagnosticsNotProject: whenSettings(s => cfgLspWorkspaceDiagnostics.provenance(s) !== "project"),
-	spotlightEnabled: whenSettings(s => {
-		const denial = spotlightDenialReason(s);
-		return denial !== "OMP_OFFLINE" && denial !== "spotlight.experiment.enabled";
-	}),
+	// Off, nothing calls Spotlight, so the panel does not show it as a choice either.
+	spotlightEnabled: whenSettings(s => cfgSpotlightExperimentEnabled.get(s)),
 };
 
 /** Resolves a {@link SubmenuOption.condition} name; an unknown name holds. */

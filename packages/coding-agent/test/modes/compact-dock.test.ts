@@ -986,19 +986,18 @@ describe("CompactDock lifecycle", () => {
 		dock.observe({ type: "manual_compaction_end", aborted: true });
 		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("已取消压缩");
 
-		// Spotlight ends with no CompactionResult, like shake: success and skip are not failures.
-		dock.observe({ type: "auto_compaction_start", action: "spotlight" } as never);
-		dock.observe({ type: "auto_compaction_end", action: "spotlight", skipped: false, result: undefined } as never);
+		dock.observe({ type: "auto_compaction_start", action: "shake" } as never);
+		dock.observe({ type: "auto_compaction_end", action: "shake", skipped: false, result: undefined } as never);
 		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("等待输入");
 
-		dock.observe({ type: "auto_compaction_start", action: "spotlight" } as never);
-		dock.observe({ type: "auto_compaction_end", action: "spotlight", skipped: true, result: undefined } as never);
+		dock.observe({ type: "auto_compaction_start", action: "shake" } as never);
+		dock.observe({ type: "auto_compaction_end", action: "shake", skipped: true, result: undefined } as never);
 		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("等待输入");
 
-		dock.observe({ type: "auto_compaction_start", action: "spotlight" } as never);
+		dock.observe({ type: "auto_compaction_start", action: "shake" } as never);
 		dock.observe({
 			type: "auto_compaction_end",
-			action: "spotlight",
+			action: "shake",
 			skipped: false,
 			result: undefined,
 			errorMessage: "boom",

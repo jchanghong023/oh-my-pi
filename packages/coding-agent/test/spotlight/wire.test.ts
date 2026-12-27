@@ -5,7 +5,6 @@ import * as path from "node:path";
 import type { AgentMessage, AgentTool, AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
-import { providerBaseUrl } from "@oh-my-pi/pi-catalog/compat/providers";
 import { ReadArgsSchema } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -20,7 +19,6 @@ import { SpotlightClient, spotlightAccess } from "@oh-my-pi/pi-coding-agent/spot
 import { type CalledToolResult, shapeCalledTool } from "@oh-my-pi/pi-coding-agent/spotlight/index";
 import { buildCallContext, callSummary } from "@oh-my-pi/pi-coding-agent/spotlight/context";
 import { RecordingScorer } from "@oh-my-pi/pi-coding-agent/spotlight/scorer";
-import { cfgSpotlightExperimentEnabled } from "@oh-my-pi/pi-coding-agent/spotlight/settings";
 import { readArtifactText } from "@oh-my-pi/pi-coding-agent/spotlight/sink";
 import {
 	SpotlightExperiment,
@@ -39,9 +37,6 @@ import { reasonShows, type SpotlightReason, spotlightDetails } from "@oh-my-pi/p
 import { formatOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { CLIENT_IDENTITY, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { asGlobalFetch, mockFetch } from "../helpers/fetch-mock";
-import { saveEnv } from "../helpers/t-coding-agen-41";
-
-const PUBLIC_SPOTLIGHT_URL = `${providerBaseUrl("stencil")}/v1/spotlight`;
 
 const tmpDirs: string[] = [];
 
@@ -92,15 +87,11 @@ function fakeSpotlight(options: {
 	}) as typeof fetch;
 }
 
-function spotlightClient(
-	spotlightFetch: typeof fetch,
-	timeoutMs = 2_000,
-	url = "http://spotlight.test/v1/spotlight",
-): SpotlightClient {
+function spotlightClient(spotlightFetch: typeof fetch, timeoutMs = 2_000): SpotlightClient {
 	const credential = new StencilCredential();
 	vi.spyOn(credential, "resolve").mockResolvedValue("test-token");
 	return new SpotlightClient({
-		url,
+		url: "http://spotlight.test/v1/spotlight",
 		timeoutMs,
 		credential,
 		fetch: spotlightFetch,
@@ -120,38 +111,6 @@ async function scoreOnce(client: SpotlightClient) {
 		usage: scorer.usage,
 	};
 }
-
-it("uses distinct credentials for the fixed Spotlight origin and an explicit gateway", async () => {
-	const restore = saveEnv(["STENCIL_CLOUD_API_KEY", "STENCIL_CLOUD_URL", "STENCIL_API_KEY"]);
-	const sent: [string, string | null][] = [];
-	const reply = fakeSpotlight({ score: () => 0.5 });
-	const capture = (async (input: string | URL | Request, init?: RequestInit) => {
-		sent.push([String(input), new Headers(init?.headers).get("authorization")]);
-		return reply(input, init);
-	}) as typeof fetch;
-	const gatewayUrl = "https://gateway.test/v1/spotlight";
-	const cloud = new SpotlightClient({ url: PUBLIC_SPOTLIGHT_URL, timeoutMs: 2_000, fetch: capture });
-	Bun.env.STENCIL_CLOUD_URL = "https://deployment.test";
-	const deployment = new SpotlightClient({ url: "  ", timeoutMs: 2_000, fetch: capture });
-	const gateway = new SpotlightClient({ url: gatewayUrl, timeoutMs: 2_000, fetch: capture });
-	try {
-		Bun.env.STENCIL_CLOUD_API_KEY = "public-spotlight-key";
-		Bun.env.STENCIL_API_KEY = "private-gateway-key";
-		expect((await scoreOnce(cloud)).scores).toEqual([0.5]);
-		expect((await scoreOnce(deployment)).scores).toEqual([0.5]);
-		expect((await scoreOnce(gateway)).scores).toEqual([0.5]);
-		expect(sent).toEqual([
-			[PUBLIC_SPOTLIGHT_URL, "Bearer public-spotlight-key"],
-			["https://deployment.test/v1/spotlight", "Bearer private-gateway-key"],
-			[gatewayUrl, "Bearer private-gateway-key"],
-		]);
-	} finally {
-		cloud.close();
-		deployment.close();
-		gateway.close();
-		restore();
-	}
-});
 
 /** A tool session with the experiment on, shaping the tools `shares.tools` names (default all). */
 async function experimentSession(
@@ -428,35 +387,15 @@ describe("Spotlight request transport", () => {
 		await client.rank({ state: {}, source: "read", items: ["x"], questions: { q: "?" } });
 	});
 	it.each([
-		{ name: "plain", item: "🔭", encoding: null, url: "http://spotlight.test/v1/spotlight" },
-		{ name: "zstd", item: "🔭\t星\n".repeat(130_000), encoding: "zstd", url: PUBLIC_SPOTLIGHT_URL },
-	])("round-trips $name Unicode JSON with the original bearer", async ({ item, encoding, url }) => {
+		{ name: "plain", item: "🔭", encoding: null },
+		{ name: "zstd", item: "🔭\t星\n".repeat(130_000), encoding: "zstd" },
+	])("round-trips $name Unicode JSON with the original bearer", async ({ item, encoding }) => {
 		const client = spotlightClient(
 			asGlobalFetch((_url, init) => {
 				const headers = new Headers(init?.headers);
 				expect(headers.get("authorization")).toBe("Bearer test-token");
 				expect(headers.get("content-type")).toBe("application/json");
 				expect(headers.get("content-encoding")).toBe(encoding);
-				expect(JSON.parse(requestBodyText(init)!)).toMatchObject({
-					items: [item],
-					questions: { q: { probe: "?" } },
-				});
-				return Response.json({ answers: { q: { scores: [1] } }, usage: { input_tokens: 1 } });
-			}),
-			2_000,
-			url,
-		);
-		expect((await client.rank({ state: {}, source: "read", items: [item], questions: { q: "?" } })).scores).toEqual({
-			q: [1],
-		});
-	});
-
-	it("sends plain JSON to a custom gateway above the compression threshold", async () => {
-		const item = "🔭\t星\n".repeat(130_000);
-		const client = spotlightClient(
-			asGlobalFetch((_url, init) => {
-				const headers = new Headers(init?.headers);
-				expect(headers.get("content-encoding")).toBeNull();
 				expect(JSON.parse(requestBodyText(init)!)).toMatchObject({
 					items: [item],
 					questions: { q: { probe: "?" } },
@@ -1875,31 +1814,6 @@ describe("spotlight session entry", () => {
 		new SpotlightExperiment(client, "low", manager, { holdout: 0.3 }).onSessionChange();
 
 		expect(entries(manager, SPOTLIGHT_ENTRY.session).map(entry => entry.holdout)).toEqual([0.15, 0.3]);
-	});
-
-	it("stops an already-started shaping experiment on a custom gateway when disabled", async () => {
-		const manager = SessionManager.inMemory(await tmpDir());
-		const settings = Settings.isolated({ "spotlight.url": "http://spotlight-gateway.test/v1/spotlight" });
-		cfgSpotlightExperimentEnabled.override(settings, true);
-		const fetchSpy = vi
-			.spyOn(globalThis, "fetch")
-			.mockImplementation(asGlobalFetch(() => new Response(null, { status: 500 })));
-		const experiment = startSpotlightExperiment(settings, manager);
-		if (!experiment) throw new Error("Expected a shaping experiment");
-		try {
-			cfgSpotlightExperimentEnabled.override(settings, false);
-			await expect(
-				experiment.client.rank({
-					state: { task: "find files" },
-					source: "search",
-					items: ["one"],
-					questions: { q: "relevant?" },
-				}),
-			).rejects.toThrow("disabled by model policy");
-			expect(fetchSpy).not.toHaveBeenCalled();
-		} finally {
-			experiment.client.close();
-		}
 	});
 
 	it("starts nothing while the experiment is off", async () => {

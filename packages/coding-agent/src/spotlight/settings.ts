@@ -20,7 +20,7 @@ export const cfgSpotlightExperimentEnabled = register({
 		group: "Developer",
 		label: "Spotlight Experiment",
 		description:
-			"Shape tool output and rank find results. Also enables public Stencil Spotlight for compaction and omp spot; configured custom gateways may still serve those two uses when off.",
+			"Shape tool output, rank find results, and compact context with Stencil Spotlight, logging each shaped result to the session. Off, nothing calls Spotlight",
 	},
 });
 

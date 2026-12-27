@@ -124,44 +124,36 @@ describe("prefix-aware idle compaction routing", () => {
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
 		harness.modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
 		harness.modelRegistry.authStorage.keys.setRuntime("stencil", "test-stencil-token");
-		// Public Spotlight needs its dedicated key; the generic stencil key above is gateway-only.
-		const previousCloudKey = Bun.env.STENCIL_CLOUD_API_KEY;
-		Bun.env.STENCIL_CLOUD_API_KEY = "test-cloud-token";
-		try {
-			// Spotlight is known to serve the account; an unknown one would send a real access probe.
-			vi.spyOn(session, "offersSpotlightCompaction").mockReturnValue(true);
-			vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-			const shake = vi.spyOn(session, "shake").mockResolvedValue({
-				mode: "elide",
-				toolResultsDropped: 1,
-				blocksDropped: 0,
-				tokensFreed: 100,
-				usedSpotlight: true,
-			});
-			const original = session.model!;
-			const other = getBundledModel("openai", "gpt-4o-mini")!;
-			await session.setModel(other);
-			await session.setModel(original);
-			await session.prompt("still on the original model");
-			expect(shake).not.toHaveBeenCalled();
+		// Spotlight is known to serve the account; an unknown one would send a real access probe.
+		vi.spyOn(session, "offersSpotlightCompaction").mockReturnValue(true);
+		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+		const shake = vi.spyOn(session, "shake").mockResolvedValue({
+			mode: "elide",
+			toolResultsDropped: 1,
+			blocksDropped: 0,
+			tokensFreed: 100,
+			usedSpotlight: true,
+		});
+		const original = session.model!;
+		const other = getBundledModel("openai", "gpt-4o-mini")!;
+		await session.setModel(other);
+		await session.setModel(original);
+		await session.prompt("still on the original model");
+		expect(shake).not.toHaveBeenCalled();
 
-			await session.setModel(other);
-			await session.promptCustomMessage({ customType: "agent-notice", content: "system update", display: false });
-			await session.prompt("delegated continuation", { attribution: "agent" });
-			expect(shake).not.toHaveBeenCalled();
-			await session.prompt("new model followup");
-			expect(shake).toHaveBeenCalledTimes(1);
-			expect(shake).toHaveBeenCalledWith(
-				"elide",
-				expect.objectContaining({ useSpotlight: true, query: "new model followup" }),
-			);
-			await session.setModel(other);
-			await session.prompt("same model again");
-			expect(shake).toHaveBeenCalledTimes(1);
-		} finally {
-			if (previousCloudKey === undefined) delete Bun.env.STENCIL_CLOUD_API_KEY;
-			else Bun.env.STENCIL_CLOUD_API_KEY = previousCloudKey;
-		}
+		await session.setModel(other);
+		await session.promptCustomMessage({ customType: "agent-notice", content: "system update", display: false });
+		await session.prompt("delegated continuation", { attribution: "agent" });
+		expect(shake).not.toHaveBeenCalled();
+		await session.prompt("new model followup");
+		expect(shake).toHaveBeenCalledTimes(1);
+		expect(shake).toHaveBeenCalledWith(
+			"elide",
+			expect.objectContaining({ useSpotlight: true, query: "new model followup" }),
+		);
+		await session.setModel(other);
+		await session.prompt("same model again");
+		expect(shake).toHaveBeenCalledTimes(1);
 	});
 
 	it("exposes and cancels pending cold-resume and model-switch compaction before submission", async () => {
@@ -589,15 +581,7 @@ describe("prefix-aware idle compaction routing", () => {
 			cachedTokens: 250_000,
 			nextTokens: 250_000,
 		});
-		// Public Spotlight needs its dedicated key; the generic stencil key above is gateway-only.
-		const previousCloudKey = Bun.env.STENCIL_CLOUD_API_KEY;
-		Bun.env.STENCIL_CLOUD_API_KEY = "test-cloud-token";
-		try {
-			await runUntilNetwork("cold followup after 2h");
-		} finally {
-			if (previousCloudKey === undefined) delete Bun.env.STENCIL_CLOUD_API_KEY;
-			else Bun.env.STENCIL_CLOUD_API_KEY = previousCloudKey;
-		}
+		await runUntilNetwork("cold followup after 2h");
 		expect(shakeSpy).toHaveBeenCalledTimes(1);
 		expect(shakeSpy).toHaveBeenCalledWith(
 			"elide",
@@ -650,7 +634,6 @@ describe("prefix-aware idle compaction routing", () => {
 		const { session } = harness.create({
 			sessionManager,
 			settings: {
-				"spotlight.experiment.enabled": true,
 				"compaction.idleEnabled": true,
 				"compaction.idleMethodOrder": ["spotlight", "shake"],
 				"compaction.idleThresholdTokens": 500,
@@ -675,41 +658,20 @@ describe("prefix-aware idle compaction routing", () => {
 				{ STENCIL_API_KEY: "valid-token" },
 			),
 		).toBe("unavailable");
-		// The policy opt-out wins even with a credential configured for the public endpoint.
+		// A credential alone does not turn Spotlight on: with the setting off, nothing may call it.
+		const credentialed = { "spotlight.url": "http://disabled-compaction.test/v1/spotlight" };
+		const credentialEnv = { STENCIL_API_KEY: "valid-token" };
+		expect(spotlightSessionAccess(Settings.isolated(credentialed), undefined, "anthropic", credentialEnv)).toBe(
+			"unavailable",
+		);
 		expect(
 			spotlightSessionAccess(
-				Settings.isolated({ ...spotlightOn, "models.noSpotlight": true }),
+				Settings.isolated({ ...credentialed, ...spotlightOn }),
 				undefined,
 				"anthropic",
-				{ STENCIL_CLOUD_API_KEY: "public-cloud-key" },
+				credentialEnv,
 			),
-		).toBe("unavailable");
-		// A credential alone does not turn the public experiment on: with the setting off, nothing may call Stencil Cloud.
-		expect(
-			spotlightSessionAccess(Settings.isolated({}), undefined, "anthropic", {
-				STENCIL_CLOUD_API_KEY: "public-cloud-key",
-			}),
-		).toBe("unavailable");
-		expect(
-			spotlightSessionAccess(Settings.isolated(spotlightOn), undefined, "anthropic", {
-				STENCIL_CLOUD_API_KEY: "public-cloud-key",
-			}),
 		).toBe("unknown");
-		// An explicitly configured custom gateway does not require the public experiment toggle.
-		const gateway = { "spotlight.url": "http://disabled-compaction.test/v1/spotlight" };
-		const credentialEnv = { STENCIL_API_KEY: "valid-token" };
-		expect(spotlightSessionAccess(Settings.isolated(gateway), undefined, "anthropic", credentialEnv)).toBe("unknown");
-		// The public endpoint accepts only its dedicated key; a gateway key is not counted there.
-		expect(
-			spotlightSessionAccess(session.settings, undefined, "anthropic", {
-				STENCIL_CLOUD_API_KEY: "public-cloud-key",
-			}),
-		).toBe("unknown");
-		expect(
-			spotlightSessionAccess(session.settings, undefined, "anthropic", {
-				STENCIL_API_KEY: "private-gateway-key",
-			}),
-		).toBe("unavailable");
 		vi.spyOn(session, "isSpotlightCompactionAvailable").mockReturnValue(false);
 		vi.spyOn(session, "getPromptCacheStatus").mockReturnValue({
 			state: "cold",
@@ -772,35 +734,6 @@ describe("prefix-aware idle compaction routing", () => {
 		});
 		await entitled.probeAccess();
 		expect(spotlightSessionAccess(waitlistedSettings, undefined, "anthropic", entitledEnv)).toBe("granted");
-		// A validated stored Cloud login works without a dedicated key, and its probe grant is keyed to that token.
-		const cloudPayload = Buffer.from(
-			JSON.stringify({ iss: "https://auth.stencil.so", sub: "cloud-account" }),
-		).toString("base64url");
-		const cloudToken = `fixture.${cloudPayload}.signature`;
-		const cloudAuth = session.modelRegistry.authStorage;
-		await cloudAuth.credentials.set("stencil", {
-			type: "oauth",
-			accountId: "cloud-account",
-			access: cloudToken,
-			refresh: "refresh",
-			expires: Date.now() + 3_600_000,
-		});
-		expect(spotlightSessionAccess(session.settings, cloudAuth, "anthropic", {})).toBe("unknown");
-		const cloudProbe = new SpotlightClient({
-			timeoutMs: 5_000,
-			credential: { resolve: async () => cloudToken, close() {} } as never,
-			storage: session.settings.getStorage(),
-			fetch: (async () => new Response(null, { status: 204 })) as unknown as typeof fetch,
-		});
-		await cloudProbe.probeAccess();
-		expect(spotlightSessionAccess(session.settings, cloudAuth, "anthropic", {})).toBe("granted");
-		// A private issuer and a stored Cloud login do not authorize Cloud or a gateway without its own key.
-		expect(
-			spotlightSessionAccess(session.settings, cloudAuth, "anthropic", {
-				STENCIL_AUTH_URL: "https://issuer.example.test",
-			}),
-		).toBe("unavailable");
-		expect(spotlightSessionAccess(waitlistedSettings, cloudAuth, "anthropic", {})).toBe("unavailable");
 	});
 
 	it("arms the idle timer for the next warm-prefix method when spotlight is 1st pref but unavailable", async () => {

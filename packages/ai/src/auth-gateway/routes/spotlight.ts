@@ -1,30 +1,24 @@
 /**
- * `GET` and `POST /v1/spotlight`: Stencil access checks and ranking, forwarded with the gateway's credential for the
- * selected deployment. omp can set `spotlight.url` here and use the gateway token as `STENCIL_API_KEY`.
+ * `GET` and `POST /v1/spotlight`: Stencil Cloud access checks and ranking. omp can set `spotlight.url` here
+ * and use the gateway token as `STENCIL_API_KEY`; the gateway supplies its own Stencil Cloud credential.
  *
  * The route fronts a service, not a model: the request's `model` names a Spotlight model, so the body goes upstream
- * byte for byte and Cloud's status, error code, backoff hints and cost header reach the client intact. The gateway's
- * own errors use Cloud's `{ error: <code>, message }` envelope.
+ * byte for byte and Cloud's answer comes back as it is. Its status, error code (`waitlisted`/`forbidden` pause the
+ * client for hours), backoff hints and cost header therefore reach the client intact. Failures of the gateway's own
+ * use Cloud's error envelope, `{ error: <code>, message }`, which the Spotlight client already reads.
  */
-import { providerBaseUrl } from "@oh-my-pi/pi-catalog/compat/providers";
 import { stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { CLIENT_IDENTITY, logger, USER_AGENT } from "@oh-my-pi/pi-utils";
-import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import {
 	MAX_SPOTLIGHT_BODY_BYTES,
 	STENCIL_CLIENT_HEADER,
 	STENCIL_SESSION_HEADER,
-	STREAM_AUTH_ENV,
 	STREAM_AUTH_PROVIDER,
 } from "@oh-my-pi/pi-wire";
-import { readSpotlightCloudApiKey, resolveSpotlightCloudOAuth } from "../../auth/spotlight-cloud";
-import { assertProviderEnabled } from "../../registry/oauth";
 import { deterministicUuid } from "../../utils/deterministic-id";
 import { readBoundedRequestBody } from "../../utils/request-body";
 import { type AuthGatewayRouteOptions, gatewayRequestLogFields, resolveGatewayProviderKey } from "../dispatch";
 import { json, mirrorRequestAbort } from "../http";
-
-const PUBLIC_CLOUD_ORIGIN = new URL(providerBaseUrl(STREAM_AUTH_PROVIDER)!).origin;
 
 /** Allow ranking a cold start; the access check only needs Cloud itself. */
 const RANK_TIMEOUT_MS = 120_000;
@@ -78,32 +72,12 @@ export async function handleSpotlight(
 	}
 	if (controller.signal.aborted) return aborted();
 
-	// The client-side STENCIL_SPOTLIGHT_URL may name this route. Only STENCIL_CLOUD_URL selects its upstream.
-	const upstreamUrl = stencilCloudUrl("/v1/spotlight");
-	const publicCloud = URL.parse(upstreamUrl)?.origin === PUBLIC_CLOUD_ORIGIN;
-	const poolSession = deterministicUuid(`spotlight\u0000${STREAM_AUTH_PROVIDER}`);
 	const apiKey = await resolveGatewayProviderKey(
 		bootOpts,
 		STREAM_AUTH_PROVIDER,
-		poolSession,
+		deterministicUuid(`spotlight\u0000${STREAM_AUTH_PROVIDER}`),
 		peer,
 		{ signal: controller.signal },
-		async () => {
-			if (publicCloud && isCompanyOffline()) return undefined;
-			assertProviderEnabled(STREAM_AUTH_PROVIDER);
-			const credentialSession = client?.credentialSessionId(STREAM_AUTH_PROVIDER, poolSession) ?? poolSession;
-			const restricted = credentialSession !== poolSession;
-			if (!publicCloud) {
-				// Never send the public key or a pooled login to a different deployment.
-				const key = restricted ? undefined : Bun.env[STREAM_AUTH_ENV]?.trim();
-				return key ? { apiKey: key } : undefined;
-			}
-			// An account-bound client cannot fall back to a shared key.
-			const shared = restricted ? undefined : readSpotlightCloudApiKey();
-			if (shared) return { apiKey: shared };
-			const oauth = await resolveSpotlightCloudOAuth(bootOpts.storage, credentialSession, controller.signal);
-			return oauth && { apiKey: oauth.accessToken, credentialId: oauth.credentialId };
-		},
 	);
 	if (controller.signal.aborted) return aborted();
 	if ("status" in apiKey) return spotlightError(apiKey.status, apiKey.type, apiKey.message);
@@ -119,10 +93,10 @@ export async function handleSpotlight(
 	const sessionId = req.headers.get(STENCIL_SESSION_HEADER);
 	let upstream: Response;
 	try {
-		upstream = await (bootOpts.fetch ?? fetch)(upstreamUrl, {
+		// `STENCIL_CLOUD_URL` picks the deployment; `STENCIL_SPOTLIGHT_URL` is the client-side setting that may
+		// name this very route, so the gateway never follows it.
+		upstream = await (bootOpts.fetch ?? fetch)(stencilCloudUrl("/v1/spotlight"), {
 			method: req.method,
-			redirect: "error",
-			tls: { rejectUnauthorized: true },
 			headers: {
 				authorization: `Bearer ${apiKey.apiKey}`,
 				...(ranking && { "content-type": "application/json" }),
@@ -134,7 +108,7 @@ export async function handleSpotlight(
 			},
 			...(body !== undefined && { body }),
 			signal: AbortSignal.any([controller.signal, deadline]),
-		} as RequestInit);
+		});
 	} catch (error) {
 		if (controller.signal.aborted) return aborted();
 		logger.warn("auth-gateway spotlight failed", { requestId, peer, error: String(error) });

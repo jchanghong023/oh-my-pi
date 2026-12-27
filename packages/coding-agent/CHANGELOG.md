@@ -135,7 +135,6 @@
 - 暂停 `/goal-autopilot` 后切回会话，原先启用的 `ask` 可以继续使用。
 - `--max-context` 不再把按要求只列出标题的完整回复当成截断而自动续答。
 - `/debug logs` 不再为筛选日志加载完整子对话，使用 `--no-session` 后执行 `/new` 也不会混入上一会话的子代理日志。
-- 多个 Spotlight 账号都曾欠费时，即使使用间隔较长，后续账号恢复付费后也能重新使用。
 - 开启 Request delta 时，每条回复的用量留在原位，不再随后台续跑移到会话末尾。
 - 退出时录制保存失败，返回会话后仍可使用 WeLink。
 - Linux 内网下，听写和朗读可复用持久目录里已下载的模型；听写切换精度后不会误选旧精度缓存，运行组件不再依赖共享内存的执行权限。
@@ -256,7 +255,6 @@
 - Reinstalling now detects a running instance started from the retained download that the recovery instructions tell you to run.
 - Uninstall now checks for a running installer before removing any files.
 - Updates now detect a running instance started from a downloaded file with a non-standard name.
-- Spotlight compaction can use a later Cloud login when access for the first login is already known to be denied.
 - Interrupting a JavaScript Eval cell no longer drops its final output lines.
 - A JavaScript Eval cell whose output block is too large to transfer now reports failure instead of success.
 - `omp worktree clear --all` leaves shared checkouts intact even under a configured worktree directory.
@@ -274,7 +272,6 @@
 - Pressing Esc before the first reply now pauses `/task-goal` or a goal with waiting objectives instead of rewinding the conversation and losing the queue.
 - `/task-goal` resumes acceptance when you return from a worker to the idle main session.
 - Reads and searches in the same tool batch now wait for earlier OpenSpec changes to finish writing.
-- `omp spot` now distinguishes a disabled Spotlight setting from a gateway blocked by company intranet mode.
 - Taking a queued scheduled prompt back (including via RPC) now cancels its schedule, so the text is not sent again automatically.
 - The Linux standalone installer no longer force-closes running OMP sessions; it warns and continues, and running sessions keep the old executable until restart.
 
@@ -365,7 +362,6 @@
 - Company chat requests stay on the configured origin.
 - In company intranet mode, `OMP_COMPANY_EMBEDDING_API_URL` and `OMP_COMPANY_EMBEDDING_API_KEY` supply defaults only when Mnemopi memory and embeddings are enabled and no explicit embedding settings are supplied. Explicit settings take precedence; if the company defaults are unavailable and embeddings are otherwise unconfigured, the local multilingual model remains the default.
 - CodeAgent reports raw stream events to request diagnostics, so the waiting indicator clears when thinking or output starts.
-- Public Spotlight uses `STENCIL_CLOUD_API_KEY` or cloud OAuth; custom gateways continue to use `STENCIL_API_KEY`.
 - Ascend model discovery and chat use the same proxy, certificate and redirect settings as other OpenAI-compatible providers.
 - Browser Act refuses stale targets after a tab navigates or another snapshot replaces the judged snapshot.
 - On macOS, Accessibility access lets OMP list and answer Chrome popups over visible or relayed tabs.

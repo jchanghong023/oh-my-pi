@@ -4,21 +4,15 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 
 const cliEntry = path.resolve(import.meta.dir, "../../src/cli.ts");
 
-async function spot(
-	cwd: string,
-	url: URL | undefined,
-	stdin: string,
-	extraEnv: Record<string, string | undefined> = {},
-) {
+async function spot(cwd: string, url: URL, stdin: string) {
 	const proc = Bun.spawn([process.execPath, cliEntry, "spot", "--json", "-"], {
 		cwd,
 		env: {
 			...process.env,
 			PI_CODING_AGENT_DIR: cwd,
 			PI_SPOTLIGHT_EXPERIMENT: "1",
-			...(url !== undefined && { STENCIL_SPOTLIGHT_URL: url.href }),
+			STENCIL_SPOTLIGHT_URL: url.href,
 			STENCIL_API_KEY: "test-key",
-			...extraEnv,
 		},
 		stdin: new Blob([stdin]),
 		stdout: "pipe",
@@ -90,83 +84,6 @@ test.each(["", " \t\r\n\n"])("spot rejects empty or blank input %j without a ran
 		expect(stderr).toContain("stdin is empty");
 		expect(stdout).toBe("");
 		expect(calls).toBe(0);
-	} finally {
-		server.stop(true);
-	}
-});
-
-test("spot refuses the public cloud endpoint while the spotlight experiment is off", async () => {
-	using dir = TempDir.createSync("omp-spot-experiment-off-");
-	const { code, stdout, stderr } = await spot(dir.path(), undefined, "", {
-		OMP_OFFLINE: undefined,
-		PI_SPOTLIGHT_EXPERIMENT: undefined,
-		STENCIL_SPOTLIGHT_URL: undefined,
-		STENCIL_CLOUD_API_KEY: "public-cloud-key",
-	});
-	expect(code).toBe(1);
-	expect(stdout).toBe("");
-	expect(stderr).toContain("disabled by settings (spotlight.experiment.enabled)");
-});
-
-test.each([undefined, "", "   "])(
-	"spot refuses the public cloud endpoint under OMP_OFFLINE for spotlight.url %j",
-	async spotlightUrl => {
-		using dir = TempDir.createSync("omp-spot-offline-");
-		if (spotlightUrl !== undefined) {
-			await Bun.write(
-				path.join(dir.path(), ".omp", "settings.json"),
-				JSON.stringify({ spotlight: { url: spotlightUrl } }),
-			);
-		}
-		const { code, stdout, stderr } = await spot(dir.path(), undefined, "", {
-			OMP_OFFLINE: "1",
-			PI_SPOTLIGHT_EXPERIMENT: undefined,
-			STENCIL_SPOTLIGHT_URL: undefined,
-			STENCIL_CLOUD_API_KEY: undefined,
-		});
-		expect(code).toBe(1);
-		expect(stdout).toBe("");
-		expect(stderr).toContain("disabled in company offline mode (OMP_OFFLINE)");
-	},
-);
-
-test.each(["noSpotlight", "offline"])(
-	"spot reports models.%s when it blocks a custom gateway under OMP_OFFLINE",
-	async setting => {
-		using dir = TempDir.createSync("omp-spot-offline-gateway-denied-");
-		await Bun.write(path.join(dir.path(), ".omp", "settings.json"), JSON.stringify({ models: { [setting]: true } }));
-		const { code, stdout, stderr } = await spot(dir.path(), new URL("http://127.0.0.1:1"), "", {
-			OMP_OFFLINE: "1",
-			PI_SPOTLIGHT_EXPERIMENT: undefined,
-		});
-		expect(code).toBe(1);
-		expect(stdout).toBe("");
-		expect(stderr).toContain(`disabled by settings (models.${setting})`);
-		expect(stderr).not.toContain("OMP_OFFLINE");
-	},
-);
-
-test("spot still ranks through an explicit custom gateway under OMP_OFFLINE", async () => {
-	using dir = TempDir.createSync("omp-spot-offline-gateway-");
-	const server = Bun.serve({
-		hostname: "127.0.0.1",
-		port: 0,
-		async fetch(request) {
-			const bytes = await request.bytes();
-			const json = request.headers.get("content-encoding") === "zstd" ? await Bun.zstdDecompress(bytes) : bytes;
-			const body: { items: string[] } = JSON.parse(new TextDecoder().decode(json));
-			return Response.json({
-				answers: { line: { scores: body.items.map(() => 1) } },
-				usage: { input_tokens: 1 },
-			});
-		},
-	});
-	try {
-		const { code, stderr } = await spot(dir.path(), server.url, "row\n", {
-			OMP_OFFLINE: "1",
-			PI_SPOTLIGHT_EXPERIMENT: undefined,
-		});
-		expect(code, stderr).toBe(0);
 	} finally {
 		server.stop(true);
 	}

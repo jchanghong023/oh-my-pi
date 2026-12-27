@@ -795,12 +795,15 @@ export class CompactDock {
 				return;
 			case "auto_compaction_end":
 			case "manual_compaction_end": {
-				const canSucceedWithoutResult =
-					event.type === "auto_compaction_end" &&
-					(event.action === "handoff" || event.action === "shake" || event.action === "spotlight");
+				const requiresResult =
+					event.type === "manual_compaction_end" ||
+					event.action === "context-full" ||
+					event.action === "remote" ||
+					event.action === "smolscan" ||
+					event.action === "snapcompact";
 				this.#outcome = undefined;
 				if (event.aborted) this.#outcome = "已取消压缩";
-				else if (!event.skipped && !event.result && (event.errorMessage || !canSucceedWithoutResult)) {
+				else if (!event.skipped && !event.result && (event.errorMessage || requiresResult)) {
 					this.#outcome = `失败：${clean(event.errorMessage ?? "上下文压缩")}`;
 				}
 				return;

@@ -84,9 +84,10 @@ import {
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
-import { createSpotlightClient, forgetSpotlightDenial, spotlightDenialReason } from "../spotlight/access";
+import { createSpotlightClient, forgetSpotlightDenial } from "../spotlight/access";
 import type { SpotlightClient } from "../spotlight/client";
 import { cfgSpotlightThinking } from "../spotlight/settings";
+import { StencilCredential } from "../stencil/credential";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import * as fs from "node:fs/promises";
 import { writeArtifact } from "./artifacts";
@@ -1499,7 +1500,7 @@ export class SessionMaintenance {
 		return createSpotlightClient(this.#host.settings, {
 			sessionProvider: () => this.#model?.provider,
 			sessionId: () => this.#host.sessionManager.getSessionId(),
-			credentialStorage: this.#host.modelRegistry.authStorage,
+			credential: new StencilCredential(this.#host.modelRegistry.authStorage),
 			timeoutMs: 30_000,
 		});
 	}
@@ -1881,9 +1882,9 @@ export class SessionMaintenance {
 						);
 					}
 					const cause = result.spotlightFallbackCause ?? "unavailable";
-					const denial = spotlightDenialReason(this.#host.settings, this.#model?.provider);
-					const detail = denial ? `disabled by ${denial}` : cause;
-					throw new Error(`Spotlight compaction is unavailable (${detail}). Run /compact shake instead.`);
+					throw new Error(
+						`spotlight compaction requires spotlight.experiment.enabled, Stencil auth, and Spotlight access (${cause}). Run /compact shake instead.`,
+					);
 				}
 				if (countShakenItems(result) === 0 || result.tokensFreed === 0) {
 					throw new ManualCompactionNoOpError(

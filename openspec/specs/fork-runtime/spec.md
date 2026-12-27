@@ -385,18 +385,6 @@ OMP MUST 接受仅本次启动生效的无值参数 `--pi`。需求模式以外�
 - **WHEN** 子代理显式声明 `tools`（含 `tools: []`），或启动时未指定 `--pi`
 - **THEN** 工具解析和基础提示沿用各自现有行为，不补发四个基础工具，也不切换子代理基础提示；现有代理广告和显式点名规则不变。PI 的手动技能与扩展限制不因此失效。
 
-### Requirement: 内网模式公共 Spotlight 停用
-
-公司内网模式（`OMP_OFFLINE`）MUST 拒绝向公共 Spotlight 端点（默认 Stencil Cloud）发请求；用户显式配置的自定义网关 Spotlight 地址 MUST 仍可使用。普通模式行为不变。
-
-#### Scenario: 内网模式使用公共端点
-- **WHEN** 启用 `OMP_OFFLINE` 且 Spotlight 地址为默认公共端点（或未配置自定义网关）
-- **THEN** 不发送 Spotlight 请求，按无 Spotlight 的本地排序/整形回退。
-
-#### Scenario: 内网模式使用自配网关
-- **WHEN** 启用 `OMP_OFFLINE` 且显式配置了自定义网关 Spotlight 地址（`spotlight.url` / `STENCIL_SPOTLIGHT_URL`）
-- **THEN** 允许向该网关发 Spotlight 请求。
-
 ### Requirement: 公司内网停用本地模型性能统计
 
 OMP 在公司内网模式下 MUST 停用按模型和服务等级汇总的本地性能统计，覆盖主会话、子代理和经运行时服务访问存储的会话。该行为沿用 `isCompanyOffline()`，与平台、配置目录、共享内存状态及是否开启 WeLink 无关。

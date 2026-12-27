@@ -30,7 +30,7 @@
 
 初始记录来自此前 45 项审查中已修复、可在上游发布版确认的缺陷；各条「基线」是已确认受影响的版本，不随同步变更。「验证」保留对应历史验收结果，不代表在 v19.4.4 重新执行。初始审查引用的 Windows 根目录 `bun run check` 通过，`bun run test:changed` 11,563 通过、326 跳过、0 失败；Windows Rust 验收 6,867 通过、21 跳过，文档测试 8 通过、30 忽略；Ubuntu Rust 验收 8,236 通过、58 失败、68 跳过，不视为 Linux 整体通过。
 
-v19.4.9（`67e3ac158b31c811b126d7e0e201ce62c60001b7`）复核：保留现有本地修复。Git 的 `core.hooksPath` 展开修复没有改变 Reftable 补丁读取；粘贴新增的密钥选项没有改变批量取消与回退的次序。上游仍未改动 Unix 超时的进程身份判断、VFS 重新打开、公共 Spotlight 和 Mnemopi 凭据选择、子代理恢复集合持久化及 JS Eval 子进程输出通道。上游会话导航改为原地移动，没有替代定时提示的持久确认或 SDK 按根会话释放子代理。平台夹具条目的历史验证与移除条件不变，不视为本版重新实测。
+v19.4.9（`67e3ac158b31c811b126d7e0e201ce62c60001b7`）复核：保留现有本地修复。Git 的 `core.hooksPath` 展开修复没有改变 Reftable 补丁读取；粘贴新增的密钥选项没有改变批量取消与回退的次序。上游仍未改动 Unix 超时的进程身份判断、VFS 重新打开、Mnemopi 凭据选择、子代理恢复集合持久化及 JS Eval 子进程输出通道。上游会话导航改为原地移动，没有替代定时提示的持久确认或 SDK 按根会话释放子代理。平台夹具条目的历史验证与移除条件不变，不视为本版重新实测。
 
 v19.4.11（`466650e50829dfbc461ec28540dc2394d9cabe0f`）复核：保留现有本地修复，未发现上游替代。相比 v19.4.10，v19.4.11 的 `crates/` 变更只有 `crates/natives/src/hpatch/mod.rs`，没有改动 Unix 超时的进程身份、VFS 宿主文件池、文档根与固定文件名匹配、fold 的 UTF-8 locale 选择或 xkb 的 memfd 测试。本轮确认的 Rust 变更：`crates/vfs/src/{fs,file}.rs` 仍移除 VFS 宿主文件池；`crates/edit/src/path_policy.rs` 的文档根与固定文件名在 Windows 上按 ASCII 大小写不敏感、Unix 上精确；`crates/builtins/src/fold.rs` 的 UTF-8 测试在 `C.UTF-8` 不可加载时回退 `en_US.UTF-8`；`crates/natives/src/desktop/linux/wayland/xkb.rs` 的 memfd 测试改用 `SYS_memfd_create` 系统调用。平台夹具条目的历史验证与移除条件不变，不视为本版重新实测。
 
@@ -67,16 +67,6 @@ v19.6.0（`f8e5b80af1229795be26731e0904864a0090f3de`）复核：仅对批量粘�
 - 验证：Windows 单跑 `bun test packages/coding-agent/test/interactive-terminal-e2e.test.ts -t 'keeps reply space'`，66 项断言通过，覆盖工具历史退出、连续缩放、草稿保留和差异视图关闭。
 - 上游状态：未提交。
 - 移除条件：上游能在保留正常组合键的同时分别交付 Esc 和待处理的光标回复，且上述用例通过。
-
-##### 已知被拒绝的首个 Stencil Cloud 登录遮蔽后续可用账号
-
-- 基线：`72c608d70e`（`peekStencilAuth(..., "spotlight-cloud")` 只检查首个符合 issuer 的 Cloud 登录，`resolveSpotlightCloudOAuth` 只返回首个合格登录）。
-- 症状：缓存多个 stencil.so 登录时，若排在前面的 Cloud 账号已收到 403 `waitlisted`/`forbidden`，而后面还有未拒绝的 Cloud 登录，`spotlightSessionAccess` 仍返回 `unavailable`，压缩与 shaping 放弃 Spotlight；请求也会继续使用首个已拒绝账号，而不是后续可用账号。
-- 根因：预检与请求解析都只看首个符合条件的登录，命中已记录的拒绝判决即判定失败，不检查同一 endpoint 下的后续登录。
-- 本地修复：`packages/ai/src/auth/spotlight-cloud.ts` 的 `resolveSpotlightCloudOAuth` 以 `isDenied` 谓词按存储顺序返回首个未被拒绝的合格登录，仅在全部被拒绝时回退首个以保留拒绝提示；`packages/coding-agent/src/stencil/credential.ts` 的 `StencilCredential.resolve` 透传谓词，`packages/coding-agent/src/spotlight/client.ts` 用缓存判决提供它；`packages/coding-agent/src/spotlight/access.ts` 的 `spotlightSessionAccess` 经 `peekStencilAuthTokens` 遍历全部 Cloud 登录，返回首个非拒绝账号的判决，仅当全部被拒绝时返回 `unavailable`。保持存储顺序，不按 granted/unknown 重排；专用 `STENCIL_CLOUD_API_KEY` 优先级、私有 issuer 与显式自定义网关限制、请求内不重试实时 403 均不变。
-- 验证：未在本轮执行；合并后运行 `bun test packages/coding-agent/test/spotlight/credential-preflight.test.ts`，覆盖内存 SQLite 登录与本地 mock fetch 下的“首个账号被拒后使用后续账号”“后续 granted 不改变存储顺序”“首个被拒不遮蔽后续未知或 granted 账号”；并复核 `packages/coding-agent/test/idle-compaction-prefix-routing.test.ts` 的 Spotlight 可用性与拒绝路径断言。范围仅本地单元测试，不访问真实服务。
-- 上游状态：未提交。
-- 移除条件：上游预检与凭据解析均检查全部符合条件的 Cloud 登录，在有非拒绝账号时跳过已知拒绝账号并保持存储顺序，同时保留全部账号被拒时的首个账号拒绝提示。
 
 ##### CentOS 7 缺少 C.UTF-8 时 fold 多字节测试按字节计列
 
@@ -186,16 +176,6 @@ v19.4.3（`95ebe3e61d`）包含 `4ca10c01b2`，已在上游将 Shell 请求的 `
 - 上游状态：未提交。
 - 本轮复核：v19.4.4 未改动 `crates/vfs/src/` 的宿主文件池；fork 仍保持独立打开各有原生句柄。
 - 移除条件：上游在路径变化后仍保持独立打开的偏移和锁语义。
-
-##### Spotlight 公共服务可能收到自定义网关凭据
-
-- 基线：`b28a3d938d`（v19.4.0；v19.4.1 仍受影响）。
-- 症状：向固定的 Stencil 公共 Spotlight 地址请求排序时，可能携带原本用于自定义网关的通用 Stencil 密钥。
-- 根因：CLI 和认证网关均没有按目标来源区分 Stencil 凭据。
-- 本地修复：`spotlight/client.ts`、`stencil/credential.ts` 与 `ai/src/auth-gateway/routes/spotlight.ts` 共用云端凭据规则；公共请求只用专用密钥或符合条件的 Stencil OAuth，拒绝重定向并验证 TLS。
-- 验证：Windows 门禁中 Spotlight 客户端 wire 测试 51 通过、认证网关测试 7 通过；未向真实服务发送凭据。
-- 上游状态：未提交。
-- 移除条件：上游两条公共 Spotlight 路径均不会使用自定义网关凭据，并保留明确配置的自定义网关支持。
 
 ##### Mnemopi 误将非官方向量端点视为 OpenRouter
 
@@ -686,26 +666,6 @@ ACP 显式关闭时 MUST 只清理由该连接的 `session/new` 创建、仍对�
 - 上游状态：未提交；缺陷在 pinned release 中仍存在。
 - v19.4.10 复核：仅记录上游缺陷，本合并未加入本地修复。
 - 移除条件：上游在调用 `profileOwningPath` 前按 `--cwd` 目标解析相对 `--resume`，且 profile 归属与 `SessionManager.open` 的解析一致，并有覆盖从外部目录启动该组合的回归用例。
-
-### Requirement: Spotlight 预检识别任一有效 Cloud 登录
-
-Spotlight 预检 MUST 按与 Cloud 请求相同的 issuer 规则遍历已缓存的 Stencil 登录，接受任一符合 Cloud issuer 的 OAuth 行作为可用凭据；只存在私有 issuer 登录时 MUST 报告无凭据。MUST NOT 因首个缓存行为私有 issuer 登录而把可用的 Cloud 账户误判为不可用。
-
-#### Scenario: 私有 issuer 登录排在 Cloud 登录之前
-
-- **WHEN** 同一 profile 的 Stencil 登录行中，私有 issuer 登录在前、`https://auth.stencil.so` 的 OAuth 登录在后
-- **THEN** 预检返回后者作为 Cloud 凭据，`/compact spotlight` 不因首个缓存行的 issuer 不匹配而被隐藏；全部登录都是私有 issuer 时仍报告无凭据。
-
-##### 缺陷记录
-
-- 基线：`ef465a626f142ab7c31f812dae4a510193e31a6c`（v19.4.10）。
-- 症状：同一 profile 的首个缓存 Stencil 登录来自私有 issuer 时，预检读不到其后的 Cloud 登录，`/compact spotlight` 可能被隐藏，即使实际 Cloud 请求可使用该账户。
-- 根因：pinned 的 `peekStencilAuth` 用 `authStorage.credentials.get(STREAM_AUTH_PROVIDER)` 只读首个缓存行（`packages/coding-agent/src/stencil/credential.ts`），再以单个判定查询（`packages/coding-agent/src/spotlight/access.ts`），不会查看其他符合 Cloud issuer 的登录行。
-- 本地修复：`packages/coding-agent/src/stencil/credential.ts` 的 `peekStencilAuth` 在 `spotlight-cloud` 范围改为遍历 `authStorage.credentials.list(STREAM_AUTH_PROVIDER)`，仅接受 issuer 为 `https://auth.stencil.so`（含尾斜杠）的 OAuth 行并返回其 token；全部为私有 issuer 时仍返回 `missing`。Cloud 请求的 issuer 过滤与 `spotlight/access.ts` 的单判定查询未改。
-- 验证：`bun test packages/coding-agent/test/spotlight/credential-preflight.test.ts`：私有 issuer 在前、Cloud 登录在后时预检返回 Cloud token；全部为私有 issuer 时仍为 missing。
-- 上游状态：未提交；精确 pin 中预检仍只读首个缓存行。
-- 本轮复核：v19.4.11（`466650e50829`）未改动 `stencil/credential.ts`、`spotlight/` 或 `spotlight-cloud.ts`，缺陷仍在。
-- 移除条件：上游预检按 issuer 遍历全部登录行（或使用与发送时一致的已解析账户），使私有 issuer 登录在前时仍能识别可用 Cloud 账户，并有对应回归用例。
 
 ### Requirement: Windows 全量 Rust 门禁的 omp-ast 语料样本阈值稳定
 

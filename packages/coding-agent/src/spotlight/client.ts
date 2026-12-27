@@ -1,27 +1,12 @@
 import { summarizeHtmlErrorBody } from "@oh-my-pi/pi-ai/error";
 import { decodeJwtPayload, jwtExpiryMs } from "@oh-my-pi/pi-ai/registry/engine/common";
 import { getRetryAfterMsFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
-import { providerBaseUrl } from "@oh-my-pi/pi-catalog/compat/providers";
 import { STENCIL_SPOTLIGHT_MODELS, stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { CLIENT_IDENTITY, isRecord, logger, USER_AGENT, withFileLock } from "@oh-my-pi/pi-utils";
-import {
-	MAX_SPOTLIGHT_BODY_BYTES,
-	STENCIL_CLIENT_HEADER,
-	STENCIL_SESSION_HEADER,
-	STREAM_AUTH_PROVIDER,
-} from "@oh-my-pi/pi-wire";
+import { MAX_SPOTLIGHT_BODY_BYTES, STENCIL_CLIENT_HEADER, STENCIL_SESSION_HEADER } from "@oh-my-pi/pi-wire";
 import type { AgentStorageApi } from "../session/agent-storage";
-import type { AuthStorage } from "../session/auth-storage";
 import { StencilCredential } from "../stencil/credential";
 import type { SpotlightThinking } from "./types";
-
-/** The fixed public origin; a configured deployment never inherits its credentials. */
-export const SPOTLIGHT_CLOUD_ORIGIN = new URL(providerBaseUrl(STREAM_AUTH_PROVIDER)!).origin;
-
-/** The destination a client actually uses; blank values use the configured Stencil Cloud deployment. */
-export function effectiveSpotlightUrl(url?: string): string {
-	return url?.trim() || stencilCloudUrl("/v1/spotlight");
-}
 
 /** The access endpoint does not wait for a model. */
 const ACCESS_TIMEOUT_MS = 5_000;
@@ -34,13 +19,13 @@ export const DENIED_BACKOFF_MS = 6 * 60 * 60_000;
  * this often while Spotlight is wanted, instead of waiting out {@link DENIED_BACKOFF_MS}.
  */
 export const PLAN_RECHECK_MS = 60_000;
-/** How long a grant stands for a credential without an expiry (an API key). */
+/** How long a 200 stands for a credential without an expiry (an API key); a login token's stands until it expires. */
 const GRANTED_TTL_MS = 6 * 60 * 60_000;
 /** agent.db cache key prefix of {@link CachedAccess} rows. */
 const ACCESS_CACHE_PREFIX = "spotlight_access:";
 /** Pause after a 429 or 503 that names no usable `Retry-After`. */
 const BUSY_BACKOFF_MS = 60_000;
-/** Keep short ranking requests as ordinary JSON; only the public service is known to accept zstd. */
+/** Keep short ranking requests as ordinary JSON. */
 const ZSTD_THRESHOLD_BYTES = 16 * 1024;
 
 /** An answer that stands until `until`: requests in between fail with it instead of being sent. */
@@ -171,29 +156,16 @@ function recordVerdict(key: string, verdict: CachedAccess, storage: AgentStorage
 export type SpotlightAccess = "granted" | "denied" | "unknown";
 
 /**
- * What is known of `token`'s Stencil account's Spotlight access at `url`, without asking: `granted` after a successful
- * ranking (200) or access check (204), until the login token expires (else {@link GRANTED_TTL_MS}); `denied` after a 403
- * `waitlisted`/`forbidden` or a 402 ({@link DENIED_BACKOFF_MS}), else `unknown`; a 402 whose re-check is due
- * ({@link PLAN_RECHECK_MS}) is `unknown` again, so callers probe it. With `storage` (agent.db) every omp process
- * shares the verdict; without, it is local to this process. Given ordered tokens, the first account that can rank
- * settles the answer; a due 402 only makes the answer unknown if none can rank yet.
+ * What is known of `token`'s Stencil account's Spotlight access at `url`, without asking: `granted` after a 200 (until
+ * the login token expires, else {@link GRANTED_TTL_MS}), `denied` after a 403 `waitlisted`/`forbidden` or a 402
+ * ({@link DENIED_BACKOFF_MS}), else `unknown`; a 402 whose re-check is due ({@link PLAN_RECHECK_MS}) is `unknown`
+ * again, so callers probe it. With `storage` (agent.db) the verdict is the one every omp process shares; without,
+ * this process's own.
  */
-export function spotlightAccess(
-	url: string,
-	token: string | readonly string[],
-	storage?: AgentStorageApi | null,
-): SpotlightAccess {
-	if (typeof token === "string") {
-		const verdict = standingVerdict(accountKey(url, token), storage);
-		return verdict && !recheckDue(verdict) ? verdict.access : "unknown";
-	}
-	let recheck = false;
-	for (const candidate of token) {
-		const verdict = standingVerdict(accountKey(url, candidate), storage);
-		if (verdict?.access !== "denied") return verdict?.access ?? "unknown";
-		recheck ||= recheckDue(verdict);
-	}
-	return recheck ? "unknown" : "denied";
+export function spotlightAccess(url: string, token: string, storage?: AgentStorageApi | null): SpotlightAccess {
+	const verdict = standingVerdict(accountKey(url, token), storage);
+	if (!verdict || recheckDue(verdict)) return "unknown";
+	return verdict.access;
 }
 
 /** Drops a standing denial of `token`'s account at `url`, so its next request is sent. */
@@ -280,8 +252,6 @@ export interface SpotlightClientOptions {
 	/** Budget of one {@link SpotlightClient.rank} call. */
 	timeoutMs: number;
 	credential?: StencilCredential;
-	/** Session auth store borrowed by a client-created credential, so it is neither reopened nor closed here. */
-	credentialStorage?: AuthStorage;
 	/** Whether this request is permitted by the active session's auxiliary-model policy. */
 	allowRequest?: () => boolean;
 	/** The agent session id sent with each request, read per request; omitted outside a session. */
@@ -289,20 +259,19 @@ export interface SpotlightClientOptions {
 	fetch?: typeof fetch;
 	/** agent.db, where access verdicts ({@link spotlightAccess}) are shared by every omp process; omitted: this one's. */
 	storage?: AgentStorageApi | null;
-	/** Lock prefix shared by processes using this agent.db; each endpoint and account has its own lock. */
+	/** Lock target shared by processes using this agent.db, held only during a fresh access check. */
 	probeLockPath?: string;
 }
 
 /**
- * Ranks against Stencil Cloud or an explicit gateway with a credential for that origin.
- * No retries: callers are inside a tool call and fall back to a rule instead.
+ * `POST /v1/spotlight` with the session's Stencil credential (`STENCIL_API_KEY`, else the stencil.so login, the
+ * token `omp token stencil` prints). No retries: callers are inside a tool call and fall back to a rule instead.
  */
 export class SpotlightClient {
 	readonly url: string;
 	readonly model: string;
 	#timeoutMs: number;
 	#credential: StencilCredential;
-	#cloud: boolean;
 	/** The credential was created here, so close() releases its auth store; an injected one stays the caller's. */
 	#ownsCredential: boolean;
 	#fetch: typeof fetch;
@@ -324,13 +293,10 @@ export class SpotlightClient {
 	onAccessDenied?: (message: string) => void;
 
 	constructor(options: SpotlightClientOptions) {
-		this.url = effectiveSpotlightUrl(options.url);
+		this.url = options.url || stencilCloudUrl("/v1/spotlight");
 		this.model = options.model || STENCIL_SPOTLIGHT_MODELS[0];
 		this.#timeoutMs = options.timeoutMs;
-		this.#cloud = URL.parse(this.url)?.origin === SPOTLIGHT_CLOUD_ORIGIN;
-		this.#credential =
-			options.credential ??
-			new StencilCredential(options.credentialStorage, this.#cloud ? "spotlight-cloud" : "spotlight-gateway");
+		this.#credential = options.credential ?? new StencilCredential();
 		this.#ownsCredential = options.credential === undefined;
 		this.#fetch = options.fetch ?? fetch;
 		this.#allowRequest = options.allowRequest ?? (() => true);
@@ -351,37 +317,19 @@ export class SpotlightClient {
 	 */
 	async rank(request: SpotlightRequest, signal?: AbortSignal, timeoutMs = this.#timeoutMs): Promise<SpotlightReply> {
 		if (!this.#allowRequest()) throw new SpotlightError("spotlight: disabled by model policy", 0, "policy");
-		const { token, recheck } = await this.#resolveCredential();
+		const token = await this.#credential.resolve();
 		if (!token) {
 			if (!this.#credentialMissing) {
 				this.#credentialMissing = true;
 				logger.warn("spotlight: no Stencil credential; shaping falls back to unranked rules until sign-in");
 				this.onCredentialMissing?.();
 			}
-			throw new SpotlightError(this.#credential.missingMessage, 0, "no_credential");
+			throw new SpotlightError(StencilCredential.missingMessage, 0, "no_credential");
 		}
 		this.#credentialMissing = false;
 		const pause = this.#activePause(token);
-		if (recheck && recheck.token !== token) void this.#probe(recheck.token, recheck.key);
 		if (pause) throw new SpotlightError(pause.message, pause.status, pause.code);
 		return this.#post(token, request, signal, timeoutMs);
-	}
-
-	/** Keep a due 402 eligible for a GET, not a ranking; it must not shadow the next usable login. */
-	async #resolveCredential() {
-		let recheck: { token: string; key: string; at: number } | undefined;
-		const token = await this.#credential.resolve(candidate => {
-			const key = accountKey(this.url, candidate);
-			const verdict = standingVerdict(key, this.#storage);
-			if (verdict?.access !== "denied") return false;
-			// Infrequent requests can find every login due. Recheck the longest-waiting one first.
-			const at = verdict.recheckAt;
-			if (at !== undefined && at <= Date.now() && (!recheck || at < recheck.at)) {
-				recheck = { token: candidate, key, at };
-			}
-			return true;
-		});
-		return { token, recheck };
 	}
 
 	/**
@@ -482,15 +430,13 @@ export class SpotlightClient {
 		try {
 			requestSignal.throwIfAborted();
 			let body: string | Uint8Array = json;
-			if (this.#cloud && size >= ZSTD_THRESHOLD_BYTES) {
+			if (size >= ZSTD_THRESHOLD_BYTES) {
 				const compressed = await Bun.zstdCompress(json, { level: 1 });
 				requestSignal.throwIfAborted();
 				if (compressed.byteLength < size) body = compressed;
 			}
 			response = await this.#fetch(this.url, {
 				method: "POST",
-				redirect: "error",
-				...(this.#cloud && { tls: { rejectUnauthorized: true } }),
 				headers: {
 					...this.#headers(token),
 					"content-type": "application/json",
@@ -539,16 +485,9 @@ export class SpotlightClient {
 	async probeAccess(): Promise<void> {
 		if (!this.#allowRequest()) return;
 		try {
-			const { token, recheck } = await this.#resolveCredential();
+			const token = await this.#credential.resolve();
 			if (!token) return;
-			const key = accountKey(this.url, token);
-			const verdict = standingVerdict(key, this.#storage);
-			// Settle the chosen login first. A different account's recheck is background work unless no login can rank.
-			if ((verdict && recheckDue(verdict)) || !this.#activePause(token)) await this.#probe(token, key);
-			if (recheck && recheck.token !== token) {
-				const due = this.#probe(recheck.token, recheck.key);
-				if (verdict?.access === "denied") await due;
-			}
+			await this.#probe(token, accountKey(this.url, token));
 		} catch (error) {
 			logger.debug("spotlight access check failed", { error: String(error) });
 		}
@@ -568,7 +507,7 @@ export class SpotlightClient {
 
 			const check = () => this.#checkAccess(token, key);
 			const probe = this.#probeLockPath
-				? withFileLock(`${this.#probeLockPath}.${key}`, check, { retries: 60 })
+				? withFileLock(this.#probeLockPath, check, { retries: 60 })
 				: Promise.resolve().then(check);
 			probes.set(key, probe);
 			try {
@@ -592,7 +531,6 @@ export class SpotlightClient {
 				method: "GET",
 				headers: this.#headers(token),
 				redirect: "error",
-				...(this.#cloud && { tls: { rejectUnauthorized: true } }),
 				signal: AbortSignal.timeout(ACCESS_TIMEOUT_MS),
 			});
 			if (response.status === 204) {

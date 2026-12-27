@@ -73,7 +73,7 @@ export const SPOTLIGHT_NOTICE_SOURCE = "spotlight";
 
 /** The warning a session shows when Spotlight finds no Stencil credential. */
 export const NO_CREDENTIAL_NOTICE =
-	"No Spotlight credential: ranking is off, and tool output is cut by the unranked fallback rules. For Stencil Cloud, use /login → Stencil or STENCIL_CLOUD_API_KEY. For a custom gateway, set STENCIL_API_KEY to its credential.";
+	"No Stencil credential: Spotlight ranking is off, and tool output is cut by the unranked fallback rules. To restore it, run /login and choose Stencil, sign in to Stencil in Tern, or set STENCIL_API_KEY.";
 
 /** The warning a session shows when Stencil Cloud refuses the account Spotlight (403 `waitlisted`/`forbidden`, or a 402). */
 export function accessDeniedNotice(reason: string): string {
@@ -207,7 +207,6 @@ export function startSpotlightExperiment(
 ): SpotlightExperiment | undefined {
 	if (!cfgSpotlightExperimentEnabled.get(settings)) return undefined;
 	const client = createSpotlightClient(settings, {
-		requireExperiment: true,
 		sessionProvider: getSessionProvider,
 		sessionId: () => sessionManager.getSessionId(),
 	});
@@ -221,21 +220,12 @@ export function startSpotlightExperiment(
 }
 
 /**
- * How `omp find` ranks filenames outside a session: Spotlight's handle when the experiment and its filename ranking
- * are enabled and {@link spotlightAllowed}, else undefined (the judge ranks). Nothing is journaled.
+ * How `omp find` ranks filenames outside a session: Spotlight's handle when {@link spotlightAllowed} and
+ * `spotlight.experiment.find` is on, else undefined (the judge ranks). Nothing is journaled, since no session exists.
  */
 export function standaloneFindSpotlight(settings: Settings): Pick<SpotlightSession, "client" | "thinking"> | undefined {
-	if (
-		!cfgSpotlightExperimentEnabled.get(settings) ||
-		!cfgSpotlightExperimentFind.get(settings) ||
-		!spotlightAllowed(settings)
-	) {
-		return undefined;
-	}
-	return {
-		client: createSpotlightClient(settings, { requireExperiment: true }),
-		thinking: cfgSpotlightThinking.get(settings),
-	};
+	if (!spotlightAllowed(settings) || !cfgSpotlightExperimentFind.get(settings)) return undefined;
+	return { client: createSpotlightClient(settings), thinking: cfgSpotlightThinking.get(settings) };
 }
 
 /** The session's last journaled `spotlight:session` entry, as far as it is well-formed. */

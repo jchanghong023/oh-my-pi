@@ -3,12 +3,11 @@
  * text piped on stdin), printed with each line heat-tinted by its score.
  */
 import { formatBytes, formatDuration, formatNumber, mixHex } from "@oh-my-pi/pi-utils";
-import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import chalk, { type ChalkInstance } from "@oh-my-pi/pi-utils/chalk";
 import { Settings } from "../config/settings";
 import { closeDaemonClient } from "../daemon/client";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
-import { createSpotlightClient, spotlightDenialReason } from "../spotlight/access";
+import { createSpotlightClient, spotlightAllowed } from "../spotlight/access";
 import { SpotlightError } from "../spotlight/client";
 import { shapeProbeFor } from "../spotlight/shape";
 import { scorableLines } from "../spotlight/shape/run";
@@ -172,15 +171,12 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 	const label = cmd.name?.trim() || (path ?? "stdin");
 	const cwd = process.cwd();
 	const settings = await Settings.init({ cwd });
-	const denial = spotlightDenialReason(settings);
-	if (denial !== undefined) {
-		const message =
-			denial === "OMP_OFFLINE"
-				? "Error: Spotlight calls are disabled in company offline mode (OMP_OFFLINE)"
-				: denial === "spotlight.experiment.enabled"
-					? "Error: Spotlight calls are disabled by settings (spotlight.experiment.enabled)"
-					: `Error: Spotlight calls are disabled by settings (${isCompanyOffline() ? denial : "models.noSpotlight / models.offline"})`;
-		console.error(chalk.red(message));
+	if (!spotlightAllowed(settings)) {
+		console.error(
+			chalk.red(
+				"Error: Spotlight calls are disabled by settings (spotlight.experiment.enabled / models.noSpotlight / models.offline)",
+			),
+		);
 		process.exit(1);
 	}
 	let read: ReadText;

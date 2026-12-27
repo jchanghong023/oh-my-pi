@@ -1,7 +1,7 @@
 import { expect, it } from "bun:test";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SpotlightClient } from "@oh-my-pi/pi-coding-agent/spotlight/client";
-import { withEnv } from "../helpers/Ucodingagen4";
+import { StencilCredential } from "@oh-my-pi/pi-coding-agent/stencil/credential";
 import { assistantMessage, useSessionHarness, userMessage } from "../helpers/agent-session-8";
 
 const harness = useSessionHarness();
@@ -38,24 +38,24 @@ it("asks again for /compact spotlight after a cached refusal, which background r
 		sessionManager,
 		settings: {
 			"spotlight.experiment.enabled": true,
-			"spotlight.url": ` ${url} `,
+			"spotlight.url": url,
 			"compaction.spotlightTargetTokens": 200,
 		},
 	});
 	session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
-	const client = new SpotlightClient({ url, timeoutMs: 2_000 });
+	const { authStorage } = harness.modelRegistry;
+	await authStorage.credentials.set("stencil", [{ type: "api_key", key: "denial-recheck" }]);
+	const client = new SpotlightClient({ url, timeoutMs: 2_000, credential: new StencilCredential(authStorage) });
 	const background = () => client.rank({ state: {}, source: "test", items: ["line"], questions: { q: "probe" } });
 
-	await withEnv({ STENCIL_API_KEY: "denial-recheck" }, async () => {
-		await expect(background()).rejects.toMatchObject({ code: "forbidden" });
-		await expect(session.compact(undefined, { mode: "spotlight" })).rejects.toThrow("forbidden");
-		expect(asked).toBe(2);
-		await expect(background()).rejects.toMatchObject({ code: "forbidden" });
-		expect(asked).toBe(2);
+	await expect(background()).rejects.toMatchObject({ code: "forbidden" });
+	await expect(session.compact(undefined, { mode: "spotlight" })).rejects.toThrow("forbidden");
+	expect(asked).toBe(2);
+	await expect(background()).rejects.toMatchObject({ code: "forbidden" });
+	expect(asked).toBe(2);
 
-		granted = true;
-		const result = await session.compact(undefined, { mode: "spotlight" });
-		expect(result.details).toMatchObject({ method: "spotlight", usedSpotlight: true });
-		expect((await background()).scores).toEqual({ q: [0.1] });
-	});
+	granted = true;
+	const result = await session.compact(undefined, { mode: "spotlight" });
+	expect(result.details).toMatchObject({ method: "spotlight", usedSpotlight: true });
+	expect((await background()).scores).toEqual({ q: [0.1] });
 });

@@ -4,10 +4,6 @@
 
 ### Fixed
 
-- Compaction ranking in company intranet mode no longer calls the public Spotlight service.
-
-### Fixed
-
 - The snapcompact adapter omits the unused additional-focus block instead of sending raw template tags in benchmark handoffs ([#24353](https://github.com/can1357/oh-my-pi/issues/24353)).
 
 ## [19.8.9] - 2026-12-22
