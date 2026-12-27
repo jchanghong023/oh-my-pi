@@ -107,7 +107,7 @@ describe("mnemopi embedding isolation", () => {
 		const lane = vi.spyOn(companyProvider, "isCompanyLaneActive").mockReturnValue(true);
 		const chat = { baseUrl: "http://company-chat.test", token: "chat-key" };
 		const snapshot = vi.spyOn(companyProvider, "getCompanyConfig").mockReturnValue(chat);
-		const settings = settingsFor({ "memory.backend": "mnemopi" });
+		const settings = settingsFor({ "memory.backend": "mnemopi", "mnemopi.embeddingModel": "" });
 		try {
 			await withEnv(
 				{
@@ -149,6 +149,13 @@ describe("mnemopi embedding isolation", () => {
 						db.close();
 						transport.mockRestore();
 					}
+					await withEnv({ MNEMOPI_EMBEDDING_MODEL: "BAAI/bge-base-en-v1.5" }, () => {
+						expect(resolveMnemopiEmbeddingOptions(settings)).toMatchObject({
+							embeddingModel: "BAAI/bge-base-en-v1.5",
+							embeddingApiUrl: undefined,
+							embeddingApiKey: undefined,
+						});
+					});
 					const customUrl = "https://custom-vector.test/v1";
 					const custom = settingsFor({ "memory.backend": "mnemopi", "mnemopi.embeddingApiUrl": customUrl });
 					expect(resolveMnemopiEmbeddingOptions(custom)).toMatchObject({

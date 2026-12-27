@@ -505,14 +505,14 @@ interface InputRejection {
 	oversize: boolean;
 }
 
-/**
- * Requests left for one query-embedding call, shared by the parts the configured batch size
- * splits it into. The company lane caps an operation (`requestMaxAttempts`), so a recall that
- * also embeds a fallback query cannot spend the cap once per part. Document batches keep the
- * per-request cap: they legitimately need one request per part.
- */
+/** Request allowance shared by the batches of one recall or model rebuild. */
 interface EmbeddingAttemptBudget {
 	remaining: number;
+}
+
+export function embeddingAttemptBudget(): EmbeddingAttemptBudget | undefined {
+	const limit = activeEmbeddingOptions()?.requestMaxAttempts;
+	return limit === undefined ? undefined : { remaining: limit };
 }
 
 /** Keep completed query batches usable without spending more requests on a failing provider. */
@@ -526,12 +526,17 @@ function partialQueryEmbeddings(
 	return rows;
 }
 
-async function embedApi(texts: readonly string[], role: EmbeddingRole): Promise<EmbeddingResult | null> {
+async function embedApi(
+	texts: readonly string[],
+	role: EmbeddingRole,
+	budget = role === "query" ? embeddingAttemptBudget() : undefined,
+): Promise<EmbeddingResult | null> {
 	const size = embeddingBatchSize();
-	const limit = activeEmbeddingOptions()?.requestMaxAttempts;
-	const budget = role === "query" && limit !== undefined ? { remaining: limit } : undefined;
 	const rows: EmbeddingResult = [];
 	for (let offset = 0; offset < texts.length; offset += size) {
+		// A rebuild still needs one first request per document batch. Once the shared
+		// allowance is spent, let it send that request but do not give it retries.
+		if (role === "document" && budget?.remaining === 0) budget.remaining = 1;
 		const part = await embedApiFitted(texts.slice(offset, offset + size), role, false, budget);
 		if (part === null) return partialQueryEmbeddings(role, rows, texts.length);
 		rows.push(...part);
@@ -841,6 +846,7 @@ export async function embedQuery(text: string): Promise<Vector | null> {
 export async function embed(
 	texts: readonly string[],
 	role: EmbeddingRole = "document",
+	budget?: EmbeddingAttemptBudget,
 ): Promise<EmbeddingResult | null> {
 	if (texts.length === 0 || embeddingsDisabled()) {
 		return null;
@@ -867,7 +873,7 @@ export async function embed(
 		}
 	}
 	if (isApiModel(defaultModel())) {
-		return embedApi(texts, role);
+		return embedApi(texts, role, budget);
 	}
 	if (texts.length === 1) {
 		const key = queryCacheKey(texts[0] ?? "");

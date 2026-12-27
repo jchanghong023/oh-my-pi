@@ -30,12 +30,9 @@ export function getCompanyEmbeddingDefaults(settings: Settings): Partial<Mnemopi
 	if (!companyAllowed()) return skip("provider_disabled");
 	const embedding = getCompanyConfig()?.embeddings;
 	if (!embedding) return skip("company_embedding_unavailable");
-	// Explicit vector configuration remains authoritative; never send company credentials to its URL.
-	const model = cfgMnemopiEmbeddingModel.get(settings)?.trim();
-	const modelConfigured = model ? true : settings.isConfigured(cfgMnemopiEmbeddingModel);
-	// Only Mnemopi's own embedding settings and environment variables count as vector
-	// configuration; generic chat API endpoints and keys are not embedding setup.
-	const overrideReason = modelConfigured
+	// Only explicit vector settings count, not generic chat endpoints or credentials.
+	// The model setting already falls back to the environment when it is blank.
+	const overrideReason = cfgMnemopiEmbeddingModel.get(settings)?.trim()
 		? "explicit_model"
 		: settings.isConfigured(cfgMnemopiEmbeddingApiUrl)
 			? "explicit_url"

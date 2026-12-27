@@ -83,16 +83,28 @@ it.each([false, true])("follows graph-linked memories only with polyphonic recal
 	else expect(text).not.toContain("Notion workspace");
 });
 
-it.each([false, true])("only enhanced recall uses the per-instance query cache (%s)", async enhancedRecall => {
-	const { state, tools } = startSession({ "mnemopi.enhancedRecall": enhancedRecall });
-	await retain(tools, "The deploy runbook lives in the ops wiki");
-	const memory = state.getScopedRecallTargets()[0].memory;
-	// Each recall bumps the row's recall count; a cache hit replays the first recall's
-	// results, recorded before that bump, while a fresh ranking reads the bumped count.
-	const counts: number[] = [];
-	for (let i = 0; i < 2; i++) {
-		const [hit] = await memory.recallEnhanced("deploy runbook", 5);
-		counts.push(Number(hit?.recall_count));
-	}
-	expect(counts).toEqual(enhancedRecall ? [0, 0] : [0, 1]);
+it.each([false, true])("only enhanced scoped recall reuses results for similar queries (%s)", async enhancedRecall => {
+	using server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			const { input } = (await request.json()) as { input: string[] };
+			return Response.json({
+				data: input.map(text => ({ embedding: text.includes("release handbook") ? [1, 0.1, 0] : [1, 0, 0] })),
+			});
+		},
+	});
+	const { state, tools } = startSession({
+		"mnemopi.enhancedRecall": enhancedRecall,
+		"mnemopi.noEmbeddings": false,
+		"mnemopi.embeddingModel": "openai/text-embedding-3-small",
+		"mnemopi.embeddingApiUrl": server.url.href,
+		"mnemopi.embeddingApiKey": "test-key",
+	});
+	await retain(tools, "The deploy runbook and release handbook live in the ops wiki");
+	await state.memory.flushExtractions();
+	// A cache hit replays the original result; a fresh ranking reads the bumped recall count.
+	const [first] = await state.recallResultsScoped("deploy runbook");
+	const [second] = await state.recallResultsScoped("release handbook");
+	expect([first?.recall_count, second?.recall_count]).toEqual(enhancedRecall ? [0, 0] : [0, 1]);
 });

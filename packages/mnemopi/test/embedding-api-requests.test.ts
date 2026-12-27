@@ -17,8 +17,11 @@ const TEXTS = Array.from({ length: 25 }, (_, index) => String(index));
 const options = (apiUrl: string, batchSize = LIMIT) => ({ model: MODEL, apiUrl, apiKey: "test-key", batchSize });
 const sizes = (requests: EmbeddingRequest[]) => requests.map(request => request.input.length);
 
-function cappedServer(fail?: number) {
+function cappedServer(fail?: number, overloadFrom?: number) {
 	return embeddingServer((request, call) => {
+		if (overloadFrom !== undefined && call >= overloadFrom) {
+			return new Response("temporarily overloaded", { status: 503, headers: { "retry-after": "0" } });
+		}
 		if (call === fail) return new Response("quota", { status: 403 });
 		if (request.input.length > LIMIT) return new Response("batch exceeds server limit", { status: 400 });
 	});
@@ -64,28 +67,35 @@ describe("embedding batch requests", () => {
 	});
 
 	it.each([
-		["successful", undefined, [1, 10, 10, 5], MODEL],
-		["rejected", 2, [1, 10], "old-model"],
-	] as const)("commits all or none of a %s model rebuild", async (_name, failure, expectedSizes, model) => {
-		using server = cappedServer(failure);
-		using db = new Database(":memory:");
-		initBeam(db);
-		const time = new Date().toISOString();
-		for (const id of TEXTS) {
-			db.run(
-				"INSERT INTO working_memory (id, content, source, timestamp, session_id) VALUES (?, ?, 'test', ?, 'default')",
-				[id, `memory ${id}`, time],
+		["successful", 5, undefined, undefined, [1, 5, 5, 5, 5, 5], MODEL],
+		["rejected", 10, 2, undefined, [1, 10], "old-model"],
+		["overloaded", 10, undefined, 2, [1, 10, 10, 10], "old-model"],
+	] as const)(
+		"commits all or none of a %s model rebuild",
+		async (_name, batch, failure, overload, expectedSizes, model) => {
+			using server = cappedServer(failure, overload);
+			using db = new Database(":memory:");
+			initBeam(db);
+			const time = new Date().toISOString();
+			for (const id of TEXTS) {
+				db.run(
+					"INSERT INTO working_memory (id, content, source, timestamp, session_id) VALUES (?, ?, 'test', ?, 'default')",
+					[id, `memory ${id}`, time],
+				);
+				db.run(
+					"INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, '[1,0,0]', 'old-model')",
+					[id],
+				);
+			}
+			using memory = owned(
+				new Mnemopi({ db, embeddings: { ...options(server.url, batch), requestMaxAttempts: 4 } }),
 			);
-			db.run("INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, '[1,0,0]', 'old-model')", [
-				id,
-			]);
-		}
-		using memory = owned(new Mnemopi({ db, embeddings: options(server.url) }));
-		await memory.flushExtractions();
-		expect<readonly number[]>(sizes(server.requests)).toEqual(expectedSizes);
-		const stored = db.query("SELECT model, COUNT(*) AS count FROM memory_embeddings GROUP BY model").all();
-		expect(stored).toEqual([{ model, count: TEXTS.length }]);
-	});
+			await memory.flushExtractions();
+			expect<readonly number[]>(sizes(server.requests)).toEqual(expectedSizes);
+			const stored = db.query("SELECT model, COUNT(*) AS count FROM memory_embeddings GROUP BY model").all();
+			expect(stored).toEqual([{ model, count: TEXTS.length }]);
+		},
+	);
 });
 
 // llama-server with `-ub 2048` on dense text rejects the whole request over any input above its window.

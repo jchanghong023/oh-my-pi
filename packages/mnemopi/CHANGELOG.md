@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- 跨语言记忆检索能复用近义问题的结果，不混用手动提供的不同向量；重建时多批请求共用过载重试额度。
 - Linux 内网本地向量模型缓存遇到共享内存写入失败时可改用个人配置目录。
 - Embedding requests no longer inherit chat endpoints or keys. Only the official OpenRouter HTTPS origin is eligible for its managed credential when no explicit embedding key is set.
 - Recalling across several memory banks now sends one embedding request, so an overloaded provider is no longer retried once per bank.

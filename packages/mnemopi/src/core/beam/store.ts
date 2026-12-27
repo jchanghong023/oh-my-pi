@@ -3,7 +3,13 @@ import { logger, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { transaction } from "../../db";
 import { toUtcIso } from "../../util/datetime";
 import { generateId } from "../../util/ids";
-import { currentEmbeddingModel, EMBEDDING_PROBE_TEXT, embed, embeddingsDisabled } from "../embeddings";
+import {
+	currentEmbeddingModel,
+	EMBEDDING_PROBE_TEXT,
+	embed,
+	embeddingAttemptBudget,
+	embeddingsDisabled,
+} from "../embeddings";
 import { EpisodicGraph } from "../episodic-graph";
 import { countExtractedFactCategories, extractFactCategoriesSafe } from "../extraction";
 import { getMnemopiRuntimeOptions, withMnemopiRuntimeOptions } from "../runtime-options";
@@ -494,7 +500,8 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 		// an unreachable endpoint, or a rejected batch keeps the stale vectors; the next open retries.
 		const migrate = async (): Promise<void> => {
 			try {
-				const probe = await embed([EMBEDDING_PROBE_TEXT]);
+				const budget = embeddingAttemptBudget();
+				const probe = await embed([EMBEDDING_PROBE_TEXT], "document", budget);
 				if (probe?.length !== 1 || probe[0] === null) {
 					logger.warn("mnemopi: embedding provider did not answer; keeping stored embeddings", { to: active });
 					return;
@@ -515,14 +522,18 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 						.all() as LiveMemoryRow[],
 				);
 
-				// Embed the whole corpus before touching anything stored. embed() handles the provider's
-				// per-request cap; a rejected chunk abandons the rebuild and leaves the stored vectors alone.
+				// Embed the whole corpus before touching anything stored. A rejected chunk
+				// abandons the rebuild and leaves the stored vectors alone.
 				const toEmbed = live.filter(item => item.content.trim() !== "");
 				const staged: StagedEmbedding[] = [];
 				const refused: EmbedItem[] = [];
 				for (let offset = 0; offset < toEmbed.length; offset += EMBED_REBUILD_BATCH) {
 					const chunk = toEmbed.slice(offset, offset + EMBED_REBUILD_BATCH);
-					const vectors = await embed(chunk.map(item => item.content));
+					const vectors = await embed(
+						chunk.map(item => item.content),
+						"document",
+						budget,
+					);
 					if (vectors === null || vectors.length !== chunk.length) {
 						logger.warn("mnemopi: embedding rebuild incomplete; keeping stored embeddings", {
 							to: active,

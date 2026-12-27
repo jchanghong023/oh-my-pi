@@ -510,6 +510,7 @@ export class Mnemopi {
 				...toRecallOptions(options),
 				useCache: options.useCache,
 				includeFacts: options.includeFacts,
+				queryEmbeddingDerived: options.queryEmbeddingDerived,
 			}),
 		);
 	}

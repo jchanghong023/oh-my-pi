@@ -548,6 +548,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 						includeFacts: true,
 						channelId: target.bank,
 						queryEmbedding,
+						queryEmbeddingDerived: true,
 					});
 					targetSucceeded = true;
 					withLoopPhase("mnemopi.recall", () => {
