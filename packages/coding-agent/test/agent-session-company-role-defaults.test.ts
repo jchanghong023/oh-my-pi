@@ -5,7 +5,10 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { cfgDisabledProviders, cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { openStandaloneJudge } from "../src/judgment/standalone";
+import * as sdk from "../src/sdk";
 import { useSessionHarness } from "./helpers/agent-session-9";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const COMPANY_FLASH = "company/Deepseek-v4.1-Flash";
@@ -55,6 +58,24 @@ afterAll(async () => {
 	restoreEnvValue("CLAUDE_CONFIG_DIR", previousClaudeDir);
 	await companyProvider.setCompanyOfflineEnabled(previousCompanyLane);
 	claudeDir.removeSync();
+});
+
+it("resolves the company judge in omp find without a prior session", async () => {
+	await companyProvider.setCompanyOfflineEnabled(false);
+	await Bun.write(h.dir.join(".omp", "settings.json"), JSON.stringify({ modelRoles: { judge: COMPANY_FLASH } }));
+	const auth = vi.spyOn(sdk, "discoverAuthStorage").mockImplementation(async () => createInMemoryAuthStorage());
+	const extensions = vi.spyOn(sdk, "loadCliExtensionProviders").mockResolvedValue(undefined);
+	try {
+		const standalone = await openStandaloneJudge(h.dir.path(), "find");
+		try {
+			expect(standalone.judge.primaryModel()).toMatchObject({ provider: "company", id: "Deepseek-v4.1-Flash" });
+		} finally {
+			standalone.close();
+		}
+	} finally {
+		auth.mockRestore();
+		extensions.mockRestore();
+	}
 });
 
 it("installs the company lane's default roles when the provider is re-enabled mid-session", async () => {

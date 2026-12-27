@@ -5,8 +5,8 @@
  * store (`agent.db`) as JSON — API keys and OAuth logins, refresh tokens
  * included. `omp auth import <file>` merges such a file into the local store:
  * an imported OAuth login replaces the stored login of the same provider
- * account, an imported API key replaces the provider's stored API key, and
- * everything else is kept. `omp auth key` prints the master key that encrypts
+ * account, an imported model API key replaces the same key, and other logins
+ * are kept. `omp auth key` prints the master key that encrypts
  * `agent.db`; `omp auth key <key|->` installs one and re-encrypts under it.
  */
 import {
@@ -21,8 +21,9 @@ import {
 	SqliteAuthCredentialStore,
 } from "@oh-my-pi/pi-ai";
 import { openAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
+import { isProfileLocalCredential } from "@oh-my-pi/pi-ai/auth-storage";
 import { readCredentialMasterKey } from "@oh-my-pi/pi-ai/auth/credential-cipher";
-import { getAgentDbPath, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
+import { getAgentDbPath, getProfileCredentialDbPath, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Args, CliUsageError, Command } from "@oh-my-pi/pi-utils/cli";
 import { authHelp as commandHelp } from "../cli/command-help";
@@ -130,15 +131,14 @@ export function parseAuthExport(text: string, source = "credential file"): AuthE
 
 /**
  * Whether importing `incoming` for `provider` replaces the stored `existing`
- * credential: an API key replaces the provider's API key; an OAuth login
- * replaces the stored login of the same account.
+ * credential. Model logins use the same identity as a login; profile-local
+ * API key settings still replace the previous key for that tool.
  */
 function replacesCredential(provider: string, existing: AuthCredential, incoming: AuthCredential): boolean {
-	if (incoming.type === "api_key") return existing.type === "api_key";
-	if (existing.type !== "oauth") return false;
 	return (
 		matchesReplacementCredential(provider, existing, resolveCredentialIdentityKey(provider, existing), incoming) ||
-		isSameOAuthAccount(existing, incoming)
+		(incoming.type === "api_key" && existing.type === "api_key" && isProfileLocalCredential(provider)) ||
+		(incoming.type === "oauth" && existing.type === "oauth" && isSameOAuthAccount(existing, incoming))
 	);
 }
 
@@ -193,7 +193,13 @@ async function runKey(value: string | undefined): Promise<void> {
 		if (key.length !== 32 || key.toString("base64") !== text) {
 			throw new Error("a master key is 32 bytes, base64-encoded, as `omp auth key` prints it");
 		}
-		const store = await SqliteAuthCredentialStore.open(getAgentDbPath());
+		const dbPath = getAgentDbPath();
+		if (dbPath !== getProfileCredentialDbPath() && text !== (await readCredentialMasterKey())) {
+			throw new Error(
+				"cannot change the machine's master key from a named profile: the command cannot re-encrypt both this profile's database and the shared model logins",
+			);
+		}
+		const store = await SqliteAuthCredentialStore.open(dbPath);
 		try {
 			const resealed = await store.rekey(key);
 			process.stderr.write(`Stored the master key; re-encrypted ${resealed} credential(s).\n`);

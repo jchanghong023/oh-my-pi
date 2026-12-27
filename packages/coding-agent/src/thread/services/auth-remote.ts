@@ -269,6 +269,7 @@ class RemoteKeys
 	}
 
 	source(provider: string, options?: AuthSourceOptions): AuthSource | undefined {
+		if (options?.model) return this.#remote.callSync("keys.source", provider, options);
 		return this.#availability.source(provider, options?.env ?? "dedicated");
 	}
 	keyless(provider: string): boolean {

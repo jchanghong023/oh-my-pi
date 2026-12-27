@@ -60,6 +60,7 @@ import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { editLine, type LineState } from "../settings/line-edit";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
 import { providerIconsRevision } from "../../../config/provider-icons";
+import { limitContextWindow } from "../../../session/context-settings";
 
 /** The rule between the Recent block and the rest. */
 export const SEPARATOR = Object.freeze({ separator: true as const });
@@ -112,6 +113,7 @@ interface PickerRowKey {
 	readonly pickerNames: boolean;
 	/** Whether rows over the session's context are flagged (the tokens they compare against are kept per row). */
 	readonly markOverContext: boolean;
+	readonly maxContext: number | undefined;
 	/** {@link providerIconsRevision}: rows hold provider marks, which a configured icon changes. */
 	readonly icons: number;
 }
@@ -140,6 +142,7 @@ function storeServes(store: PickerRowStore, key: PickerRowKey): boolean {
 		store.revision === key.revision &&
 		store.pickerNames === key.pickerNames &&
 		store.markOverContext === key.markOverContext &&
+		store.maxContext === key.maxContext &&
 		store.icons === key.icons &&
 		(store.until === Number.POSITIVE_INFINITY || Date.now() < store.until)
 	);
@@ -458,10 +461,14 @@ export class ModelBrowserState {
 		return count;
 	}
 
+	contextWindow(model: Model): number | null {
+		return limitContextWindow(model.contextWindow, this.source.maxContext);
+	}
+
 	/** Whether `item`'s window is smaller than the session (flagged rows; hosts compact before switching). */
 	isOverContext(item: ModelBrowserItem): boolean {
 		if (!this.#markOverContext() || this.#contextTokens <= 0) return false;
-		const window = item.model.contextWindow ?? 0;
+		const window = this.contextWindow(item.model) ?? 0;
 		return window > 0 && this.#contextTokens > window;
 	}
 
@@ -656,7 +663,8 @@ export class ModelBrowserState {
 			if (model.isBeta) facts.push("beta");
 			if (model.isRecommended) facts.push("recommended");
 		}
-		if (model.contextWindow) facts.push(`${tokenCount(model.contextWindow)} ctx`);
+		const window = this.contextWindow(model);
+		if (window) facts.push(`${tokenCount(window)} ctx`);
 		if (model.maxTokens) facts.push(`${tokenCount(model.maxTokens)} out`);
 		facts.push(formatCostDetail(model));
 		if (model.reasoning) facts.push("reasoning");
@@ -695,7 +703,7 @@ export class ModelBrowserState {
 	/** One model row's facts. */
 	rowView(item: ModelBrowserItem): ModelRowView {
 		const model = item.model;
-		const window = model.contextWindow ?? 0;
+		const window = this.contextWindow(model) ?? 0;
 		const displayName = this.#displayName(item);
 		return {
 			selector: item.selector,
@@ -745,7 +753,12 @@ export class ModelBrowserState {
 							...this.detailFacts(selected, { badges: true, description: true, symbol }),
 						],
 						...(this.isOverContext(selected)
-							? { overContext: [tokenCount(this.#contextTokens), tokenCount(selected.model.contextWindow ?? 0)] }
+							? {
+									overContext: [
+										tokenCount(this.#contextTokens),
+										tokenCount(this.contextWindow(selected.model) ?? 0),
+									],
+								}
 							: {}),
 						current: selected.selector === this.#current(),
 						roles: this.roleChips(selected.model),
@@ -772,6 +785,7 @@ export class ModelBrowserState {
 			revision: this.source.revision,
 			pickerNames: this.#pickerNames(),
 			markOverContext: this.#markOverContext(),
+			maxContext: this.source.maxContext,
 			icons: providerIconsRevision(),
 		};
 		const current = this.#pickerRows;
@@ -806,12 +820,13 @@ export class ModelBrowserState {
 			.replace(/\s*t\/s\s*/, " ")
 			.trim();
 		if (speed) facts.speed = speed;
-		if (model.contextWindow) facts.ctx = model.contextWindow;
+		const window = this.contextWindow(model);
+		if (window) facts.ctx = window;
 		facts.price = pickerPrice(model);
 		const badges: { text: string; tone?: "accent" | "warning" | "success"; title?: string }[] = [];
 		if (overContext) {
 			badges.push({
-				text: `ctx>${tokenCount(model.contextWindow ?? 0)}`,
+				text: `ctx>${tokenCount(window ?? 0)}`,
 				tone: "warning",
 				title: `Context ${tokenCount(this.#contextTokens)} exceeds this model's limit; picking it compacts first`,
 			});

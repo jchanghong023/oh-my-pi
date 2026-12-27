@@ -186,6 +186,7 @@ const STATIC_ROUTES: Record<string, true> = {
 	"/v1/snapshot/stream": true,
 	"/v1/snapshot": true,
 	"/v1/usage": true,
+	"/v1/usage/cached": true,
 	"/v1/usage/history": true,
 	"/v1/usage/observed": true,
 	"/v1/usage/clients": true,
@@ -898,7 +899,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 				if (req.method === "GET" && pathname === "/v1/snapshot") {
 					return serveSnapshot(req, url, snapshotSource, generationGate, peer);
 				}
-				if (req.method === "GET" && pathname === "/v1/usage") {
+				if (req.method === "GET" && (pathname === "/v1/usage" || pathname === "/v1/usage/cached")) {
 					try {
 						// AuthStorage caches usage reports internally with a 5-minute per-credential
 						// TTL (USAGE_REPORT_TTL_MS) so back-to-back widget polls re-use the
@@ -911,7 +912,12 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						// The client handles device-bound logins locally. Never probe the host's
 						// own on-demand account on its behalf or return a cached local report.
 						const reports =
-							(await opts.storage.usage.reports?.({ provider, signal: req.signal, background: true })) ?? [];
+							(await opts.storage.usage.reports?.({
+								provider,
+								signal: req.signal,
+								background: true,
+								cachedOnly: pathname === "/v1/usage/cached",
+							})) ?? [];
 						const trimmed = [];
 						for (const report of reports) {
 							if (providerDeviceBound(report.provider)) continue;

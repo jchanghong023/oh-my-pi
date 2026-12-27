@@ -32,6 +32,8 @@ function fixtureEnv(home: string, extra: Record<string, string | undefined> = {}
 type Scenario =
 	| "auto"
 	| "auto-company"
+	| "rpc-company"
+	| "setup-company"
 	| "continue"
 	| "resume"
 	| "rpc-resume"
@@ -60,6 +62,7 @@ interface Observation {
 	};
 	/** Protocol frames the launch wrote to stdout, besides the fixture's observation line. */
 	notices: unknown[];
+	stderr: string;
 }
 
 /** Run real CLI/SDK startup in a process whose config, leases and registries cannot escape the fixture. */
@@ -67,7 +70,7 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 	using temp = TempDir.createSync("omp-auto-resume-model-");
 	const extension = temp.join("provider.ts");
 	const claudeDir = temp.join("claude");
-	const companyRestore = scenario === "auto-company";
+	const companyRestore = scenario === "auto-company" || scenario === "rpc-company" || scenario === "setup-company";
 	await Bun.write(
 		extension,
 		`export default pi => pi.registerProvider("resume-fixture", {
@@ -79,6 +82,7 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 		const scenario = ${JSON.stringify(scenario)};
 		const companyRestore = ${companyRestore};
 		import { parseArgs } from ${JSON.stringify(path.join(sourceDir, "cli/args.ts"))};
+		import { runOnboardingSetup } from ${JSON.stringify(path.join(sourceDir, "commands/setup.ts"))};
 		import { runRootCommand } from ${JSON.stringify(path.join(sourceDir, "main.ts"))};
 		import { createAgentSession, SessionModelRestoreError } from ${JSON.stringify(path.join(sourceDir, "sdk.ts"))};
 		import { Settings } from ${JSON.stringify(path.join(sourceDir, "config/settings.ts"))};
@@ -133,7 +137,7 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 			"--no-prewalk", "--trusted-extension", ${JSON.stringify(extension)}];
 		if (scenario === "continue") args.push("-c");
 		if (scenario === "resume") args.push("--resume", file);
-		if (scenario === "rpc-resume") args.push("--mode", "rpc", "--resume", file);
+		if (scenario === "rpc-resume" || scenario === "rpc-company") args.push("--mode", "rpc", "--resume", file);
 		if (scenario === "headless") args.push("-p", "Continue.");
 		if (scenario === "override") args.push("--model", "resume-fixture/fresh");
 		if (scenario === "expired-deadline") args.push("--max-time", "30");
@@ -163,7 +167,7 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 		const observation = { startupAttempts: 0 };
 		let manager;
 		try {
-			await runRootCommand(parseArgs(args), args, {
+			const deps = {
 				settings, discoverAuthStorage: async () => authStorage,
 				createAgentSession: async options => {
 					observation.startupAttempts++;
@@ -224,7 +228,15 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 					}
 					throw stop;
 				}
-			});
+			};
+			if (scenario === "setup-company") {
+				await runOnboardingSetup({
+					stdinIsTTY: true, stdoutIsTTY: true,
+					runRoot: (parsed, raw, setup) => runRootCommand(parsed, raw, { ...deps, ...setup }),
+				});
+			} else {
+				await runRootCommand(parseArgs(args), args, deps);
+			}
 		} catch (error) {
 			if (error !== stop) observation.error = { name: error.name, message: error.message };
 		} finally {
@@ -268,7 +280,11 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 			.filter(line => line.startsWith("{"))
 			.map(line => JSON.parse(line) as unknown)
 			.filter(frame => isRecord(frame) && frame.type === "notice");
-		return { ...(JSON.parse(result.slice("OBSERVATION_17043:".length)) as Omit<Observation, "notices">), notices };
+		return {
+			...(JSON.parse(result.slice("OBSERVATION_17043:".length)) as Omit<Observation, "notices" | "stderr">),
+			notices,
+			stderr,
+		};
 	} finally {
 		proc.kill();
 		await proc.exited;
@@ -359,6 +375,26 @@ describe("implicit auto-resume model restoration", () => {
 		});
 		expect(result.startupAttempts).toBe(1);
 		expect(result.session).toBeUndefined();
+	});
+
+	test("uses a fresh session for manual setup when the saved company model cannot be restored", async () => {
+		const result = await runScenario("setup-company");
+		expect(result.error).toBeUndefined();
+		expect(result.startupAttempts).toBe(1);
+		expect(result.session?.id).toBeDefined();
+		expect(result.session?.id).not.toBe("saved-session");
+		expect(JSON.stringify(result.session?.messages)).not.toContain("OLD_PRIVATE_HISTORY");
+	});
+
+	test("reports the company credentials failure through the RPC notice without an early stderr warning", async () => {
+		const result = await runScenario("rpc-company");
+		expect(result.error?.name).toBe("SessionModelRestoreError");
+		expect(result.error?.message).toContain("env.ANTHROPIC_AUTH_TOKEN is missing or invalid");
+		expect(result.session).toBeUndefined();
+		expect(result.stderr).not.toContain("env.ANTHROPIC_AUTH_TOKEN");
+		expect(result.notices).toEqual([
+			{ type: "notice", level: "error", message: result.error?.message, source: "session-model-restore" },
+		]);
 	});
 
 	test.each(["continue", "resume", "headless"] as const)("keeps %s restoration fail-closed", async scenario => {

@@ -9,7 +9,7 @@
  */
 import * as os from "node:os";
 import { getAppName, getInstallId, isCompanyOffline, logger, postmortem } from "@oh-my-pi/pi-utils";
-import { credentialDataMatches } from "../auth/sqlite-credential-store";
+import { credentialDataMatches, resolveCredentialIdentityKey } from "../auth/sqlite-credential-store";
 import type { AuthCredentialStore } from "../auth/store";
 import {
 	type AuthCredential,
@@ -105,14 +105,19 @@ function providerPoolRule(
 }
 
 function isCredentialInAccountPool(
-	entry: Pick<SnapshotEntry, "provider" | "credential" | "identityKey">,
+	entry: Pick<StoredAuthCredential, "provider" | "credential"> & { identityKey?: string | null },
 	accountPool: ReadonlyMap<string, ResolvedProviderPool> | undefined,
 ): boolean {
 	const rule = providerPoolRule(accountPool, entry.provider);
 	if (!rule) return true;
 	if (entry.credential.type !== "oauth") return rule.apiKeys;
 	if (!rule.accounts) return true;
-	return entry.identityKey !== null && rule.accounts.has(entry.identityKey);
+	if (rule.accounts.size === 0) return false;
+	const identity =
+		entry.identityKey === undefined
+			? resolveCredentialIdentityKey(entry.provider, entry.credential)
+			: entry.identityKey;
+	return identity !== null && rule.accounts.has(identity);
 }
 
 /**
@@ -415,6 +420,11 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	get snapshot(): SnapshotResponse {
 		this.#noteActivity();
 		return this.#snapshot;
+	}
+
+	filterLocalCredentials(rows: StoredAuthCredential[]): StoredAuthCredential[] {
+		if (!this.#accountPool?.size) return rows;
+		return rows.filter(row => isCredentialInAccountPool(row, this.#accountPool));
 	}
 
 	#applySnapshot(snapshot: SnapshotResponse, generation: number, protectNewBlocks = true): void {
@@ -1358,6 +1368,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		this.#noteActivity();
 		this.#invalidateUsageCache();
 		this.#forgetKnownUsage(provider);
+		if (isCompanyOffline()) return;
 		try {
 			await this.#client.notifyUsageStale(provider, signal);
 		} catch (err) {
@@ -1655,8 +1666,10 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		const existing = this.#usageInflight.get(provider) ?? this.#usageInflight.get(undefined);
 		if (existing) return existing;
 		const epoch = this.#usageCacheEpoch;
-		const inflight = this.#client
-			.fetchUsage({ provider, maxAccountsPerProvider: this.#maxBrokerUsageAccounts(provider) })
+		const pending = isCompanyOffline()
+			? this.#client.fetchCachedUsage(provider)
+			: this.#client.fetchUsage({ provider, maxAccountsPerProvider: this.#maxBrokerUsageAccounts(provider) });
+		const inflight = pending
 			.then(body => {
 				if (epoch !== this.#usageCacheEpoch) {
 					if (this.#usageInflight.get(provider) === inflight) this.#usageInflight.delete(provider);

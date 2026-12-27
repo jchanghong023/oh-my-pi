@@ -316,6 +316,12 @@ export class AuthBrokerClient {
 		});
 	}
 
+	/** Read snapshots without giving even an older broker a live usage request. */
+	fetchCachedUsage(provider?: string): Promise<UsageResponse> {
+		const query = provider !== undefined ? `?${new URLSearchParams({ provider })}` : "";
+		return this.#request<UsageResponse>("GET", `/v1/usage/cached${query}`, { schema: "usageResponseSchema" });
+	}
+
 	/** Recorded usage-limit snapshots from the broker host, oldest first. */
 	fetchUsageHistory(
 		query?: { sinceMs?: number; provider?: string },

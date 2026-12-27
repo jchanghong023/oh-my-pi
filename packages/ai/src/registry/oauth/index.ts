@@ -9,6 +9,7 @@ import {
 	providerLoginWarning,
 	scheduledDisablesInEffect,
 } from "@oh-my-pi/pi-catalog/compat/auth";
+import { providerBaseUrl } from "@oh-my-pi/pi-catalog/compat/providers";
 import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import type { CredentialsApi, OAuthRefreshReason } from "../../auth/types";
 import * as AIError from "../../error";
@@ -100,8 +101,9 @@ export function getOAuthProvider(id: OAuthProviderId): OAuthProviderInterface | 
  * login under the paused id, or listing it in {@link setUnpausedProviders},
  * takes the id back: that is the end user's choice.
  */
-export function providerPauseReason(provider: string): string | undefined {
-	if (provider === "ascend" && (process.platform !== "win32" || isCompanyOffline())) {
+export function providerPauseReason(provider: string, customAscend = false): string | undefined {
+	// The platform gate is for built-in Ascend, not separately configured auth or a custom endpoint.
+	if (!customAscend && provider === "ascend" && (process.platform !== "win32" || isCompanyOffline())) {
 		return "Ascend is available only in Windows ordinary mode";
 	}
 	if (customOAuthProviders.has(provider) || unpausedProviders.has(provider)) return undefined;
@@ -109,9 +111,16 @@ export function providerPauseReason(provider: string): string | undefined {
 }
 
 /** Throws {@link AIError.ProviderDisabledError} when {@link providerPauseReason} pauses `provider`. */
-export function assertProviderEnabled(provider: string): void {
-	const reason = providerPauseReason(provider);
+export function assertProviderEnabled(provider: string, customAscend = false): void {
+	const reason = providerPauseReason(provider, customAscend);
 	if (reason !== undefined) throw new AIError.ProviderDisabledError(provider, reason);
+}
+
+/** Keep the built-in Ascend endpoint gated without blocking a namesake custom service. */
+export function assertModelProviderEnabled(model: { provider: string; baseUrl: string }): void {
+	const origin = model.provider === "ascend" ? URL.parse(model.baseUrl)?.origin : undefined;
+	const customAscend = origin !== undefined && origin !== URL.parse(providerBaseUrl(model.provider) ?? "")?.origin;
+	assertProviderEnabled(model.provider, customAscend);
 }
 
 /**

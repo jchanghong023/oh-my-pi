@@ -50,6 +50,7 @@ export interface HybridAuthCredentialStoreOptions {
 	local: SqliteAuthCredentialStore;
 	/** Default profile's saved device-bound logins, when different from `local`. */
 	shared?: SqliteAuthCredentialStore;
+	applyPoolToLocal?: boolean;
 }
 
 /**
@@ -74,12 +75,14 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 	readonly #broker: RemoteAuthCredentialStore;
 	readonly #local: SqliteAuthCredentialStore;
 	readonly #shared: SqliteAuthCredentialStore | undefined;
+	readonly #applyPoolToLocal: boolean;
 	#routes: Set<string> | undefined;
 
 	constructor(opts: HybridAuthCredentialStoreOptions) {
 		this.#broker = opts.broker;
 		this.#local = opts.local;
 		this.#shared = opts.shared;
+		this.#applyPoolToLocal = opts.applyPoolToLocal === true;
 	}
 
 	#byProvider(provider: string): SqliteAuthCredentialStore {
@@ -129,23 +132,29 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 		return this.#localProviders.has(provider) && this.#byProvider(provider).hasSealedCredentials(provider);
 	}
 
+	#visibleLocalCredentials(rows: StoredAuthCredential[]): StoredAuthCredential[] {
+		return this.#applyPoolToLocal ? this.#broker.filterLocalCredentials(rows) : rows;
+	}
+
 	listAuthCredentials(provider?: string): StoredAuthCredential[] {
 		if (provider !== undefined) {
 			if (!this.#localProviders.has(provider)) return this.#broker.listAuthCredentials(provider);
 			const store = this.#byProvider(provider);
-			return this.#localRows(store, store.listAuthCredentials(provider));
+			return this.#localRows(store, this.#visibleLocalCredentials(store.listAuthCredentials(provider)));
 		}
 		if (!this.#routes && !this.#shared) {
 			const { providers, credentials } = this.#local.readBrokerLocalSnapshot(DEVICE_BOUND_PROVIDERS);
 			this.#routes = providers;
 			const rows = this.#broker.listAuthCredentials().filter(row => !providers.has(row.provider));
-			for (const row of credentials) rows.push(toHybridRow(row, false));
+			for (const row of this.#visibleLocalCredentials(credentials)) rows.push(toHybridRow(row, false));
 			return rows;
 		}
 		const rows = this.#broker.listAuthCredentials().filter(row => !this.#localProviders.has(row.provider));
 		for (const local of this.#localProviders) {
 			const store = this.#byProvider(local);
-			for (const row of store.listAuthCredentials(local)) rows.push(toHybridRow(row, store === this.#shared));
+			for (const row of this.#visibleLocalCredentials(store.listAuthCredentials(local))) {
+				rows.push(toHybridRow(row, store === this.#shared));
+			}
 		}
 		return rows;
 	}

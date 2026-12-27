@@ -104,14 +104,17 @@ export class OAuthAccounts implements OAuthApi {
 			signal: ctrl.signal,
 			fetch: ctrl.fetch,
 		});
+		ctrl.signal?.throwIfAborted();
 		if (typeof result === "string") {
 			// Some flows (e.g. ollama) return "" to signal that no key was entered.
 			if (!result) {
 				return undefined;
 			}
 			// `store-as` routes API-key logins too, not only OAuth credentials.
-			await this.#deps.pool.storeLoginApiKey(def.storeCredentialsAs ?? provider, result);
-			return { type: "api_key" };
+			const storedAs = def.storeCredentialsAs ?? provider;
+			const credentialId = await this.#deps.pool.storeLoginApiKey(storedAs, result);
+			if (credentialId !== undefined) this.#deps.blocks.clearForLogin(storedAs, credentialId);
+			return { type: "api_key", credentialId };
 		}
 		// Stamp the interactive-login instant: providers with an absolute grant
 		// lifetime (Anthropic) need it to surface re-login deadlines, and token

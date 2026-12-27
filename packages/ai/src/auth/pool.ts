@@ -157,7 +157,7 @@ export class CredentialPool implements CredentialsApi {
 	}
 
 	/** Persist a login-entered API key. */
-	async storeLoginApiKey(provider: string, key: string): Promise<void> {
+	async storeLoginApiKey(provider: string, key: string): Promise<number | undefined> {
 		const credential: ApiKeyCredential = { type: "api_key", key, source: "login" };
 		const stored = await this.#store.upsertAuthCredential(provider, credential);
 		this.replace(
@@ -165,6 +165,7 @@ export class CredentialPool implements CredentialsApi {
 			stored.map(entry => ({ id: entry.id, credential: entry.credential })),
 		);
 		this.reset(provider);
+		return stored.find(entry => entry.credential.type === "api_key" && entry.credential.key === key)?.id;
 	}
 
 	/**

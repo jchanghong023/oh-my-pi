@@ -1014,6 +1014,11 @@ async function readContainerCredentials(
 			);
 		}
 	}
+	const offline = isCompanyOffline();
+	if (offline && !isLocalOrMetadataHost(endpoint.hostname)) {
+		assertPublicAwsCredentialExchangeAllowed("container");
+	}
+
 	let authorization = $env.AWS_CONTAINER_AUTHORIZATION_TOKEN;
 	const authorizationTokenFile = $env.AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE;
 	if (!authorization && authorizationTokenFile) {
@@ -1029,6 +1034,8 @@ async function readContainerCredentials(
 	}
 	const response = await fetchImpl(endpoint, {
 		headers: authorization ? { authorization } : undefined,
+		// Do not let a local credential endpoint redirect an intranet request to the public network.
+		redirect: offline ? "manual" : undefined,
 		signal,
 	});
 	if (!response.ok) {

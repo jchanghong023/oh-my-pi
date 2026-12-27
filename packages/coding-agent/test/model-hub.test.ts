@@ -474,15 +474,19 @@ describe("ModelHub", () => {
 			expect(assignment(onAssign)).toMatchObject({ model: GPT_56, role: "default", scope: undefined });
 		});
 
-		test("x clears a configured role back to auto-selection", () => {
+		test("x clears a saved role back to its process default, which cannot be cleared", () => {
 			const settings = Settings.isolated({ modelRoles: { smol: "test/model-a" } });
-			// Emulate the controller: clearing deletes the persisted role.
-			const onUnassign = (role: string) => settings.setModelRole(role, undefined);
-			const { hub } = createHub([MODEL_A], { scoped: true, settings, callbacks: { onUnassign } });
-			press(hub, UP, ENTER, DOWN, "x"); // Roles rows: default → smol, clear.
-			expect(settings.getModelRole("smol")).toBeUndefined();
-			// No auto candidate resolves for this synthetic model, so the row reads as unassigned.
-			expectText(rowWith(hub, "SMOL"), ["—"], ["model-a"]);
+			settings.installModelRoleDefaults({ smol: "company/Qwen3.8-27B" });
+			const company = makeModel("company", "Qwen3.8-27B");
+			const onUnassign = vi.fn((role: string) => settings.setModelRole(role, undefined));
+			const { hub } = createHub([MODEL_A, company], { scoped: true, settings, callbacks: { onUnassign } });
+			press(hub, UP, ENTER, DOWN); // Roles rows: default → smol.
+			expectText(rowWith(hub, "SMOL"), ["test/model-a"], ["auto →"]);
+			press(hub, "x");
+			expect(settings.getGlobalModelRole("smol")).toBeUndefined();
+			expectText(rowWith(hub, "SMOL"), ["auto → company/Qwen3.8-27B"]);
+			press(hub, "x");
+			expect(onUnassign).toHaveBeenCalledTimes(1);
 		});
 	});
 

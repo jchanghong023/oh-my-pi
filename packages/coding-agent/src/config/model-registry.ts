@@ -50,6 +50,7 @@ import {
 	clampsContextOverride,
 	resolveMaxContextWindow,
 } from "@oh-my-pi/pi-catalog/compat/context-window";
+import { providerBaseUrl } from "@oh-my-pi/pi-catalog/compat/providers";
 import { hasVertexUrlTemplate, vertexUrlTemplateValues } from "@oh-my-pi/pi-catalog/hosts";
 import { getBundledModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/bundled";
 import { applyCatalogMetrics, CatalogMetricsIndex, catalogMetricsOf } from "@oh-my-pi/pi-catalog/identity/metrics";
@@ -209,6 +210,7 @@ import {
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
 	cfgExtendedContext,
+	limitContextWindow,
 } from "../session/context-settings";
 import { matchModelCompactionThreshold } from "./compaction-threshold";
 
@@ -600,6 +602,8 @@ export interface ModelRegistryRefreshOptions {
 	refreshCommandCredentials?: boolean;
 	/** Keep the cooldowns {@link ModelRegistry.suppressSelector} recorded instead of clearing them. */
 	keepSuppressedSelectors?: boolean;
+	/** The Ascend key just saved by the login flow. */
+	loginCredentialId?: number;
 }
 
 const ASCEND_PROVIDER_ID = "ascend";
@@ -712,6 +716,9 @@ export class ModelRegistry {
 	#lastStaticLoadMtime: number | null | undefined;
 	#registeredProviderSources: Set<string> = new Set();
 	#providerDiscoveryStates: Map<string, ProviderDiscoveryState> = new Map();
+	#ascendLoginCredentialId?: number;
+	#ascendDiscoveryScope?: { cacheProviderId: string; credentialId?: number };
+	#hasCustomAscend = false;
 	#cacheDbPath?: string;
 	readonly #staticCatalogOnly = isCompanyOffline();
 	#suppressedSelectors: Map<string, number> = new Map();
@@ -1806,6 +1813,9 @@ export class ModelRegistry {
 		// other explicit callers) pass refreshCommandCredentials to re-mint
 		// `!command` keys and headers for this provider.
 		this.#reloadStaticModelsForRefresh(options, providerId);
+		if (providerId === ASCEND_PROVIDER_ID && options?.loginCredentialId !== undefined) {
+			this.#ascendLoginCredentialId = options.loginCredentialId;
+		}
 		for (const selector of this.#suppressedSelectors.keys()) {
 			if (selector.startsWith(`${providerId}/`)) {
 				this.#suppressedSelectors.delete(selector);
@@ -2176,6 +2186,7 @@ export class ModelRegistry {
 			error: configError,
 		} = logger.time("modelRegistry:loadCustomModels", () => this.#loadCustomModels());
 		this.#configError = configError;
+		this.#hasCustomAscend = configuredProviders.has(ASCEND_PROVIDER_ID);
 		this.#keylessProviders = keylessProviders;
 		this.#discoverableProviders = this.#staticCatalogOnly ? [] : discoverableProviders;
 		this.#customModelOverlays = customModels;
@@ -4351,6 +4362,15 @@ export class ModelRegistry {
 			this.#providerDiscoveryStates.delete(STENCIL_PROVIDER);
 			replaceRuntimeProviders.add(STENCIL_PROVIDER);
 		}
+		if (
+			(!providerFilter || providerFilter.has(ASCEND_PROVIDER_ID)) &&
+			!configuredDiscoveryProviders.has(ASCEND_PROVIDER_ID) &&
+			!this.#ascendDiscoveryScope &&
+			this.#runtimeDiscoveredModels.some(model => model.provider === ASCEND_PROVIDER_ID) &&
+			!this.#runtimeModelManagers.has(ASCEND_PROVIDER_ID)
+		) {
+			replaceRuntimeProviders.add(ASCEND_PROVIDER_ID);
+		}
 		if (managerOptions.length === 0) {
 			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders };
 		}
@@ -4547,6 +4567,64 @@ export class ModelRegistry {
 		return modelsDev ? { ...managerOptions, modelsDev } : managerOptions;
 	}
 
+	async #ascendManagerOptions(
+		descriptor: ProviderDescriptor,
+		strategy: ModelRefreshStrategy,
+	): Promise<ModelManagerOptions<Api> | undefined> {
+		const provider = ASCEND_PROVIDER_ID;
+		const peek = await this.#resolveBuiltInDiscoveryApiKey(provider, strategy, undefined, true);
+		const officialUrl = providerBaseUrl(provider);
+		const baseUrl = this.#descriptorBaseUrl(provider) ?? officialUrl;
+		const logins =
+			baseUrl === officialUrl && this.authStorage.keys.source(provider)?.kind === "api_key"
+				? this.authStorage.credentials.list(provider)
+				: [];
+		let preferred = logins.find(entry => entry.id === this.#ascendLoginCredentialId);
+		if (!preferred && logins.length > 1) {
+			// A previous successful listing identifies the account to restore after restart.
+			// A newly entered key always gets its own validation, regardless of any old cache.
+			const candidates = logins.flatMap(entry =>
+				entry.credential.type === "api_key"
+					? [
+							{
+								entry,
+								namespace: resolveModelCacheProviderId(provider, { apiKey: entry.credential.key, baseUrl }),
+							},
+						]
+					: [],
+			);
+			const caches = readModelCaches<Api>(
+				candidates.map(candidate => candidate.namespace),
+				DEFAULT_CACHE_TTL_MS,
+				Date.now,
+				this.#cacheDbPath,
+			);
+			let latest = Number.NEGATIVE_INFINITY;
+			for (const { entry, namespace } of candidates) {
+				const fetchedAt = caches.get(namespace)?.updatedAt;
+				if (fetchedAt === undefined || fetchedAt < latest) continue;
+				preferred = entry;
+				latest = fetchedAt;
+			}
+		}
+		const apiKey = preferred?.credential.type === "api_key" ? preferred.credential.key : peek;
+		const credentialId =
+			preferred?.id ??
+			logins.find(entry => entry.credential.type === "api_key" && entry.credential.key === apiKey)?.id;
+		const options = isAuthenticated(apiKey)
+			? this.#createDescriptorModelManagerOptions(descriptor, apiKey)
+			: undefined;
+		const cacheProviderId = options?.cacheProviderId;
+		if (
+			this.#ascendDiscoveryScope?.cacheProviderId !== cacheProviderId ||
+			this.#ascendDiscoveryScope?.credentialId !== credentialId
+		) {
+			this.#ascendDiscoveryScope = cacheProviderId === undefined ? undefined : { cacheProviderId, credentialId };
+			this.#providerDiscoveryStates.delete(provider);
+		}
+		return options;
+	}
+
 	/** The model managers a discovery pass asks, each resolving its own credential. */
 	#builtInDiscoverySources(
 		strategy: ModelRefreshStrategy,
@@ -4633,6 +4711,7 @@ export class ModelRegistry {
 			return this.#resolveBuiltInDiscoveryApiKey(provider, strategy, cacheProviderId, authoritative);
 		};
 		const standardOptions = async (descriptor: ProviderDescriptor) => {
+			if (descriptor.providerId === ASCEND_PROVIDER_ID) return this.#ascendManagerOptions(descriptor, strategy);
 			const cacheProviderId = isCredentialScopedModelCacheProvider(descriptor.providerId)
 				? undefined
 				: this.#resolveStartupModelCacheProviderId(descriptor.providerId);
@@ -4774,11 +4853,23 @@ export class ModelRegistry {
 		startup: StartupModelCachePass | undefined,
 	): Promise<BuiltInDiscoveryResult> {
 		const runtimeManager = startup ? this.#runtimeModelManagers.get(options.providerId)?.options : undefined;
+		const ascendScope =
+			options.providerId === ASCEND_PROVIDER_ID &&
+			this.#ascendDiscoveryScope?.cacheProviderId === options.cacheProviderId
+				? this.#ascendDiscoveryScope
+				: undefined;
+		const isSuperseded = () => ascendScope !== undefined && ascendScope !== this.#ascendDiscoveryScope;
+		const empty = (): BuiltInDiscoveryResult => ({
+			models: [],
+			authoritativeProviders: new Set(),
+			replaceRuntimeProviders: new Set(),
+		});
 		let failure: string | undefined;
 		try {
 			const result = await withModelDiscoveryTimeout(RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS, signal =>
 				resolveProviderModels({ ...options, cacheDbPath: this.#cacheDbPath }, strategy, snapshots, signal),
 			);
+			if (isSuperseded()) return empty();
 			const models = result.models.map(model =>
 				model.provider === options.providerId ? model : { ...model, provider: options.providerId },
 			);
@@ -4804,6 +4895,7 @@ export class ModelRegistry {
 				stale: result.stale,
 				fetchedAt: result.updatedAt,
 				source: result.source,
+				...(ascendScope?.credentialId !== undefined ? { credentialId: ascendScope.credentialId } : {}),
 				models: models.map(model => model.id),
 				...(failure !== undefined ? { error: failure } : {}),
 			};
@@ -4813,7 +4905,7 @@ export class ModelRegistry {
 				authoritativeProviders.add(options.providerId);
 			}
 			const replaceRuntimeProviders = new Set<string>();
-			if (result.source === "provider") {
+			if (result.source === "provider" || ascendScope) {
 				replaceRuntimeProviders.add(options.providerId);
 			}
 			if (startup && result.source === "cache" && failure === undefined) {
@@ -4828,6 +4920,7 @@ export class ModelRegistry {
 			return { models, authoritativeProviders, replaceRuntimeProviders };
 		} catch (error) {
 			failure = error instanceof Error ? error.message : String(error);
+			if (isSuperseded()) return empty();
 			const previous = this.#providerDiscoveryStates.get(options.providerId);
 			// Same auth-rejection surfacing as the configured-discovery path: a
 			// 401/403 with nothing to serve is a credential problem, not an
@@ -4840,10 +4933,13 @@ export class ModelRegistry {
 				stale: true,
 				...(previous?.fetchedAt !== undefined ? { fetchedAt: previous.fetchedAt } : {}),
 				...(previous?.source !== undefined ? { source: previous.source } : {}),
+				...(ascendScope?.credentialId !== undefined ? { credentialId: ascendScope.credentialId } : {}),
 				models: previous?.models ?? [],
 				error: failure,
 			});
-			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders: new Set() };
+			const result = empty();
+			if (ascendScope && !previous) result.replaceRuntimeProviders.add(options.providerId);
+			return result;
 		} finally {
 			if (failure !== undefined) {
 				logger.warn("model discovery failed for provider", { provider: options.providerId, error: failure });
@@ -5116,8 +5212,7 @@ export class ModelRegistry {
 					? tiers.extended
 					: tiers.standard;
 		}
-		if (scope.maxContext !== undefined && (!window || window < 0 || window > scope.maxContext))
-			window = scope.maxContext;
+		window = limitContextWindow(window, scope.maxContext);
 		if (window === null || model.contextWindow === window) return model;
 		const cached = this.#refittedRows.get(model);
 		if (cached?.contextWindow === window) return cached;
@@ -5762,7 +5857,7 @@ export class ModelRegistry {
 					keep = requested.has(model.provider.toLowerCase()) && isProviderAvailable(model.provider);
 					listed.set(model.provider, keep);
 				}
-				return keep && (kind === "all" || modelKind(model) === kind);
+				return keep && this.#hasAvailableModelAuth(model) && (kind === "all" || modelKind(model) === kind);
 			});
 		}
 		const availableProviders = new Set(
@@ -5778,10 +5873,19 @@ export class ModelRegistry {
 		if (availableProviders.size <= 1 && !this.#modelModifierCanApply()) {
 			if (!availableProviders.size) return [];
 			const models = this.#modelsForProviderLookup(availableProviders.values().next().value!);
-			return kind === "all" ? models.slice() : models.filter(model => modelKind(model) === kind);
+			return models.filter(
+				model => this.#hasAvailableModelAuth(model) && (kind === "all" || modelKind(model) === kind),
+			);
 		}
 		const models = this.#composeStaticModels(availableProviders);
-		return kind === "all" ? models : models.filter(model => modelKind(model) === kind);
+		if (kind === "all" && !availableProviders.has("codeagent")) return models;
+		return models.filter(
+			model => this.#hasAvailableModelAuth(model) && (kind === "all" || modelKind(model) === kind),
+		);
+	}
+
+	#hasAvailableModelAuth(model: Model<Api>): boolean {
+		return model.provider !== "codeagent" || this.hasConfiguredAuth(model);
 	}
 
 	/**
@@ -5822,7 +5926,10 @@ export class ModelRegistry {
 		return (
 			keyConfig !== undefined ||
 			this.#keylessProviders.has(model.provider) ||
-			this.authStorage.keys.source(model.provider, { env: "aliases" }) !== undefined ||
+			this.authStorage.keys.source(model.provider, {
+				env: "aliases",
+				model: model.provider === "codeagent" ? { baseUrl: model.baseUrl, modelId: model.id } : undefined,
+			}) !== undefined ||
 			this.authStorage.keys.keyless(model.provider)
 		);
 	}
@@ -5947,7 +6054,14 @@ export class ModelRegistry {
 
 	/** Whether settings disable `provider`, or its fork runtime lane is absent (gateway company uses broker auth). */
 	#isProviderDisabled(provider: string): boolean {
-		if (provider === ASCEND_PROVIDER_ID && !this.#includesAscend()) return true;
+		if (
+			provider === ASCEND_PROVIDER_ID &&
+			!this.#includesAscend() &&
+			!this.#hasCustomAscend &&
+			!this.#runtimeProviderSourceByName.has(provider)
+		) {
+			return true;
+		}
 		// `undefined` means a gateway registry: its broker catalog/auth decides,
 		// so an absent client-side company lane must not deny the provider.
 		if (provider === COMPANY_PROVIDER_ID && this.#localCompanyEligibility() === false) return true;
@@ -6014,18 +6128,32 @@ export class ModelRegistry {
 		return model.headers ? { ...model.headers } : undefined;
 	}
 
-	#isKeylessProvider(provider: string): boolean {
+	#isKeylessProvider(provider: string, target: Pick<AuthApiKeyOptions, "baseUrl" | "modelId"> | undefined): boolean {
+		const model =
+			provider === "codeagent" && target?.baseUrl !== undefined && target.modelId !== undefined
+				? { baseUrl: target.baseUrl, modelId: target.modelId }
+				: undefined;
 		return (
 			(this.#keylessProviders.has(provider) || this.authStorage.keys.keyless(provider)) &&
-			this.authStorage.keys.source(provider) === undefined
+			this.authStorage.keys.source(provider, { model }) === undefined
 		);
+	}
+
+	#discoveryCredentialId(
+		provider: string,
+		modelId: string | undefined,
+		baseUrl: string | undefined,
+	): number | undefined {
+		if (provider !== ASCEND_PROVIDER_ID || modelId === undefined || baseUrl !== providerBaseUrl(provider)) return;
+		const discovery = this.#providerDiscoveryStates.get(provider);
+		if (discovery?.models.includes(modelId)) return discovery.credentialId;
 	}
 
 	/** Resolve a model's request credential or the no-auth sentinel. */
 	async getApiKey(
 		model: Model<Api>,
 		sessionId?: string,
-		options?: { signal?: AbortSignal },
+		options?: { signal?: AbortSignal; recordAffinity?: boolean },
 	): Promise<string | undefined> {
 		// A disabled provider gets no credential, so no request reaches it however
 		// its model was obtained.
@@ -6036,14 +6164,16 @@ export class ModelRegistry {
 				return localCompany ? this.#localCompanyToken(model.baseUrl) : undefined;
 			}
 		}
-		if (this.#isKeylessProvider(model.provider)) {
+		const target = { baseUrl: model.baseUrl, modelId: model.id };
+		if (this.#isKeylessProvider(model.provider, target)) {
 			return kNoAuth;
 		}
 		return this.authStorage.keys.get(model.provider, sessionId, {
-			baseUrl: model.baseUrl,
-			modelId: model.id,
+			...target,
 			accountIds: model.accountAccess && Object.keys(model.accountAccess),
+			preferredApiKeyCredentialId: this.#discoveryCredentialId(model.provider, model.id, model.baseUrl),
 			signal: options?.signal,
+			recordAffinity: options?.recordAffinity,
 		});
 	}
 
@@ -6107,7 +6237,7 @@ export class ModelRegistry {
 			}
 		}
 		if (options?.forceRefresh) this.#invalidateProviderCommandConfigs(provider);
-		if (this.#isKeylessProvider(provider)) {
+		if (this.#isKeylessProvider(provider, options)) {
 			return { apiKey: kNoAuth };
 		}
 		const model = options?.modelId ? this.find(provider, options.modelId) : undefined;
@@ -6118,6 +6248,7 @@ export class ModelRegistry {
 			accountIds: accountAccess && Object.keys(accountAccess),
 			serviceTier: options?.serviceTier,
 			serviceTierAccounts: model && serviceTierOffersByAccount(model, options?.serviceTier),
+			preferredApiKeyCredentialId: this.#discoveryCredentialId(provider, options?.modelId, options?.baseUrl),
 			forceRefresh: options?.forceRefresh,
 			refreshReason: options?.refreshReason,
 			rejectedAccessToken: options?.rejectedAccessToken,

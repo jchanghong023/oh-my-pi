@@ -121,7 +121,7 @@ async function openGatewayAuthStorage(
 	const settings = await resolveEffectiveSettings();
 	applyUnpausedProviders(settings);
 	const { accountPolicies, defaultReservePct } = await loadEffectiveAuthAccountPolicyConfig({ settings });
-	const { store, sourceLabel } = await openAuthCredentialStore({ brokerConfig });
+	const { store, sourceLabel } = await openAuthCredentialStore({ brokerConfig, applyPoolToLocal: true });
 	const storage = new AuthStorage(store, { sourceLabel, accountPolicies, defaultReservePct });
 	return { storage, settings };
 }
@@ -287,8 +287,9 @@ export function indexModelsByRequestId(
 	models: readonly Model<Api>[],
 	providersWithCreds: ReadonlySet<string>,
 	providerOrder?: readonly string[],
+	hasModelAuth?: (model: Model<Api>) => boolean,
 ): GatewayModelIndex {
-	const served = models.filter(model => providersWithCreds.has(model.provider));
+	const served = models.filter(model => providersWithCreds.has(model.provider) && (hasModelAuth?.(model) ?? true));
 	const priority = buildModelProviderPriorityRank(providerOrder);
 	const rankOf = (model: Model<Api>): number => priority.get(model.provider.toLowerCase()) ?? Number.POSITIVE_INFINITY;
 	const qualified = new Map<string, Model<Api>>();
@@ -447,6 +448,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 			gatewayRoutableModels(registry),
 			gatewayRoutableProviders(storage, settings),
 			cfgModelProviderOrder.get(settings),
+			model => registry.hasConfiguredAuth(model),
 		);
 	});
 	try {

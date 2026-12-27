@@ -181,16 +181,25 @@ describe("ModelRegistry", () => {
 				Bun.env.PI_PROXY_ASCEND = "http://proxy.invalid:8080";
 				__resetProxyCache();
 				let ids = ["qwen4-35b-a3b"];
+				let serviceUnavailable = false;
+				let revokeOldKey = false;
 				const requests: RequestInit[] = [];
-				const registry = create(undefined, {
+				const options: RegistryOptions = {
 					cacheDbPath: cacheDb,
 					fetch: async (input, init) => {
 						if (String(input) !== "https://models.ascend.huawei.com/v1/models")
 							return new Response(null, { status: 404 });
 						requests.push(init ?? {});
-						return Response.json(listing(...ids));
+						if (
+							revokeOldKey &&
+							new Headers(init?.headers).get("authorization") === "Bearer synthetic-credential"
+						) {
+							return new Response(null, { status: 401 });
+						}
+						return serviceUnavailable ? new Response(null, { status: 503 }) : Response.json(listing(...ids));
 					},
-				});
+				};
+				const registry = create(undefined, options);
 				await registry.refreshProvider("ascend", "online");
 				expect(requests).toHaveLength(0);
 				await authStorage.oauth.login("ascend", { onAuth: () => {}, onPrompt: async () => "synthetic-credential" });
@@ -205,8 +214,26 @@ describe("ModelRegistry", () => {
 				expect(requests.at(-1)).not.toHaveProperty("proxy");
 				expect(Bun.env.NO_PROXY).toBe(".huawei.com,.localhost,internal.example");
 				expect(providerModels(registry, "ascend").map(model => model.id)).toEqual(ids);
-				await authStorage.credentials.remove("ascend");
+				serviceUnavailable = true;
+				await registry.refreshProvider("ascend", "online");
+				expect(providerModels(registry, "ascend").map(model => model.id)).toEqual(ids);
+				const login = await authStorage.oauth.login("ascend", {
+					onAuth: () => {},
+					onPrompt: async () => "new-credential",
+				});
+				await registry.refreshProvider("ascend", "online", { loginCredentialId: login?.credentialId });
 				expect(registry.getAvailableForProviders(new Set(["ascend"]))).toEqual([]);
+				revokeOldKey = true;
+				serviceUnavailable = false;
+				ids = ["new-account-model"];
+				await registry.refreshProvider("ascend", "online");
+				expect(providerModels(registry, "ascend").map(model => model.id)).toEqual(ids);
+
+				const reopened = create(undefined, options);
+				await reopened.refreshProvider("ascend", "offline");
+				expect(providerModels(reopened, "ascend").map(model => model.id)).toEqual(ids);
+				await reopened.refreshProvider("ascend", "online");
+				expect(new Headers(requests.at(-1)?.headers).get("authorization")).toBe("Bearer new-credential");
 			} finally {
 				__resetProxyCache();
 				restore();
@@ -223,6 +250,43 @@ describe("ModelRegistry", () => {
 			const registry = create({ ascend: { baseUrl } }, { cacheDbPath: cacheDb, fetch });
 			await registry.refreshProvider("ascend", "online");
 			expect(registry.find("ascend", "gateway-model")?.baseUrl).toBe(baseUrl);
+		} finally {
+			restore();
+		}
+	});
+
+	test("keeps an explicitly configured provider named Ascend usable outside the built-in lane", async () => {
+		const restore = clearEnv(["OMP_OFFLINE"]);
+		try {
+			Bun.env.OMP_OFFLINE = "1";
+			const baseUrl = "https://private-ascend.example.invalid/v1";
+			const registry = create({
+				ascend: {
+					baseUrl,
+					api: "openai-completions",
+					apiKey: "configured-ascend-key",
+					models: [{ id: "private-model" }],
+				},
+			});
+			const model = registry.find("ascend", "private-model");
+			expect(model?.baseUrl).toBe(baseUrl);
+			expect(registry.getAvailableForProviders(new Set(["ascend"])).map(row => row.id)).toEqual(["private-model"]);
+			expect(await registry.getApiKey(model!)).toBe("configured-ascend-key");
+			expect(await registry.getApiKeyForProvider("ascend")).toBe("configured-ascend-key");
+			let request: Request | undefined;
+			await streamSimple(
+				model!,
+				{ messages: [{ role: "user", content: "Hello", timestamp: 0 }] },
+				{
+					apiKey: registry.resolver(model!),
+					fetch: async (input, init) => {
+						request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+						return new Response(null, { status: 400 });
+					},
+				},
+			).result();
+			expect(request?.url).toBe(`${baseUrl}/chat/completions`);
+			expect(request?.headers.get("authorization")).toBe("Bearer configured-ascend-key");
 		} finally {
 			restore();
 		}

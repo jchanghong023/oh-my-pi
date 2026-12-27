@@ -89,6 +89,8 @@ export interface ProviderDiscoveryState {
 	stale: boolean;
 	fetchedAt?: number;
 	source?: ModelResolutionSource;
+	/** Stored API key that supplied a credential-scoped roster. */
+	credentialId?: number;
 	models: string[];
 	error?: string;
 }

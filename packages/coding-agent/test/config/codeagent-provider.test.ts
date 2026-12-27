@@ -8,7 +8,7 @@ import { Settings } from "../../src/config/settings";
 
 const PROVIDER = "codeagent";
 const MODEL_ID = "deepseek-v4.1-flash-1017";
-const ACCOUNT = "001Ab-example";
+const ACCOUNT = "OMP_TEST_CODEAGENT_EMPLOYEE_ID";
 
 test("CodeAgent saves a trimmed employee ID without calling the service", async () => {
 	using dir = TempDir.createSync("codeagent-login-");
@@ -24,13 +24,19 @@ test("CodeAgent saves a trimmed employee ID without calling the service", async 
 		const login = (answer: string) =>
 			auth.oauth.login(PROVIDER, { onAuth: () => {}, onPrompt: async () => answer, fetch });
 
-		await login(`  ${ACCOUNT}  `);
-		await expect(login("   ")).rejects.toThrow();
-		expect(fetch).not.toHaveBeenCalled();
-		await registry.refreshProvider(PROVIDER, "online");
-		const available = registry.getAvailableForProviders(providers);
-		expect(available.map(model => model.id)).toEqual([MODEL_ID]);
-		expect(await registry.getApiKey(available[0])).toBe(ACCOUNT);
+		const previous = Bun.env[ACCOUNT];
+		Bun.env[ACCOUNT] = "value-that-is-not-the-employee-id";
+		try {
+			await login(`  ${ACCOUNT}  `);
+			await expect(login("   ")).rejects.toThrow();
+			expect(fetch).not.toHaveBeenCalled();
+			const available = registry.getAvailableForProviders(providers);
+			expect(available.map(model => model.id)).toEqual([MODEL_ID]);
+			expect(await registry.getApiKey(available[0])).toBe(ACCOUNT);
+		} finally {
+			if (previous === undefined) delete Bun.env[ACCOUNT];
+			else Bun.env[ACCOUNT] = previous;
+		}
 		expect(await registry.getApiKeyForProvider(PROVIDER)).toBeUndefined();
 	} finally {
 		auth.close();
@@ -59,6 +65,9 @@ test("CodeAgent does not use the saved employee ID for a custom model or overrid
 		if (!overridden || !custom) throw new Error("Expected both CodeAgent model rows");
 		expect(overridden.baseUrl).toBe(config.baseUrl);
 		expect(custom.baseUrl).toBe(bundled.baseUrl);
+		expect(registry.getAvailableForProviders(new Set([PROVIDER]))).toEqual([]);
+		expect(registry.hasConfiguredAuth(overridden)).toBe(false);
+		expect(registry.hasConfiguredAuth(custom)).toBe(false);
 		expect(await registry.getApiKey(overridden)).toBeUndefined();
 		expect(await registry.getApiKey(custom)).toBeUndefined();
 		expect(await registry.getApiKeyForProvider(PROVIDER)).toBeUndefined();
@@ -66,6 +75,12 @@ test("CodeAgent does not use the saved employee ID for a custom model or overrid
 
 		await save({ ...config, apiKey: "separate-gateway-key" });
 		await registry.refresh("offline", { refreshCommandCredentials: true });
+		expect(
+			registry
+				.getAvailableForProviders(new Set([PROVIDER]))
+				.map(model => model.id)
+				.sort(),
+		).toEqual(["custom", MODEL_ID]);
 		expect(await registry.getApiKey(overridden)).toBe("separate-gateway-key");
 	} finally {
 		auth.close();

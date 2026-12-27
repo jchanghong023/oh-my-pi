@@ -500,6 +500,8 @@ export type AuthApiKeyOptions = {
 	 * Unblocked matches win, then other unblocked plan-eligible accounts, before blocked fallbacks.
 	 */
 	accountIds?: readonly string[];
+	/** Unblocked API key whose account published this model's catalog. */
+	preferredApiKeyCredentialId?: number;
 	/**
 	 * Service tier the request will ask for (`/fast`, `/ultrafast`). Selection
 	 * prefers a credential that offers it — an entitled OAuth account, kept even
@@ -596,6 +598,8 @@ export interface OAuthAccess {
  */
 export interface OAuthLoginIdentity {
 	type: "oauth" | "api_key";
+	/** Stored API-key row, for validating the newly submitted login without returning its secret. */
+	credentialId?: number;
 	email?: string;
 	accountId?: string;
 	orgId?: string;
@@ -765,6 +769,8 @@ export interface AuthSourceOptions {
 	 * `"none"`: ignore env vars entirely.
 	 */
 	env?: "dedicated" | "aliases" | "none";
+	/** Restrict provider logins to credentials that serve this model and endpoint. */
+	model?: { baseUrl: string; modelId: string };
 }
 
 /** Options for {@link KeysApi.peek}. */
@@ -1433,6 +1439,8 @@ export interface UsageApi {
 		provider?: Provider;
 		/** A periodic status refresh: only cached data for on-demand providers. */
 		background?: boolean;
+		/** Read local usage snapshots without probing providers or resolving live request keys. */
+		cachedOnly?: boolean;
 		baseUrlResolver?: (provider: Provider) => string | undefined;
 		signal?: AbortSignal;
 		/**

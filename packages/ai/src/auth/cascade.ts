@@ -36,6 +36,12 @@ type OAuthKeyEncoder = NonNullable<ProviderDefinition["getApiKey"]>;
 /** A stored API key chosen for a request, and whether it leaves the request's service tier unserved. */
 type StoredApiKeyChoice = { selection: ApiKeySelection; serviceTierUnavailable: boolean };
 
+/** A CodeAgent employee ID is only valid for the bundled model at its original gateway. */
+function usesCodeAgentLogin(target?: Pick<AuthApiKeyOptions, "baseUrl" | "modelId">): boolean {
+	const bundled = target?.modelId ? getBundledModel("codeagent", target.modelId) : undefined;
+	return bundled !== undefined && target?.baseUrl === bundled.baseUrl;
+}
+
 /**
  * Default config value resolver that checks env vars and treats as literal.
  * Does NOT support "!command" syntax (that requires omp-natives).
@@ -179,6 +185,10 @@ export class KeyCascade implements KeysApi {
 		this.#deps = deps;
 	}
 
+	#hasExplicitAscendAuth(provider: string): boolean {
+		return provider === "ascend" && this.#deps.overrides.has(provider);
+	}
+
 	/**
 	 * The request key a provider's `getApiKey` hook builds from a stored OAuth
 	 * row, or undefined when the hook rejects the row (an incomplete login).
@@ -247,10 +257,11 @@ export class KeyCascade implements KeysApi {
 	 * Compact, structured counterpart to {@link KeyCascade.describe}; `env`
 	 * selects dedicated-only, alias-aware, or no environment fallback.
 	 */
-	source(provider: string, { env = "dedicated" }: AuthSourceOptions = {}): AuthSource | undefined {
-		if (providerPauseReason(provider) !== undefined) return undefined;
+	source(provider: string, { env = "dedicated", model }: AuthSourceOptions = {}): AuthSource | undefined {
+		if (providerPauseReason(provider, this.#hasExplicitAscendAuth(provider)) !== undefined) return undefined;
 		if (this.#deps.overrides.runtimeKey(provider) !== undefined) return { kind: "runtime", concrete: true };
 		if (this.#deps.overrides.configKey(provider) !== undefined) return { kind: "config", concrete: true };
+		if (provider === "codeagent" && model && !usesCodeAgentLogin(model)) return undefined;
 		const bearing = this.#getAuthBearingCredentials(provider);
 		const concrete = bearing.length > 0 || this.#envConcrete(provider);
 		if (bearing.some(credential => credential.type === "oauth")) return { kind: "oauth", concrete: true };
@@ -290,7 +301,7 @@ export class KeyCascade implements KeysApi {
 	 * one namespace.
 	 */
 	async peek(provider: string, options?: AuthPeekOptions): Promise<string | undefined> {
-		if (providerPauseReason(provider) !== undefined) return undefined;
+		if (providerPauseReason(provider, this.#hasExplicitAscendAuth(provider)) !== undefined) return undefined;
 		const runtimeKey = this.#deps.overrides.runtimeKey(provider);
 		if (runtimeKey) {
 			return runtimeKey;
@@ -347,7 +358,7 @@ export class KeyCascade implements KeysApi {
 				!this.isKeylessFallback(provider, credential),
 		);
 		if (loginApiKeySelection) {
-			return this.#deps.overrides.resolve(loginApiKeySelection.credential.key);
+			return loginApiKeySelection.credential.key;
 		}
 
 		const fallbackKey = this.#deps.overrides.fallbackKey(provider);
@@ -376,7 +387,7 @@ export class KeyCascade implements KeysApi {
 		sessionId?: string,
 		options?: AuthApiKeyOptions,
 	): Promise<ResolvedApiKey | undefined> {
-		assertProviderEnabled(provider);
+		assertProviderEnabled(provider, this.#hasExplicitAscendAuth(provider));
 		return this.#resolveForRequest(provider, sessionId, options);
 	}
 
@@ -484,7 +495,10 @@ export class KeyCascade implements KeysApi {
 			this.#deps.affinity.recordSelection(provider, sessionId, "api_key", selection.index, sessionBasis);
 		}
 		const credentialId = this.#deps.pool.entries(provider)[selection.index]?.id;
-		const apiKey = await this.#deps.overrides.resolve(selection.credential.key);
+		const apiKey =
+			selection.credential.source === "login"
+				? selection.credential.key
+				: await this.#deps.overrides.resolve(selection.credential.key);
 		if (apiKey === undefined) return undefined;
 		return { apiKey, credentialId, ...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}) };
 	}
@@ -547,7 +561,7 @@ export class KeyCascade implements KeysApi {
 	): Promise<ResolvedApiKey | undefined> {
 		// A provider turned off in its auth rules is reached by no key source:
 		// runtime, models.yml, stored, env or broker.
-		if (providerPauseReason(provider) !== undefined) return undefined;
+		if (providerPauseReason(provider, this.#hasExplicitAscendAuth(provider)) !== undefined) return undefined;
 		const restricted = this.#deps.affinity.isRestricted(provider, sessionId);
 		// Runtime override takes highest priority
 		const runtimeKey = restricted ? undefined : this.#deps.overrides.runtimeKey(provider);
@@ -573,10 +587,7 @@ export class KeyCascade implements KeysApi {
 
 		// An employee ID is a login for a bundled CodeAgent model at its original gateway,
 		// not a provider-wide fallback for discovery, added models, or configured endpoints.
-		if (provider === "codeagent") {
-			const bundled = options?.modelId ? getBundledModel(provider, options.modelId) : undefined;
-			if (!bundled || options?.baseUrl !== bundled.baseUrl) return undefined;
-		}
+		if (provider === "codeagent" && !usesCodeAgentLogin(options)) return undefined;
 
 		// Precedence: a deliberate OAuth/login credential wins, then an explicit env var,
 		// then a stored static api_key (which may be a stale broker-migrated copy) as a last resort.
@@ -722,7 +733,7 @@ export class KeyCascade implements KeysApi {
 	 * The string is purely informational; consumers must not parse it.
 	 */
 	describe(provider: string, sessionId?: string): string | undefined {
-		if (providerPauseReason(provider) !== undefined) return undefined;
+		if (providerPauseReason(provider, this.#hasExplicitAscendAuth(provider)) !== undefined) return undefined;
 		if (this.#deps.overrides.runtimeKey(provider) !== undefined) {
 			return "runtime override (--api-key)";
 		}

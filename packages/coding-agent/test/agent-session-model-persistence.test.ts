@@ -264,6 +264,43 @@ describe("AgentSession model persistence", () => {
 		}
 	});
 
+	it("keeps the pinned account when an unselected scoped model needs a different account", async () => {
+		const auth = await AuthStorage.create(":memory:", { usageProviderResolver: () => undefined });
+		try {
+			const provider = sonnet45.provider;
+			await auth.credentials.set(
+				provider,
+				["pinned", "alternate"].map(accountId => ({
+					type: "oauth",
+					access: `${accountId}-test-key`,
+					refresh: `${accountId}-refresh`,
+					expires: Date.now() + 60 * 60_000,
+					accountId,
+				})),
+			);
+			const pinned = auth.oauth.accounts(provider).find(account => account.accountId === "pinned")!;
+			const registry = new ModelRegistry(auth, tempDir.join("models.yml"));
+			const { session: target } = createSession({ modelRegistry: registry });
+			const unavailableToPin = anthropic("claude-haiku-4-5");
+			target.setScopedModels([{ model: sonnet45 }, { model: sonnet46 }, { model: unavailableToPin }]);
+			expect(auth.sessions.pin(provider, target.sessionId, pinned.credentialId)).toBe(true);
+			auth.blocks.upsert({
+				credentialId: pinned.credentialId,
+				providerKey: `${provider}:oauth`,
+				blockScope: `model-limit:${unavailableToPin.id}`,
+				blockedUntilMs: Date.now() + 60_000,
+			});
+
+			expect((await target.cycleModel())?.model.id).toBe(sonnet46.id);
+			expect(auth.oauth.identity(provider, target.sessionId)?.accountId).toBe("pinned");
+			expect(await registry.getApiKey(sonnet46, target.sessionId)).toBe("pinned-test-key");
+		} finally {
+			await session?.dispose();
+			session = undefined;
+			auth.close();
+		}
+	});
+
 	it("cycles from a pinned free model using its unpinned scope slot", async () => {
 		const free = { ...glm, id: `${glm.id}:free` };
 		const selector = `${modelValue(free)}@cerebras`;

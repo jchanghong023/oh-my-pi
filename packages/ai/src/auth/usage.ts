@@ -5,7 +5,7 @@ import {
 	rememberCopilotTokenBilling,
 	resolveCopilotTokenBilling,
 } from "@oh-my-pi/pi-catalog/wire/github-copilot";
-import { $pickenv, logger } from "@oh-my-pi/pi-utils";
+import { $envExact, $pickenv, logger } from "@oh-my-pi/pi-utils";
 import { getEnvApiKey } from "../env-api-key";
 import * as AIError from "../error";
 import type { OAuthCredentials } from "../registry/oauth/types";
@@ -860,6 +860,12 @@ export class UsageService implements UsageApi {
 		providerFilter?: ReadonlySet<Provider>,
 	): Promise<UsageRequestDescriptor[]> {
 		const requests: UsageRequestDescriptor[] = [];
+		const cachedOnly = options?.cachedOnly === true;
+		const resolveKey = (value: string) => {
+			if (!cachedOnly) return this.#deps.overrides.resolve(value);
+			// Reading snapshots must not execute configured credential helpers.
+			return value.startsWith("!") ? undefined : $envExact(value) || value;
+		};
 		const providers =
 			providerFilter ??
 			new Set<string>([
@@ -875,6 +881,8 @@ export class UsageService implements UsageApi {
 			if (!providerImpl) continue;
 			const baseUrl = options?.baseUrlResolver?.(provider);
 			if (providerImpl.usesRequestKey === true) {
+				// Resolving the inference key can refresh credentials; snapshots must never do that.
+				if (cachedOnly) continue;
 				// Probe with exactly the key inference would send, never every stored row.
 				let apiKey: string | undefined;
 				try {
@@ -908,7 +916,7 @@ export class UsageService implements UsageApi {
 			const configKey = this.#deps.overrides.configKey(providerId);
 			const oauthTokenEnv = authPolicyFor(providerId)?.oauthTokenEnv;
 			let entries = this.#deps.pool.entries(providerId);
-			if (entries.length > 0 && !runtimeKey && configKey === undefined) {
+			if (!cachedOnly && entries.length > 0 && !runtimeKey && configKey === undefined) {
 				const dedupedEntries = await this.#deps.pool.pruneDuplicates(providerId, entries);
 				if (dedupedEntries.length !== entries.length) {
 					this.#deps.pool.replace(providerId, dedupedEntries);
@@ -930,11 +938,11 @@ export class UsageService implements UsageApi {
 				if (runtimeKey) {
 					apiKey = runtimeKey;
 				} else if (configKey !== undefined) {
-					apiKey = await this.#deps.overrides.resolve(configKey);
+					apiKey = await resolveKey(configKey);
 				} else {
 					const extensionUsageKeyConfig = this.#runtimeUsageProviderOverrides.get(provider)?.apiKey;
 					const extensionUsageKey = extensionUsageKeyConfig
-						? await this.#deps.overrides.resolve(extensionUsageKeyConfig)
+						? await resolveKey(extensionUsageKeyConfig)
 						: undefined;
 					apiKey = extensionUsageKey ?? getEnvApiKey(providerId);
 				}
@@ -977,7 +985,7 @@ export class UsageService implements UsageApi {
 					// fetcher's Authorization header. Unresolvable references are
 					// skipped: probing with the literal reference string would
 					// 401 and flag a working credential as bad.
-					const apiKey = await this.#deps.overrides.resolve(credential.key);
+					const apiKey = await resolveKey(credential.key);
 					if (!apiKey) continue;
 					request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
 				} else {
@@ -1223,8 +1231,11 @@ export class UsageService implements UsageApi {
 
 	async #fetchReports(options?: UsageReportsOptions): Promise<UsageReport[] | null> {
 		// The broker owns its providers' reports; runtime providers registered
-		// only in this process still need local per-credential probes.
-		const storeOverride = this.#deps.store.fetchUsageReports?.bind(this.#deps.store);
+		// only in this process still need local per-credential probes. An explicit
+		// snapshot read must not delegate to a store hook that might probe.
+		const storeOverride = options?.cachedOnly
+			? undefined
+			: this.#deps.store.fetchUsageReports?.bind(this.#deps.store);
 		if (storeOverride) {
 			// Reuse the in-flight map so concurrent callers (widget poll + format
 			// dispatch + credential selection) coalesce into one upstream call.
@@ -1318,6 +1329,18 @@ export class UsageService implements UsageApi {
 		options?: UsageReportsOptions,
 	): Promise<UsageReport[] | null> {
 		if (requests.length === 0) return [];
+
+		if (options?.cachedOnly) {
+			const reports = [];
+			for (const request of requests) {
+				const report = tagReportCredentialId(
+					this.#deps.cache.lastGood(this.#deps.cache.reportKey(request)),
+					request,
+				);
+				if (report) reports.push(report);
+			}
+			return dedupeUsageReports(reports, this.logger);
+		}
 
 		this.logger?.debug("Usage fetch requested", {
 			providers: [...new Set(requests.map(request => request.provider))].sort(),

@@ -29,6 +29,9 @@ export function createModelBrowserSource(
 			return settings.revision;
 		},
 		preferences: settings,
+		get maxContext() {
+			return settings.maxContext;
+		},
 		get defaultThinkingLevel() {
 			return cfgDefaultThinkingLevel.get(settings);
 		},
@@ -67,6 +70,7 @@ export function createModelBrowserSource(
 			return cfgCycleOrder.get(settings);
 		},
 		getModelRole: role => settings.getModelRole(role),
+		isDefaultRoleValue: role => settings.getModelRoleProvenance(role) === "default",
 		getProjectModelRole: role => settings.getProjectModelRole(role),
 		getGlobalModelRole: role => settings.getGlobalModelRole(role),
 		getModelRoleSource: role => settings.getModelRoleSource(role),

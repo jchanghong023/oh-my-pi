@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, mock, vi } from "bun:test";
 import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { runOnboardingSetup } from "@oh-my-pi/pi-coding-agent/commands/setup";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -31,13 +32,17 @@ import { getSeenDefaultsPath, TempDir } from "@oh-my-pi/pi-utils";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { jsx, signal } from "@oh-my-pi/pi-tui";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { ensureTheme, getThemePreferences, setSymbolPreset } from "../src/ui/theme/service";
 import type { SceneResult, SetupHost } from "../src/ui/setup/types";
 import { findProblems } from "../scripts/setting-defaults";
 import { galleryStatusFacts, galleryStatusSettings } from "../src/cli/gallery-fixtures/status-facts";
+import { LoginDialogState } from "../src/ui/overlays/panels/login-dialog";
 import { changedDefaultScene } from "../src/ui/setup/scenes/changed-default";
 import { SetupWizard, type SetupWizardModel } from "../src/ui/setup/wizard";
 import type { SetupSceneSelectionOptions } from "../src/modes/view-model/setup/wizard";
-import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
+import { firstOfKind, type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
+import { withEnv } from "./helpers/Ucodingagen4";
 
 function fakeContextWithConfiguredModel(): InteractiveModeContext {
 	return {
@@ -78,6 +83,49 @@ async function withScene<T>(
 		view.dispose?.();
 	}
 }
+
+it.skipIf(process.platform !== "win32")(
+	"setup continues after saving Ascend even while discovery is pending",
+	async () => {
+		await withEnv({ OMP_OFFLINE: undefined, OMP_AUTH_BROKER_URL: undefined }, async () => {
+			const authStorage = await AuthStorage.create(":memory:");
+			const started = Promise.withResolvers<void>();
+			const discovery = Promise.withResolvers<void>();
+			const prompt = vi.spyOn(LoginDialogState.prototype, "showPrompt").mockResolvedValue("synthetic-ascend-key");
+			const host = createSetupHost({
+				settings: Settings.isolated(),
+				session: { modelRegistry: { authStorage } },
+			} as unknown as InteractiveModeContext);
+			try {
+				await withScene(
+					"providers",
+					{
+						...host,
+						refreshProvider: () => {
+							started.resolve();
+							return discovery.promise;
+						},
+					},
+					async (term, finished) => {
+						term.handleInput("Ascend");
+						term.press("enter");
+						await started.promise;
+						expect(term.text()).toContain("Credentials saved to");
+						const picker = firstOfKind(term.term.surface.layer()[0]!, "picker");
+						expect(picker).not.toBeNull();
+						term.term.focus(picker);
+						term.press("escape");
+						expect(await finished).toBe("done");
+					},
+				);
+			} finally {
+				discovery.resolve();
+				prompt.mockRestore();
+				authStorage.close();
+			}
+		});
+	},
+);
 
 describe("setup wizard scene selection", () => {
 	afterEach(() => {
@@ -629,6 +677,27 @@ describe("setup wizard glyph scene", () => {
 			expect(cfgSymbolPreset.get(settings)).toBe("nerd");
 		});
 	});
+});
+
+it("restores the glyph choice saved earlier in setup when the theme is skipped", async () => {
+	ensureTheme();
+	const originalPreset = getThemePreferences().symbolPreset;
+	try {
+		const settings = Settings.isolated();
+		cfgSymbolPreset.set(settings, "ascii");
+		await setSymbolPreset("ascii");
+		const host = createSetupHost({ settings } as InteractiveModeContext);
+
+		host.saveSymbolPreset("unicode");
+		await host.previewTheme?.({ theme: host.themeName, symbols: "unicode", colorBlind: host.colorBlindMode });
+		const unicodeGlyph = currentTheme().symbols.box.topLeft;
+		await host.previewTheme?.({ theme: "dark-terminal", symbols: "ascii", colorBlind: host.colorBlindMode });
+		expect(currentTheme().symbols.box.topLeft).not.toBe(unicodeGlyph);
+		await host.previewTheme?.(null);
+		expect(currentTheme().symbols.box.topLeft).toBe(unicodeGlyph);
+	} finally {
+		await setSymbolPreset(originalPreset);
+	}
 });
 
 describe("setup wizard composer scene", () => {

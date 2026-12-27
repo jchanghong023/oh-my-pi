@@ -161,6 +161,18 @@ describe("resolveRoleAssignments", () => {
 	});
 });
 
+test("model preview distinguishes catalog capacity from this run's compaction point", () => {
+	const settings = Settings.isolated({ "compaction.thresholdPercent": 80 });
+	settings.maxContext = 30_000;
+	const model = makeModel("company/Qwen3.8-27B", { contextWindow: 262_144 });
+	const browser = new ModelBrowserState(createModelBrowserSource(settings));
+	browser.setItems(buildBrowserItems([model]));
+	const preview = previewText(browser, "full");
+	expect(preview).toContain("30,000");
+	expect(preview).toContain("262,144");
+	expect(preview).toContain("24,000");
+});
+
 describe("createModelMentionSource", () => {
 	function mentionSource(settings: Settings, available: () => Model[], scoped: Model[] = []) {
 		return createModelMentionSource({

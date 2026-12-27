@@ -540,6 +540,8 @@ export interface OpenAuthCredentialStoreOptions extends AuthSettingsSource {
 	sourceLabel?: string;
 	/** Programmatic pool for SDK hosts. Takes precedence over the environment file. */
 	accountPool?: AuthBrokerAccountPool;
+	/** The HTTP gateway applies the account pool to machine-local logins as well. */
+	applyPoolToLocal?: boolean;
 	/**
 	 * Without a usable cache, retry a broker that is restarting or briefly
 	 * unreachable for up to 30 s instead of failing on the first try. Startup
@@ -639,7 +641,7 @@ async function openCredentialStore(
 			accountPool,
 		});
 		return {
-			store: new HybridAuthCredentialStore({ broker, local, shared }),
+			store: new HybridAuthCredentialStore({ broker, local, shared, applyPoolToLocal: options.applyPoolToLocal }),
 			sourceLabel: options.sourceLabel ?? `broker ${brokerConfig.url}`,
 		};
 	}

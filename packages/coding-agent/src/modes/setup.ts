@@ -13,7 +13,7 @@ import { CURRENT_SETUP_VERSION } from "../config/setup-version";
 import { presentFullscreen } from "../ui/apps/fullscreen";
 import { changedDefaultScene } from "../ui/setup/scenes/changed-default";
 import { StartupSplash } from "../ui/setup/splash";
-import type { SetupHost, SetupScene, ThemeLook } from "../ui/setup/types";
+import type { SetupHost, SetupScene } from "../ui/setup/types";
 import { ALL_SCENES, SetupWizard, wizardFocus } from "../ui/setup/wizard";
 import {
 	acknowledgeDefaultChange,
@@ -78,12 +78,8 @@ const SCENE_APPLIES: Record<string, () => boolean | Promise<boolean>> = {
 /** Bind application preferences and runtime effects to the setup presentation. */
 export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 	const modelSource = createModelBrowserSource(ctx.settings, model => ctx.session.effectiveServiceTier(model));
-	const startPreset = cfgSymbolPresetOverride.get(ctx.settings);
-	const startLook: ThemeLook = {
-		theme: getCurrentThemeName() ?? "dark",
-		symbols: startPreset ?? "unicode",
-		colorBlind: cfgColorBlindMode.get(ctx.settings),
-	};
+	const startTheme = getCurrentThemeName() ?? "dark";
+	const startColorBlind = cfgColorBlindMode.get(ctx.settings);
 	return {
 		get composerShape() {
 			return cfgComposerShape.get(ctx.settings);
@@ -95,7 +91,7 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 		get colorBlindMode() {
 			return cfgColorBlindMode.get(ctx.settings);
 		},
-		themeName: startLook.theme,
+		themeName: startTheme,
 		get disabledProviders() {
 			return cfgDisabledProviders.get(ctx.settings);
 		},
@@ -112,14 +108,15 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 			await ctx.settings.flush();
 		},
 		previewTheme: async look => {
+			const preset = cfgSymbolPresetOverride.get(ctx.settings);
 			if (look === null) {
 				await endThemePreview();
-				await setSymbolPreset(startPreset);
-				await setColorBlindMode(startLook.colorBlind);
+				await setSymbolPreset(preset);
+				await setColorBlindMode(startColorBlind);
 				return;
 			}
 			await previewTheme(look.theme);
-			await setSymbolPreset(look.symbols === startLook.symbols ? startPreset : look.symbols);
+			await setSymbolPreset(look.symbols === (preset ?? "unicode") ? preset : look.symbols);
 			await setColorBlindMode(look.colorBlind);
 		},
 		applyTheme: async look => {
@@ -147,8 +144,8 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 			if (projectScope) ctx.settings.setProjectModelRole("default", selector);
 			await ctx.settings.flush();
 		},
-		refreshProvider: async provider => {
-			await ctx.session.refreshAfterLogin(provider);
+		refreshProvider: async (provider, credentialId) => {
+			await ctx.session.refreshAfterLogin(provider, credentialId);
 		},
 		openInBrowser: url => ctx.openInBrowser(url),
 	};

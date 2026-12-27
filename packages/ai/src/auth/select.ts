@@ -319,6 +319,16 @@ export class CredentialSelector {
 		const fallback = credentials[order[0]];
 		const strategy = this.#deps.strategies(provider);
 		if (!strategy) {
+			const preferredId = options?.preferredApiKeyCredentialId;
+			if (preferredId !== undefined) {
+				const entries = this.#deps.pool.entries(provider);
+				const preferred = credentials.find(
+					candidate =>
+						entries[candidate.index]?.id === preferredId &&
+						!this.#deps.blocks.isBlocked(provider, providerKey, candidate.index),
+				);
+				if (preferred) return preferred;
+			}
 			for (const idx of order) {
 				const candidate = credentials[idx];
 				if (!this.#deps.blocks.isBlocked(provider, providerKey, candidate.index)) {

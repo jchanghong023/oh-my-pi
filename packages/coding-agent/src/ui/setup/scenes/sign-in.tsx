@@ -7,12 +7,12 @@
  * "Continue" once a sign-in succeeded.
  */
 import { PASTE_CODE_LOGIN_PROVIDERS } from "@oh-my-pi/pi-ai";
-import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
+import { getOAuthCredentialProvider, getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import { batch, computed, type JSXNode, signal, untrack } from "@oh-my-pi/pi-tui";
 import type { TspText } from "@oh-my-pi/pi-wire";
-import { getAgentDbPath } from "@oh-my-pi/pi-utils/dirs";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { credentialStoreLabel } from "../../../session/auth-broker-config";
 import { LoginDialog, LoginDialogState } from "../../overlays/panels/login-dialog";
 import { OAuthSelector, type OAuthSelectorSheet } from "../../overlays/pickers/oauth-selector";
 import { findNode } from "../../node-tree";
@@ -39,7 +39,7 @@ function doneKeyLabel(): string {
 
 /** How the last sign-in ended (`provider` is the display name). */
 type Outcome =
-	| { readonly kind: "success"; readonly provider: string }
+	| { readonly kind: "success"; readonly provider: string; readonly storage: string }
 	| { readonly kind: "error"; readonly provider: string; readonly message: string };
 
 /** The last outcome as lines under the list (terminal). */
@@ -51,7 +51,7 @@ function outcomeLines(outcome: Outcome | undefined): SignInLine[] {
 				text: `${currentTheme().symbols.symbol("status.success")} Signed in to ${outcome.provider}`,
 				color: "success",
 			},
-			{ text: `Credentials saved to ${getAgentDbPath()}`, color: "dim" },
+			{ text: `Credentials saved to ${outcome.storage}`, color: "dim" },
 		];
 	}
 	return [
@@ -115,8 +115,9 @@ export const signInScene: SetupScene = {
 		const close = (state: LoginDialogState): void => {
 			if (untrack(dialog) === state) dialog.set(undefined);
 		};
+		let refreshing = false;
 		const login = async (providerId: string): Promise<void> => {
-			if (untrack(dialog) || lifetime.signal.aborted) return;
+			if (untrack(dialog) || refreshing || lifetime.signal.aborted) return;
 			const name = getOAuthProviders().find(provider => provider.id === providerId)?.name ?? providerId;
 			// Escape in the dialog goes straight back to the list; the aborted flow settles quietly below.
 			const state: LoginDialogState = new LoginDialogState(
@@ -129,7 +130,7 @@ export const signInScene: SetupScene = {
 				dialog.set(state);
 			});
 			try {
-				await host.authStorage.oauth.login(providerId, {
+				const identity = await host.authStorage.oauth.login(providerId, {
 					signal: AbortSignal.any([state.signal, lifetime.signal]),
 					onAuth: info => state.showAuth(info.url, info.instructions, info.launchUrl),
 					onPrompt: prompt => state.showPrompt(prompt),
@@ -142,13 +143,17 @@ export const signInScene: SetupScene = {
 								)
 						: undefined,
 				});
-				await host.refreshProvider?.(providerId);
-				if (lifetime.signal.aborted) return;
+				if (lifetime.signal.aborted || (state.signal.aborted && !identity)) return;
+				refreshing = true;
 				batch(() => {
+					close(state);
 					authRevision.set(untrack(authRevision) + 1);
 					signedIn.set(true);
-					outcome.set({ kind: "success", provider: providerDisplayName(providerId) });
 				});
+				const storage = await credentialStoreLabel(getOAuthCredentialProvider(providerId));
+				if (lifetime.signal.aborted) return;
+				outcome.set({ kind: "success", provider: providerDisplayName(providerId), storage });
+				await host.refreshProvider?.(providerId, identity?.credentialId);
 			} catch (error) {
 				if (lifetime.signal.aborted || state.signal.aborted) return;
 				outcome.set({
@@ -157,6 +162,7 @@ export const signInScene: SetupScene = {
 					message: error instanceof Error ? error.message : String(error),
 				});
 			} finally {
+				refreshing = false;
 				if (!lifetime.signal.aborted) close(state);
 			}
 		};

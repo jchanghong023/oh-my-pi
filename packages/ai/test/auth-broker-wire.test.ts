@@ -207,6 +207,52 @@ describe("auth-broker wire surface", () => {
 		expect(reports.mock.calls.map(call => call[0]?.provider)).toEqual(["custom/provider + alias", undefined]);
 	});
 
+	test.each([false, true])(
+		"intranet usage reads broker snapshots without probing (legacy broker=%s)",
+		async legacy => {
+			const provider = "anthropic";
+			await fx.storage.credentials.upsert(provider, mintOAuthCredential("a", Date.now() + 1_000));
+			const refresh = vi.spyOn(oauthUtils, "refreshOAuthToken").mockResolvedValue(rotatedToken());
+			const probe = vi.fn(async () => ({ provider, fetchedAt: Date.now(), limits: [] }));
+			fx.storage.usage.setProvider(provider, { id: provider, supports: () => true, fetchUsage: probe });
+			const originalOffline = Bun.env.OMP_OFFLINE;
+			const fetchImpl = legacy
+				? (((input: string | URL | Request, init?: RequestInit) => {
+						const url = new URL(input instanceof Request ? input.url : input);
+						return url.pathname === "/v1/usage/cached"
+							? Promise.resolve(Response.json({ error: "No route: GET /v1/usage/cached" }, { status: 404 }))
+							: fetch(input, init);
+					}) as typeof fetch)
+				: undefined;
+			const client = fx.client({ fetchImpl });
+			const remote = new RemoteAuthCredentialStore({ client });
+			try {
+				Bun.env.OMP_OFFLINE = "1";
+				expect((await remote.refreshSnapshot()).credentials).toEqual([
+					expect.objectContaining({ provider, credential: expect.objectContaining({ access: "access-a" }) }),
+				]);
+				expect(await remote.fetchUsageReports()).toEqual(legacy ? null : []);
+				expect(probe).not.toHaveBeenCalled();
+				expect(refresh).not.toHaveBeenCalled();
+				if (legacy) return;
+				delete Bun.env.OMP_OFFLINE;
+				const warm = (await client.fetchUsage({ provider })).reports;
+				expect(warm).toHaveLength(1);
+				expect(probe).toHaveBeenCalledTimes(1);
+				expect(refresh).toHaveBeenCalledTimes(1);
+				Bun.env.OMP_OFFLINE = "1";
+				await remote.invalidateUsageCache(provider);
+				expect(await remote.fetchUsageReports(undefined, provider)).toEqual(warm);
+				expect(probe).toHaveBeenCalledTimes(1);
+				expect(refresh).toHaveBeenCalledTimes(1);
+			} finally {
+				remote.close();
+				if (originalOffline === undefined) delete Bun.env.OMP_OFFLINE;
+				else Bun.env.OMP_OFFLINE = originalOffline;
+			}
+		},
+	);
+
 	test("GET /v1/usage neither probes nor shares the host's device-bound allowance", async () => {
 		const provider = googleAiUltraUsageProvider.id;
 		await fx.storage.credentials.upsert(provider, mintOAuthCredential("host", Date.now() + 3_600_000));

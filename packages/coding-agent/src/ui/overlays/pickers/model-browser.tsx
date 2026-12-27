@@ -210,7 +210,7 @@ export function modelPreview(
 	current: string | undefined,
 ): JSXNode[] {
 	const model = item.model;
-	const ctx = model.contextWindow ?? 0;
+	const ctx = browser.contextWindow(model) ?? 0;
 	const out = model.maxTokens ?? 0;
 	const warning = browser.isOverContext(item) ? (
 		<text
@@ -264,6 +264,9 @@ export function modelPreview(
 		if (v) facts.push({ k: [{ s: "muted", t: k }], v: joinText([v], "", "mono") });
 	};
 	fact("Context", ctx > 0 ? ctx.toLocaleString("en-US") : undefined);
+	if (ctx !== model.contextWindow && model.contextWindow && model.contextWindow > 0) {
+		fact("Catalog context", model.contextWindow.toLocaleString("en-US"));
+	}
 	const compaction = browser.source.compactionPointFor?.(model);
 	if (compaction) {
 		const value =

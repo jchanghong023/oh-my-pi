@@ -1,5 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import { resolveGatewayApiKey } from "@oh-my-pi/pi-ai/auth-gateway/dispatch";
+import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { selectorCandidates, stdioModelResolver } from "@oh-my-pi/pi-coding-agent/cli/auth-gateway-stdio";
@@ -95,6 +97,116 @@ describe("auth-gateway stdio model resolver", () => {
 		expect(resolve(key(fast))).toBeUndefined();
 	});
 });
+
+it("resolves a saved CodeAgent employee ID only for the original bundled endpoint", async () => {
+	const storage = await AuthStorage.create(":memory:");
+	try {
+		const employeeId = "123456";
+		await storage.credentials.set("codeagent", { type: "api_key", key: employeeId, source: "login" });
+		const model = getBundledModel("codeagent", "deepseek-v4.1-flash-1017")!;
+		const signal = new AbortController().signal;
+		expect(await resolveGatewayApiKey({ storage }, model, "session", signal, "test")).toMatchObject({
+			apiKey: employeeId,
+		});
+		expect(
+			await resolveGatewayApiKey(
+				{ storage },
+				{ ...model, baseUrl: "https://example.invalid" },
+				"session",
+				signal,
+				"test",
+			),
+		).toMatchObject({ status: 401 });
+	} finally {
+		storage.close();
+	}
+});
+
+it("stdio calls an explicitly selected company model with the Claude credential in offline mode", async () => {
+	using home = TempDir.createSync("omp-gw-stdio-company-");
+	const token = "test-company-token";
+	const model = "Deepseek-v4.1-Flash";
+	const server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(req) {
+			const body = (await req.json()) as { model?: string };
+			if (
+				new URL(req.url).pathname !== "/v1/chat/completions" ||
+				req.headers.get("authorization") !== `Bearer ${token}` ||
+				body.model !== model
+			) {
+				return new Response("Unexpected upstream request", { status: 403 });
+			}
+			const chunk = {
+				id: "company-test",
+				object: "chat.completion.chunk",
+				created: 0,
+				model,
+				choices: [{ index: 0, delta: { content: "company reply" }, finish_reason: "stop" }],
+			};
+			return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+				headers: { "Content-Type": "text/event-stream" },
+			});
+		},
+	});
+	try {
+		await Bun.write(
+			home.join("settings.json"),
+			JSON.stringify({ env: { ANTHROPIC_BASE_URL: server.url.origin, ANTHROPIC_AUTH_TOKEN: token } }),
+		);
+		const request = Bun.file(home.join("request.jsonl"));
+		await Bun.write(
+			request,
+			`${JSON.stringify({
+				id: 1,
+				path: "/v1/chat/completions",
+				body: { model: `company/${model}`, messages: [{ role: "user", content: "hello" }] },
+			})}\n`,
+		);
+		const proc = Bun.spawn([process.execPath, cliEntry, "auth-gateway", "stdio"], {
+			cwd: home.path(),
+			env: {
+				...process.env,
+				HOME: home.path(),
+				USERPROFILE: home.path(),
+				CLAUDE_CONFIG_DIR: home.path(),
+				OMP_CONFIG_ROOT: home.join("omp"),
+				OMP_OFFLINE: "1",
+				OMP_PROFILE: undefined,
+				PI_PROFILE: undefined,
+				PI_CODING_AGENT_DIR: undefined,
+				OMP_AUTH_BROKER_URL: undefined,
+				PI_CONFIG_FILES: undefined,
+			},
+			stdin: request,
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exit] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(exit, stderr).toBe(0);
+		expect(
+			stdout
+				.trim()
+				.split("\n")
+				.map(line => JSON.parse(line)),
+		).toContainEqual(
+			expect.objectContaining({
+				id: 1,
+				status: 200,
+				body: expect.objectContaining({
+					choices: [expect.objectContaining({ message: expect.objectContaining({ content: "company reply" }) })],
+				}),
+			}),
+		);
+	} finally {
+		server.stop(true);
+	}
+}, 15_000);
 
 describe.skipIf(process.platform === "win32")("auth-gateway stdio process", () => {
 	// Responses used to be cut off at 128 KiB when stdin ended before the reader caught up.

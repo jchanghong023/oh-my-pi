@@ -1,11 +1,20 @@
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as oauth from "@oh-my-pi/pi-ai/oauth";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as authBrokerConfig from "@oh-my-pi/pi-coding-agent/session/auth-broker-config";
 import { signal } from "@oh-my-pi/pi-tui";
 import { cellGrid } from "@oh-my-pi/pi-tui/testing/cells";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import {
+	__saveDirsForTests,
+	getAgentDbPath,
+	getProfileCredentialDbPath,
+	setProfile,
+	TempDir,
+} from "@oh-my-pi/pi-utils";
+import { saveEnv } from "../../helpers/t-coding-agen-41";
 import { LoginDialog, LoginDialogState } from "../../../src/ui/overlays/panels/login-dialog";
 import { signInScene } from "../../../src/ui/setup/scenes/sign-in";
 import { fakeHost, sceneContext } from "../../ui/setup/host";
@@ -213,6 +222,53 @@ describe("login dialog", () => {
 			view.dispose?.();
 			login.mockRestore();
 			providers.mockRestore();
+		}
+	});
+
+	it("reports the shared model login database after setup signs in from a named profile", async () => {
+		using dir = TempDir.createSync("omp-setup-model-login-");
+		const restoreDirs = __saveDirsForTests();
+		const restoreEnv = saveEnv(["OMP_CONFIG_ROOT", "OMP_AUTH_BROKER_URL", "OMP_AUTH_BROKER_TOKEN"]);
+		process.env.OMP_CONFIG_ROOT = dir.path();
+		delete process.env.OMP_AUTH_BROKER_URL;
+		delete process.env.OMP_AUTH_BROKER_TOKEN;
+		setProfile("work");
+		const providers = spyOn(oauth, "getOAuthProviders").mockReturnValue([
+			{ id: "openai-codex", name: "ChatGPT subscription", available: true },
+		]);
+		const host = fakeHost();
+		const login = spyOn(host.authStorage.oauth, "login").mockResolvedValue({ type: "oauth" });
+		const labelReady = Promise.withResolvers<void>();
+		const realLabel = authBrokerConfig.credentialStoreLabel;
+		const label = spyOn(authBrokerConfig, "credentialStoreLabel").mockImplementation(provider => {
+			const destination = realLabel(provider);
+			destination.then(() => labelReady.resolve(), labelReady.reject);
+			return destination;
+		});
+		const view = signInScene.mount(sceneContext(host, undefined));
+		const term = createTestTerminal(() => ({ layer: view.body }), {
+			columns: 180,
+			rows: 24,
+			theme: loadThemeSync("dark"),
+		});
+		try {
+			term.focus(view.focusTarget?.(term.surface.layer()[0]!) ?? null);
+			term.press("enter");
+			const saved = `Credentials saved to ${getProfileCredentialDbPath()}`;
+			await labelReady.promise;
+			await Promise.resolve();
+			term.render();
+			const screen = term.screen().join("\n");
+			expect(screen).toContain(saved);
+			expect(screen).not.toContain(getAgentDbPath());
+		} finally {
+			term.dispose();
+			view.dispose?.();
+			login.mockRestore();
+			providers.mockRestore();
+			label.mockRestore();
+			restoreDirs();
+			restoreEnv();
 		}
 	});
 

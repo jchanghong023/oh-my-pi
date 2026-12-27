@@ -8,6 +8,7 @@ import type { RichTextPart, TspSpan } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, shiftImageAtoms } from "../../atoms";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import {
+	directoryIsMissing,
 	errorMessage,
 	getAgentDir,
 	getProjectDir,
@@ -358,7 +359,9 @@ export class SelectorController {
 	#undoRewindAction: (() => boolean) | undefined;
 
 	constructor(private ctx: InteractiveModeContext) {
-		ctx.composer?.addKeyHandler?.(key => key.id === "alt+u" && (this.#undoRewindAction?.() ?? false));
+		ctx.composer?.addKeyHandler?.(
+			key => ctx.keybindings.matches(key, "app.session.undoRewind") && (this.#undoRewindAction?.() ?? false),
+		);
 	}
 
 	/**
@@ -832,6 +835,7 @@ export class SelectorController {
 				cwd: getProjectDir(),
 				settings: this.ctx.settings,
 				extensionRoots: () => this.ctx.session.effectiveExtensionRoots,
+				getSkills: () => this.ctx.session.skills,
 				mcpManager: this.ctx.mcpManager,
 				authStorage: this.ctx.session.modelRegistry.authStorage,
 				eventBus: this.ctx.eventBus,
@@ -1986,13 +1990,14 @@ export class SelectorController {
 			this.#undoRewindAction = undefined;
 			if (!options.silent) {
 				const message = fromTree && isUserTarget && !restorePrompt ? `${moved} · draft kept` : moved;
+				const undoKey = actionKey("app.session.undoRewind", this.ctx.keybindings);
 				this.ctx.showStatus(
 					message,
 					realLeafId
 						? {
 								action: {
 									act: "undo",
-									label: this.ctx.shell.native() ? "Undo" : `Undo (${formatKeyHint("alt+u")})`,
+									label: !this.ctx.shell.native() && undoKey ? `Undo (${undoKey})` : "Undo",
 									run: this.#offerUndoRewind(
 										realLeafId,
 										restorePrompt ? { before, restored: this.#snapshotDraft() } : undefined,
@@ -2635,9 +2640,8 @@ export class SelectorController {
 	}
 
 	/**
-	 * Move a session stranded under the current folder (see
-	 * {@link SessionManager.isStrandedIn}) into it before resuming: its recorded
-	 * directory is gone and cannot be entered.
+	 * Move a session whose recorded directory is gone before resuming. Ask first
+	 * unless {@link SessionManager.isStrandedIn} proves it belongs here.
 	 * Returns the session file to switch to.
 	 * @throws when the move fails, e.g. another omp process writes the session.
 	 */
@@ -2648,8 +2652,17 @@ export class SelectorController {
 		const cwd = sessionManager.getCwd();
 		const sessionDir = sessionManager.getSessionDir();
 		const info = await readSessionInfo(sessionPath);
-		if (!info || !(await SessionManager.isStrandedIn(info, cwd, sessionDir, this.ctx.settings)))
-			return { sessionPath };
+		if (!info?.cwd) return { sessionPath };
+		if (!(await SessionManager.isStrandedIn(info, cwd, sessionDir, this.ctx.settings))) {
+			if (!(await directoryIsMissing(info.cwd))) return { sessionPath };
+			const move = await this.ctx.showHookConfirm(
+				"Move Session",
+				`The original directory ${shortenPath(info.cwd)} no longer exists.\nMove the session and its attachments to ${shortenPath(cwd)}?`,
+				undefined,
+				{ kind: "user" },
+			);
+			if (!move) return { sessionPath };
+		}
 		try {
 			const relocated = await SessionManager.openRelocated(sessionPath, info.cwd, cwd, sessionDir);
 			const movedPath = relocated.getSessionFile() ?? sessionPath;
@@ -2752,26 +2765,39 @@ export class SelectorController {
 							)
 					: undefined,
 			});
-			// API-key entry only stores the key. Discovery can separately tell us
+			const needsDiscovery = credentialProvider === "ascend";
+			const providerName = providerDisplayName(providerId);
+			const cancelled = dialog.signal.aborted;
+			// Once credentials are saved, there is no longer a login to cancel.
+			restoreEditor();
+			if (needsDiscovery || (cancelled && identity)) {
+				this.ctx.showStatus(
+					cancelled
+						? `Credentials saved for ${providerName}`
+						: `API key saved for ${providerName}. Refreshing models…`,
+				);
+			}
+			if (cancelled && !identity) return false;
+			// API-key entry only stores the key. Discovery separately tells us
 			// whether the service accepted it or could not refresh the roster.
 			const previousDiscovery = registry.getProviderDiscoveryState(credentialProvider);
-			await session.refreshAfterLogin(providerId);
+			await session.refreshAfterLogin(providerId, identity?.credentialId);
 			this.ctx.statusLine.refresh();
 			this.ctx.updateEditorBorderColor();
+			if (cancelled) return false;
 			const latestDiscovery = registry.getProviderDiscoveryState(credentialProvider);
 			const discovery = latestDiscovery === previousDiscovery ? undefined : latestDiscovery;
-			const providerName = providerDisplayName(providerId);
 			const destination = await credentialStoreLabel(credentialProvider);
-			const needsDiscovery = credentialProvider === "ascend";
 			if (identity?.type === "api_key" && (discovery || needsDiscovery)) {
-				// Provider-wide discovery can select a different stored key or a config override.
-				// Its result only verifies the new key when that key was the sole candidate.
 				const auth = registry.authStorage;
 				if (
 					!discovery ||
-					(needsDiscovery && discovery.source !== "provider" && discovery.error === undefined) ||
-					auth.credentials.list(credentialProvider).length !== 1 ||
-					auth.keys.source(credentialProvider)?.kind !== "api_key"
+					(needsDiscovery
+						? identity.credentialId === undefined ||
+							discovery.credentialId !== identity.credentialId ||
+							(discovery.source !== "provider" && discovery.error === undefined)
+						: auth.credentials.list(credentialProvider).length !== 1 ||
+							auth.keys.source(credentialProvider)?.kind !== "api_key")
 				) {
 					this.ctx.present(() =>
 						outcomeLinesView([

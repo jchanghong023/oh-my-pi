@@ -62,7 +62,7 @@ export interface SetupHost {
 	getModels(): HostModels;
 	refreshModels(): Promise<void>;
 	selectModel(model: Model, selector: string): Promise<void>;
-	refreshProvider?(provider: string): Promise<void> | void;
+	refreshProvider?(provider: string, credentialId?: number): Promise<void> | void;
 	openInBrowser?(url: string): void;
 }
 

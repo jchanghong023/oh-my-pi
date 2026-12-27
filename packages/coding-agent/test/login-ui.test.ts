@@ -138,14 +138,58 @@ it("/login recovers a sealed shared login after the vault unlocks without a mode
 	}
 });
 
+it("/login CodeAgent does not refresh an independently configured discovery endpoint", async () => {
+	const baseUrl = "https://private-codeagent.example.invalid/v1";
+	const requests: string[] = [];
+	await loginFixture(
+		async h => {
+			await using _ui = await nativeShell(h.mode.shell);
+			spyOn(LoginDialogState.prototype, "showPrompt").mockResolvedValue("A001");
+			await h.mode.showOAuthSelector("login", "codeagent");
+			expect(h.authStorage.credentials.get("codeagent")).toMatchObject({ type: "api_key", key: "A001" });
+			expect(requests).toEqual([]);
+
+			// Explicit refresh is still supported and is the only operation that lists models.
+			await h.session.modelRegistry.refreshProvider("codeagent", "online");
+			expect(requests).toEqual([`${baseUrl}/models`]);
+		},
+		{
+			setup: async ({ dir }) => {
+				await Bun.write(
+					path.join(dir, "models.yml"),
+					JSON.stringify({
+						providers: {
+							codeagent: {
+								baseUrl,
+								api: "openai-completions",
+								apiKey: "separate-discovery-key",
+								discovery: { type: "openai-models-list" },
+							},
+						},
+					}),
+				);
+			},
+			session: ({ dir, modelRegistry }) => ({
+				modelRegistry: new ModelRegistry(modelRegistry.authStorage, path.join(dir, "models.yml"), {
+					settings: Settings.isolated(),
+					fetch: async input => {
+						requests.push(String(input));
+						return Response.json({ data: [{ id: "synthetic-discovery-model" }] });
+					},
+				}),
+			}),
+		},
+	);
+});
+
 describe.skipIf(process.platform !== "win32")("Windows Ascend /login", () => {
 	it.each([
 		[401, undefined, "Ascend rejected authentication"],
 		[403, undefined, "Ascend rejected authentication"],
 		[503, undefined, "Could not refresh models for Ascend"],
 		[200, undefined, "Successfully logged in to Ascend"],
-		[401, 200, "The new API key for Ascend has not been verified"],
-		[200, 401, "The new API key for Ascend has not been verified"],
+		[401, 200, "Ascend rejected authentication"],
+		[200, 401, "Successfully logged in to Ascend"],
 		[undefined, undefined, "The new API key for Ascend has not been verified"],
 	] as const)(
 		"reports new key HTTP %s with an existing key response of %s",
@@ -153,10 +197,12 @@ describe.skipIf(process.platform !== "win32")("Windows Ascend /login", () => {
 			const key = "synthetic-ascend-key";
 			const oldKey = "synthetic-existing-key";
 			let status = 200;
+			const pendingDiscovery =
+				responseStatus === 200 && oldStatus === undefined ? Promise.withResolvers<void>() : undefined;
 			const authorizations: (string | null)[] = [];
 			await loginFixture(
 				async h => {
-					await using _ui = await nativeShell(h.mode.shell);
+					await using ui = await nativeShell(h.mode.shell);
 					spyOn(LoginDialogState.prototype, "showPrompt").mockResolvedValue(key);
 					const registry = h.session.modelRegistry;
 					if (oldStatus !== undefined) {
@@ -169,9 +215,21 @@ describe.skipIf(process.platform !== "win32")("Windows Ascend /login", () => {
 					}
 					status = responseStatus ?? 200;
 					authorizations.length = 0;
-					await h.mode.showOAuthSelector("login", "ascend");
+					const login = h.mode.showOAuthSelector("login", "ascend");
+					try {
+						if (pendingDiscovery) {
+							await waitFor(() => authorizations.length > 0);
+							expect(h.authStorage.credentials.get("ascend")).toMatchObject({ type: "api_key", key });
+							expect(() => ui.node("overlay", "sheet")).toThrow(/No overlay/);
+							ui.type("\x1b[27u");
+						}
+					} finally {
+						pendingDiscovery?.resolve();
+						await login;
+					}
 
 					const report = transcriptText(h.mode.shell);
+					expect(report).not.toContain("Login cancelled");
 					expect(report).toContain(message);
 					if (responseStatus === undefined) {
 						expect(authorizations).toEqual([]);
@@ -180,22 +238,22 @@ describe.skipIf(process.platform !== "win32")("Windows Ascend /login", () => {
 						expect(report).toContain("API key saved to");
 						return;
 					}
-					if (oldStatus !== undefined) {
-						expect(authorizations).toEqual([`Bearer ${oldKey}`]);
-						expect(h.authStorage.credentials.list("ascend").map(row => row.credential)).toMatchObject([
-							{ type: "api_key", key: oldKey },
-							{ type: "api_key", key },
-						]);
-						expect(report).not.toContain("Successfully logged in");
-						expect(report).not.toContain("rejected authentication");
-						expect(report).toContain("API key saved to");
-						return;
-					}
 					expect(authorizations).toEqual([`Bearer ${key}`]);
-					expect(h.authStorage.credentials.get("ascend")).toMatchObject({ type: "api_key", key });
+					const saved = h.authStorage.credentials.list("ascend").map(row => row.credential);
+					expect(saved).toMatchObject(
+						oldStatus === undefined
+							? [{ type: "api_key", key }]
+							: [
+									{ type: "api_key", key: oldKey },
+									{ type: "api_key", key },
+								],
+					);
 					if (responseStatus === 200) {
 						const model = registry.getAvailable().find(model => model.provider === "ascend");
 						expect(model?.id).toBe("qwen4-35b-a3b");
+						expect(await registry.getApiKey(model!)).toBe(key);
+						await registry.refreshProvider("ascend", "online");
+						expect(authorizations).toEqual([`Bearer ${key}`, `Bearer ${key}`]);
 					} else {
 						expect(report).not.toContain("Successfully logged in");
 						expect(report).toContain("API key saved to");
@@ -214,6 +272,7 @@ describe.skipIf(process.platform !== "win32")("Windows Ascend /login", () => {
 								}
 								const authorization = new Headers(init?.headers).get("authorization");
 								authorizations.push(authorization);
+								if (pendingDiscovery) await pendingDiscovery.promise;
 								const response = authorization === `Bearer ${oldKey}` ? oldStatus : status;
 								return response === 200
 									? Response.json({ data: [{ id: "qwen4-35b-a3b" }] })

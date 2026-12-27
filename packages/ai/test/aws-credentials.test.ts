@@ -215,6 +215,41 @@ describe("resolveAwsCredentials", () => {
 		expect(calls).toEqual([["http://169.254.170.2/v2/credentials/test", "container-auth"]]);
 	});
 
+	test.each([false, true])(
+		"allows public HTTPS container credentials only outside intranet mode (%s)",
+		async offline => {
+			if (offline) Bun.env.OMP_OFFLINE = "1";
+			Bun.env.AWS_CONTAINER_CREDENTIALS_FULL_URI = "https://credentials.example.test/task";
+			Bun.env.AWS_CONTAINER_AUTHORIZATION_TOKEN = "container-auth";
+			const fetch = mock<FetchImpl>(async () => Response.json(providerCredentials("AKIAECS")));
+			const pending = resolveAwsCredentials({ fetch });
+			if (offline) {
+				await expect(pending).rejects.toThrow(/OMP_OFFLINE/);
+				expect(fetch).not.toHaveBeenCalled();
+			} else {
+				await expect(pending).resolves.toEqual(expectedCredentials("AKIAECS"));
+				expect(new Headers(fetch.mock.calls[0][1]?.headers).get("authorization")).toBe("container-auth");
+			}
+		},
+	);
+
+	test("intranet container credentials use local metadata without following redirects", async () => {
+		Bun.env.OMP_OFFLINE = "1";
+		const endpoint = "http://[fd00:ec2::23]/task";
+		Bun.env.AWS_CONTAINER_CREDENTIALS_FULL_URI = endpoint;
+		const fetch = mock<FetchImpl>(async () => Response.json(providerCredentials("AKIAECS")));
+		await expect(resolveAwsCredentials({ fetch })).resolves.toEqual(expectedCredentials("AKIAECS"));
+		expect(String(fetch.mock.calls[0][0])).toBe(endpoint);
+
+		clearAwsCredentialCache();
+		fetch.mockImplementation(async (_input, init) =>
+			init?.redirect === "manual"
+				? Response.redirect("https://credentials.example.test/task")
+				: Response.json(providerCredentials("AKIAECS")),
+		);
+		await expect(resolveAwsCredentials({ fetch })).rejects.toThrow(/container credential endpoint failed: 302/);
+	});
+
 	test("rejects container relative URIs that can replace the metadata host", async () => {
 		Bun.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI = "//attacker.invalid/credentials";
 		await expect(resolveAwsCredentials()).rejects.toThrow(/single-host absolute path/);

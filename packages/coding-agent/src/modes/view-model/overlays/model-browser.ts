@@ -120,6 +120,7 @@ export interface ModelBrowserSource extends ModelRoleLookup {
 	 */
 	readonly preferences?: object;
 	readonly defaultThinkingLevel: string;
+	readonly maxContext?: number;
 	readonly modelProviderOrder: readonly string[];
 	readonly knownRoleIds: readonly string[];
 	readonly mruOrder: readonly string[];
@@ -127,6 +128,8 @@ export interface ModelBrowserSource extends ModelRoleLookup {
 	/** Service tier the host would send for `model`: rows with a measured `selector@tier` aggregate show that tier. */
 	serviceTierFor?(model: Model): string | undefined;
 	getRoleInfo(role: string): ModelBrowserRoleInfo;
+	/** Whether a returned role value comes from process defaults rather than a configured layer. */
+	isDefaultRoleValue?(role: string): boolean;
 	defaultRoleChain(role: string): string[];
 	resolveRoleValue(value: string | undefined, models: Model[], roleLookup?: ModelRoleLookup): ResolvedModelRoleValue;
 	/** Auto-compaction point for `model`; absent hosts show no compaction fact. */
@@ -311,7 +314,11 @@ function* roleAssignmentsWork(
 		configured.add(role);
 		const resolved = settings.resolveRoleValue(value, eligible(allModels, settings.getRoleInfo(role).accepts));
 		if (resolved.model)
-			roles[role] = { model: resolved.model, thinkingLevel: levelOf(role, resolved), autoSelected: false };
+			roles[role] = {
+				model: resolved.model,
+				thinkingLevel: levelOf(role, resolved),
+				autoSelected: settings.isDefaultRoleValue?.(role) === true,
+			};
 		yield;
 	}
 	if (autoCandidates.length > 0) {

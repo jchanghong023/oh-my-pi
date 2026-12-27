@@ -54,6 +54,10 @@ export type ModelResolver = (modelId: string, options?: ModelResolveOptions) => 
 export interface AuthGatewayRouteOptions {
 	/** Source of credentials: broker-backed for `serve`, the CLI's own for `stdio`. */
 	storage: AuthStorage;
+	/** An immutable host credential for a specific model, used by trusted stdio only. */
+	hostModelCredential?: (
+		model: Model<Api>,
+	) => ((signal: AbortSignal) => Promise<ResolvedApiKey | undefined>) | undefined;
 	/**
 	 * Resolve a client-requested model id to a pi-ai Model. Caller supplies
 	 * this from a ModelRegistry (lives in `coding-agent` to avoid an inverse
@@ -75,7 +79,7 @@ export interface AuthGatewayRouteOptions {
 }
 
 /** The route options a request's credential lookups read. */
-export type AuthGatewayCredentialOptions = Pick<AuthGatewayRouteOptions, "storage" | "client">;
+export type AuthGatewayCredentialOptions = Pick<AuthGatewayRouteOptions, "storage" | "client" | "hostModelCredential">;
 
 /** The HTTP server's options: the routes' plus its listener and inbound auth. */
 export interface AuthGatewayBootOptions extends AuthGatewayServerOptions, AuthGatewayRouteOptions {}
@@ -141,7 +145,15 @@ export async function resolveGatewayApiKey(
 	serviceTier?: ServiceTier,
 ): Promise<ResolvedApiKey | GatewayErrorClassification> {
 	const tier = opts.client === undefined ? serviceTier : undefined;
-	return resolveGatewayProviderKey(opts, model.provider, sessionId, peer, modelKeyOptions(model, signal, tier));
+	const hostCredential = opts.client === undefined ? opts.hostModelCredential?.(model) : undefined;
+	return resolveGatewayProviderKey(
+		opts,
+		model.provider,
+		sessionId,
+		peer,
+		modelKeyOptions(model, signal, tier),
+		hostCredential && (() => hostCredential(signal)),
+	);
 }
 
 /**
@@ -230,6 +242,7 @@ async function refreshGatewayApiKeyAfterAuthError(
 function modelKeyOptions(model: Model<Api>, signal: AbortSignal, serviceTier?: ServiceTier): AuthApiKeyOptions {
 	return {
 		modelId: model.id,
+		baseUrl: model.baseUrl,
 		accountIds: model.accountAccess && Object.keys(model.accountAccess),
 		serviceTier,
 		serviceTierAccounts: serviceTierOffersByAccount(model, serviceTier),
@@ -267,15 +280,18 @@ export function buildGatewayApiKeyResolver(
 	onResolvedKey?: (resolved: ResolvedApiKey) => void,
 ): ApiKeyResolver {
 	const { storage } = opts;
+	if (
+		(opts.client === undefined && opts.hostModelCredential?.(model)) ||
+		(initialKey.apiKey === NO_AUTH_SENTINEL && initialKey.credentialId === undefined)
+	) {
+		return ({ error }) => (error === undefined ? initialKey : undefined);
+	}
 	let lastKey = initialKey.apiKey;
 	// One resolver serves many requests, and they fail out of order, so the
 	// token a 401 rejected is looked up from the bearer that request sent.
 	const provenance = createOAuthProvenance();
 	provenance.record(initialKey);
 	return async ({ lastChance, error, signal, previousKey, serviceTier }) => {
-		if (initialKey.apiKey === NO_AUTH_SENTINEL && initialKey.credentialId === undefined) {
-			return error === undefined ? initialKey : undefined;
-		}
 		const sig = signal ?? requestSignal;
 		// Only the bearer the failed request actually sent names the rejected
 		// token; a caller that cannot report it keeps the previous behaviour.

@@ -14,6 +14,8 @@ import type { Api, Model } from "@oh-my-pi/pi-ai";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { createAuthGatewayRouter, serveAuthGatewayStdio } from "@oh-my-pi/pi-ai/auth-gateway";
 import { getProjectDir, isRecord, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
+import { initializeModelLane } from "../config/company-models";
+import { COMPANY_PROVIDER_ID } from "../config/company-provider";
 import { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, normalizeModelPatternList, resolveCliModel } from "../config/model-resolver";
 import { Settings } from "../config/settings";
@@ -96,8 +98,9 @@ export async function runAuthGatewayStdio(): Promise<void> {
 	const input = claimRpcInput();
 	const cwd = getProjectDir();
 	const settings = await Settings.init({ cwd });
+	const companyOffline = await initializeModelLane(settings, { warn: true });
 	const storage = await discoverAuthStorage(undefined, { settings });
-	const registry = new ModelRegistry(storage);
+	const registry = new ModelRegistry(storage, undefined, { settings });
 	await registry.refresh();
 	await loadCliExtensionProviders(registry, settings, cwd);
 
@@ -106,6 +109,14 @@ export async function runAuthGatewayStdio(): Promise<void> {
 	const routed = new Map<string, Model<Api>>();
 	const router = createAuthGatewayRouter({
 		storage,
+		hostModelCredential: model =>
+			companyOffline && model.provider === COMPANY_PROVIDER_ID
+				? signal =>
+						registry.getApiKeyWithCredentialForProvider(model.provider, undefined, {
+							baseUrl: model.baseUrl,
+							signal,
+						})
+				: undefined,
 		resolveModel: stdioModelResolver(routed, registry),
 		listModels: () => GATEWAY_MODEL_KINDS.flatMap(kind => registry.getAvailable(kind)),
 	});

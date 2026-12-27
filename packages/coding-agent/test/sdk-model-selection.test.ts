@@ -1291,6 +1291,48 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelKey(session.model)).toBe(SONNET);
 	});
 
+	test("does not skip a bare company default to an available public model", async () => {
+		vi.spyOn(companyProvider, "getCompanyConfigError").mockReturnValue(COMPANY_AUTH_ERROR);
+		const settings = withRoles({ default: `Qwen3.8-27B, ${SONNET}` });
+		const { session, modelFallbackMessage } = await start({ ...authed(["anthropic"]), settings, hasUI: true });
+		expect(session.model).toBeUndefined();
+		expect(modelFallbackMessage).toBe(COMPANY_AUTH_ERROR);
+	});
+
+	test("keeps a genuinely matching available model with the same bare ID", async () => {
+		vi.spyOn(companyProvider, "getCompanyConfigError").mockReturnValue(COMPANY_AUTH_ERROR);
+		const sameName = "Qwen3.8-27B";
+		const env = authed(["anthropic", "runtime-provider"]);
+		const settings = withRoles({ default: `${sameName}, ${SONNET}` });
+		const extension: ExtensionFactory = pi => {
+			pi.registerProvider("runtime-provider", {
+				baseUrl: "http://127.0.0.1:9/v1",
+				api: "openai-completions",
+				apiKey: "test-key",
+				models: [inlineModel(sameName)],
+			});
+		};
+		const { session } = await start({ ...env, settings, extensions: [extension] });
+		expect(modelKey(session.model)).toBe(`runtime-provider/${sameName}`);
+	});
+
+	test("does not adopt a public model on /new when the launch default needs company credentials", async () => {
+		vi.spyOn(companyProvider, "getCompanyConfigError").mockReturnValue(COMPANY_AUTH_ERROR);
+		const settings = withRoles({ default: COMPANY }, { modelRoleStorage: "session" });
+		const { session } = await start({ ...authed(["anthropic"]), settings, hasUI: true });
+		expect(session.model).toBeUndefined();
+		const notices: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice") notices.push(event.message);
+		});
+		expect(await session.newSession()).toBe(true);
+		expect(session.model).toBeUndefined();
+		expect(notices).toContain(COMPANY_AUTH_ERROR);
+		await expect(session.prompt("hello")).rejects.toThrow(COMPANY_AUTH_ERROR);
+		await session.setModel(sonnet());
+		expect(modelKey(session.model)).toBe(SONNET);
+	});
+
 	test("honors an explicit automatic default even without company credentials", async () => {
 		vi.spyOn(companyProvider, "getCompanyConfigError").mockReturnValue(COMPANY_AUTH_ERROR);
 		const env = authed(["anthropic"]);
@@ -1308,9 +1350,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelKey(session.model)).toBe(SONNET);
 	});
 
-	test("fails a deferred company subagent selection before inheriting a public parent model", async () => {
+	test.each([COMPANY, "Qwen3.8-27B"])("fails deferred %s before inheriting a public parent model", async selector => {
 		vi.spyOn(companyProvider, "getCompanyConfigError").mockReturnValue(COMPANY_AUTH_ERROR);
-		const settings = withRoles({ task: `${COMPANY}, ${RUNTIME_FALLBACK}` });
+		const settings = withRoles({ task: `${selector}, ${RUNTIME_FALLBACK}` });
 		const { session, modelFallbackMessage } = await deferred("@task", {
 			settings,
 			modelPatternParentFallback: RUNTIME,

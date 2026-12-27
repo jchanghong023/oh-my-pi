@@ -55,6 +55,7 @@ import {
 	resolveThinkingLevelForModel,
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
+import { COMPANY_OFFLINE_ROLE_DEFAULTS } from "./company-models";
 import { COMPANY_PROVIDER_ID, companyModelCredentialError, getCompanyConfigError } from "./company-provider";
 import { isAuthenticated, kNoAuth, type ModelRegistry } from "./model-registry";
 import {
@@ -1555,6 +1556,25 @@ export function findUnavailableCompanySelector(
 		);
 	});
 	return index < 0 ? undefined : { index, selector: selectors[index]!, error };
+}
+
+/** Company auth failures also block automatic default selection when its built-in role is unavailable. */
+export function findUnavailableCompanyDefault(
+	settings: Settings,
+	registry: ModelLookupRegistry,
+	candidates?: Model<Api>[],
+): { index: number; error: string } | undefined {
+	const configured = settings.getModelRole("default");
+	return findUnavailableCompanySelector(
+		configured?.trim()
+			? resolveConfiguredModelPatterns(configured, settings)
+			: [COMPANY_OFFLINE_ROLE_DEFAULTS.default],
+		{
+			settings,
+			scopeCatalog: () => registry.getAvailable(),
+			bareIdLookup: candidates ? { getAvailable: () => candidates } : registry,
+		},
+	);
 }
 
 export interface AgentModelPatternResolutionOptions {

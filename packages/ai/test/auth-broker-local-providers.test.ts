@@ -148,6 +148,25 @@ describe("logins an auth broker stores but does not serve", () => {
 						brokerConfig: { url: handle.url, token: TOKEN },
 						cachePath: temp.join("snapshot.json"),
 					};
+					const gatewayOptions = {
+						...options,
+						applyPoolToLocal: true,
+						accountPool: new Map([
+							["*", { accounts: new Set<string>(), apiKeys: false }],
+							[UNSERVED, { apiKeys: true }],
+						]),
+					};
+					const { store: gatewayStore } = await openAuthCredentialStore(gatewayOptions);
+					const gateway = new AuthStorage(gatewayStore);
+					try {
+						await gateway.credentials.reload();
+						expect(gateway.credentials.snapshot().credentials.map(row => row.provider)).not.toContain(provider);
+						expect(gatewayStore.listAuthCredentials(provider)).toEqual([]);
+						expect(await gateway.keys.get(UNSERVED)).toBe("named-fallback");
+					} finally {
+						gateway.close();
+					}
+
 					const { store: work } = await openAuthCredentialStore(options);
 					try {
 						if (!(work instanceof HybridAuthCredentialStore)) throw new Error("expected a broker-backed store");
