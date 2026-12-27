@@ -226,15 +226,21 @@ describe("write tool read projection guard", () => {
 			expect(await Bun.file(sourcePath).text()).toBe(original);
 
 			// An existing file the read cannot open is not "missing": its read error still fails the write.
-			const lockedPath = path.join(tmpDir, "locked.txt");
-			await Bun.write(lockedPath, original);
-			await fs.chmod(lockedPath, 0o200);
-			const locked = await rejectionOf(
-				new WriteTool(session).execute("write-locked", { path: `ssh://fixture${lockedPath}`, content: projection }),
-			);
-			expect(locked).toMatchObject({ message: expect.stringContaining("Permission denied") });
-			await fs.chmod(lockedPath, 0o600);
-			expect(await Bun.file(lockedPath).text()).toBe(original);
+			// Root bypasses mode bits, so it cannot observe the read failure.
+			if (process.getuid?.() !== 0) {
+				const lockedPath = path.join(tmpDir, "locked.txt");
+				await Bun.write(lockedPath, original);
+				await fs.chmod(lockedPath, 0o200);
+				const locked = await rejectionOf(
+					new WriteTool(session).execute("write-locked", {
+						path: `ssh://fixture${lockedPath}`,
+						content: projection,
+					}),
+				);
+				expect(locked).toMatchObject({ message: expect.stringContaining("Permission denied") });
+				await fs.chmod(lockedPath, 0o600);
+				expect(await Bun.file(lockedPath).text()).toBe(original);
+			}
 		},
 	);
 

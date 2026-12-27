@@ -1,4 +1,4 @@
-import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
+import { authPolicyFor, providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { $env, $envExact, logger } from "@oh-my-pi/pi-utils";
 import {
@@ -358,7 +358,11 @@ export class KeyCascade implements KeysApi {
 				!this.isKeylessFallback(provider, credential),
 		);
 		if (loginApiKeySelection) {
-			return loginApiKeySelection.credential.key;
+			// Device-bound logins (e.g. a CodeAgent employee ID) are literal secrets,
+			// never environment or command references.
+			return providerDeviceBound(provider)
+				? loginApiKeySelection.credential.key
+				: this.#deps.overrides.resolve(loginApiKeySelection.credential.key);
 		}
 
 		const fallbackKey = this.#deps.overrides.fallbackKey(provider);
@@ -495,10 +499,9 @@ export class KeyCascade implements KeysApi {
 			this.#deps.affinity.recordSelection(provider, sessionId, "api_key", selection.index, sessionBasis);
 		}
 		const credentialId = this.#deps.pool.entries(provider)[selection.index]?.id;
-		const apiKey =
-			selection.credential.source === "login"
-				? selection.credential.key
-				: await this.#deps.overrides.resolve(selection.credential.key);
+		const apiKey = providerDeviceBound(provider)
+			? selection.credential.key
+			: await this.#deps.overrides.resolve(selection.credential.key);
 		if (apiKey === undefined) return undefined;
 		return { apiKey, credentialId, ...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}) };
 	}

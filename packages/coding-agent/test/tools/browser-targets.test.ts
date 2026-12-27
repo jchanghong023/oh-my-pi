@@ -40,6 +40,7 @@ const ENV_KEYS = [
 	"PI_BROWSER_RELAY",
 	"PI_PANEL_RELAY_URL",
 	"PI_CONFIG_DIR",
+	"PI_TERMINAL_OWNER_PID",
 ];
 let savedEnv: Map<string, string | undefined>;
 

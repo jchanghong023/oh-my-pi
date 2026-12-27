@@ -421,8 +421,10 @@ it.skipIf(process.platform !== "linux")(
 					return hook;
 				},
 			});
-			expect(frames[0]?.body).toEqual(touchFrame(path.dirname(cwd), targetName));
-			expect(frames[0]?.before).toBe("before");
+			expect(frames).toEqual([
+				{ body: touchFrame(cwd, Buffer.from([0xff])), connection: 1, before: "before" },
+				{ body: touchFrame(cwd, `link/../${targetName}`), connection: 1, before: "before" },
+			]);
 			expect(after).toBe("after!");
 		} finally {
 			failShm.mockRestore();

@@ -11,7 +11,14 @@ const MODELS = [
 const harness = () =>
 	tuiSlash({
 		settings: Settings.isolated(),
-		session: { scopedModels: [], modelRegistry: { getAll: () => MODELS, getAvailable: () => MODELS } },
+		session: {
+			scopedModels: [],
+			modelRegistry: {
+				authStorage: { credentials: { poll: async () => false } },
+				getAll: () => MODELS,
+				getAvailable: () => MODELS,
+			},
+		},
 		showModelSelector: vi.fn(),
 		switchSessionModel: vi.fn(async () => {}),
 	});

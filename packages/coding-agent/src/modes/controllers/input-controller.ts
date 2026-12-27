@@ -936,7 +936,22 @@ export class InputController {
 			return true;
 		}
 		if (km.matches(key, "app.thinking.cycle")) {
-			if (this.ctx.composer.completing()) return false;
+			// An open completion popup owns its navigation/accept keys even when a user
+			// remaps thinking cycle onto one of them; unrelated chords still cycle.
+			if (
+				this.ctx.composer.completing() &&
+				(km.matches(key, "tui.input.tab") ||
+					km.matches(key, "tui.input.submit") ||
+					km.matches(key, "tui.select.up") ||
+					km.matches(key, "tui.select.down") ||
+					km.matches(key, "tui.select.pageUp") ||
+					km.matches(key, "tui.select.pageDown") ||
+					km.matches(key, "tui.select.confirm") ||
+					km.matches(key, "tui.select.cancel") ||
+					km.matches(key, "tui.editor.cursorRight"))
+			) {
+				return false;
+			}
 			this.cycleThinkingFromComposer();
 			return true;
 		}

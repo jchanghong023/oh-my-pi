@@ -523,7 +523,7 @@ describe("SDK session context and dispatch", () => {
 		}
 	});
 
-	it("prepares a handoff from over-window history without losing the goal, decision or focus", async () => {
+	it("refuses a focused handoff from over-window history and preserves the original context", async () => {
 		const model = createMockModel({
 			contextWindow: 128_000,
 			handler: { content: ["## Goal\nFinish the route inventory."] },
@@ -538,17 +538,15 @@ describe("SDK session context and dispatch", () => {
 		options.settings.maxContext = 8_000;
 		const session = await kit.start({ ...options, model, sessionManager, toolNames: [] });
 
-		const result = await session.compact("Prioritize health routes.", { mode: "handoff" });
-		expect(result.summary).toContain("Finish the route inventory.");
-		const request = JSON.stringify(model.calls[0]!.context.messages);
-		for (const text of [
-			"Inventory public routes.",
-			"Keep route A or B?",
-			"Keep route A.",
-			"Prioritize health routes.",
-		])
-			expect(request).toContain(text);
-		expect(request).not.toContain(log);
+		await expect(session.compact("Prioritize health routes.", { mode: "handoff" })).rejects.toThrow(
+			"Focused handoff needs more room to include the conversation.",
+		);
+		expect(model.calls).toHaveLength(0);
+		expect(sessionManager.getEntries().some(entry => entry.type === "compaction")).toBe(false);
+		const context = JSON.stringify(session.messages);
+		expect(context).toContain("Inventory public routes.");
+		expect(context).toContain("Keep route A or B?");
+		expect(context).toContain("Keep route A.");
 		expect(
 			sessionManager
 				.getEntries()

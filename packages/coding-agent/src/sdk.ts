@@ -5743,17 +5743,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const createTransformProviderContext = (
 			dateCwdReminder = new DateCwdReminderInjector(),
 			sent = new SentImages({ epoch: sentFormEpoch }),
-			decorateSystemPrompt = options.systemPrompt === undefined || options.parentTaskPrefix !== undefined,
 		) => {
 			return async (context: Context, transformModel: Model, signal?: AbortSignal): Promise<Context> => {
 				// First, so the obfuscator also redacts secrets a description read off an image.
 				let transformed = await imageDescriptions.transform(context, transformModel, signal);
 				// Before the obfuscator, so it also redacts the source paths the dropped recordings' notes name.
 				transformed = clampProviderContextAudio(transformed, transformModel, cfgImagesEvictionStep.get(settings));
-				if (decorateSystemPrompt) {
-					const systemPrompt = providerSystemPrompt(transformed.systemPrompt, settings.maxContext !== undefined);
-					if (systemPrompt !== transformed.systemPrompt) transformed = { ...transformed, systemPrompt };
-				}
+				const systemPrompt = providerSystemPrompt(transformed.systemPrompt, settings.maxContext !== undefined);
+				if (systemPrompt !== transformed.systemPrompt) transformed = { ...transformed, systemPrompt };
 				transformed = obfuscateProviderContext(secrets.obfuscator, transformed);
 				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
 				transformed = capArchiveFrameBytes(transformed, transformModel);
@@ -6625,7 +6622,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			transformProviderContext,
 			sentImages,
 			persistentThinking,
-			createAdvisorTransformProviderContext: () => createTransformProviderContext(undefined, undefined, true),
+			createAdvisorTransformProviderContext: () => createTransformProviderContext(),
 			imageDescriptions,
 			onPayload,
 			onResponse,

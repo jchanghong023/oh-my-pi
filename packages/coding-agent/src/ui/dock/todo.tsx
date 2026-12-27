@@ -111,8 +111,17 @@ export function todoWindow(
 	const matched = (todo: TodoItem): boolean =>
 		descriptions.length > 0 && todoMatchesAnyDescription(todo.content, descriptions);
 	const multi = phases.length > 1;
-	const current = compact && !expanded ? nextTodo(phases, matched) : undefined;
-	const active = current ? phases.findIndex(phase => phase.tasks.includes(current)) : activeIndex(phases);
+	const defaultActive = activeIndex(phases);
+	let active = defaultActive;
+	// In compact display follow a running task; a subagent match may focus a stage
+	// already inside the window, but never yanks the window to an off-window stage.
+	if (compact && !expanded) {
+		const current = nextTodo(phases, matched);
+		const index = current ? phases.findIndex(phase => phase.tasks.includes(current)) : -1;
+		if (index >= 0 && (current?.status === "in_progress" || index < defaultActive + 1 + FOLLOWING_STAGES)) {
+			active = index;
+		}
+	}
 	const base = expanded ? 0 : active;
 	const end = expanded ? phases.length : Math.min(phases.length, base + 1 + FOLLOWING_STAGES);
 	const stages: TodoStageView[] = [];

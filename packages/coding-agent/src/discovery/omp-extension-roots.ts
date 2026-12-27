@@ -84,11 +84,14 @@ export function isExplicitOnlyExtensionRootMode(mode: OmpExtensionRootMode): boo
 export function selectExtensionRootMode(
 	pi: boolean | undefined,
 	explicitOnly: boolean | undefined,
-	inherited: OmpExtensionRootMode = "merge",
+	inherited?: OmpExtensionRootMode,
 ): OmpExtensionRootMode {
-	const explicit = explicitOnly || isExplicitOnlyExtensionRootMode(inherited);
-	if (pi || isPiExtensionRootMode(inherited)) return explicit ? "pi-explicit-only" : "pi";
-	return explicit ? "explicit-only" : "merge";
+	if (pi || (inherited !== undefined && isPiExtensionRootMode(inherited))) {
+		const explicit = inherited !== undefined ? isExplicitOnlyExtensionRootMode(inherited) : explicitOnly === true;
+		return explicit ? "pi-explicit-only" : "pi";
+	}
+	if (inherited !== undefined) return inherited;
+	return explicitOnly ? "explicit-only" : "merge";
 }
 
 export function isPiExtensionDiscovery(ctx: LoadContext): boolean {

@@ -403,22 +403,28 @@ describe("session lease bridge", () => {
 			try {
 				process.kill(pid, "SIGSTOP");
 				try {
-					// Blocks until the deadline, then gives the connection up.
-					tryAcquireSessionLease(Bun.randomUUIDv7())!.release();
+					// Blocks until the deadline, then fences the profile's writes until the daemon answers again.
+					expect(() => tryAcquireSessionLease(Bun.randomUUIDv7())).toThrow(/writes are paused/);
 				} finally {
 					process.kill(pid, "SIGCONT");
 				}
-				// The daemon granting a new claim means the next connection already asked for the old one.
-				await waitFor(async () => {
-					const next = Bun.randomUUIDv7();
-					const nextLease = tryAcquireSessionLease(next);
+				// Re-enrolling the old claim lifts the fence on the next connection.
+				await waitFor(() => {
 					try {
-						return await held(next);
-					} finally {
-						nextLease!.release();
+						lease!.assertHeld();
+						return true;
+					} catch {
+						return false;
 					}
-				}, "a claim on the next connection");
-				lease!.assertHeld();
+				}, "the claim taken back on the next connection");
+				expect(await held(id)).toBe(true);
+				const next = Bun.randomUUIDv7();
+				const nextLease = tryAcquireSessionLease(next);
+				try {
+					expect(await held(next)).toBe(true);
+				} finally {
+					nextLease!.release();
+				}
 			} finally {
 				lease!.release();
 			}

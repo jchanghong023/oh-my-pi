@@ -1040,9 +1040,12 @@ export class CompactDock {
 			!this.#toolRows().live.length &&
 			this.#completed;
 		const currentJobs = this.#currentJobs();
+		const short = this.ctx.shell.size().rows < 18;
 		const currentRows = currentJobs.length + this.#toolRows().live.length;
+		// Short terminals show current work instead of the thinking summary; taller
+		// ones keep the summary visible while work rows use the remaining slots.
 		const summary =
-			!completed && limit >= 3 && Math.min(4, currentRows) <= limit - 2
+			!completed && limit >= 3 && (!short || Math.min(4, currentRows) <= limit - 2)
 				? fitThinkingLine(this.#summary, textWidth)
 				: "";
 		if (summary) {

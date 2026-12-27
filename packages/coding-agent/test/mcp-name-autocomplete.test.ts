@@ -44,7 +44,7 @@ function createFakeCtx(
 		getSource: vi.fn((): SourceMeta | undefined => undefined),
 		getConnectionStatus: vi.fn(() => "connected" as const),
 	};
-	return { mcpManager } as never as InteractiveModeContext;
+	return { mcpManager, session: {} } as never as InteractiveModeContext;
 }
 
 function mcpCommand(discoveredNames: readonly string[] = [], droppedNames: readonly string[] = []) {

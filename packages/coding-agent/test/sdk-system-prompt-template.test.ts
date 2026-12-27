@@ -10,6 +10,7 @@ import { buildSessionContextView } from "@oh-my-pi/pi-coding-agent/session/conte
 import { cfgSystemPromptTemplates } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { providerSystemPrompt } from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { CONFIG_DIR_NAME, getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import userRole from "../src/prompts/system/user-role.md" with { type: "text" };
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 import { withEnv } from "./helpers/Ucodingagen4";
 
@@ -141,7 +142,8 @@ describe("SDK systemPrompt replacements", () => {
 		const model = createMockModel({ responses: [{ content: ["ok"] }] });
 		session.agent.streamFn = model.stream;
 		await session.prompt("Hello");
-		expect(model.calls[0]?.context.systemPrompt).toEqual([systemPrompt].flat());
+		const role = userRole.trim();
+		expect(model.calls[0]?.context.systemPrompt).toEqual([role, ...[systemPrompt].flat(), role]);
 	});
 
 	it.each<Partial<CreateAgentSessionOptions>>([
@@ -170,7 +172,8 @@ describe("SDK systemPrompt replacements", () => {
 		const model = createMockModel({ responses: [{ content: ["ok"] }] });
 		session.agent.streamFn = model.stream;
 		await session.prompt("Hello");
-		expect(model.calls[0]?.context.systemPrompt).toEqual(["callback replacement"]);
+		const role = userRole.trim();
+		expect(model.calls[0]?.context.systemPrompt).toEqual([role, "callback replacement", role]);
 	});
 
 	it("applies task.eager to the main agent prompt only, never to subagents", async () => {

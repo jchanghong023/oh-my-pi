@@ -234,11 +234,11 @@ describe("EventController message_start (assistant role)", () => {
 		// The next assistant message opens: the finished snapshot is not an orphan to seal.
 		await todo("todo-2", "in_progress");
 
-		const todoCards = ctx.shell.transcript
-			.blocks()
-			.map(block => ctx.transcriptEntry(block))
-			.filter(entry => entry?.kind === "tool" && entry.tool.call?.name === "todo");
-		expect(todoCards).toHaveLength(1);
+		const todoCalls = ctx.shell.transcript.blocks().flatMap(block => {
+			const entry = ctx.transcriptEntry(block);
+			return entry?.kind === "tool" && entry.tool.call?.name === "todo" ? [entry.tool.call] : [];
+		});
+		expect(todoCalls.map(call => call.facts.activityVisible())).toEqual([false, true]);
 		controller.dispose();
 	});
 });
