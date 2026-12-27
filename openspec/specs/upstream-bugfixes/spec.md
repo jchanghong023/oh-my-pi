@@ -544,28 +544,10 @@ Windows 下 direnv 的 PATH 等路径列表 MUST 以 `;` 分隔，添加和移�
 - 基线：`95ebe3e61d`（v19.4.3）。
 - 症状：两个 Eval 首次同时执行时，其中一个可能在脚本准备阶段失败，另一个等待共同条件直至超时。
 - 根因：两次调用都发现内容哈希目录中的 `sitecustomize.py` 缺失，分别写临时文件；Windows 上后一次原子重命名在目标先被发布后报 `EPERM`。
-- 本地修复：`packages/coding-agent/src/eval/touch-hook/stage.ts` 仅在 Windows 重命名报 `EPERM` 且目标文件内容与应发布脚本相同时复用目标；清理败方临时文件，不忽略目标不存在、内容不符或其他错误。
-- 验证：Windows 私有 19.4.3 daemon 的冷缓存诊断修复前捕获 `rename …sitecustomize.py.<id>.tmp -> …sitecustomize.py: EPERM`。修复后同一诊断 4/4 通过，各自归因 `cell1.txt`、`cell2.txt`；私有 daemon 下原样运行 `bun test ./test/eval/file-changes.test.ts -t 'two overlapping cells' --parallel=1 --timeout=30000`，1 通过。CentOS 7 同一原用例 1 通过；`test/eval/touch-hook.test.ts` Windows 3 通过、14 跳过，CentOS 7 16 通过、1 跳过。共享的 19.4.1 daemon 未修改，其触碰端点缺失是单独的环境问题。
-- 上游状态：未提交。
-- 移除条件：上游在 Windows 并发发布内容哈希脚本时能安全复用已发布的完整文件，且继续报告真实的写入错误。
-
-### Requirement: 非 Git 隔离目录的文本补丁跳过未变更条目
-
-非 Git 隔离目录生成文本差异时，文件类型与内容均未改变的条目 MUST 不出现在差异中，即使修改时间不同。实际新增、删除或类型转换 MUST 继续生成可重放的补丁。
-
-#### Scenario: 仅更新时间的文件与新增符号链接相邻
-- **WHEN** 非 Git 隔离目录中的文本文件只改变修改时间，同时新增一个符号链接
-- **THEN** 补丁不包含该文本文件的记录；应用补丁后原文件不变，新增条目为预期目标的符号链接。
-
-##### 缺陷记录
-
-- 基线：`a9fcb2a51bc7`（v19.4.4）。
-- 症状：重放非 Git 隔离目录的补丁时，仅修改时间不同的普通文件可能让 `git apply` 误读下一条新增符号链接的补丁并拒绝应用。
-- 根因：修改时间不同使文件进入内容对比；类型和文本内容相同的文件仍生成孤立的 `diff --git` 头，没有有效的补丁正文。
-- 本地修复：`crates/iso/src/diff.rs::plain_change` 不返回类型和文本均相同的修改项，保持新增、删除、类型转换和二进制处理。
-- 验证：CentOS 7 上，确定性时间差下的符号链接新增、删除、双向类型转换及空文件增删均经实际 `git apply` 验证通过。适配独立的 SIGHUP 测试夹具后，全量 nextest 8,364 通过、0 失败（验收记录：CentOS 7 夹具适配后全量验收）。
-- 上游状态：未提交。
-- 移除条件：上游省略无内容及类型变化的文本条目，且可重放上述相邻变更和空文件增删。
+- 本地修复：上游 `d172cc18dc` 已复用重命名失败时已存在的目标文件；本地保留更严格检查：`packages/coding-agent/src/eval/touch-hook/stage.ts` 仅在 Windows 重命名报 `EPERM` 且目标文件内容与应发布脚本相同时复用目标；清理败方临时文件，不忽略目标不存在、内容不符或其他错误。
+- 验证：Windows 私有 19.4.3 daemon 的冷缓存诊断修复前捕获 `rename …sitecustomize.py.<id>.tmp -> …sitecustomize.py: EPERM`。修复后同一诊断 4/4 通过，各自归因 `cell1.txt`、`cell2.txt`；私有 daemon 下原样运行 `bun test ./test/eval/file-changes.test.ts -t 'two overlapping cells' --parallel=1 --timeout=30000`，1 通过。CentOS 7 同一原用例 1 通过；`test/eval/touch-hook.test.ts` Windows 3 通过、14 跳过，CentOS 7 16 通过、1 跳过。共享的 19.4.1 daemon 未修改，其触碰端点缺失是单独的环境问题。合并 `a5437f9f44` 后源码核对：上游只检查目标是否存在，不比较错误类型或文件内容；本地严格用例仍在。
+- 上游状态：已合并 `d172cc18dc`（已包含在 v19.8.14），只复用已存在的目标文件，不校验错误类型与内容；本地严格检查未提交。
+- 移除条件：上游仅在目标为完整匹配脚本时复用已发布文件，非 Windows、其他错误或内容不符仍报告错误；换用上游后 `test/eval/touch-hook.test.ts` 的严格用例通过。
 
 ### Requirement: ACP 关闭只清理原始空会话
 
@@ -687,26 +669,6 @@ Windows 完整 checkout 上的 omp-ast 基线测试 MUST NOT 因 walker 可见�
 - 上游状态：未提交；精确 pin 中仍为相同断言，不推断当前远端 tip。
 - v19.4.10 复核：归为上游平台/data fixture，不作为产品缺陷或合并回归。
 - 移除条件：上游调整采样或阈值使该用例在 Windows 完整 checkout 稳定通过，或不再作为门禁硬失败。
-
-### Requirement: OpenRouter OAuth fixture 遵循双栈回退契约
-
-生产实现允许 `portFallback:true` 时，OpenRouter OAuth fixture MUST 接受登录流程实际广播的回调端口。未出现端口不可用提示时，fixture MUST 仍断言固定 `54549`。本地修复 MUST NOT 弱化生产回调实现，也不得删除对固定端口路径的断言。
-
-#### Scenario: 固定端口被生产回退为随机端口
-
-- **WHEN** Windows 全量 TS 的 `packages/ai` chunk 运行 `packages/ai/test/openrouter-oauth.test.ts`
-- **THEN** 登录流程出现端口不可用提示时，fixture 接受生产广播的回调端口，该端口为合法 1–65535 且不等于 `54549`；未出现该提示时仍断言固定 `54549`。
-
-##### 缺陷记录
-
-- 基线：`ef465a626f142ab7c31f812dae4a510193e31a6c`（v19.4.10）。
-- 症状：`bun scripts/ci-test-ts.ts local-ts` 的 `packages/ai` chunk（`bun test --parallel=8 --timeout=30000`）观测 7975 pass / 230 skip / 1 fail / 22930 expect()，8206 tests across 566 files，exit 1；唯一失败见 `.tmp/test-ts.log:50–71`。
-- 根因：fixture 在 `openrouter-oauth.test.ts:7–15` 用 `Bun.serve({ port, hostname: "localhost", ... }).stop(true)` 做单地址族、事后探测，并在 `loginWith` 完成后才断言固定端口。生产 `packages/ai/src/registry/oauth/callback-server.ts:555–597` 绑定 `127.0.0.1`，并在 `ipv6LoopbackAvailable()` 时追加 `::1`；任一 companion `EADDRINUSE` 触发端口 0 回退并广播实际端口（`:408–433`）。规则 `packages/catalog/src/compat/rules/auth/openrouter.kdl:6,10,14` 与编译产物 `portFallback:true` 允许该端口；`canBind("localhost")` 不等于登录时双栈可持有该端口。54549 的实际占用/保留方未做 socket 检查，不作断言。
-- 本地修复（测试 fixture）：`packages/ai/test/openrouter-oauth.test.ts` 移除 `canBind("localhost")` 的单地址族事后探测，改为在 `loginWith` 中收集 `onProgress` 消息：若未出现端口 unavailable 提示则断言固定 54549，若出现则断言实际回调端口为合法 1–65535 且不等于 54549；生产 `callback-server.ts` 的双栈绑定与 `portFallback:true` 契约未改。该实现与“验证登录流程实际广播并绑定的 loopback 回调”方向一致，仍不强制产品固定端口。
-- 验证：2026-12-10 Windows 实际环境聚焦 `bun test packages/ai/test/openrouter-oauth.test.ts`（全文件、`--parallel=1 --timeout=30000`）→ 4 pass / 0 fail、exit 0；同日 `bun run test:ts` 256 chunks 全通过 / 0 失败，`OMP_FORCE_RUST_TASKS=1 bun run check` exit 0。原先 `:35` 期望 54549、实得 64088 的全量失败与 `.tmp/test-ts.log:50–71` 保留为历史观察；未做 socket 占用检查，54549 的实际占用方仍不作断言；历史 runner 副本为证据目录 `pre-existing-test-ts.log`，当前 `.tmp/test-ts.log` 为通过后的运行日志。
-- 上游状态：未提交；精确 pin 中仍为相同断言与双栈回退实现。
-- v19.4.10 复核：归为上游平台/fixture，不是合并引入。
-- 移除条件：上游 fixture 按生产双栈契约在登录前验证端口，或按 `portFallback:true` 接受实际广播端口，且该用例在 Windows 完整主机稳定通过。
 
 ### Requirement: Windows 测试清理在删除临时 home 前关闭共享模型缓存
 
