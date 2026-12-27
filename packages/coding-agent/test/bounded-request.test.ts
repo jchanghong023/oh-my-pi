@@ -68,9 +68,10 @@ describe("bounded conversation transport", () => {
 			expect(Buffer.byteLength(JSON.stringify(request))).toBeLessThanOrEqual(100_000);
 	});
 
-	test.each([false, true])(
-		"a large compressed append only delegates new evidence on refusal (refused=%s)",
-		async refused => {
+	test.each(["accepted", "refused", "refused after creation"])(
+		"a large compressed append only delegates new evidence on refusal (%s)",
+		async outcome => {
+			const refused = outcome !== "accepted";
 			await using kit = new LeanSessionKit();
 			const settings = Settings.isolated();
 			settings.maxContext = 200_000;
@@ -84,6 +85,9 @@ describe("bounded conversation transport", () => {
 			const ws = installScriptedWebSocket(
 				(connection, request, index) => {
 					if (!refused || index !== 1) return replyWithAnswer(connection, request, index);
+					if (outcome === "refused after creation") {
+						connection.sendJson({ type: "response.created", response: { id: "resp_2" } });
+					}
 					connection.emit("close", new CloseEvent("close", { code: 1009 }));
 				},
 				{

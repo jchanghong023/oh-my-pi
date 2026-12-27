@@ -24,7 +24,6 @@
 模型总是选错工具？用 `/force read` 将下一轮限定为指定工具。
 用 `/copy code` 将最后一个代码块复制到剪贴板；`/copy cmd` 复制最后一条 Shell/Python 命令。
 用 `/shake` 移除占空间的工具结果，释放 token，无需完整执行 /compact；`/shake images` 只移除图片。
-实时协作：用 `/collab` 通过端到端加密的中继链接共享会话；队友运行 `/join <link>`，即可在自己的 OMP 中查看实时工具调用并向代理发消息。
 按 {tap:left} 进入运行中或已结束的子代理，查看它的工具调用与对话记录。
 Codex 达到限额？用 `/usage reset` 消耗已保存的重置额度，立即恢复配额。
 不支持原生工具调用，或推理提供商解析有问题？用 `PI_DIALECT=glm|kimi|anthropic…` 在本地处理工具调用！

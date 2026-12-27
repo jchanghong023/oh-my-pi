@@ -936,6 +936,13 @@ export class MCPCommandController {
 			enabled,
 		});
 		const scopeSuffix = sourcePath && found ? ` (${found.scope} config)` : "";
+		if (this.#ctx.session.piMode) {
+			this.#note(
+				"muted",
+				`Saved "${name}" as ${enabled ? "enabled" : "disabled"}${scopeSuffix}. Restart OMP to apply knowledge base changes.`,
+			);
+			return;
+		}
 
 		if (enabled) {
 			await this.#connectEnabledMCPServer(name);
@@ -1043,6 +1050,10 @@ export class MCPCommandController {
 	}
 
 	async #handleReload(): Promise<void> {
+		if (this.#ctx.session.piMode) {
+			this.#note("muted", "Restart OMP to apply knowledge base changes in PI mode.");
+			return;
+		}
 		this.#note("muted", "Reloading MCP servers and runtime tools...");
 		await this.reloadServers();
 		const manager = this.#ctx.mcpManager;

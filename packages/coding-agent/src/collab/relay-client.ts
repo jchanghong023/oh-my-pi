@@ -799,7 +799,6 @@ export class CollabSocket {
 				logger.debug("collab: ignoring malformed control message");
 				return;
 			}
-			if (typeof msg !== "object" || msg === null) return;
 			this.#applyPeerLifecycle(msg);
 			this.onControl?.(msg);
 			return;

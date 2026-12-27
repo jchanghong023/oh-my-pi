@@ -175,12 +175,25 @@ export type SpotlightAccess = "granted" | "denied" | "unknown";
  * ranking (200) or access check (204), until the login token expires (else {@link GRANTED_TTL_MS}); `denied` after a 403
  * `waitlisted`/`forbidden` or a 402 ({@link DENIED_BACKOFF_MS}), else `unknown`; a 402 whose re-check is due
  * ({@link PLAN_RECHECK_MS}) is `unknown` again, so callers probe it. With `storage` (agent.db) every omp process
- * shares the verdict; without, it is local to this process.
+ * shares the verdict; without, it is local to this process. Given ordered tokens, the first account that can rank
+ * settles the answer; a due 402 only makes the answer unknown if none can rank yet.
  */
-export function spotlightAccess(url: string, token: string, storage?: AgentStorageApi | null): SpotlightAccess {
-	const verdict = standingVerdict(accountKey(url, token), storage);
-	if (!verdict || recheckDue(verdict)) return "unknown";
-	return verdict.access;
+export function spotlightAccess(
+	url: string,
+	token: string | readonly string[],
+	storage?: AgentStorageApi | null,
+): SpotlightAccess {
+	if (typeof token === "string") {
+		const verdict = standingVerdict(accountKey(url, token), storage);
+		return verdict && !recheckDue(verdict) ? verdict.access : "unknown";
+	}
+	let recheck = false;
+	for (const candidate of token) {
+		const verdict = standingVerdict(accountKey(url, candidate), storage);
+		if (verdict?.access !== "denied") return verdict?.access ?? "unknown";
+		recheck ||= recheckDue(verdict);
+	}
+	return recheck ? "unknown" : "denied";
 }
 
 /**
@@ -270,7 +283,7 @@ export interface SpotlightClientOptions {
 	fetch?: typeof fetch;
 	/** agent.db, where access verdicts ({@link spotlightAccess}) are shared by every omp process; omitted: this one's. */
 	storage?: AgentStorageApi | null;
-	/** Lock target shared by processes using this agent.db, held only during a fresh access check. */
+	/** Lock prefix shared by processes using this agent.db; each endpoint and account has its own lock. */
 	probeLockPath?: string;
 }
 
@@ -332,7 +345,7 @@ export class SpotlightClient {
 	 */
 	async rank(request: SpotlightRequest, signal?: AbortSignal, timeoutMs = this.#timeoutMs): Promise<SpotlightReply> {
 		if (!this.#allowRequest()) throw new SpotlightError("spotlight: disabled by model policy", 0, "policy");
-		const token = await this.#credential.resolve(candidate => this.#credentialDenied(candidate));
+		const { token, recheck } = await this.#resolveCredential();
 		if (!token) {
 			if (!this.#credentialMissing) {
 				this.#credentialMissing = true;
@@ -343,16 +356,26 @@ export class SpotlightClient {
 		}
 		this.#credentialMissing = false;
 		const pause = this.#activePause(token);
+		if (recheck && recheck.token !== token) void this.#probe(recheck.token, recheck.key);
 		if (pause) throw new SpotlightError(pause.message, pause.status, pause.code);
 		return this.#post(token, request, signal, timeoutMs);
 	}
 
-	/**
-	 * Whether Cloud already refused this endpoint's `token` account; used only to skip a denied login when another is
-	 * usable.
-	 */
-	#credentialDenied(token: string): boolean {
-		return standingVerdict(accountKey(this.url, token), this.#storage)?.access === "denied";
+	/** Keep a due 402 eligible for a GET, not a ranking; it must not shadow the next usable login. */
+	async #resolveCredential() {
+		let recheck: { token: string; key: string; at: number } | undefined;
+		const token = await this.#credential.resolve(candidate => {
+			const key = accountKey(this.url, candidate);
+			const verdict = standingVerdict(key, this.#storage);
+			if (verdict?.access !== "denied") return false;
+			// Infrequent requests can find every login due. Recheck the longest-waiting one first.
+			const at = verdict.recheckAt;
+			if (at !== undefined && at <= Date.now() && (!recheck || at < recheck.at)) {
+				recheck = { token: candidate, key, at };
+			}
+			return true;
+		});
+		return { token, recheck };
 	}
 
 	/**
@@ -510,13 +533,16 @@ export class SpotlightClient {
 	async probeAccess(): Promise<void> {
 		if (!this.#allowRequest()) return;
 		try {
-			const token = await this.#credential.resolve(candidate => this.#credentialDenied(candidate));
+			const { token, recheck } = await this.#resolveCredential();
 			if (!token) return;
 			const key = accountKey(this.url, token);
 			const verdict = standingVerdict(key, this.#storage);
-			// A due 402 re-check is the one case a denied verdict must still be probed.
-			if (!(verdict?.access === "denied" && recheckDue(verdict)) && this.#activePause(token)) return;
-			await this.#probe(token, key);
+			// Settle the chosen login first. A different account's recheck is background work unless no login can rank.
+			if ((verdict && recheckDue(verdict)) || !this.#activePause(token)) await this.#probe(token, key);
+			if (recheck && recheck.token !== token) {
+				const due = this.#probe(recheck.token, recheck.key);
+				if (verdict?.access === "denied") await due;
+			}
 		} catch (error) {
 			logger.debug("spotlight access check failed", { error: String(error) });
 		}
@@ -536,7 +562,7 @@ export class SpotlightClient {
 
 			const check = () => this.#checkAccess(token, key);
 			const probe = this.#probeLockPath
-				? withFileLock(this.#probeLockPath, check, { retries: 60 })
+				? withFileLock(`${this.#probeLockPath}.${key}`, check, { retries: 60 })
 				: Promise.resolve().then(check);
 			probes.set(key, probe);
 			try {

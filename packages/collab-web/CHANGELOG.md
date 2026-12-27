@@ -2,10 +2,6 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- In shared sessions and HTML exports, `ask` cards now show the timeout message when a question times out without an answer.
-
 ## [19.5.1] - 2026-12-11
 
 ### Fixed

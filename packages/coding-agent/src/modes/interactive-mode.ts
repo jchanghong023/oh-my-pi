@@ -7479,9 +7479,17 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		// A signal teardown or stop() took over while extensions were asked.
 		if (this.session.isDisposed || this.#dialogLifetime.signal.aborted) return;
-		this.#commitExit();
-		const worktreePlan = await this.#planOwnedWorktreeExit(signal);
+		let worktreePlan: WorktreeExitPlan[];
 		try {
+			// A recording write can fail and return to the editor; don't stop exit listeners until it succeeds.
+			const recorder = this.#recorder;
+			if (recorder) {
+				this.#recorder = undefined;
+				this.statusLine.setModes({ recording: false });
+				await recorder.stop();
+			}
+			this.#commitExit();
+			worktreePlan = await this.#planOwnedWorktreeExit(signal);
 			await this.#teardown();
 		} catch (error) {
 			this.#handleTeardownError(error);
@@ -7586,8 +7594,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		try {
 			this.#streamPublisher?.dispose();
 			this.#streamPublisher = undefined;
-			await this.#recorder?.stop();
-			this.#recorder = undefined;
 			await this.collabController.shutdown("host exited");
 			await this.#liveCommandController.stop();
 			await this.#disposeSideRequests();

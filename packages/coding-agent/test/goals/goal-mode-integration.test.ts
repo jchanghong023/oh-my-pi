@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent, AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
@@ -1135,6 +1136,58 @@ describe("InteractiveMode goal mode integration", () => {
 			expect(session.getEvalBridgeToolNames()).toContain("ask");
 			await expect(callAsk()).rejects.toThrow("ask dialog reached");
 		});
+
+		it.each([true, false])(
+			"restores paused autopilot ask policy across a warm same-model switch (selected: %s)",
+			async selected => {
+				await initMode();
+				vi.spyOn(session, "prewarmModelConnection").mockImplementation(() => {});
+				await session.setActiveToolsByName(selected ? ["read", "ask"] : ["read"]);
+				const model = session.model!;
+				const mock = createMockModel({
+					provider: model.provider,
+					id: model.id,
+					handler: () => ({
+						content: ["Work noted."],
+						usage: { input: 100, cacheWrite: 5000, cttl: { ephemeral5m: 5000, ephemeral1h: 0 } },
+					}),
+				});
+				session.agent.streamFn = (target, context, options) =>
+					mock.stream({ ...target, api: mock.model.api }, context, options);
+				const waiter = mode.getUserInput();
+				await startAutopilotGoal();
+				await submitInteractiveInput(mode, session, await waiter);
+				await session.waitForIdle();
+				expect(mock.calls).toHaveLength(1);
+				expect(mock.calls[0]!.context.tools?.map(tool => tool.name)).not.toContain("ask");
+				const original = session.sessionFile!;
+				await mode.handleGoalModeCommand("pause");
+				expect(mock.calls).toHaveLength(1);
+
+				expect(await session.newSession()).toBe(true);
+				expect(await session.switchSession(original, { keepModel: true })).toBe(true);
+				expect(session.model?.id).toBe(model.id);
+				expect(session.getGoalModeState()?.goal.status).toBe("paused");
+				expect(
+					session.sessionManager
+						.getBranch()
+						.some(
+							entry =>
+								entry.type === "message" &&
+								entry.message.role === "assistant" &&
+								entry.message.usage.cacheWrite > 0,
+						),
+				).toBe(true);
+				await session.prompt("Read the release note.");
+				expect(mock.calls).toHaveLength(2);
+				expect(mock.calls[1]!.context.tools?.some(tool => tool.name === "ask")).toBe(selected);
+
+				await mode.handleGoalModeCommand("resume");
+				await session.prompt("Continue the work.");
+				expect(mock.calls).toHaveLength(3);
+				expect(mock.calls[2]!.context.tools?.map(tool => tool.name)).not.toContain("ask");
+			},
+		);
 
 		it("marks goals created or replaced through /goal-autopilot and restores the mark from session records", async () => {
 			await startAutopilotGoal();

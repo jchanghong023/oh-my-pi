@@ -8,6 +8,7 @@ import {
 	getAgentCacheDir,
 	getNativeGrammarsDir,
 	getStatsDbPath,
+	getSttRuntimeDir,
 	intranetFallbackPath,
 	isIntranetStorageError,
 	refreshDirsFromEnv,
@@ -54,6 +55,7 @@ describe("Linux intranet cache root (/dev/shm)", () => {
 		const profileRoot = path.join(privateRoot, "profiles", "team");
 		expect(getStatsDbPath()).toBe(path.join(profileRoot, "stats.db"));
 		expect(getNativeGrammarsDir()).toBe(path.join(profileRoot, "natives", "grammars"));
+		expect(getSttRuntimeDir()).toBe(path.join(configRoot, "profiles", "team", "agent", "cache", "stt-runtime"));
 		expect(shm.entries.get(path.join(privateRoot, "profiles"))?.mode).toBe(DIRECTORY_MODE | 0o700);
 	});
 

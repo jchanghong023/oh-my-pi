@@ -21,7 +21,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, AssistantMessageEvent, ImageContent, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent, ImageContent } from "@oh-my-pi/pi-ai";
 import { getConfigRootDir, logger, toError } from "@oh-my-pi/pi-utils";
 import { takeAutoRejoin } from "@oh-my-pi/pi-wire";
 import type { AgentHubRemote, AgentHubRemoteTranscript } from "../modes/view-model/overlays/agent-hub";
@@ -31,7 +31,7 @@ import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
 import { fromWireEvent } from "../session/loop-end-wire";
 import type { SessionEntry } from "../session/session-entries";
-import { mintSessionId, SessionManager, type SessionManagerStateSnapshot } from "../session/session-manager";
+import { mintSessionId, SessionManager } from "../session/session-manager";
 import { FileSessionStorage } from "../session/session-storage";
 import { shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import { emitSubagentFrame } from "../utils/event-bus";
@@ -219,18 +219,8 @@ export class CollabGuestLink {
 	 * collectable by `omp gc`).
 	 */
 	#replicaLease: (() => void) | undefined;
-	/** Previous session file to resume on leave; null when the session is not on disk. */
+	/** Previous session file to restore on leave; null = previous session was unsaved. */
 	#returnSessionFile: string | null = null;
-	/**
-	 * In-memory state of a temporary conversation to put back on leave. A
-	 * session without an on-disk file cannot be resumed by path: resuming the
-	 * allocated path would start empty and writing it would make the temporary
-	 * conversation persistent.
-	 */
-	#returnSnapshot: SessionManagerStateSnapshot | null = null;
-	/** Local model/thinking the replica mirrored over, restored with the snapshot. */
-	#returnModel: Model | undefined;
-	#returnThinking: ThinkingLevel | "auto" | undefined;
 	/** Frames apply strictly in arrival order through this chain. */
 	#applyChain: Promise<void> = Promise.resolve();
 	/** True after the initial snapshot has been written to disk and resumed. */
@@ -342,6 +332,7 @@ export class CollabGuestLink {
 		if (this.#ctx.collabGuest || this.#left) throw new Error("Already in a collab session (/leave first)");
 		this.#roomId = parsed.roomId;
 		this.#writeToken = parsed.writeToken ? Buffer.from(parsed.writeToken).toString("base64url") : undefined;
+		this.#returnSessionFile = this.#ctx.sessionManager.getSessionFile() ?? null;
 		// Claim the process before any async setup or replica session transition.
 		this.#ctx.setCollabGuest(this);
 		let key: CryptoKey;
@@ -555,10 +546,6 @@ export class CollabGuestLink {
 		this.#pendingSnapshot = null;
 		this.#clearSnapshotProgressTimer();
 		if (!pending || this.#left) return;
-		// A local compaction must not commit its summary into a newly adopted replica.
-		if (!this.#replicaActivated && (this.#ctx.session.isCompacting || this.#ctx.session.isBackgroundCompacting)) {
-			throw new Error("Collab join is unavailable while the session is compacting; retry when compaction finishes");
-		}
 		const replicaPath = path.join(getConfigRootDir(), "collab", `${this.#roomId}-${this.#replicaId}.jsonl`);
 		// A child of the host's session, as a sibling move is.
 		const header = {
@@ -585,13 +572,7 @@ export class CollabGuestLink {
 
 		// Resume through AgentSession without adopting the host's cwd. The replica
 		// keeps its model: #applyHostState mirrors the host's, which runs inference.
-		const switched = await this.#ctx.session.switchSession(replicaPath, {
-			preserveLocalCwd: true,
-			keepModel: true,
-			// A local reply can finish during the handshake. Use the switch's
-			// settled snapshot on first adoption, never a snapshot of a replica.
-			onOutgoingSession: this.#replicaActivated ? undefined : snapshot => this.#captureReturnSession(snapshot),
-		});
+		const switched = await this.#ctx.session.switchSession(replicaPath, { preserveLocalCwd: true, keepModel: true });
 		if (switched === false) {
 			throw new Error("Collab replica activation was cancelled");
 		}
@@ -1027,23 +1008,6 @@ export class CollabGuestLink {
 		return this.#restoration;
 	}
 
-	/**
-	 * Choose what `/leave` returns to. A session file on disk resumes by path;
-	 * a temporary conversation (none allocated or not yet written) keeps its
-	 * transcript and identity in memory instead.
-	 */
-	#captureReturnSession(snapshot: SessionManagerStateSnapshot): void {
-		if (snapshot.sessionFile && this.#ctx.sessionManager.isSessionOnDisk()) {
-			this.#returnSessionFile = snapshot.sessionFile;
-			return;
-		}
-		// An empty conversation loses nothing when `/leave` starts a fresh one.
-		if (snapshot.entries.length === 0) return;
-		this.#returnSnapshot = snapshot;
-		this.#returnModel = this.#ctx.session.model;
-		this.#returnThinking = this.#ctx.session.configuredThinkingLevel();
-	}
-
 	async #runRestoreLocalSession(): Promise<boolean> {
 		// An already-running switch cannot be cancelled halfway through. Drain
 		// it before rollback; no queued frame may reactivate the replica later.
@@ -1072,14 +1036,7 @@ export class CollabGuestLink {
 		this.#ctx.eventController.resetMainRun();
 		// Replica file stays on disk: it is a valid session file outside the
 		// sessions dir, so it never shows up in /resume but remains readable.
-		if (this.#returnSnapshot) {
-			// The same transcript and identity come back in memory; no file is
-			// resumed or written.
-			await this.#ctx.session.restoreInMemorySession(this.#returnSnapshot, {
-				model: this.#returnModel,
-				thinkingLevel: this.#returnThinking,
-			});
-		} else if (this.#returnSessionFile) {
+		if (this.#returnSessionFile) {
 			await this.#ctx.handleResumeSession(this.#returnSessionFile);
 			// The TUI resume wrapper returns void even when a hook or settings
 			// flush cancels it. Only the actual local file can release ownership.
@@ -1087,7 +1044,8 @@ export class CollabGuestLink {
 				throw new Error("Local session restoration was cancelled");
 			}
 			return;
-		} else if ((await this.#ctx.session.newSession()) === false) {
+		}
+		if ((await this.#ctx.session.newSession()) === false) {
 			throw new Error("Local session restoration was cancelled");
 		}
 		setSessionTerminalTitle(this.#ctx.sessionManager.getSessionName(), this.#ctx.sessionManager.getCwd());

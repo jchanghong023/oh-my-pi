@@ -324,9 +324,7 @@ const CODEX_WEBSOCKET_IDLE_TIMEOUT_MS = Number($env.PI_CODEX_WEBSOCKET_IDLE_TIME
  * Maximum wait for the first WebSocket event before falling back to SSE.
  * Unlike a stream watchdog, this triggers a transport switch (not a request
  * failure) — the outer retry loop catches the timeout error and re-runs on
- * SSE. Only an explicitly set `PI_CODEX_WEBSOCKET_FIRST_EVENT_TIMEOUT_MS`
- * takes effect here; otherwise callers fall back to the graded first-event
- * schedule (`firstEventTimeoutMs(retry)`).
+ * SSE. Without a WebSocket-specific override, use the graded first-event schedule.
  */
 const CODEX_WEBSOCKET_FIRST_EVENT_TIMEOUT_MS = $env.PI_CODEX_WEBSOCKET_FIRST_EVENT_TIMEOUT_MS
 	? Number($env.PI_CODEX_WEBSOCKET_FIRST_EVENT_TIMEOUT_MS)
@@ -801,14 +799,11 @@ interface CodexRequestContext {
 
 interface CodexRequestSetup {
 	requestSignal: AbortSignal;
-	wrapCodexSseStream: (
-		source: AsyncGenerator<Record<string, unknown>>,
-		attempt: number,
-	) => AsyncGenerator<Record<string, unknown>>;
+	wrapCodexSseStream: (source: AsyncGenerator<Record<string, unknown>>) => AsyncGenerator<Record<string, unknown>>;
 	requestAbortController: AbortController;
-	firstEventTimeoutMs: (attempt: number) => number | undefined;
+	firstEventTimeoutMs: number | undefined;
 	websocketIdleTimeoutMs: number | undefined;
-	websocketFirstEventTimeoutMs: number | undefined;
+	websocketFirstEventTimeoutMs: (attempt: number) => number | undefined;
 }
 
 interface CodexOpenItem {
@@ -1323,17 +1318,18 @@ function createRequestSetup(options: OpenAICodexResponsesOptions | undefined): C
 		: requestAbortController.signal;
 	const idleTimeoutMs = options?.streamIdleTimeoutMs ?? getOpenAIStreamIdleTimeoutMs();
 	const websocketIdleTimeoutMs = options?.streamIdleTimeoutMs ?? CODEX_WEBSOCKET_IDLE_TIMEOUT_MS;
-	const firstEventTimeoutMs = (attempt: number) =>
+	// HTTP must tolerate slow upstreams within its existing retry budget.
+	const firstEventTimeoutMs = options?.streamFirstEventTimeoutMs ?? getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs);
+	const websocketFirstEventTimeoutMs = (attempt: number) =>
 		options?.streamFirstEventTimeoutMs ??
+		CODEX_WEBSOCKET_FIRST_EVENT_TIMEOUT_MS ??
 		getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs, undefined, attempt, options?.streamIdleTimeoutMs !== undefined);
-	const websocketFirstEventTimeoutMs = options?.streamFirstEventTimeoutMs ?? CODEX_WEBSOCKET_FIRST_EVENT_TIMEOUT_MS;
 	const wrapCodexSseStream = (
 		source: AsyncGenerator<Record<string, unknown>>,
-		attempt: number,
 	): AsyncGenerator<Record<string, unknown>> =>
 		iterateWithIdleTimeout(source, {
 			idleTimeoutMs,
-			firstItemTimeoutMs: firstEventTimeoutMs(attempt),
+			firstItemTimeoutMs: firstEventTimeoutMs,
 			firstItemErrorMessage: "OpenAI Codex SSE stream timed out while waiting for the first event",
 			errorMessage: "OpenAI Codex SSE stream stalled while waiting for the next event",
 			onIdle: () => requestAbortController.abort(),
@@ -1995,7 +1991,7 @@ async function openCodexWebSocketTransport(
 			: [];
 		const timeouts: CodexWebSocketRequestTimeouts = {
 			idleTimeoutMs: requestSetup.websocketIdleTimeoutMs,
-			firstEventTimeoutMs: requestSetup.websocketFirstEventTimeoutMs ?? requestSetup.firstEventTimeoutMs(retry),
+			firstEventTimeoutMs: requestSetup.websocketFirstEventTimeoutMs(retry),
 		};
 		// Steering accepted for the previous response lives only on the socket that
 		// accepted it; a replaced socket lost it, so the input is plain history.
@@ -2191,7 +2187,6 @@ async function openCodexSseTransport(
 	options: OpenAICodexResponsesOptions | undefined,
 	state: CodexWebSocketSessionState | undefined,
 	body = requestContext.transformedBody,
-	providerRetryAttempt = 0,
 ): Promise<{
 	eventStream: AsyncGenerator<Record<string, unknown>>;
 	requestBodyForState: RequestBody;
@@ -2200,31 +2195,29 @@ async function openCodexSseTransport(
 	const open = async (wireBody: RequestBody) => {
 		// Keep the 400 dump honest: record the body actually sent on the wire.
 		requestContext.rawRequestDump.body = wireBody;
-		return openCodexSseEventStream(
-			requestContext.url,
-			requestContext.requestHeaders,
-			requestContext.accountId,
-			requestContext.apiKey,
-			requestContext.transportSessionId,
-			wireBody,
-			state,
-			requestContext.turnState,
-			requestContext.responsesLite,
-			requestContext.codexClientVersion,
-			requestContext.requestMetadata,
-			{
-				requestSignal: requestSetup.requestSignal,
-				firstEventTimeoutMs: requestSetup.firstEventTimeoutMs,
-				wrapCodexSseStream: requestSetup.wrapCodexSseStream,
-			},
-			options?.codexSseMaxAttempts,
-			codexRawEventObserver(options, model),
-			wrapFetchForRequestCompression(options?.fetch ?? fetch, model, diagnostics),
-			options?.onResponse
-				? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
-				: undefined,
-			retry => notifyProviderRetry(options, model, retry),
-			providerRetryAttempt,
+		return requestSetup.wrapCodexSseStream(
+			await openCodexSseEventStream(
+				requestContext.url,
+				requestContext.requestHeaders,
+				requestContext.accountId,
+				requestContext.apiKey,
+				requestContext.transportSessionId,
+				wireBody,
+				state,
+				requestContext.turnState,
+				requestContext.responsesLite,
+				requestContext.codexClientVersion,
+				requestContext.requestMetadata,
+				requestSetup.requestSignal,
+				requestSetup.firstEventTimeoutMs,
+				options?.codexSseMaxAttempts,
+				codexRawEventObserver(options, model),
+				wrapFetchForRequestCompression(options?.fetch ?? fetch, model, diagnostics),
+				options?.onResponse
+					? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
+					: undefined,
+				retry => notifyProviderRetry(options, model, retry),
+			),
 		);
 	};
 	const canAppendBeforeRequest = state?.canAppend === true;
@@ -3455,7 +3448,7 @@ class CodexStreamProcessor {
 			return true;
 		}
 
-		await this.#reopenSseStream(websocketState, this.runtime.providerRetryAttempt);
+		await this.#reopenSseStream(websocketState);
 		return true;
 	}
 
@@ -3470,7 +3463,7 @@ class CodexStreamProcessor {
 				this.runtime.websocketStreamRetries,
 			);
 			if (!next) {
-				await this.#reopenSseStream(state, this.runtime.providerRetryAttempt);
+				await this.#reopenSseStream(state);
 				return;
 			}
 			this.runtime.eventStream = next.eventStream;
@@ -3489,20 +3482,12 @@ class CodexStreamProcessor {
 					error: error.message,
 					retry: this.runtime.websocketStreamRetries,
 				});
-			await this.#reopenSseStream(state, this.runtime.providerRetryAttempt);
+			await this.#reopenSseStream(state);
 		}
 	}
 
-	async #reopenSseStream(state: CodexWebSocketSessionState | undefined, providerRetryAttempt = 0): Promise<void> {
-		const next = await openCodexSseTransport(
-			this.model,
-			this.requestContext,
-			this.requestSetup,
-			this.options,
-			state,
-			undefined,
-			providerRetryAttempt,
-		);
+	async #reopenSseStream(state: CodexWebSocketSessionState | undefined): Promise<void> {
+		const next = await openCodexSseTransport(this.model, this.requestContext, this.requestSetup, this.options, state);
 		this.runtime.eventStream = next.eventStream;
 		this.runtime.requestBodyForState = next.requestBodyForState;
 		this.runtime.transport = next.transport;
@@ -4320,7 +4305,7 @@ class CodexWebSocketConnection {
 	): AsyncGenerator<Record<string, unknown>> {
 		releaseReservation?.();
 		let owned = false;
-		let sawEvent = false;
+		let sawResponseFrame = false;
 		const oversizedAppend = "send" in exchange && exchange.serialized?.oversizedAppendBudget !== undefined;
 		try {
 			const events = this.#channel.streamRequest(
@@ -4341,15 +4326,16 @@ class CodexWebSocketConnection {
 			);
 			if (oversizedAppend) {
 				for await (const event of events) {
-					sawEvent = true;
+					sawResponseFrame = true;
 					yield event;
 				}
 			} else {
 				yield* events;
 			}
 		} catch (error) {
-			// Acceptance precludes replaying an oversized append over SSE.
-			if (sawEvent && error instanceof ResponsesWebSocketTransportError) throw error;
+			// Do not replay an uncertain append after any response frame. The
+			// shared channel separately reports definite pre-generation size refusals.
+			if (sawResponseFrame && error instanceof ResponsesWebSocketTransportError) throw error;
 			CODEX_DEBUG &&
 				logger.debug("[codex] codex websocket transport failure", {
 					error: error instanceof Error ? error.message : String(error),
@@ -4513,15 +4499,14 @@ async function openCodexSseEventStream(
 	responsesLite: boolean,
 	codexClientVersion: string,
 	requestMetadata: CodexRequestMetadata | undefined,
-	requestSetup: Pick<CodexRequestSetup, "requestSignal" | "firstEventTimeoutMs" | "wrapCodexSseStream">,
+	signal: AbortSignal,
+	firstEventTimeoutMs: number | undefined,
 	codexSseMaxAttempts: number | undefined,
 	onSseEvent?: OpenAICodexResponsesOptions["onSseEvent"],
 	fetchOverride?: FetchImpl,
 	onResponse?: (response: Response) => Promise<void>,
 	onRetry?: (retry: FetchRetry) => void,
-	providerRetryAttempt = 0,
 ): Promise<AsyncGenerator<Record<string, unknown>>> {
-	const { requestSignal: signal, firstEventTimeoutMs, wrapCodexSseStream } = requestSetup;
 	const headers = createCodexHeaders(
 		requestHeaders,
 		accountId,
@@ -4570,7 +4555,6 @@ async function openCodexSseEventStream(
 		});
 
 	let response: Response;
-	let attempt = 0;
 	try {
 		response = await fetchWithRetry(url, {
 			method: "POST",
@@ -4578,12 +4562,11 @@ async function openCodexSseEventStream(
 			body: JSON.stringify(withCodexRoutingFieldsFirst(body)),
 			signal,
 			onRetry,
-			prepareInit: attemptNumber => {
+			prepareInit: () => {
 				// A retried non-2xx attempt leaves its guard armed for the retry-status
 				// body read; disarm it before arming the next attempt's guard.
 				clearPreResponseTimeout?.();
-				attempt = attemptNumber;
-				const watchdog = armPreResponseTimeout(signal, firstEventTimeoutMs(providerRetryAttempt + attempt));
+				const watchdog = armPreResponseTimeout(signal, firstEventTimeoutMs);
 				clearPreResponseTimeout = watchdog.clear;
 				return { signal: watchdog.signal };
 			},
@@ -4624,12 +4607,11 @@ async function openCodexSseEventStream(
 	if (onResponse) await onResponse(response);
 	// Attach the observer only when a diagnostic listener exists: any observer
 	// turns on per-line raw capture in `readSseJson`.
-	const events = readSseJson<Record<string, unknown>>(
+	return readSseJson<Record<string, unknown>>(
 		response.body,
 		signal,
 		onSseEvent ? event => onSseEvent(rawSseEvent(event), undefined) : undefined,
 	);
-	return wrapCodexSseStream(events, providerRetryAttempt + attempt);
 }
 
 function createCodexHeaders(

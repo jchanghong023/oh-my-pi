@@ -1627,16 +1627,48 @@ describe("update-cli binary replacement", () => {
 	it.each([
 		["omp.exe", "omp.exe", false, true],
 		["omp-windows-x64.exe", "omp-windows-x64.exe", false, true],
-		["omp.exe", ".omp.tmp.123.0123456789abcdef0123456789abcdef.exe", true, false],
+		["omp-windows-x64.exe", "omp-windows-x64.exe.42.bak", false, true],
+		["omp-windows-x64.exe", "OMP.EXE", true, true],
+		["omp-windows-x64.exe", "omp.exe.42.7.bak", false, true],
+		["omp-windows-x64.exe", ".omp.old.0123456789abcdef0123456789abcdef.exe", false, true],
+		["omp-windows-x64.exe", ".omp.tmp.123.0123456789abcdef0123456789abcdef.exe", true, false],
 	])("preserves %s with running %s when stdin=%s stdout=%s", async (targetName, imageName, stdin, stdout) => {
-		const dir = await makeTempDir();
+		const root = await makeTempDir();
+		const dir = path.join(root, "Bin");
+		const caseAlias = path.join(root, "BIN");
+		const otherCaseDir = path.join(root, "bin");
+		const windowsHost = process.platform === "win32";
+		await fs.mkdir(dir);
 		const targetPath = path.join(dir, targetName);
-		const executablePath = path.join(dir, imageName);
+		const executablePath = path.join(imageName === "OMP.EXE" ? caseAlias : dir, imageName);
+		const realpath = nodeFs.realpathSync.native;
+		const canonical = realpath(dir);
+		const paths: { native(path: string): string } = nodeFs.realpathSync;
+		spyOn(paths, "native").mockImplementation(p => {
+			// Emulate distinct NTFS directories differing only in case; Windows resolves the ordinary case alias.
+			if (p === otherCaseDir) return path.join(path.dirname(canonical), "bin");
+			if (!windowsHost && p === caseAlias) return canonical;
+			return realpath(p);
+		});
+		const pid = process.pid + 1;
+		const unrelatedPaths = [
+			path.join(dir, "other.exe"),
+			path.join(dir, ".omp.old.notes.exe"),
+			path.join(dir, ".omp.tmp.123.invalid.exe"),
+			path.join(dir, "omp.exe.config.bak"),
+			path.join(otherCaseDir, imageName),
+		];
 		spyOn(windowsProgram, "windowsSystemProgram").mockReturnValue("powershell.exe");
 		const { spy: powershell } = spySpawn(() =>
-			fakeProcess(JSON.stringify([{ ProcessId: 4242, ExecutablePath: executablePath }])),
+			fakeProcess(
+				JSON.stringify([
+					{ ProcessId: process.pid, ExecutablePath: targetPath },
+					{ ProcessId: pid, ExecutablePath: executablePath },
+					...unrelatedPaths.map((ExecutablePath, index) => ({ ProcessId: pid + index + 1, ExecutablePath })),
+				]),
+			),
 		);
-		const questions = answerReplacementPrompts("y");
+		const questions = answerReplacementPrompts("n");
 
 		await withPlatform("win32", () =>
 			withUpdateTty(stdin, stdout, async () => {
@@ -1646,8 +1678,12 @@ describe("update-cli binary replacement", () => {
 		);
 
 		expect(powershell).toHaveBeenCalledTimes(1);
-		expect(questions).toEqual([]);
-		expect(logSpy.mock.calls.some(([message]) => String(message).includes(`4242: ${executablePath}`))).toBe(true);
+		expect(questions).toHaveLength(stdin && stdout ? 1 : 0);
+		const listed = logSpy.mock.calls
+			.map(([message]) => String(message))
+			.filter(message => message.includes("Running omp process"));
+		expect(listed).toHaveLength(1);
+		expect(listed[0]).toContain(`${pid}: ${executablePath}`);
 		expect(await Bun.file(targetPath).text()).toBe("old");
 	});
 

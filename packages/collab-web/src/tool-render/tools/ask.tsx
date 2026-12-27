@@ -106,8 +106,8 @@ function Summary({ args, result }: ToolRenderProps): ReactNode {
 function Body({ args, result }: ToolRenderProps): ReactNode {
 	const details = detailsRecord(result);
 	const answers = answersOf(details);
-	if (answers?.length) {
-		const notes = notesOf(details);
+	const notes = notesOf(details);
+	if (answers) {
 		return (
 			<>
 				<div className="tv-list">
@@ -137,7 +137,6 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 			</>
 		);
 	}
-	// A timeout with no answers still carries the outcome text.
 	if (result) return <ResultText result={result} maxLines={10} />;
 	const html = str(args.html);
 	if (html === null) return <InvalidArg what="html" />;

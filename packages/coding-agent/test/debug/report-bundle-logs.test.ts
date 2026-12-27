@@ -12,9 +12,10 @@ import {
 	createReportBundle,
 	type ReportBundleOptions,
 } from "@oh-my-pi/pi-coding-agent/debug/report-bundle";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getConfigRootDir, logger, setAgentDir } from "@oh-my-pi/pi-utils";
 import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import { cleanupTempDirs, tempDir } from "../helpers/tcodingagen38";
@@ -137,6 +138,62 @@ describe("report bundle logs", () => {
 		expect(logMessages(await text("logs.txt"))).toEqual(["before fallback", "after fallback"]);
 	});
 
+	it("keeps focused and parked subagent logs scoped when /new replaces an unsaved session", async () => {
+		const root = await isolatedRoot();
+		const timestamp = recordTime(12);
+		const registry = new AgentRegistry();
+		const manager = SessionManager.inMemory(root);
+		const previous = manager.getSessionId();
+		registry.register({
+			id: MAIN_AGENT_ID,
+			displayName: MAIN_AGENT_ID,
+			kind: "main",
+			sessionFile: null,
+			session: {
+				instanceKey: "live-main",
+				sessionManager: { getSessionId: () => manager.getSessionId() },
+			} as AgentSessionHandle,
+		});
+		const registerChild = (id: string, rootSessionId: string, parentId = MAIN_AGENT_ID) => {
+			registry.register({
+				id,
+				displayName: id,
+				kind: "sub",
+				parentId,
+				parentSessionKey: parentId === MAIN_AGENT_ID ? "live-main" : `live-${parentId}`,
+				sessionFile: null,
+				history: { rootSessionId },
+				session: {
+					instanceKey: `live-${id}`,
+					sessionManager: { getSessionId: () => id },
+				} as AgentSessionHandle,
+			});
+		};
+		registerChild("child", previous);
+		registerChild("nested", previous, "child");
+		registry.detachSession("nested");
+		registry.setStatus("nested", "parked");
+
+		const line = (message: string, sessionId?: string) => `${JSON.stringify({ timestamp, message, sessionId })}\n`;
+		const previousLogs =
+			line("shared") + line("previous main", previous) + line("child", "child") + line("nested", "nested");
+		await writeLog(root, "warn_omp.log", previousLogs);
+
+		const wholeTree = await createDebugLogSource({ sessionId: previous }, registry);
+		expect(logMessages(await wholeTree.getInitialText())).toEqual(["shared", "previous main", "child", "nested"]);
+
+		// /new resets the manager's session id without replacing the registered main instance.
+		await manager.newSession();
+		const current = manager.getSessionId();
+		registerChild("new-child", current);
+		await writeLog(root, "warn_omp.log", previousLogs + line("new main", current) + line("new child", "new-child"));
+
+		const afterNew = await createDebugLogSource({ sessionId: current }, registry);
+		expect(logMessages(await afterNew.getInitialText())).toEqual(["shared", "new main", "new child"]);
+		const focused = await createDebugLogSource({ sessionId: "child" }, registry);
+		expect(logMessages(await focused.getInitialText())).toEqual(["shared", "child", "nested"]);
+	});
+
 	it("redacts and merges archived records even when another log location or file cannot be read", async () => {
 		const root = await isolatedRoot();
 		const broken = path.join(root, "bad-logs");
@@ -179,7 +236,7 @@ describe("report bundle logs", () => {
 				log(message),
 			);
 		}
-		const source = await createDebugLogSource(sessionFile);
+		const source = await createDebugLogSource({ sessionFile });
 		const { text } = await bundle({ sessionFile });
 		expect(logMessages(await source.getInitialText())).toEqual(["our error"]);
 		expect(logMessages(await text("session-logs.txt"))).toEqual(["our error"]);
@@ -210,6 +267,7 @@ describe("report bundle logs", () => {
 			path.join(root, "session-main", "0-Worker.jsonl"),
 			'{"type": "session", "version": 3, "id": "sub-session", "cwd": "/"}\n',
 		);
+		await Bun.write(path.join(root, "session-main", "1-Broken.jsonl"), '{"type":"message","id":"broken-session"}\n');
 		// A JSONL artifact that is no subagent transcript names a session that is not ours.
 		await Bun.write(
 			path.join(root, "session-main", "local", "copied.jsonl"),
@@ -221,9 +279,13 @@ describe("report bundle logs", () => {
 			record("main early", "main-session"),
 			record("subagent early", "sub-session"),
 			record("other session", "other-session", recordTime(15)),
+			record("broken transcript's session", "broken-session", recordTime(15)),
 			record("copied artifact's session", "copied-session", recordTime(15)),
 			record("nested only", undefined).replace("}", ',"detail":{"sessionId":"main-session"}}'),
 			record("main yesterday", "main-session", recordTime(14, 1)),
+			record("other session yesterday", "other-session", recordTime(15, 1)),
+			record("only other session that day", "other-session", recordTime(16, 2)),
+			record("subagent three days ago", "sub-session", recordTime(14, 3)),
 			...Array.from({ length: 1100 }, (_, i) => record(`filler ${i}`, undefined, recordTime(13))),
 			record("main late", "main-session", recordTime(15)),
 		];
@@ -244,6 +306,19 @@ describe("report bundle logs", () => {
 		expect(recent).not.toContain("other session");
 		expect(recent).not.toContain("copied artifact's session");
 		expect(logMessages(await text("session-logs.txt"))).toEqual(["main early", "subagent early", "main late"]);
+
+		const source = await createDebugLogSource({ sessionFile });
+		const current = logMessages(await source.getInitialText());
+		expect(current).toContain("main early");
+		expect(current).toContain("subagent early");
+		expect(current).toContain("nested only");
+		expect(current).toContain("main late");
+		expect(current).not.toContain("other session");
+		expect(current).not.toContain("broken transcript's session");
+		expect(current).not.toContain("copied artifact's session");
+		expect(logMessages(await source.loadOlderLogs())).toEqual(["main yesterday"]);
+		expect(logMessages(await source.loadOlderLogs())).toEqual(["subagent three days ago"]);
+		expect(source.hasOlderLogs()).toBe(false);
 	});
 
 	it("bounds report source tails and the session summary by UTF-8 bytes without losing the next valid record", async () => {

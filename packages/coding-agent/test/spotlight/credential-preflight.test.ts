@@ -1,12 +1,14 @@
 import { Database } from "bun:sqlite";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { STREAM_AUTH_PROVIDER } from "@oh-my-pi/pi-wire";
 import { Settings } from "../../src/config/settings";
 import type { AgentStorageApi } from "../../src/session/agent-storage";
 import { AuthStorage, SqliteAuthCredentialStore } from "../../src/session/auth-storage";
 import { spotlightSessionAccess } from "../../src/spotlight/access";
-import { SPOTLIGHT_CLOUD_ORIGIN, SpotlightClient, spotlightAccess } from "../../src/spotlight/client";
+import { PLAN_RECHECK_MS, SPOTLIGHT_CLOUD_ORIGIN, SpotlightClient, spotlightAccess } from "../../src/spotlight/client";
 import { peekStencilAuth } from "../../src/stencil/credential";
+import { asGlobalFetch } from "../helpers/fetch-mock";
 import { saveEnv } from "../helpers/t-coding-agen-41";
 
 const CLOUD_ISSUER = "https://auth.stencil.so";
@@ -189,4 +191,208 @@ describe("Spotlight Cloud credential preflight", () => {
 			expect(spotlightSessionAccess(settings, auth, "anthropic", {})).toBe("granted");
 		});
 	});
+
+	test.each(["probe", "rank"])("a later Cloud login recovers from 402 on the next %s after payment", async trigger => {
+		const forbidden = jwt(CLOUD_ISSUER, "forbidden-account");
+		const paid = jwt(CLOUD_ISSUER, "paying-account");
+		await withLogins([forbidden, paid], async (auth, storage) => {
+			const settings = Settings.isolated(
+				{ "spotlight.experiment.enabled": true, "spotlight.url": CLOUD_SPOTLIGHT_URL },
+				{ storage },
+			);
+			const seen: string[][] = [];
+			let subscribed = false;
+			const recheckStarted = Promise.withResolvers<void>();
+			const client = new SpotlightClient({
+				url: CLOUD_SPOTLIGHT_URL,
+				timeoutMs: 1_000,
+				credentialStorage: auth,
+				storage,
+				fetch: (async (_input: string | URL | Request, init?: RequestInit) => {
+					const token = new Headers(init?.headers).get("authorization")!.slice("Bearer ".length);
+					seen.push([init!.method!, token]);
+					if (token === forbidden) return Response.json({ error: "forbidden" }, { status: 403 });
+					if (!subscribed) return Response.json({ error: "plan_required" }, { status: 402 });
+					if (init?.method === "GET") {
+						recheckStarted.resolve();
+						return new Response(null, { status: 204 });
+					}
+					return Response.json({ answers: { q: { scores: [1] } }, usage: { input_tokens: 1 } });
+				}) as unknown as typeof fetch,
+			});
+			const rank = () => client.rank({ state: {}, source: "test", items: ["line"], questions: { q: "probe" } });
+			const start = Date.now();
+			await client.probeAccess();
+			await client.probeAccess();
+			expect(spotlightSessionAccess(settings, auth, "anthropic", {})).toBe("unavailable");
+			await expect(rank()).rejects.toMatchObject({ status: 403 });
+			expect(seen).toEqual([
+				["GET", forbidden],
+				["GET", paid],
+			]);
+
+			subscribed = true;
+			const clock = spyOn(Date, "now").mockReturnValue(start + PLAN_RECHECK_MS + 1_000);
+			try {
+				expect(spotlightSessionAccess(settings, auth, "anthropic", {})).toBe("unknown");
+				if (trigger === "rank") {
+					await expect(rank()).rejects.toMatchObject({ status: 403 });
+					await recheckStarted.promise; // The ranking itself must start B's GET.
+				}
+				await client.probeAccess();
+				expect(spotlightSessionAccess(settings, auth, "anthropic", {})).toBe("granted");
+				expect((await rank()).scores).toEqual({ q: [1] });
+				expect(seen.slice(2)).toEqual([
+					["GET", paid],
+					["POST", paid],
+				]);
+			} finally {
+				clock.mockRestore();
+			}
+		});
+	});
+
+	test("infrequent checks recover a paid second login even when both logins are always due", async () => {
+		const first = jwt(CLOUD_ISSUER, "unpaid");
+		const second = jwt(CLOUD_ISSUER, "resubscribed");
+		await withLogins([first, second], async (auth, storage) => {
+			let paid = false;
+			const client = new SpotlightClient({
+				url: CLOUD_SPOTLIGHT_URL,
+				timeoutMs: 1_000,
+				credentialStorage: auth,
+				storage,
+				fetch: asGlobalFetch((_input, init) =>
+					paid && new Headers(init?.headers).get("authorization") === `Bearer ${second}`
+						? new Response(null, { status: 204 })
+						: Response.json({ error: "plan_required" }, { status: 402 }),
+				),
+			});
+			const start = Date.now();
+			const clock = spyOn(Date, "now").mockReturnValue(start);
+			try {
+				await client.probeAccess();
+				await client.probeAccess();
+				paid = true;
+				for (const round of [1, 2]) {
+					clock.mockReturnValue(start + round * (PLAN_RECHECK_MS + 1));
+					await client.probeAccess();
+				}
+				expect(await rank(auth, storage)).toEqual([`Bearer ${second}`]);
+			} finally {
+				clock.mockRestore();
+			}
+		});
+	});
+
+	test("ranks with the usable login without waiting for a prior login's due payment check", async () => {
+		const rechecking = jwt(CLOUD_ISSUER, "rechecking-account");
+		const usable = jwt(CLOUD_ISSUER, "usable-account");
+		await withLogins([rechecking, usable], async (auth, storage) => {
+			const settings = Settings.isolated(
+				{ "spotlight.experiment.enabled": true, "spotlight.url": CLOUD_SPOTLIGHT_URL },
+				{ storage },
+			);
+			const rankers: string[] = [];
+			const recheck = Promise.withResolvers<Response>();
+			const recheckStarted = Promise.withResolvers<RequestInit>();
+			let subscribed = false;
+			const client = new SpotlightClient({
+				url: CLOUD_SPOTLIGHT_URL,
+				timeoutMs: 1_000,
+				credentialStorage: auth,
+				storage,
+				fetch: (async (_input: string | URL | Request, init?: RequestInit) => {
+					const token = new Headers(init?.headers).get("authorization")!.slice("Bearer ".length);
+					if (init?.method === "GET") {
+						if (token === usable) return new Response(null, { status: 204 });
+						if (!subscribed) return Response.json({ error: "plan_required" }, { status: 402 });
+						recheckStarted.resolve(init);
+						return recheck.promise;
+					}
+					rankers.push(token);
+					return Response.json({ answers: { q: { scores: [1] } }, usage: { input_tokens: 1 } });
+				}) as unknown as typeof fetch,
+			});
+			const rank = () => client.rank({ state: {}, source: "test", items: ["line"], questions: { q: "probe" } });
+			const start = Date.now();
+			await client.probeAccess();
+			await client.probeAccess();
+			subscribed = true;
+			const clock = spyOn(Date, "now").mockReturnValue(start + PLAN_RECHECK_MS + 1_000);
+			try {
+				expect(spotlightSessionAccess(settings, auth, "anthropic", {})).toBe("granted");
+				expect((await rank()).scores).toEqual({ q: [1] });
+				expect(rankers).toEqual([usable]);
+				expect((await recheckStarted.promise).body).toBeUndefined();
+
+				recheck.resolve(new Response(null, { status: 204 }));
+				await client.probeAccess();
+				await rank();
+				expect(rankers).toEqual([usable, rechecking]);
+			} finally {
+				recheck.resolve(new Response(null, { status: 204 }));
+				clock.mockRestore();
+			}
+		});
+	});
+
+	test.each([false, true])(
+		"cold-probes the available login without awaiting a due recheck (running: %s)",
+		async running => {
+			const old = jwt(CLOUD_ISSUER, "slow-payment-check");
+			const next = jwt(CLOUD_ISSUER, "cold-usable-account");
+			await withLogins([old, next], async (auth, storage) => {
+				using dir = TempDir.createSync("omp-spotlight-probes-");
+				const release = Promise.withResolvers<void>();
+				const checkingOld = Promise.withResolvers<void>();
+				const firstProbe = Promise.withResolvers<string>();
+				let rechecking = false;
+				const options = {
+					url: CLOUD_SPOTLIGHT_URL,
+					timeoutMs: 1_000,
+					storage,
+					probeLockPath: dir.join("spotlight-access"),
+					fetch: (async (_input: string | URL | Request, init?: RequestInit) => {
+						const token = new Headers(init?.headers).get("authorization")!.slice("Bearer ".length);
+						if (!rechecking) return Response.json({ error: "plan_required" }, { status: 402 });
+						firstProbe.resolve(token);
+						if (token === old) {
+							checkingOld.resolve();
+							await release.promise;
+						}
+						return new Response(null, { status: 204 });
+					}) as unknown as typeof fetch,
+				};
+				const oldClient = new SpotlightClient({
+					...options,
+					credential: { resolve: async () => old, close() {} } as never,
+				});
+				const client = new SpotlightClient({ ...options, credentialStorage: auth });
+				const start = Date.now();
+				await oldClient.probeAccess();
+				rechecking = true;
+				const clock = spyOn(Date, "now").mockReturnValue(start + PLAN_RECHECK_MS + 1_000);
+				let pastProbe: Promise<void> | undefined;
+				let currentProbe: Promise<void> | undefined;
+				try {
+					if (running) {
+						pastProbe = oldClient.probeAccess();
+						await checkingOld.promise;
+					}
+					currentProbe = client.probeAccess();
+					if (!running) expect(await firstProbe.promise).toBe(next);
+					await currentProbe;
+					expect(spotlightAccess(CLOUD_SPOTLIGHT_URL, next, storage)).toBe("granted");
+					expect(spotlightAccess(CLOUD_SPOTLIGHT_URL, old, storage)).toBe("unknown");
+					await checkingOld.promise;
+				} finally {
+					release.resolve();
+					await currentProbe;
+					await (pastProbe ?? oldClient.probeAccess());
+					clock.mockRestore();
+				}
+			});
+		},
+	);
 });

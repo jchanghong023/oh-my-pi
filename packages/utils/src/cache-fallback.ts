@@ -15,6 +15,25 @@ export function selectedCachePath(target: string): string {
 	return previous && previous === intranetFallbackPath(target) ? previous : target;
 }
 
+/** Find a complete cache without starting writes into an empty shared directory. */
+export async function findReadyCachePath(
+	target: string,
+	isReady: (target: string) => Promise<boolean>,
+): Promise<string | undefined> {
+	const fallback = intranetFallbackPath(target);
+	if (!fallback) return (await isReady(target)) ? target : undefined;
+	async function probe(candidate: string): Promise<boolean> {
+		try {
+			return await isReady(candidate);
+		} catch (error) {
+			if (isIntranetStorageError(error)) return false;
+			throw error;
+		}
+	}
+	if (await probe(target)) return target;
+	return (await probe(fallback)) ? fallback : undefined;
+}
+
 function alternate(target: string, error: unknown): string {
 	if (!isIntranetStorageError(error)) throw error;
 	const fallback = intranetFallbackPath(target);

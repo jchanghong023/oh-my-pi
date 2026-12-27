@@ -377,13 +377,14 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		["auth 403", [errorFrame("forbidden", "Forbidden", {}, 403)], false],
 		["rate limit", [errorFrame("rate_limit_exceeded", "Slow down", {}, 429)], false],
 		[
-			"413 after acceptance",
+			"413 after created",
 			[
 				{ type: "response.created", response: { id: "accepted" } },
 				errorFrame(undefined, "Request body too large", {}, 413),
 			],
-			false,
+			true,
 		],
+		["413 with generation evidence", [failedFrame({ status: 413, message: "Request body too large" }, 3)], false],
 		[
 			"413 after output",
 			[
@@ -404,7 +405,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 			expect(requestBudget.rejected).toEqual(remote ? { bytes, incremental: true, remote: true } : undefined);
 			expect(f.chain()).toEqual(["full:1", "resp_1:1"]);
 			expect(f.counts()).toEqual({ ws: 2, upgrades: 1, http: 0 });
-			if (name === "413") {
+			if (name === "413" || name === "413 after created") {
 				expectText(await f.run({ requestBudget: { httpOnly: false } }, f.next(first, "Shorter")), "SHORTER");
 				expect(f.counts()).toEqual({ ws: 3, upgrades: 1, http: 0 });
 				expect(f.chain()).toEqual(["full:1", "resp_1:1", "resp_1:1"]);

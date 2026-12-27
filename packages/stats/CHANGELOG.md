@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Statistics can continue updating when the shared-memory cache becomes read-only during a session.
 - Linux intranet statistics stay separate across configuration roots, even for identically named profiles. If shared memory is unavailable, statistics rebuild from chats in the persistent profile directory.
 - Paid frustration-analysis results survive clearing shared memory or switching network modes. Archiving sessions removes their usage from all of the profile's active and fallback statistics stores.
 - Gain dashboard snapcompact savings no longer mix between intranet configuration roots that share a profile name.

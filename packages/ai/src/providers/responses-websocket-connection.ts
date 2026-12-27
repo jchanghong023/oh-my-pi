@@ -16,7 +16,6 @@ import {
 	toWebSocketHeaders,
 } from "../utils/websocket";
 import { hasOpenAIResponsesGenerationEvidence } from "./openai-request-error";
-import type { ResponseStreamEvent } from "./openai-responses-wire";
 
 export type ResponsesWebSocketTransportErrorReason =
 	| "closed"
@@ -144,9 +143,16 @@ function confirmsBodyTooLarge(detail: unknown): boolean {
 	);
 }
 
+const RESPONSE_PRELUDE_TYPES = {
+	"response.created": true,
+	"response.queued": true,
+	"response.in_progress": true,
+	"response.metadata": true,
+	"codex.response.metadata": true,
+} as const;
+
 function isSizeRefusalFrame(frame: Record<string, unknown>): boolean {
 	if (frame.type !== "error" && frame.type !== "response.failed") return false;
-	if (hasOpenAIResponsesGenerationEvidence(frame as unknown as ResponseStreamEvent)) return false;
 	const nested = frame.type === "response.failed" && isRecord(frame.response) ? frame.response.error : frame.error;
 	const status = extractHttpStatusFromError(frame) ?? extractHttpStatusFromError(nested);
 	return (
@@ -156,13 +162,17 @@ function isSizeRefusalFrame(frame: Record<string, unknown>): boolean {
 	);
 }
 
-function isEarlySizeRefusal(error: Error, closedError: ResponsesWebSocketTransportError | undefined): boolean {
+function isEarlySizeRefusal(
+	error: Error,
+	closedError: ResponsesWebSocketTransportError | undefined,
+	allowUnexplainedClose: boolean,
+): boolean {
 	if (!(error instanceof ResponsesWebSocketTransportError)) return false;
 	const event = error.cause;
 	if (error === closedError && error.reason === "closed" && isRecord(event)) {
 		if (event.code === 1009) return true;
 		const reason = typeof event.reason === "string" ? event.reason.trim() : "";
-		if (!reason) return !event.code || event.code === 1005 || event.code === 1006;
+		if (!reason) return allowUnexplainedClose && (!event.code || event.code === 1005 || event.code === 1006);
 		const detail = { message: reason };
 		const status = extractHttpStatusFromError(detail);
 		return status === 413 || (status === 403 && confirmsBodyTooLarge(detail));
@@ -571,6 +581,7 @@ export class ResponsesWebSocketConnection {
 				if (exchange.more) for (const frame of exchange.more) this.sendControl(frame);
 			}
 			const serialized = "send" in exchange ? exchange.serialized : undefined;
+			let canRejectForSize = serialized?.oversizedAppendBudget !== undefined;
 			let sawFirstEvent = false;
 			let lastProgressAt = Date.now();
 			let lastProgressEventType: string | undefined;
@@ -600,10 +611,10 @@ export class ResponsesWebSocketConnection {
 				const next = await this.#nextMessage(timeoutMs, reason, phase);
 				if (next instanceof Error) {
 					if (
+						canRejectForSize &&
 						serialized?.oversizedAppendBudget &&
-						!sawFirstEvent &&
 						!signal?.aborted &&
-						isEarlySizeRefusal(next, this.#closedError)
+						isEarlySizeRefusal(next, this.#closedError, !sawFirstEvent)
 					) {
 						recordSizeRefusal(serialized.oversizedAppendBudget, serialized.bytes, true);
 					}
@@ -637,8 +648,15 @@ export class ResponsesWebSocketConnection {
 					}
 					lastSequence = frameSequence;
 				}
-				if (serialized?.oversizedAppendBudget && !sawFirstEvent && !signal?.aborted && isSizeRefusalFrame(next)) {
-					recordSizeRefusal(serialized.oversizedAppendBudget, serialized.bytes, true);
+				if (canRejectForSize && serialized?.oversizedAppendBudget && !signal?.aborted) {
+					if (hasOpenAIResponsesGenerationEvidence(next)) canRejectForSize = false;
+					else if (isSizeRefusalFrame(next)) {
+						recordSizeRefusal(serialized.oversizedAppendBudget, serialized.bytes, true);
+					} else if (!Object.hasOwn(RESPONSE_PRELUDE_TYPES, eventType)) {
+						// Any other frame may represent generated work. Be conservative
+						// even for output types the caller does not currently process.
+						canRejectForSize = false;
+					}
 				}
 				sawFirstEvent = true;
 				lastEventAt = Date.now();

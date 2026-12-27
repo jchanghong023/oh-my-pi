@@ -3457,9 +3457,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			evalActive: activeToolNames.has("eval"),
 		});
 
-		// Restricted sessions cannot inherit or discover MCP capabilities.
+		// Restricted sessions and PI roots cannot inherit or publish model-facing MCP capabilities.
 		const mcpServers = options.mcpServers;
-		const enableMCP = !restrictToolNames && (options.enableMCP ?? true) && mcpServers?.length !== 0;
+		const enableMCP = !restrictToolNames && !piRoot && (options.enableMCP ?? true) && mcpServers?.length !== 0;
 		// Daemon-hosted MCP servers (see mcp/host/contract.ts). The mode is process
 		// state read whenever a server is attached, so like the shared-LSP mode below
 		// only a session that binds process state holds it, until disposed. Taken
@@ -6602,7 +6602,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				hostMcpServerInstructions = source;
 			},
 			setHostMcpManager: manager => {
-				if (restrictToolNames || mcpServers?.length === 0) return;
+				if (restrictToolNames || piRoot || mcpServers?.length === 0) return;
 				if (manager) {
 					toolSession.mcpManager = scopeMCPManager(manager, mcpServers);
 					toolSession.enableMCP = true;

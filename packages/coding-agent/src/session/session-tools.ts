@@ -3396,13 +3396,19 @@ export class SessionTools {
 		});
 	}
 
-	refreshGoalToolAvailability(): Promise<void> {
+	refreshGoalToolAvailability({ restoredHead = false }: { restoredHead?: boolean } = {}): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
+			if (this.#host.isDisposed()) return;
 			const selected = this.getEnabledToolNames();
-			if (selected.includes("ask") && !this.#host.isDisposed()) {
-				// A pinned wire head must follow the goal mask, not only the live tool table.
-				await this.#applyActiveToolsByName(selected, "goal");
+			if (restoredHead) {
+				const wire = this.#host.agent.wireTools;
+				const hasLiveAsk = this.#host.agent.state.tools.some(tool => tool.name === "ask");
+				if (!wire || wire.tools.some(tool => tool.name === "ask") === hasLiveAsk) return;
+			} else if (!selected.includes("ask")) {
+				return;
 			}
+			// A pinned wire head must follow the goal mask, not only the live tool table.
+			await this.#applyActiveToolsByName(selected, "goal");
 		});
 	}
 

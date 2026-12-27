@@ -901,22 +901,21 @@ async function runInteractiveMode(
 			logger.startRuntimeLogging();
 		}
 	} catch (error) {
-		// Withdraw a room published before startup dialogs, without making
-		// terminal hand-back wait for collaboration cleanup.
-		const shutdownCollab = mode.collabController.shutdown("startup failed").catch(cleanupError => {
+		// Init publishes before startup dialogs: withdraw the room before restoring the terminal.
+		try {
+			await mode.collabController.shutdown("startup failed");
+		} catch (cleanupError) {
 			logger.warn("Failed to stop collaboration after startup failure", { error: String(cleanupError) });
-		});
+		}
 		try {
 			mode.stop();
 		} catch (cleanupError) {
 			logger.warn("Interactive startup cleanup failed", { error: String(cleanupError) });
 		}
-		const handBack = mode.shell.stop().catch(cleanupError => {
+		const cleanup = mode.shell.stop().catch(cleanupError => {
 			logger.warn("Terminal hand-back failed during startup cleanup", { error: String(cleanupError) });
 		});
-		const cleanup = Promise.all([handBack, shutdownCollab]);
 		if (logger.isStarting()) {
-			// Postmortem bounds both teardown and reporting, keeping the original error.
 			postmortem.register("interactive-startup-cleanup", async () => {
 				await cleanup;
 			});

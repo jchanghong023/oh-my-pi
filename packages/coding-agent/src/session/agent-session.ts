@@ -693,7 +693,6 @@ import {
 	extractSessionInit,
 	type SessionClaimHandle,
 	SessionManager,
-	type SessionManagerStateSnapshot,
 } from "./session-manager";
 import { customSessionStorage } from "./session-storage";
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
@@ -12665,10 +12664,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 		);
 		const preflightGeneration = this.#promptGeneration;
+		// Goal settings deliver literal objective text, not model mentions or other input shortcuts.
+		const taskGoalSetting = options?.taskGoalSet !== undefined;
 		const input = await this.#prepareUserInput(
 			expanded.text,
 			expanded.richText,
-			!options?.synthetic && options?.attribution !== "agent",
+			!taskGoalSetting && !options?.synthetic && options?.attribution !== "agent",
 			{ images: options?.images, audios: options?.audios },
 		);
 		if (this.#promptGeneration !== preflightGeneration) {
@@ -12692,11 +12693,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// with the message via prependMessages — not as a separate steer — so the
 		// model sees both in the same turn (#14093). A queued prompt announces only
 		// the aliases it references and nothing queued ahead of it announces.
-		const sessionAgentNotice = options?.synthetic
-			? undefined
-			: this.isStreaming
-				? this.#takeQueuedSessionAgentNotice(expandedText, options?.streamingBehavior)
-				: this.#tools.takeSessionAgentNotice();
+		const sessionAgentNotice =
+			taskGoalSetting || options?.synthetic
+				? undefined
+				: this.isStreaming
+					? this.#takeQueuedSessionAgentNotice(expandedText, options?.streamingBehavior)
+					: this.#tools.takeSessionAgentNotice();
 		const prependNotices = sessionAgentNotice ? [...keywordNotices, sessionAgentNotice] : keywordNotices;
 
 		// Agent-initiated synthetic prompts (auto-continue, plan, reminders) are not user turns.
@@ -14408,15 +14410,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// was in flight and drop a record that would otherwise land in a
 		// different session's queue.
 		const sessionGeneration = this.#sessionGeneration;
+		const interpretUserShortcuts = attribution === "user" && options?.taskGoalSet === undefined;
 		const input =
 			options?.preparedInput ??
-			(await this.#prepareUserInput(text, options?.richText, attribution === "user", {
+			(await this.#prepareUserInput(text, options?.richText, interpretUserShortcuts, {
 				images,
 				audios: options?.audios,
 			}));
 		const richText = input.richText;
 		const notice =
-			!options?.preparedInput && attribution === "user"
+			!options?.preparedInput && interpretUserShortcuts
 				? this.#takeQueuedSessionAgentNotice(input.model, mode)
 				: undefined;
 		const prependMessages = options?.prependMessages ?? (notice ? [notice] : []);
@@ -16856,66 +16859,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#recordActivation(): void {
 		if (this.#agentKind === "main") recordSessionActivation(this.sessionManager);
-	}
-
-	/**
-	 * Put an in-memory session back in place without reading or writing a
-	 * session file. Used when a temporary conversation (one whose file is not
-	 * on disk) leaves a mirrored session: resuming its allocated path would
-	 * start empty, and materializing it would make the temporary conversation
-	 * persistent. `snapshot` was captured with {@link SessionManager.captureState}
-	 * while this session was live; `model` and `thinkingLevel` are the local
-	 * selection captured with it, since a mirror applies the remote selection to
-	 * the agent only.
-	 */
-	async restoreInMemorySession(
-		snapshot: SessionManagerStateSnapshot,
-		options: { model?: Model; thinkingLevel?: ConfiguredThinkingLevel } = {},
-	): Promise<void> {
-		const queued = this.#enterSessionTransition(() => this.restoreInMemorySession(snapshot, options));
-		if (queued) return queued;
-		using _transition = this.#beginSessionTransition();
-		const previousSessionFile = this.sessionFile;
-		this.#maintenance.cancelSpeculation();
-		this.#cancelOwnAsyncJobs();
-		// The mirrored session's provider stream state must not outlive it.
-		this.#closeAllProviderSessions("session restore");
-		this.#freshProviderSessionId = undefined;
-		this.sessionManager.restoreState(snapshot);
-		this.#committedTranscriptGeneration++;
-		// Rebuild checkpoint/rewind runtime state from the restored branch, exactly as
-		// switchSession does; the mirrored conversation's state must not survive.
-		this.#rehydrateCheckpointRewindState();
-		this.#pendingNextTurnMessages = [];
-		this.#pendingExcludedRows = [];
-		this.#scheduledHiddenNextTurnGeneration = undefined;
-		this.#irc.clearPending();
-		// The restored transcript is a new context for asides and held messages:
-		// one prepared for the mirrored session drops instead of landing here.
-		this.#sessionGeneration++;
-		// Restore the local selection the mirror overwrote on the agent. The
-		// thinking selector is restored without journaling a change entry: the
-		// restored transcript must stay exactly what the temporary conversation had.
-		if (options.model) this.agent.setModel(options.model);
-		this.#models.restoreThinkingLevel(options.thinkingLevel);
-		this.#syncAgentSessionId();
-		this.#memory.rekeyForCurrentSessionId();
-		await this.#secrets.load(this.sessionManager.getBranch());
-		// Rebuild without persisting: a temporary conversation stays off disk.
-		this.agent.replaceMessages(this.buildDisplaySessionContext().messages);
-		this.#todo.syncFromBranch();
-		this.#scheduledPrompts.reload();
-		this.#syncBranchRegistries();
-		this.#advisors.resetSessionState({ preserveCost: true });
-		this.#advisors.reattachRecorderFeeds();
-		if (this.#extensionRunner) {
-			await this.#extensionRunner.emit({ type: "session_switch", reason: "resume", previousSessionFile });
-		}
-		try {
-			await this.#sessionSwitchReconciler?.();
-		} catch (error) {
-			logger.warn("Failed to reconcile session mode after in-memory restore", { error: String(error) });
-		}
 	}
 
 	/**
@@ -19480,8 +19423,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model?: Model;
 			/** Keep the current model without restoring the target's (collab replicas mirror the host's model). */
 			keepModel?: boolean;
-			/** Observe the settled outgoing session after pending writes flush, before the target is loaded. */
-			onOutgoingSession?: (snapshot: SessionManagerStateSnapshot) => void;
 			/**
 			 * Receives the model fallback warning before committing, instead of a
 			 * `notice` event; for hosts that re-render the transcript after switching.
@@ -19606,7 +19547,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let freshDefaults = false;
 		let undoModelSettings: (() => Promise<void>) | undefined;
 		try {
-			options?.onOutgoingSession?.(previousSessionState);
 			if (switchingToDifferentSession) {
 				// Stop and settle in-flight advisors while the old-session feeds can
 				// still observe message_end, then mute before swapping files.
@@ -19650,13 +19590,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#syncAgentSessionId(undefined, false);
 			this.#memory.rekeyForCurrentSessionId();
 
-			// A collab replica only mirrors the host's selection on the agent; leave local preset settings alone.
 			// Judged on the target's settings: its project decides how its transcript opens.
-			freshDefaults = switchingToDifferentSession && !options?.preserveLocalCwd && this.#startsTranscriptsFresh();
-			if (this.#agentKind === "main" && !options?.preserveLocalCwd) undoModelSettings = this.#modelSettingsUndo();
+			freshDefaults = switchingToDifferentSession && this.#startsTranscriptsFresh();
+			if (this.#agentKind === "main") undoModelSettings = this.#modelSettingsUndo();
 			if (freshDefaults) {
 				await this.#restoreLaunchModelState(this.sessionManager.getModelPreset());
-			} else if (this.#agentKind === "main" && !options?.preserveLocalCwd) {
+			} else if (this.#agentKind === "main") {
 				// The target's own model preset decides its roles; one recorded before presets keeps the live one.
 				if (switchingToDifferentSession) this.#releaseTranscriptRoleEdits();
 				const recorded = this.sessionManager.getModelPreset();
@@ -19923,7 +19862,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#releaseTtsrReservations(previousFollowUpMessages);
 		this.#releaseHeldQueuedMessages([...previousSteeringMessages, ...previousFollowUpMessages]);
 		this.#persistRebuiltEvalStateContext(this.agent.state.messages);
-		if (!options?.preserveLocalCwd) this.#recordModelPreset();
+		this.#recordModelPreset();
 		if (switchingToDifferentSession || didReloadConversationChange) {
 			this.#clearSessionScopedToolState({ sameSession: !switchingToDifferentSession });
 			this.#prunedTerminalFailure = undefined;
@@ -19942,6 +19881,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#restartHeads();
 		try {
+			// A pause without a turn leaves the last persisted head masked. Restore
+			// the goal's ask policy after adopting that head, even while it is warm.
+			if (this.#goalModeState?.goal.origin === "goal-autopilot") {
+				await this.#tools.refreshGoalToolAvailability({ restoredHead: true });
+			}
 			await this.proposeHeadRefresh();
 		} catch (refreshErr) {
 			logger.warn("Failed to refresh system prompt after session switch", {

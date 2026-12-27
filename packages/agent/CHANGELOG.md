@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- Bedrock agents can now deliver their final budget report without being offered another tool call.
 - Request telemetry now shows the thinking effort actually used after queued input changes it.
 - Queued input withdrawn during request preparation no longer reaches the model or transcript, and other messages in the batch are prepared again with only the input still being delivered.
 - Replacing pending queues from a preview snapshot now cancels only uncommitted claims, keeping already-dequeued deliveries tracked so withdrawn messages never send and aborted deliveries return to the queue.

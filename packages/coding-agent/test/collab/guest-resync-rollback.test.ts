@@ -109,14 +109,3 @@ describe("collab guest resync rollback", () => {
 		expect(ctx.shell.transcript.blocks()).toEqual(expect.arrayContaining([pending.block, displaceable.block]));
 	});
 });
-
-describe("collab guest join boundary", () => {
-	it("refuses a link join during compaction before adopting the replica", async () => {
-		const switchSession = mock(async () => true);
-		const ctx = guestContext({ session: { isCompacting: true, switchSession } });
-		const room = await welcomingRoom("join-compacting-room");
-
-		await expect(new CollabGuestLink(ctx).join(room.link)).rejects.toThrow("retry when compaction finishes");
-		expect(switchSession).not.toHaveBeenCalled();
-	});
-});

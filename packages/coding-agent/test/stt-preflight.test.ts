@@ -8,7 +8,13 @@ import * as asrClient from "@oh-my-pi/pi-coding-agent/stt/asr-client";
 import * as downloader from "@oh-my-pi/pi-coding-agent/stt/downloader";
 import { STTController, type STTControllerDependencies } from "@oh-my-pi/pi-coding-agent/stt/stt-controller";
 import { getTinyModelsCacheDir, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
-import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
+import { cfgProvidersTinyModelDtype } from "../src/session/settings";
+import {
+	beginSettingsTest,
+	restoreEnvValue,
+	restoreSettingsTestState,
+	type SettingsTestState,
+} from "./helpers/settings-test-state";
 
 const WHISPER_BASE_REPO = "onnx-community/whisper-base";
 const NEMOTRON_REPO = "csukuangfj2/sherpa-onnx-nemotron-speech-streaming-en-0.6b-160ms-int8-2026-04-25";
@@ -32,6 +38,7 @@ describe("isSttModelCached completeness", () => {
 
 	beforeEach(async () => {
 		state = beginSettingsTest();
+		restoreEnvValue("PI_TINY_DTYPE", undefined);
 		tmp = await fs.mkdtemp(path.join(os.tmpdir(), "omp-stt-cache-"));
 		setAgentDir(tmp);
 		cacheDir = getTinyModelsCacheDir();
@@ -46,7 +53,7 @@ describe("isSttModelCached completeness", () => {
 		{
 			model: "whisper-base",
 			repo: WHISPER_BASE_REPO,
-			files: ["config.json", "onnx/encoder_model.onnx", "onnx/decoder_model_merged.onnx"],
+			files: ["config.json", "onnx/encoder_model_quantized.onnx", "onnx/decoder_model_merged_quantized.onnx"],
 		},
 		{
 			model: ONLINE,
@@ -64,6 +71,20 @@ describe("isSttModelCached completeness", () => {
 			expect(await downloader.isSttModelCached(model)).toBe(false);
 			await fs.rename(`${cached}.part`, cached);
 		}
+	});
+
+	it("uses the configured Whisper precision, with the environment taking precedence", async () => {
+		await Settings.init({ inMemory: true });
+		cfgProvidersTinyModelDtype.set(settings, "fp16");
+		const dir = path.join(cacheDir, WHISPER_BASE_REPO);
+		await touch(path.join(dir, "config.json"));
+		await touch(path.join(dir, "onnx", "encoder_model_fp16.onnx"));
+		await touch(path.join(dir, "onnx", "decoder_model_merged_quantized.onnx"));
+		expect(await downloader.isSttModelCached("whisper-base")).toBe(false);
+		await touch(path.join(dir, "onnx", "decoder_model_merged_fp16.onnx"));
+		expect(await downloader.isSttModelCached("whisper-base")).toBe(true);
+		restoreEnvValue("PI_TINY_DTYPE", "q8");
+		expect(await downloader.isSttModelCached("whisper-base")).toBe(false);
 	});
 });
 

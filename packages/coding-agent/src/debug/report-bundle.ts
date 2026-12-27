@@ -20,9 +20,10 @@ import {
 } from "@oh-my-pi/pi-utils/dirs";
 import { isLegacyRuntimeLog } from "@oh-my-pi/pi-utils/logger/runtime-files";
 import { JSONL_SUFFIX } from "../advisor/transcript-names";
+import { AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
 import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
 import { readSessionHeaderId } from "../session/session-loader";
-import { collectSubSessions, isSubSessionTranscriptName } from "../session/sub-sessions";
+import { isSubSessionTranscriptName, listSubSessionFiles } from "../session/sub-sessions";
 import { type AgentDebugSnapshot, formatAgentSnapshots, rawSseFileName } from "./agents";
 import type { CpuProfile, MemoryStats } from "./profiler";
 import { collectSystemInfo, sanitizeEnv } from "./system-info";
@@ -213,13 +214,18 @@ async function addDirectoryToArchive(
  * Ids of the session and its subagents, found the way `/export` finds subagent
  * transcripts, so other JSONL artifacts never pull in an unrelated session.
  */
-async function collectSessionIds(sessionFile: string | undefined): Promise<Set<string>> {
+async function collectSessionIds(
+	sessionFile: string | undefined,
+	sessionId?: string,
+): Promise<Set<string> | undefined> {
+	if (!sessionFile) return;
 	const ids = new Set<string>();
-	if (!sessionFile) return ids;
-	const ownId = await readSessionHeaderId(sessionFile).catch(() => undefined);
+	const ownId = sessionId ?? (await readSessionHeaderId(sessionFile).catch(() => undefined));
 	if (ownId) ids.add(ownId);
-	const subSessions = await collectSubSessions(sessionFile).catch(() => ({}));
-	for (const sub of Object.values(subSessions)) if (sub.header) ids.add(sub.header.id);
+	for (const { file } of await listSubSessionFiles(sessionFile).catch(() => [])) {
+		const id = await readSessionHeaderId(file).catch(() => undefined);
+		if (id !== undefined) ids.add(id);
+	}
 	return ids;
 }
 
@@ -400,6 +406,11 @@ function logText(records: TimedLogLine[], warning?: string): string {
 	return lines.join("\n");
 }
 
+/** Profile-wide records are shared; tagged records must belong to the viewed session or its subagents. */
+function includesLogRecord(record: TimedLogLine, sessionIds: ReadonlySet<string> | undefined): boolean {
+	return !sessionIds || typeof record.sessionId !== "string" || sessionIds.has(record.sessionId);
+}
+
 async function collectSameDayLogs(sessionFile: string | undefined): Promise<{ tails: string; sessionLines: string }> {
 	const sessionIds = await collectSessionIds(sessionFile);
 	const locations = await listLogFiles(sessionFile);
@@ -411,10 +422,9 @@ async function collectSameDayLogs(sessionFile: string | undefined): Promise<{ ta
 	for (const file of locations.files) {
 		const recent = new RecentLogLines(1000);
 		const read = await scanLogFile(file, seen, (record, day) => {
-			if (day !== today) return;
-			const inSession = typeof record.sessionId === "string" && sessionIds.has(record.sessionId);
-			if (inSession) session.add(record);
-			if (!sessionFile || typeof record.sessionId !== "string" || inSession) recent.add(record);
+			if (day !== today || !includesLogRecord(record, sessionIds)) return;
+			recent.add(record);
+			if (sessionIds && typeof record.sessionId === "string") session.add(record);
 		});
 		incomplete ||= !read;
 		for (const record of recent.records()) tails.push(record);
@@ -426,7 +436,43 @@ async function collectSameDayLogs(sessionFile: string | undefined): Promise<{ ta
 	};
 }
 
-export async function createDebugLogSource(sessionFile?: string): Promise<DebugLogSource> {
+function liveSessionIds(sessionId: string, registry: AgentRegistryApi): Set<string> {
+	const ids = new Set([sessionId]);
+	const bySessionKey = new Map<string, { id: string; parentKey?: string; rootId?: string }>();
+	for (const ref of registry.list()) {
+		const instanceKey = ref.session?.instanceKey ?? ref.detachedSessionIdentity?.instanceKey;
+		const id = ref.session?.sessionManager.getSessionId() ?? ref.detachedSessionIdentity?.id;
+		if (instanceKey === undefined || id === undefined) continue;
+		const rootId = ref.history?.rootSessionId ?? (ref.kind === "main" ? id : undefined);
+		bySessionKey.set(instanceKey, { id, parentKey: ref.parentSessionKey, rootId });
+		// Root ownership remains accurate even after a nested agent's parent has detached.
+		if (rootId === sessionId) ids.add(id);
+	}
+	// Follow spawners by instance identity, but /new can reuse an instance for a different root.
+	for (const { id, parentKey, rootId } of bySessionKey.values()) {
+		if (ids.has(id)) continue;
+		let key = parentKey;
+		while (key) {
+			const parent = bySessionKey.get(key);
+			if (!parent || (rootId !== undefined && parent.rootId !== undefined && parent.rootId !== rootId)) break;
+			if (parent.id === sessionId) {
+				ids.add(id);
+				break;
+			}
+			key = parent.parentKey;
+		}
+	}
+	return ids;
+}
+
+export async function createDebugLogSource(
+	{ sessionFile, sessionId }: { sessionFile?: string; sessionId?: string } = {},
+	registry?: AgentRegistryApi,
+): Promise<DebugLogSource> {
+	const sessionIds =
+		!sessionFile && sessionId !== undefined
+			? liveSessionIds(sessionId, registry ?? AgentRegistry.global())
+			: await collectSessionIds(sessionFile, sessionId);
 	const locations = await listLogFiles(sessionFile);
 	let olderDay: string | undefined;
 	const readDay = async (target: string, storageWarning?: string): Promise<string> => {
@@ -436,6 +482,7 @@ export async function createDebugLogSource(sessionFile?: string): Promise<DebugL
 		let previous: string | undefined;
 		for (const file of locations.files) {
 			const read = await scanLogFile(file, seen, (record, day) => {
+				if (!includesLogRecord(record, sessionIds)) return;
 				if (day === target) recent.add(record);
 				else if (day < target && (!previous || day > previous)) previous = day;
 			});

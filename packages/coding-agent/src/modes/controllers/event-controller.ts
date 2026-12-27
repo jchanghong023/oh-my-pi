@@ -87,13 +87,7 @@ import {
 import type { AssistantView, InteractiveModeContext, PendingTool } from "../types";
 import { feedback, noticeFeedback } from "../view-model/chrome/status-notice";
 import { closeOpenWait, displaceableBy, joinNotify, settleOpenWait } from "../utils/displaceable";
-import {
-	type RequestUsage,
-	requestUsage,
-	showsUsage,
-	turnElapsedMs,
-	TurnUsageTally,
-} from "../view-model/overlays/usage-row";
+import { requestUsage, TurnUsageTally } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
 import { ComposerPredictionController } from "./composer-prediction-controller";
 import { presentKeyedRow, presentUsageRow, recapBlock } from "./event-blocks";
@@ -388,16 +382,6 @@ export class EventController {
 	#previewPending = new Map<string, PromiseWithResolvers<void>>();
 	/** The running turn's clock and token and cost totals: the footer under its last answer, each request's Δ. */
 	#turnUsage = new TurnUsageTally();
-	/** Each reply's request row waits for its run's end so its Δ spans the whole turn, in message order. */
-	#pendingRequests: Array<{
-		message: AssistantMessage;
-		startedAt: number | undefined;
-		request: RequestUsage;
-		block?: TranscriptBlock;
-		summary?: Signal<string | undefined> | string;
-	}> = [];
-	/** The last loop paused while its run stayed open; the next agent_start continues that run. */
-	#loopPaused = false;
 	/** When the last completed run ended; stale turn clocks are dropped against it. */
 	#lastAgentEndAt: number | undefined = undefined;
 	// Count of visible assistant content blocks (rendered non-empty text/thinking)
@@ -1798,8 +1782,6 @@ export class EventController {
 		this.#readToolCallAssistantComponents.clear();
 		this.#lastAssistantComponent = undefined;
 		this.#turnUsage.reset();
-		this.resetPendingRequestsForReplay();
-		this.#loopPaused = false;
 		this.#lastAgentEndAt = undefined;
 		this.#stepCaption = undefined;
 		this.#pinnedErrorComponent = undefined;
@@ -1944,12 +1926,6 @@ export class EventController {
 	}
 
 	async #handleAgentStart(_event: Extract<AgentSessionEvent, { type: "agent_start" }>): Promise<void> {
-		// An in-run next loop follows its loop's agent_pause: the previous replies' rows still
-		// await this run's end for their Δ. Only a fresh run (without that pause) drops a run
-		// that never settled; an inherited row (a replayed open run) has no block yet and was
-		// never drawn, so it still belongs to that run for the next end to print.
-		if (this.#loopPaused) this.#loopPaused = false;
-		else this.#pendingRequests = this.#pendingRequests.filter(entry => entry.block === undefined);
 		// A loop started before the interrupt landed; that abort ends this loop
 		// as a plain user interrupt. Only main's run waits on outside work.
 		if (this.ctx.viewSession === this.ctx.session) this.#stoppedWaiting = false;
@@ -2460,22 +2436,6 @@ export class EventController {
 		this.#turnUsage = tally;
 	}
 
-	/** A full transcript replay will re-register the request rows the open run still owns. */
-	resetPendingRequestsForReplay(): void {
-		this.#pendingRequests.length = 0;
-	}
-
-	/** A replayed reply whose run is still open hands its request row here; the run's end prints its Δ. */
-	inheritPendingRequest(
-		message: AssistantMessage,
-		startedAt: number | undefined,
-		request: RequestUsage,
-		block?: TranscriptBlock,
-		summary?: Signal<string | undefined> | string,
-	): void {
-		this.#pendingRequests.push({ message, startedAt, request, block, summary });
-	}
-
 	/**
 	 * Re-register parked background cards after a transcript rebuild so a
 	 * background job's replayed and live progress frames keep routing to the
@@ -2935,17 +2895,15 @@ export class EventController {
 			this.#lastAssistantComponent = lastAssistant;
 			const turnUsage = this.#turnUsage.add(event.message);
 			lastAssistant.turnUsage.set(turnUsage);
-			// An unbilled reply still keeps its prompt→yield delta, but never prints zero counters.
 			const items = usageItems(settings);
-			const billedItems = assistantUsageIsBilled(event.message.usage)
-				? items
-				: new Set([...items].filter(item => item === "request.delta"));
-			// A tool-calling step is not a completed turn: only its final reply carries a prompt→yield Δ.
-			const isToolStep = "stopReason" in event.message && event.message.stopReason === "toolUse";
-			const requestItems = new Set([...billedItems].filter(item => item !== "request.delta" || !isToolStep));
-			const request = showsUsage(requestItems, "request")
-				? requestUsage(event.message, this.#turnUsage.startedAt, requestItems)
-				: undefined;
+			const billed = assistantUsageIsBilled(event.message.usage);
+			const isToolStep = event.message.stopReason === "toolUse";
+			// Only replies carry Δ; an unbilled reply has no other request metrics.
+			const requestItems =
+				billed && (!isToolStep || !items.has("request.delta"))
+					? items
+					: new Set([...items].filter(item => (item === "request.delta" ? !isToolStep : billed)));
+			const request = requestUsage(event.message, this.#turnUsage.startedAt, requestItems);
 			// Selected items with nothing to show (no cache reads, no ttft) draw no empty row.
 			if (request && usageMetrics(request).length > 0) {
 				const readCallIds = groupedReadUsageCallIds(event.message);
@@ -2956,17 +2914,7 @@ export class EventController {
 					// A usage row below a waiting poll closes its displacement window: the poll stays as history.
 					this.#resolveDisplaceablePoll();
 					const summary = signal<string | undefined>(undefined);
-					// Show the row now (its caption starts here); only its Δ waits for the run's end.
-					const block = presentUsageRow(this.ctx, { ...request, turnElapsedMs: undefined, summary });
-					if (request.items.has("request.delta")) {
-						this.#pendingRequests.push({
-							message: event.message,
-							startedAt: this.#turnUsage.startedAt,
-							request,
-							block,
-							summary,
-						});
-					}
+					presentUsageRow(this.ctx, { ...request, summary });
 					this.#stepCaption = { timestamp: event.message.timestamp, summary };
 				}
 			}
@@ -3392,7 +3340,6 @@ export class EventController {
 	 * child agent resumes it (`yielded: true`), or the run's `agent_end` closes it.
 	 */
 	async #handleAgentPause(event: Extract<AgentSessionEvent, { type: "agent_pause" }>): Promise<void> {
-		this.#loopPaused = true;
 		this.#dropStalePendingReply();
 		if (event.awaiting) this.showAsyncWait();
 		// The plan-mode reconciler queues a model switch to apply once the current
@@ -3581,38 +3528,15 @@ export class EventController {
 		return { state: "done" };
 	}
 
-	/** Present the held request rows once the run ends, so each Δ spans the whole turn, in message order. */
-	#flushDeferredRequest(): void {
-		const pending = this.#pendingRequests;
-		if (pending.length === 0) return;
-		this.#pendingRequests = [];
-		for (const entry of pending) {
-			if (entry.block && this.ctx.shell.transcript.blocks().includes(entry.block))
-				this.ctx.shell.transcript.remove(entry.block);
-			const request = { ...entry.request, turnElapsedMs: turnElapsedMs(entry.startedAt, entry.message) };
-			const readCallIds = groupedReadUsageCallIds(entry.message);
-			const usageAttached =
-				readCallIds !== undefined && (this.#lastReadGroup?.group?.attachUsage(readCallIds, request) ?? false);
-			if (!usageAttached) {
-				this.#resetReadGroup();
-				// A usage row below a waiting poll closes its displacement window: the poll stays as history.
-				this.#resolveDisplaceablePoll();
-				presentUsageRow(this.ctx, { ...request, summary: entry.summary });
-			}
-		}
-	}
-
 	async #finishAgentEnd(
 		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
 		options?: { interrupted?: boolean; focusedWorkerEnd?: boolean },
 	): Promise<void> {
 		this.#clearAsyncWait();
 		this.#waitPhase = undefined;
-		this.#loopPaused = false;
 		this.#syncTerminalProgress();
 		this.ctx.statusLine.markActivityEnd();
 		this.#lastAgentEndAt = Date.now();
-		this.#flushDeferredRequest();
 		this.#streamingReveal.stop();
 		this.#toolArgsReveal.flushAll();
 		this.ctx.clearWorking("turn");

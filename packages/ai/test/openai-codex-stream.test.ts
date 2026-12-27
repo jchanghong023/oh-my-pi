@@ -1547,6 +1547,52 @@ describe("openai-codex streaming", () => {
 		expect(result.content.find(block => block.type === "text")?.text).toBe("Recovered");
 	});
 
+	it.each(["headers", "first event"] as const)("waits for slow Codex SSE %s without resending", async phase => {
+		await withEnv(
+			{
+				PI_STREAM_IDLE_TIMEOUT_MS: undefined,
+				PI_OPENAI_STREAM_IDLE_TIMEOUT_MS: undefined,
+				PI_STREAM_FIRST_EVENT_TIMEOUT_MS: undefined,
+				PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS: undefined,
+			},
+			async () => {
+				vi.useFakeTimers();
+				vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+				const reply = createCompletedCodexSse("Slow answer");
+				const delayMs = 360_000;
+				const fetchMock = captureFetch(request => {
+					if (phase === "headers") {
+						const { promise, resolve } = Promise.withResolvers<Response>();
+						setTimeout(() => resolve(sseResponse(reply)), delayMs);
+						queueMicrotask(() => vi.advanceTimersByTime(delayMs));
+						return Promise.race([pendingUntilAbort(request.signal), promise]);
+					}
+
+					return sseResponse(
+						new ReadableStream<Uint8Array>(
+							{
+								pull(controller) {
+									setTimeout(() => {
+										controller.enqueue(new TextEncoder().encode(reply));
+										controller.close();
+									}, delayMs);
+									queueMicrotask(() => vi.advanceTimersByTime(delayMs));
+								},
+							},
+							{ highWaterMark: 0 },
+						),
+					);
+				});
+				const result = await runCodex(createSseTestModel(), createCodexTestContext(), { fetch: fetchMock });
+				expect(result).toMatchObject({
+					stopReason: "stop",
+					content: [expect.objectContaining({ text: "Slow answer" })],
+				});
+				expect(fetchMock.requests).toHaveLength(1);
+			},
+		);
+	});
+
 	/** Fetch whose first `stalls` responses are empty 200 SSE bodies that never send an event. */
 	function stallingFetch(stalls: number) {
 		return captureFetch((request, index) => {
@@ -3308,8 +3354,12 @@ describe("openai-codex streaming", () => {
 
 	it.each([
 		"1009",
+		"1009 after created",
 		"no close code",
+		"no close code after created",
 		"413",
+		"413 after created",
+		"413 after usage",
 		"size-related 403",
 		"auth 403",
 		"rate limit",
@@ -3329,13 +3379,28 @@ describe("openai-codex streaming", () => {
 						socket.sendJson(event);
 					}
 				}
-				if (mode === "1009" || mode === "no close code" || mode === "after output") {
+				if (mode.endsWith("after created") || mode === "413 after usage") {
+					socket.sendJson({
+						type: "response.created",
+						response: { id: "rejected", usage: mode === "413 after usage" ? DEFAULT_USAGE : undefined },
+					});
+				}
+				const unexplainedClose = mode === "no close code" || mode === "no close code after created";
+				if (mode === "1009" || mode === "1009 after created" || unexplainedClose || mode === "after output") {
 					socket.close();
-					socket.emit("close", new CloseEvent("close", { code: mode === "no close code" ? 1006 : 1009 }));
+					socket.emit("close", new CloseEvent("close", { code: unexplainedClose ? 1006 : 1009 }));
+					return;
+				}
+				if (mode === "413" || mode === "413 after created" || mode === "413 after usage") {
+					socket.sendJson({
+						type: "error",
+						status: "413",
+						code: "payload_too_large",
+						message: "Request body too large",
+					});
 					return;
 				}
 				const error = {
-					"413": { status: "413", code: "payload_too_large", message: "Request body too large" },
 					"size-related 403": { status: "403", code: "request_body_too_large", message: "Rejected by proxy" },
 					"auth 403": { status: "403", code: "forbidden", message: "Access denied" },
 					"rate limit": { status: "429", code: "rate_limit_exceeded", message: "Slow down" },
@@ -3344,7 +3409,7 @@ describe("openai-codex streaming", () => {
 			},
 			{
 				onConnect: socket => {
-					if (mode !== "no close code") {
+					if (mode !== "no close code" && mode !== "1009 after created") {
 						socket.handshakeHeaders = { "sec-websocket-extensions": "permessage-deflate" };
 					}
 				},
@@ -3364,11 +3429,17 @@ describe("openai-codex streaming", () => {
 		expect(result.stopReason).toBe(mode === "abort" ? "aborted" : "error");
 		if (mode === "after output") expect(JSON.stringify(result.content)).toContain("PARTIAL");
 		const bytes = Buffer.byteLength(JSON.stringify(ws.requests[1]));
-		const remote = mode === "1009" || mode === "no close code" || mode === "413" || mode === "size-related 403";
+		const remote =
+			mode === "1009" ||
+			mode === "1009 after created" ||
+			mode === "no close code" ||
+			mode === "413" ||
+			mode === "413 after created" ||
+			mode === "size-related 403";
 		expect(requestBudget.rejected).toEqual(remote ? { bytes, incremental: true, remote: true } : undefined);
 		expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1"]);
 		expect(fetchMock.requests).toHaveLength(0);
-		if (mode === "413") {
+		if (mode === "413" || mode === "413 after created") {
 			const next = await runCodex(model, nextTurn(context, first, "Shorter"), {
 				...options,
 				requestBudget: { httpOnly: false },

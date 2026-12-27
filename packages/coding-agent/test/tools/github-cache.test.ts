@@ -26,7 +26,6 @@ import {
 import { ToolAbortError, throwIfAborted } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
-import * as dirs from "@oh-my-pi/pi-utils/dirs";
 
 const TEST_REPO = "owner/example";
 const TEST_AUTH_KEY = "test-auth";
@@ -111,59 +110,6 @@ describe("github-cache db layer", () => {
 		put(issueKey(12), { authKey: "identity-b", rendered: "from-b" });
 		expect(getCached(TEST_REPO, "issue", 12, true, "identity-a")?.rendered).toBe("from-a");
 		expect(getCached(TEST_REPO, "issue", 12, true, "identity-b")?.rendered).toBe("from-b");
-	});
-
-	it("keeps caching when a live SQLite cache becomes read-only without copying the original", () => {
-		const persistent = path.join(tempDir, "persistent", "github-cache.db");
-		vi.spyOn(dirs, "intranetFallbackPath").mockReturnValue(persistent);
-		put(issueKey(1));
-		const shared = openDb();
-		if (!shared) throw new Error("Expected an open cache");
-		shared.run("PRAGMA query_only=ON");
-		put(issueKey(2));
-		expect(openDb()?.filename).toBe(persistent);
-		expect(getCached(TEST_REPO, "issue", 2, true)?.rendered).toBe("cached");
-		expect(getCached(TEST_REPO, "issue", 1, true)).toBeNull();
-		expect(() => shared.run("SELECT 1")).toThrow();
-	});
-
-	it("keeps pinned diff links on the same snapshot when a sweep moves writes off a read-only store", () => {
-		const primary = process.env.OMP_GITHUB_CACHE_DB;
-		const persistent = path.join(tempDir, "persistent", "github-cache.db");
-		vi.spyOn(dirs, "intranetFallbackPath").mockImplementation(file => (file === primary ? persistent : undefined));
-		const key = { ...diffKey(37), authKey: TEST_AUTH_KEY };
-		const original = { ...key, fetchedAt: Date.now(), payload: { diff: "original" }, rendered: "original diff" };
-		const id = retainCachedGeneration(original)!;
-		openDb()?.run("PRAGMA query_only=ON");
-
-		const lookup = (generation: number, authKey = TEST_AUTH_KEY) =>
-			getRetainedGeneration(key.repo, key.kind, key.number, key.includeComments, generation, authKey);
-		// The first read tries to evict old rows, moving cache writes to persistent storage.
-		expect(lookup(id)?.rendered).toBe(original.rendered);
-		expect(openDb()?.filename).toBe(persistent);
-		expect(lookup(id, "other-account")).toBeNull();
-
-		const revisedId = retainCachedGeneration({
-			...original,
-			payload: { diff: "revised" },
-			rendered: "revised diff",
-		})!;
-		expect(lookup(revisedId)?.rendered).toBe("revised diff");
-		expect(lookup(id)?.rendered).toBe(original.rendered);
-
-		// Simulate an older fallback writer that did not reserve IDs across both stores.
-		openDb()?.run("UPDATE github_view_cache_generation SET fetched_at = ? WHERE fetched_at = ?", [id, revisedId]);
-		expect(lookup(id)).toBeNull();
-		openDb()?.run("UPDATE github_view_cache_generation SET fetched_at = ? WHERE fetched_at = ?", [revisedId, id]);
-
-		const prior = new Database(primary!);
-		try {
-			prior.run("UPDATE github_view_cache_generation SET retained_at = 0");
-		} finally {
-			prior.close();
-		}
-		expect(lookup(id)).toBeNull();
-		expect(lookup(revisedId)?.rendered).toBe("revised diff");
 	});
 
 	// Windows has no POSIX directory mode bits to preserve (stat reports 0o666 regardless).

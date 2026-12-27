@@ -2419,10 +2419,14 @@ async function prepareProviderCall(
 	if (reportOnly) {
 		// Keep history, but neither use nor mutate the normal tool catalog (including standby definitions).
 		const historyDialect = ownedDialect ?? withheldDialect;
+		const needsToolFreeHistory = requiresToolFreeHistoryForToolOptOut(model);
 		let llmContext: Context = {
 			systemPrompt: context.systemPrompt,
-			messages: historyDialect ? encodeInbandToolHistory(normalizedMessages, historyDialect) : normalizedMessages,
-			// An explicit empty list opts out even when replaying prior tool calls.
+			messages:
+				historyDialect && !needsToolFreeHistory
+					? encodeInbandToolHistory(normalizedMessages, historyDialect)
+					: normalizedMessages,
+			// Explicitly opt out instead of leaving tool selection to the transport.
 			tools: [],
 		};
 		if (config.transformProviderContext) {
@@ -2431,20 +2435,32 @@ async function prepareProviderCall(
 				llmContext = { ...llmContext, tools: [], inactiveTools: undefined };
 			}
 		}
-		// Some transports need a tool definition to replay native tool history. Give the
-		// report the same evidence as text instead, leaving the saved history untouched.
+		// Some transports need a tool definition to replay native tool history.
+		// Preserve result status and media as user content before rendering the calls as text.
 		if (
-			requiresToolFreeHistoryForToolOptOut(model) &&
+			needsToolFreeHistory &&
 			llmContext.messages.some(
 				message =>
 					message.role === "toolResult" ||
 					(message.role === "assistant" && message.content.some(block => block.type === "toolCall")),
 			)
 		) {
-			llmContext = {
-				...llmContext,
-				messages: encodeInbandToolHistory(llmContext.messages, historyDialect ?? "xml", [], model),
-			};
+			const history = llmContext.messages.map<Context["messages"][number]>(message =>
+				message.role === "toolResult"
+					? {
+							role: "user",
+							timestamp: message.timestamp,
+							content: [
+								{
+									type: "text",
+									text: `Tool result from ${message.toolName} (${message.isError ? "error" : "success"}):`,
+								},
+								...message.content,
+							],
+						}
+					: message,
+			);
+			llmContext = { ...llmContext, messages: encodeInbandToolHistory(history, historyDialect ?? "xml", [], model) };
 		}
 		return { model, context: llmContext, promptToolWireTools: undefined, ownedDialect };
 	}

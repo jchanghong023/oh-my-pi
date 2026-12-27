@@ -1,9 +1,11 @@
-import * as fs from "node:fs/promises";
-import * as path from "node:path";
-import { intranetFallbackPath } from "@oh-my-pi/pi-utils/dirs";
+import { findReadyCachePath } from "@oh-my-pi/pi-utils/cache-fallback";
+import { resolveTinyModelDevicePreference, tinyModelDeviceLoadOrder } from "../tiny/device";
+import { resolveTinyModelDtypeOverride } from "../tiny/dtype";
+import { tinyWorkerEnv } from "../tiny/title-client";
 import { sttClient } from "./asr-client";
 import type { SttProgressStatus } from "./asr-protocol";
-import { resolveSttModelSpec, sttModelCacheDir, type SttModelSpec } from "./models";
+import { isSttModelComplete } from "./model-cache";
+import { resolveSttModelSpec, sttModelCacheDir } from "./models";
 
 export interface DownloadProgress {
 	stage: string;
@@ -38,49 +40,29 @@ export interface SttDownloadProgress {
 }
 
 /**
- * Whether the selected model is fully present in the local cache. For
- * transformers.js Whisper tiers a complete download leaves `config.json` plus
- * matching `encoder*.onnx` and `decoder*.onnx` shards under `onnx/` (a partial
- * fetch with only one shard, or a bare `config.json`, reads as not-cached); for
- * sherpa-onnx tiers every model file (encoder/decoder/joiner + tokens, plus any
- * external-data weights) must be present (`.part` sidecars from an interrupted
- * fetch are ignored).
+ * Whether the selected model is fully present in the local cache. Whisper needs
+ * `config.json` and both ONNX graphs at the worker's precision. Sherpa needs its
+ * encoder, decoder, joiner, tokens, and any external-data weights. Interrupted
+ * downloads (`.part` sidecars) do not count.
  */
 export async function isSttModelCached(key: string): Promise<boolean> {
 	const spec = resolveSttModelSpec(key);
-	const repoDir = sttModelCacheDir(spec);
-	if (await completeModel(spec, repoDir)) return true;
-	const fallback = intranetFallbackPath(repoDir);
-	return fallback ? completeModel(spec, fallback) : false;
-}
-
-async function completeModel(spec: SttModelSpec, repoDir: string): Promise<boolean> {
+	const dir = sttModelCacheDir(spec);
 	if (spec.engine === "sherpa") {
-		try {
-			const root = new Set(await fs.readdir(repoDir));
-			for (const role in spec.files) {
-				if (!root.has(spec.files[role as keyof typeof spec.files])) return false;
-			}
-			return spec.externalData.every(file => root.has(file));
-		} catch {
-			return false;
-		}
+		return (await findReadyCachePath(dir, target => isSttModelComplete(spec, target))) !== undefined;
 	}
-	try {
-		const root = await fs.readdir(repoDir);
-		if (!root.includes("config.json")) return false;
-		// Whisper tiers are encoder-decoder: a complete download leaves both an
-		// `encoder*.onnx` and a `decoder*.onnx` (the dtype suffix varies). Require
-		// both rather than any single `.onnx`, so an interrupted fetch that landed
-		// only one shard reads as not-cached and the caller takes the foreground
-		// download path with progress instead of silently fetching mid-recording.
-		const onnxFiles = await fs.readdir(path.join(repoDir, "onnx")).catch(() => [] as string[]);
-		const hasEncoder = onnxFiles.some(file => file.startsWith("encoder") && file.endsWith(".onnx"));
-		const hasDecoder = onnxFiles.some(file => file.startsWith("decoder") && file.endsWith(".onnx"));
-		return hasEncoder && hasDecoder;
-	} catch {
-		return false;
-	}
+	const env = tinyWorkerEnv();
+	const dtype = resolveTinyModelDtypeOverride(env.PI_TINY_DTYPE) ?? spec.dtype;
+	// With auto precision, WASM uses q8 but can fall back to the CPU's fp32.
+	const wasm =
+		dtype === "auto" && tinyModelDeviceLoadOrder(resolveTinyModelDevicePreference(env.PI_TINY_DEVICE))[0] === "wasm";
+	const ready = await findReadyCachePath(
+		dir,
+		async target =>
+			(await isSttModelComplete(spec, target, dtype)) ||
+			(wasm && (await isSttModelComplete(spec, target, dtype, "wasm"))),
+	);
+	return ready !== undefined;
 }
 
 /**

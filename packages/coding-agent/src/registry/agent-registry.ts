@@ -94,6 +94,8 @@ export interface AgentRef {
 	status: AgentStatus;
 	/** Null exactly when parked/aborted. */
 	session: AgentSessionHandle | null;
+	/** In-process log identity of a detached subagent; an unsaved parent may still have temporary child transcripts. */
+	detachedSessionIdentity?: { id: string; instanceKey: string };
 	sessionFile: string | null;
 	createdAt: number;
 	lastActivity: number;
@@ -540,6 +542,7 @@ export class AgentRegistry implements AgentRegistryApi {
 		// createAgentSession after an explicit kill.
 		if (!ref || ref.status === "aborted" || !this.#matchesExpected(ref, expected)) return false;
 		ref.session = session;
+		delete ref.detachedSessionIdentity;
 		if (isLocalAgentSession(session)) setTranscriptStorage(ref, localTranscriptStorage(session));
 		if (sessionFile !== undefined) {
 			// A replacement transcript starts a new cumulative-cost identity.
@@ -558,6 +561,12 @@ export class AgentRegistry implements AgentRegistryApi {
 	detachSession(id: string, expected?: AgentRefExpectation): boolean {
 		const ref = this.#refs.get(id);
 		if (!ref || !this.#matchesExpected(ref, expected)) return false;
+		if (ref.kind === "sub" && ref.session) {
+			ref.detachedSessionIdentity = {
+				id: ref.session.sessionManager.getSessionId(),
+				instanceKey: ref.session.instanceKey,
+			};
+		}
 		ref.session = null;
 		return true;
 	}

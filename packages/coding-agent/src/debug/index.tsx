@@ -345,7 +345,12 @@ export class DebugTools {
 		let logs: string;
 		let logSource: DebugLogSource;
 		try {
-			logSource = await createDebugLogSource(await this.#viewSessionFile());
+			const manager = this.#host.viewSession.sessionManager;
+			await manager.flush();
+			logSource = await createDebugLogSource({
+				sessionFile: manager.getSessionFile(),
+				sessionId: manager.getSessionId(),
+			});
 			logs = await logSource.getInitialText();
 		} catch (err) {
 			this.#host.showError(`Failed to read logs: ${errorText(err)}`);

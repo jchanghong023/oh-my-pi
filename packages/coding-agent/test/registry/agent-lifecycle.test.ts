@@ -16,16 +16,22 @@ import {
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { currentThreadId } from "../../src/thread/identity";
 
 interface SessionStub {
 	session: AgentSession;
 	disposeCalls: () => number;
 }
 
-/** Minimal session: the lifecycle manager only ever calls dispose() on it. */
+let nextSessionStubId = 0;
+
+/** Minimal session with a stable identity for both disposal and detachment. */
 function makeSessionStub(dispose?: () => Promise<void>): SessionStub {
 	let calls = 0;
+	const sessionId = `lifecycle-fixture-${++nextSessionStubId}`;
 	const stub = {
+		instanceKey: `${currentThreadId()}:${sessionId}`,
+		sessionManager: { getSessionId: () => sessionId },
 		dispose: async () => {
 			calls++;
 			await dispose?.();

@@ -8,7 +8,7 @@
  * settle correctly across transitions, demotions, and reconnects.
  *
  * Publication is redirected into a temp dir by a spy on `publishCollabHost`,
- * so the registry's real local IPC runs without touching ~/.omp.
+ * so the registry's real Unix-socket IPC runs without touching ~/.omp.
  */
 import { afterEach, beforeEach, describe, expect, it, type Mock, spyOn, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -17,7 +17,6 @@ import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type CollabGuestUiResult, CollabHost, type CollabHostOptions } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { COLLAB_PROTO, type CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
@@ -27,11 +26,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
-import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
-import { closeTranscriptIndex } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	hostContext,
@@ -162,12 +157,6 @@ afterEach(async () => {
 		await runDeferred();
 		if (host) await stopWithinDeadline(host);
 	} finally {
-		// Session fixtures can leave shared SQLite handles open; Windows needs them closed before removal.
-		AgentStorage.close();
-		HistoryStorage.close();
-		closeSessionIndex();
-		closeTranscriptIndex();
-		closeModelCache();
 		uninstallInMemoryRelay();
 		await fs.rm(tmp, { recursive: true, force: true });
 	}

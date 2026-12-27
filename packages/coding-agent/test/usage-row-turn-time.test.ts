@@ -263,17 +263,17 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		expect(transcriptText(ctx)).toContain(USAGE_LABEL);
 	});
 
-	it("does not time a replayed reply whose run is still open, even before its run ends", async () => {
+	it("uses a replayed reply's persisted timing, even before the run ends", async () => {
 		const { ctx, controller, helpers, streamState } = createFixture();
 		streamState.runStartedAt = PROMPT_AT;
 		const reply = assistantMessage();
 		helpers.renderSessionContext({ messages: [userMessage(), reply] } as SessionContext);
-		expect(elapsedRows(transcriptText(ctx))).toEqual([]);
+		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
 		await controller.handleEvent({ type: "agent_end", messages: [{ ...reply, completedAt: undefined }] });
 		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
 	});
 
-	it("keeps the previous Δ under its reply and appends the active run's Δ only once after repeated redraws", async () => {
+	it("keeps both completed replies' Δ rows in place through repeated redraws", async () => {
 		cfgDisplayUsageItems.set(settings, ["request.delta"]);
 		const { ctx, controller, helpers, streamState } = createFixture();
 		const nextPromptAt = PROMPT_AT + 70_000;
@@ -293,8 +293,8 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 			ctx.shell.transcript.clear();
 			helpers.renderSessionContext({ messages } as SessionContext);
 			const screen = transcriptText(ctx);
-			expect(elapsedRows(screen)).toEqual([TURN_ELAPSED_LABEL]);
-			expect(screen).toMatch(/Previous answer[\s\S]*Δ 1m[\s\S]*Next question/);
+			expect(elapsedRows(screen)).toEqual([TURN_ELAPSED_LABEL, "Δ 2.0s"]);
+			expect(screen).toMatch(/Previous answer[\s\S]*Δ 1m[\s\S]*Next question[\s\S]*Current answer[\s\S]*Δ 2\.0s/);
 		}
 		await controller.handleEvent({ type: "agent_end", messages: messages.slice(2) });
 		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL, "Δ 2.0s"]);
@@ -345,44 +345,35 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		expect(rows[0]).toContain("Δ ");
 	});
 
-	it("shows no elapsed row while a parked run waits and times every reply when the run finishes", async () => {
+	it("shows a reply's elapsed row while the run waits and times the resumed reply from the same prompt", async () => {
 		cfgDisplayUsageItems.set(settings, ["request.delta"]);
 		const { ctx, controller } = createFixture();
 		const first = assistantMessage({ timestamp: PROMPT_AT + 5_000, completedAt: PROMPT_AT + 10_000 });
 		await driveAssistantTurn(controller, userMessage(), first, false);
-		expect(elapsedRows(transcriptText(ctx))).toEqual([]);
+		expect(elapsedRows(transcriptText(ctx))).toEqual(["Δ 10.0s"]);
 		await controller.handleEvent({ type: "agent_pause", messages: [first], yielded: true, awaiting: true });
-		expect(elapsedRows(transcriptText(ctx))).toEqual([]);
+		expect(elapsedRows(transcriptText(ctx))).toEqual(["Δ 10.0s"]);
 		await controller.handleEvent({ type: "agent_start" });
 		await driveAssistantTurn(controller);
 		// The woken loop continues the same run, so both replies get their prompt→yield Δ.
 		expect(elapsedRows(transcriptText(ctx))).toEqual(["Δ 10.0s", TURN_ELAPSED_LABEL]);
 	});
 
-	it("keeps a replayed open run's request row after its wake starts the next run", async () => {
-		const { ctx, controller, helpers, streamState } = createFixture();
-		streamState.isStreaming = true;
-		streamState.runStartedAt = PROMPT_AT;
-		controller.resetTranscriptAnchors();
-		helpers.renderSessionContext({ messages: [userMessage(), assistantMessage()] } as SessionContext);
-		expect(elapsedRows(transcriptText(ctx))).toEqual([]);
-		// The parked run wakes: its inherited row has no block yet, so the new run must not drop it.
-		await controller.handleEvent({ type: "agent_start" });
-		await controller.handleEvent({ type: "agent_end", messages: [] });
-		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
-	});
-
-	it("shows the live elapsed time without token usage until the timing setting is turned off", async () => {
-		cfgDisplayUsageItems.set(settings, ["request.delta"]);
+	it("shows only the elapsed time on a live unbilled reply when token metrics are also selected", async () => {
+		cfgDisplayUsageItems.set(settings, ["request.delta", "request.input", "request.output"]);
 		const { ctx, controller } = createFixture();
-		await driveAssistantTurn(controller, userMessage());
-		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
-		expect(transcriptText(ctx)).not.toContain(USAGE_LABEL);
+		const unbilled = assistantMessage({ usage: createAssistantMessage("done").usage });
+		await driveAssistantTurn(controller, userMessage(), unbilled);
+		const row = transcriptText(ctx)
+			.split("\n")
+			.find(line => line.includes("Δ "));
+		expect(row?.trim()).toBe(TURN_ELAPSED_LABEL);
 
 		cfgDisplayUsageItems.set(settings, ["request.input", "request.output"]);
 		await driveAssistantTurn(controller, userMessage());
 		// The first turn's row stays in the transcript; only the new row has no Δ.
 		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
+		expect(transcriptText(ctx)).toContain(USAGE_LABEL);
 	});
 
 	it("keeps every reply's Δ when one run holds several timed replies", async () => {
@@ -417,20 +408,11 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 			injectedTtsrRules: [],
 			mode: "none",
 		});
-		expect(elapsedRows(transcriptText(ctx))).toEqual([]);
+		const screen = transcriptText(ctx);
+		expect(screen).toMatch(/first[\s\S]*Δ 1m[\s\S]*second[\s\S]*Δ 1m5s/);
+		expect(elapsedRows(screen)).toEqual([TURN_ELAPSED_LABEL, "Δ 1m5s"]);
 		await controller.handleEvent({ type: "agent_end", messages: [first, second] });
 		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL, "Δ 1m5s"]);
-	});
-
-	it("switching the view drops a pending row that never finished", async () => {
-		const { ctx, controller, helpers } = createFixture();
-		controller.resetTranscriptAnchors();
-		await driveAssistantTurn(controller, userMessage(), assistantMessage(), false);
-		expect(elapsedRows(transcriptText(ctx))).toEqual([]);
-		controller.resetTranscriptAnchors();
-		helpers.renderSessionContext({ messages: [], models: {}, injectedTtsrRules: [], mode: "none" });
-		await controller.handleEvent({ type: "agent_end", messages: [] });
-		expect(elapsedRows(transcriptText(ctx))).toEqual([]);
 	});
 });
 

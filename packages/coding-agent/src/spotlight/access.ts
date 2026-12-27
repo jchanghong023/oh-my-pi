@@ -8,7 +8,13 @@ import { cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import type { AuthStorage } from "../session/auth-storage";
 import { peekStencilAuth, peekStencilAuthTokens, type StencilCredential } from "../stencil/credential";
-import { effectiveSpotlightUrl, SPOTLIGHT_CLOUD_ORIGIN, SpotlightClient, spotlightAccess } from "./client";
+import {
+	effectiveSpotlightUrl,
+	SPOTLIGHT_CLOUD_ORIGIN,
+	type SpotlightAccess,
+	SpotlightClient,
+	spotlightAccess,
+} from "./client";
 import { cfgSpotlightExperimentEnabled, cfgSpotlightModel, cfgSpotlightTimeoutMs, cfgSpotlightUrl } from "./settings";
 
 /**
@@ -95,21 +101,14 @@ export function spotlightSessionAccess(
 	const url = effectiveSpotlightUrl(cfgSpotlightUrl.get(settings));
 	if (!spotlightAllowed(settings, sessionProvider, url)) return "unavailable";
 	const storage = settings.getStorage();
+	let access: SpotlightAccess;
 	if (URL.parse(url)?.origin === SPOTLIGHT_CLOUD_ORIGIN) {
-		const tokens = peekStencilAuthTokens(authStorage, env);
-		if (tokens.length === 0) return "unavailable";
-		// Mirror the request resolver: it presents the first login not known to be refused, in stored order. A later
-		// granted login does not reorder that choice, so it must not settle this answer either; Spotlight is
-		// unavailable only when every login is refused.
-		for (const token of tokens) {
-			const access = spotlightAccess(url, token, storage);
-			if (access !== "denied") return access;
-		}
-		return "unavailable";
+		access = spotlightAccess(url, peekStencilAuthTokens(authStorage, env), storage);
+	} else {
+		const auth = peekStencilAuth(authStorage, env, "spotlight-gateway");
+		if (auth.status === "missing") return "unavailable";
+		if (auth.status === "unknown" || !auth.token) return "unknown";
+		access = spotlightAccess(url, auth.token, storage);
 	}
-	const auth = peekStencilAuth(authStorage, env, "spotlight-gateway");
-	if (auth.status === "missing") return "unavailable";
-	if (auth.status === "unknown" || !auth.token) return "unknown";
-	const access = spotlightAccess(url, auth.token, storage);
 	return access === "denied" ? "unavailable" : access;
 }

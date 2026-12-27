@@ -576,11 +576,7 @@ export class UiHelpers {
 		const transcript = ctx.shell.transcript;
 		const { viewSession } = ctx;
 		// Preserved: message_start handler owns this lifecycle (see #783)
-		if (!resume) {
-			ctx.pendingTools.clear();
-			if (!replica) ctx.eventController?.resetPendingRequestsForReplay();
-		}
-		const activeRunStartedAt = !resume && !replica ? viewSession.runStartedAt : undefined;
+		if (!resume) ctx.pendingTools.clear();
 		const activeFrames = new Map(
 			ctx.viewSession.activeToolExecutionUpdates?.().map(event => [event.toolCallId, event.partialResult]),
 		);
@@ -914,41 +910,17 @@ export class UiHelpers {
 				// The tally starts over after a run's last reply, so the next run counts whole even when nothing
 				// marks its start (an agent-attributed custom message resets nothing below).
 				if (message.stopReason !== "toolUse") runStartUnseen = false;
-				// An unbilled reply still keeps its prompt→yield delta, but never prints zero counters.
-				const billedItems = assistantUsageIsBilled(message.usage)
-					? items
-					: new Set([...items].filter(item => item === "request.delta"));
-				// A tool-calling step is not a completed turn: only its final reply carries a prompt→yield Δ.
-				const requestItems = new Set(
-					[...billedItems].filter(item => item !== "request.delta" || message.stopReason !== "toolUse"),
-				);
-				const request = showsUsage(requestItems, "request")
-					? requestUsage(message, turnUsage.startedAt, requestItems)
-					: undefined;
-				// Only the active run's timed rows wait for its end; earlier replies keep their rows in place.
-				// Use the local completion stamp, not the request timestamp supplied by the provider.
-				const drawable = request && usageMetrics(request).length > 0 ? request : undefined;
-				if (
-					drawable?.turnElapsedMs !== undefined &&
-					drawable.items.has("request.delta") &&
-					activeRunStartedAt !== undefined &&
-					message.completedAt !== undefined &&
-					message.completedAt >= activeRunStartedAt &&
-					ctx.eventController
-				) {
-					ctx.eventController.inheritPendingRequest(
-						message,
-						turnUsage.startedAt,
-						drawable,
-						undefined,
-						stepSummaries?.get(message.timestamp),
-					);
-					pendingUsage = undefined;
-					pendingReadUsageCallIds = undefined;
-				} else {
-					pendingUsage = drawable;
-					pendingReadUsageCallIds = pendingUsage ? groupedReadUsageCallIds(message) : undefined;
-				}
+				const billed = assistantUsageIsBilled(message.usage);
+				const isToolStep = message.stopReason === "toolUse";
+				// Only replies carry Δ; an unbilled reply has no other request metrics.
+				const requestItems =
+					billed && (!isToolStep || !items.has("request.delta"))
+						? items
+						: new Set([...items].filter(item => (item === "request.delta" ? !isToolStep : billed)));
+				const request = requestUsage(message, turnUsage.startedAt, requestItems);
+				// Selected items with nothing to show (no cache reads, no ttft) draw no empty row.
+				pendingUsage = request && usageMetrics(request).length > 0 ? request : undefined;
+				pendingReadUsageCallIds = pendingUsage ? groupedReadUsageCallIds(message) : undefined;
 			} else if (message.role === "toolResult") {
 				if (options.preservedLiveToolCallIds?.has(message.toolCallId)) continue;
 				const errored = erroredCalls.get(message.toolCallId);

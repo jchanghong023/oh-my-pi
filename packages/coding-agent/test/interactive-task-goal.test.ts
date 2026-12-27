@@ -273,7 +273,8 @@ describe("InteractiveMode /task-goal", () => {
 
 	describe("/goal-queue with supervised goals", () => {
 		const first = "Ship the importer.";
-		const next = "  Document the importer.\nAcceptance:\n- Include a migration example.  \n\n";
+		const next =
+			"  Document the importer.\nAcceptance:\n- Include a migration example for ^anthropic/claude-sonnet-4-5.  \n\n";
 		const last = "clear stale release notes";
 		const empty = "Goal queue is empty.";
 
@@ -331,6 +332,7 @@ describe("InteractiveMode /task-goal", () => {
 				expect(primary.calls).toHaveLength(2);
 				expect(callUserTexts(primary.calls[1]!).at(-1)).toBe(next);
 				expect(userTexts(h.session)).toEqual([first, next]);
+				expect(h.session.getSessionAgents()).toEqual([]);
 				const nextReview = reviews.calls[1]!.prompt;
 				expect(nextReview).toContain(next);
 				expect(nextReview).toContain("Finished delivery 2.");
@@ -683,7 +685,7 @@ describe("InteractiveMode /task-goal", () => {
 
 	it.each(VARIANTS)("$name: shows the exact setting live, but logs only the user continuation", async variant => {
 		const objective =
-			"    Ship the importer.\nAcceptance:\n- tests cover nested headers\n- the changelog names the fix :)  \n\n";
+			"    Ship the importer.\nAcceptance:\n- tests cover nested headers\n- the changelog names the fix for ^anthropic/claude-sonnet-4-5 :)  \n\n";
 		const continuation = "Add the missing nested-header test and name the fix in the changelog.";
 		const incompleteReply =
 			"The importer is implemented, but the nested-header test and changelog entry are missing.";
@@ -731,6 +733,7 @@ describe("InteractiveMode /task-goal", () => {
 		await setting;
 		// set 消息逐字等于目标原文，不追加指令块。
 		expect(callUserTexts(primary.calls[0]!).filter(text => text.includes(objective))).toEqual([objective]);
+		expect(h.session.getSessionAgents()).toEqual([]);
 		expect(callUserTexts(primary.calls[0]!).join("\n")).not.toContain(BLOCK_ANCHOR);
 
 		await waitForState(h, "checking");
@@ -770,9 +773,9 @@ describe("InteractiveMode /task-goal", () => {
 		const history = h.mode.historyStorage;
 		if (!history) throw new Error("Expected prompt history to be available");
 		await history.flush();
-		expect(history.getRecent(100, { sessionId: h.session.sessionId }).map(entry => entry.prompt)).not.toContain(
-			"/task-goal set\n" + objective,
-		);
+		const prompts = history.getRecent(100, { sessionId: h.session.sessionId }).map(entry => entry.prompt);
+		expect(prompts).toContain("/task-goal clear");
+		expect(prompts.some(text => text.startsWith("/task-goal set"))).toBe(false);
 	});
 
 	it.each(VARIANTS)(

@@ -60,8 +60,8 @@ export interface SherpaSttModelSpec extends SttModelBase {
 export type SttModelSpec = TransformersSttModelSpec | SherpaSttModelSpec;
 
 /** Local cache directory holding a model's files. */
-export function sttModelCacheDir(spec: SttModelSpec): string {
-	const repoDir = path.join(getTinyModelsCacheDir(), spec.repo);
+export function sttModelCacheDir(spec: SttModelSpec, cacheDir = getTinyModelsCacheDir()): string {
+	const repoDir = path.join(cacheDir, spec.repo);
 	return spec.engine === "sherpa" && spec.revision ? path.join(repoDir, spec.revision) : repoDir;
 }
 

@@ -40,9 +40,9 @@ import {
 	type MockResponse,
 	type MockResponseSource,
 } from "@oh-my-pi/pi-ai/providers/mock";
-import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { kCursorExecResolved, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
@@ -472,25 +472,35 @@ describe("report-only prompts", () => {
 		expect(textOf(agent.state.messages.at(-1))).toBe(report);
 	});
 
-	it("sends Bedrock a tool-free report request with the historical evidence intact", async () => {
+	it.each(["success", "error"])("sends Bedrock a tool-free report with the %s result and preview", async status => {
 		const model = bedrockTestModel();
 		const captured: BedrockCapture = {};
 		const agent = new Agent({
-			streamFn: (_model, context, options) =>
-				streamBedrock(model, context, {
+			streamFn: (model, context, options) =>
+				streamSimple(model, context, {
 					...options,
-					bearerToken: "test-token",
+					apiKey: "test-token",
 					fetch: capturingBedrockFetch(captured),
 				}),
 		});
 		const echo = echoTool();
 		const oldCall = call("echo", { value: "evidence" }, "historical-echo");
+		const preview = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 		const oldResult: ToolResultMessage = {
 			role: "toolResult",
 			toolName: oldCall.name,
 			toolCallId: oldCall.id,
-			content: [{ type: "text", text: "File exists" }],
-			isError: false,
+			content: [
+				{ type: "text", text: "File exists" },
+				{
+					type: "video",
+					videoId: "preview-video",
+					sourcePath: "local://preview.mp4",
+					mimeType: "video/mp4",
+					preview: { type: "image", data: preview, mimeType: "image/png" },
+				},
+			],
+			isError: status === "error",
 			timestamp: 0,
 		};
 		agent.setModel(model);
@@ -510,7 +520,11 @@ describe("report-only prompts", () => {
 				}),
 				expect.objectContaining({
 					role: "user",
-					content: [{ text: expect.stringContaining("File exists") }],
+					content: [
+						{ text: `Tool result from echo (${status}):` },
+						{ text: "File exists" },
+						{ image: { format: "png", source: { bytes: preview } } },
+					],
 				}),
 			]),
 		});
@@ -525,6 +539,12 @@ describe("report-only prompts", () => {
 				expect.objectContaining({
 					role: "assistant",
 					content: [{ toolUse: expect.objectContaining({ name: "echo" }) }],
+				}),
+				expect.objectContaining({
+					role: "user",
+					content: expect.arrayContaining([
+						expect.objectContaining({ toolResult: expect.objectContaining({ status }) }),
+					]),
 				}),
 			]),
 		});

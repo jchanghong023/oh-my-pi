@@ -9,7 +9,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { intranetFallbackPath, isEnoent, isIntranetStorageError, logger, withFileLock } from "@oh-my-pi/pi-utils";
-import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
+import { findReadyCachePath, withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import { sha256File } from "../utils/file-hash";
 import { downloadFile } from "./file";
 
@@ -111,6 +111,15 @@ export async function pinnedHubFilesReady(dir: string, files: readonly PinnedHub
 	}
 }
 
+/** Locate the verified checkpoint, including a previously populated persistent fallback. */
+export function findPinnedHubFilesDir(dir: string, files: readonly PinnedHubFile[]): Promise<string | undefined> {
+	return findPinnedHubFilesDirByStamp(dir, readyStamp(files));
+}
+
+function findPinnedHubFilesDirByStamp(dir: string, stamp: string): Promise<string | undefined> {
+	return findReadyCachePath(dir, async target => (await readReadyMarker(target)) === stamp);
+}
+
 /**
  * Ensure every file of `files` is present and verified in `dir`, downloading
  * any that are missing or corrupt. Cross-process safe via an OS file lock.
@@ -123,9 +132,12 @@ export async function installPinnedHubFiles(
 	files: readonly PinnedHubFile[],
 	options: InstallPinnedHubFilesOptions = {},
 ): Promise<string> {
-	// A marker and its verified files must always move as one checkpoint.
+	const stamp = readyStamp(files);
+	// Reuse a complete checkpoint as a unit before opening any download.
 	return withCacheFallback(dir, async target => {
-		await installInDirectory(target, files, options);
+		const ready = await findPinnedHubFilesDirByStamp(target, stamp);
+		if (ready) return ready;
+		await installInDirectory(target, files, stamp, options);
 		return target;
 	});
 }
@@ -133,11 +145,10 @@ export async function installPinnedHubFiles(
 async function installInDirectory(
 	dir: string,
 	files: readonly PinnedHubFile[],
+	stamp: string,
 	options: InstallPinnedHubFilesOptions,
 ): Promise<void> {
 	const { signal, onProgress } = options;
-	const stamp = readyStamp(files);
-	if ((await readReadyMarker(dir)) === stamp) return;
 	await fs.mkdir(dir, { recursive: true });
 	await withFileLock(`${dir}.install`, async () => {
 		if ((await readReadyMarker(dir)) === stamp) return;

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { promises as nodeFs } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { refreshRollups, smokeTestSyncWorker, syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
@@ -6,6 +7,7 @@ import { closeDb, currentDb, initDb, readDailyActivity } from "@oh-my-pi/omp-sta
 import * as dbPaths from "@oh-my-pi/omp-stats/db-paths";
 import { getOverallStats } from "@oh-my-pi/omp-stats/rollup";
 import * as dirs from "@oh-my-pi/pi-utils/dirs";
+import * as parser from "../src/parser";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
 const sandbox = installStatsTestIsolation("pi-stats-sync-serial-");
@@ -167,10 +169,56 @@ describe("stats storage fallback", () => {
 		const { fallback } = mockFallback();
 		await writeSessionFile();
 		const initial = await initDb();
-		if (stage === "rollup") await syncAllSessions({ workers: 1 });
+		if (stage === "rollup") {
+			await syncAllSessions({ workers: 1 });
+			const mkdir = nodeFs.mkdir;
+			vi.spyOn(nodeFs, "mkdir").mockImplementation((async (dir, options) => {
+				if (dir === path.dirname(initial.filename)) {
+					throw Object.assign(new Error("old sync lock path is unavailable"), { code: "EROFS" });
+				}
+				return mkdir(dir, options);
+			}) as typeof nodeFs.mkdir);
+		}
 		initial.run("PRAGMA query_only = ON");
 		if (stage === "rollup") await refreshRollups();
 		else await syncAllSessions({ workers: 1 });
+		expect(currentDb()?.filename).toBe(fallback);
+		expect(getOverallStats().totalRequests).toBe(1);
+		expect((await syncAllSessions({ workers: 1 })).processed).toBe(0);
+	});
+
+	it("waits for in-process ingestion to finish before switching connections for a rollup", async () => {
+		const { fallback } = mockFallback();
+		const session = path.join(await writeSessionFile(), "session.jsonl");
+		await syncAllSessions({ workers: 1 });
+		const initial = currentDb()!;
+		await fs.appendFile(session, "\n");
+
+		const blocked = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		const parse = parser.parseSessionFile;
+		let paused = false;
+		vi.spyOn(parser, "parseSessionFile").mockImplementation(async (...args) => {
+			if (!paused) {
+				paused = true;
+				blocked.resolve();
+				await resume.promise;
+			}
+			return parse(...args);
+		});
+
+		const syncing = syncAllSessions({ workers: 1, files: [session] });
+		await blocked.promise;
+		initial.run("PRAGMA query_only = ON");
+		const recovering = refreshRollups();
+		initial.run("PRAGMA query_only = OFF");
+		try {
+			await Promise.resolve();
+			expect(currentDb()).toBe(initial);
+		} finally {
+			resume.resolve();
+			await Promise.all([syncing, recovering]);
+		}
 		expect(currentDb()?.filename).toBe(fallback);
 		expect(getOverallStats().totalRequests).toBe(1);
 		expect((await syncAllSessions({ workers: 1 })).processed).toBe(0);

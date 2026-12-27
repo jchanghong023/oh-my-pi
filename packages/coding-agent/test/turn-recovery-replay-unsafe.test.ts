@@ -211,6 +211,17 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 
 	afterEach(() => mock.restore());
 
+	it.each(["stop", "length"] as const)("handles a heading-only answer with stop reason %s", stopReason => {
+		const answer = msg([{ type: "text", text: "## Findings\n## Next steps" }], { stopReason });
+		const { recovery, messages, continues } = continuationHost(answer);
+		messages.unshift(msg([call()], { stopReason: "toolUse" }), real());
+
+		const truncated = stopReason === "length";
+		expect(recovery.continueBoundedAnswer(answer)).toBe(truncated);
+		expect(continues).toEqual(truncated ? ["bounded-answer"] : []);
+		if (!truncated) expect(messages.at(-1)).toBe(answer);
+	});
+
 	describe("fallback application races", () => {
 		function fallbackSetup(blockOn: "reconcile" | "event") {
 			const state = {

@@ -6,10 +6,15 @@ import type { FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { installPinnedHubFiles } from "@oh-my-pi/pi-coding-agent/downloads/pinned-hub-files";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { resolveSpeechCandidates, ttsTool } from "@oh-my-pi/pi-coding-agent/tools/tts";
+import { ensureTtsCheckpoint } from "@oh-my-pi/pi-coding-agent/tts/checkpoint";
+import { isTtsModelCached } from "@oh-my-pi/pi-coding-agent/tts/downloader";
+import * as ttsModels from "@oh-my-pi/pi-coding-agent/tts/models";
 import { ttsClient } from "@oh-my-pi/pi-coding-agent/tts/tts-client";
+import * as dirs from "@oh-my-pi/pi-utils/dirs";
 
 function requireModel(provider: GeneratedProvider, id: string): Model {
 	const model = getBundledModel(provider, id);
@@ -76,6 +81,35 @@ async function speak(
 
 const mockLocalSynthesis = () =>
 	spyOn(ttsClient, "synthesize").mockResolvedValue({ pcm: new Float32Array([0, 0.25, -0.25]), sampleRate: 24_000 });
+
+test("loads the reported TTS checkpoint without redownloading when shared memory recovers", async () => {
+	const primaryRoot = path.join(tempDir, "shared");
+	const spec = {
+		...ttsModels.getTtsLocalModelSpec("phonon-31m")!,
+		files: [
+			{
+				repo: "fixture",
+				revision: "fixture",
+				source: "model.bin",
+				target: "model.bin",
+				size: 2,
+				sha256: Bun.SHA256.hash("ok", "hex"),
+			},
+		],
+	};
+	const primary = path.join(primaryRoot, "tts", spec.key);
+	const fallback = path.join(tempDir, "persistent", "tts", spec.key);
+	spyOn(dirs, "getTinyModelsCacheDir").mockReturnValue(primaryRoot);
+	spyOn(dirs, "intranetFallbackPath").mockImplementation(target => (target === primary ? fallback : undefined));
+	spyOn(ttsModels, "getTtsLocalModelSpec").mockReturnValue(spec);
+	const fetch = spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
+	await Bun.write(path.join(fallback, "model.bin"), "ok");
+	await installPinnedHubFiles(fallback, spec.files);
+	await fs.promises.mkdir(primary, { recursive: true });
+	expect(await isTtsModelCached(spec.key)).toBe(true);
+	expect(await ensureTtsCheckpoint(spec)).toBe(fallback);
+	expect(fetch).not.toHaveBeenCalled();
+});
 
 describe("speech role candidate ordering", () => {
 	test("hoists available default cloud candidates ahead of local for MP3 only", async () => {

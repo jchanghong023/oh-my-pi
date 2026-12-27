@@ -1,12 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { Settings } from "../src/config/settings";
 import type { SessionData } from "../src/export/html";
 import {
 	buildShareSnapshot,
 	normalizeShareServerUrl,
 	SERVER_MAX_SEALED_BYTES,
 	sealToFit,
+	shareConfiguredSession,
 	shareSession,
 } from "../src/export/share";
 import { SecretObfuscator } from "../src/secrets/obfuscator";
@@ -56,6 +58,7 @@ function manager(data: SessionData): SessionManager {
 		getHeader: () => data.header,
 		getEntries: () => data.entries,
 		getLeafId: () => data.leafId,
+		getCwd: () => data.header!.cwd,
 	} as SessionManager;
 }
 
@@ -469,6 +472,42 @@ async function runSavedShare(tempDir: TempDir, base: string, entries: SessionEnt
 	]);
 	return { exitCode, stdout, stderr };
 }
+
+describe("shareConfiguredSession", () => {
+	test("captures the current snapshot before loading redaction rules and does not upload if cancelled", async () => {
+		using tempDir = TempDir.createSync("omp-share-snapshot-");
+		const cwd = tempDir.path();
+		const secret = "synthetic.snapshot.password";
+		await Bun.write(tempDir.join(".omp", "secrets.yml"), `- type: plain\n  content: ${secret}\n`);
+		const data = sessionData([messageEntry("before", null, `before redaction: ${secret}`)], "before", { cwd });
+		const { server, uploads, base } = shareServer();
+		try {
+			const settings = await Settings.loadReadOnly({
+				cwd,
+				agentDir: tempDir.join("agent"),
+				overrides: { "share.serverUrl": base, "share.redactSecrets": true, "share.store": "blob" },
+			});
+			const share = shareConfiguredSession(manager(data), settings);
+			data.entries = [...data.entries, messageEntry("after", "before", "added during redactor setup")];
+			data.leafId = "after";
+			const result = await share;
+			expect(uploads).toHaveLength(1);
+			const opened = await decodeUpload(result.url, uploads[0]!);
+			expect(opened.leafId).toBe("before");
+			expect(opened.entries.map(entry => entry.id)).toEqual(["before"]);
+			expect(JSON.stringify(opened)).toContain("before redaction:");
+			expect(JSON.stringify(opened)).not.toContain(secret);
+
+			const controller = new AbortController();
+			const cancelled = shareConfiguredSession(manager(data), settings, { signal: controller.signal });
+			controller.abort();
+			await expect(cancelled).rejects.toBe(controller.signal.reason);
+			expect(uploads).toHaveLength(1);
+		} finally {
+			server.stop(true);
+		}
+	});
+});
 
 describe("share command", () => {
 	test.each([true, false])("redacts saved snapshots independently of paste protection: %s", async redact => {

@@ -131,6 +131,17 @@
 
 ### Fixed
 
+- 直接设置或排队接力的监督目标会保留原文，包括边界空白和模型选择器。
+- 暂停 `/goal-autopilot` 后切回会话，原先启用的 `ask` 可以继续使用。
+- `--max-context` 不再把按要求只列出标题的完整回复当成截断而自动续答。
+- `/debug logs` 不再为筛选日志加载完整子对话，使用 `--no-session` 后执行 `/new` 也不会混入上一会话的子代理日志。
+- 多个 Spotlight 账号都曾欠费时，即使使用间隔较长，后续账号恢复付费后也能重新使用。
+- 开启 Request delta 时，每条回复的用量留在原位，不再随后台续跑移到会话末尾。
+- 退出时录制保存失败，返回会话后仍可使用 WeLink。
+- Linux 内网下，听写和朗读可复用持久目录里已下载的模型；听写切换精度后不会误选旧精度缓存，运行组件不再依赖共享内存的执行权限。
+- 内网缓存切换目录后，多语言代码搜索不再漏掉先前装好的语言。
+- PI 需求模式下，知识库仅供查证助手只读查询，修改服务配置后请重启 OMP。
+- Windows 上使用非默认文件名运行 `omp update` 时，也会在替换前列出同一安装目录中的标准启动器和旧版进程并询问。
 - `/maxconcurrency` 提高上限后，已排队的子代理可以立即占用新增名额，不必等待正在运行的任务结束。
 - Tern 主会话的 `tok/s` 现在计入正在输出的子代理，主代理等待时也会更新；单独查看子代理仍只显示自身速度。
 - `--pi` 手动调用技能后可读取该技能的附属文件；恢复需求模式的查证工作者时仍按本次启动的只读知识库权限运行。
@@ -144,7 +155,6 @@
 - 同一进程中的多个 SDK 会话新建同名子代理时自动分配数字后缀，不再因重名启动失败，也不影响原代理的追问。
 - WeLink 在等待退出确认时暂停群消息轮询；拒绝或取消退出后继续处理期间的群消息，确认退出后停止轮询。
 - Closing a root session now waits for its workers' in-flight removal and cancels in-flight restores, so closed roots no longer return before their workers stop or revive them.
-- Returning to an in-memory session snapshot restores checkpoint and rewind state from that snapshot and drops the other conversation's pending next-turn, excluded, and IRC messages.
 - Session lookup checks the recorded working directory before offering to resume or move a session from a removed worktree. Unrelated pinned sessions stay out of the current project's picker but remain in the all-projects list.
 - A background role set to a local model no longer falls back to an online model when that model is missing, unavailable, or outside the role's candidate list, including custom providers and incompatible local models; an online primary with a later local fallback stays online.
 - A task-goal continuation refused because the session was busy is retried when it next becomes idle; other delivery failures stay pending without retry.
@@ -222,7 +232,7 @@
 - `render-system` shows the user-role instructions sent to the model. Linux deployment guidance stays on Linux, and welcome tips reflect your actual shortcuts.
 - Restricted document modes accept ordinary paths to authorized files, and compact previews show the final contents of successful writes even when a later write fails.
 - A failed standalone update with no previous binary retains the verified download and reports its path. Linux installation shows startup errors, and Windows installation recognizes existing PATH entries with a trailing slash.
-- Opening a temporary conversation in collaboration preserves extension data. Backup cleanup reports when it could not check the directory, and the default background service performs its normal startup maintenance.
+- Backup cleanup reports when it could not check the directory, and the default background service performs its normal startup maintenance.
 - Todo `append` shows a correction example only for malformed arguments, at most once per batch.
 - A verification run that already reported its result in the last turn is no longer asked for another answer.
 - A report whose schema legitimately includes a top-level `data` field is no longer rejected as malformed.
@@ -259,7 +269,7 @@
 - Company intranet mode blocks plugin update checks, upgrades, and marketplace refreshes. Online `omp install` and `omp plugin install` also cannot replace an installed plugin, even with `--force`; first installs and local installs still work.
 - Compact mode shows numbered writes alongside edits, uses the available height, and reflects batch formatting. Restored writes also recognize home-relative paths and label submitted or truncated previews.
 - `--tools`, `--no-tools`, and `--plan-yolo` cannot override the fixed `--pi` tool set.
-- An `ask` request that times out unanswered is marked in compact mode and shows its result text in collaboration Web views and exports.
+- An `ask` request that times out unanswered is marked in compact mode and shows its result text in HTML exports.
 - `edit` no longer falsely rejects a file when the Windows document root's casing differs from the path.
 - Pressing Esc before the first reply now pauses `/task-goal` or a goal with waiting objectives instead of rewinding the conversation and losing the queue.
 - `/task-goal` resumes acceptance when you return from a worker to the idle main session.
@@ -267,7 +277,6 @@
 - `omp spot` now distinguishes a disabled Spotlight setting from a gateway blocked by company intranet mode.
 - Taking a queued scheduled prompt back (including via RPC) now cancels its schedule, so the text is not sent again automatically.
 - The Linux standalone installer no longer force-closes running OMP sessions; it warns and continues, and running sessions keep the old executable until restart.
-- Closing a numbered collab room now delivers already-queued frames to guests before they return to their local session.
 
 - Compaction no longer injects the `/task-goal` objective into model requests; the supervisor still uses the in-memory goal. Escape can pause a review without discarding a command draft.
 - On Windows, a failed session append no longer truncates a replacement session file while rolling back partial bytes.
@@ -400,10 +409,10 @@
 - Undoing a rewind restores the previous draft even after links for pictures in the recalled message finish loading.
 - Sessions from removed worktrees remain discoverable after their original checkout or custom worktree base is gone.
 - SDK MCP commands list and test allowed servers discovered for their session and disconnect disabled servers without waiting for a restart. Resource and prompt listings keep healthy results and flag connection or authorization failures.
-- Linux intranet Chromium and FastEmbed runtimes stay on disk. Browser setup, bundled OpenSpec, and session import fall back to the profile’s persistent cache when private shared memory is unavailable. Pinned GitHub review snapshots remain readable after cache fallback.
+- Linux intranet Chromium and FastEmbed runtimes stay on disk. Browser setup, bundled OpenSpec, and session import fall back to the profile’s persistent cache when private shared memory is unavailable.
 - Log viewing and same-day reports keep readable current and legacy logs when a source fails and preserve recent logs from each source independently.
 - With `--max-context`, `/fresh` retains the reduced request history. Handoffs fit their own request budget, same-gateway summaries respect upload limits, and cancelling automatic compression or running out of local room ends the current request without retrying.
-- Compact mode lets you click visible cancel actions, hides retry from collaboration guests, and keeps the last todo reachable with `End`.
+- Compact mode lets you click visible cancel actions and keeps the last todo reachable with `End`.
 - Taking back a queued literal `/goal-queue` message keeps it as chat text. WeLink takeover also blocks disallowed inline commands without clearing the draft, and `/stop` withdraws only that group’s undelivered steering messages.
 - Explicit model labels stay readable in the compact status bar, which shortens paths before hiding elapsed time or job counts. Company intranet titles no longer animate session status.
 - A work-mode skill still loading during `/new` returns to the editor instead of running in the new session.
@@ -472,7 +481,6 @@
 - `Alt+P` keeps its default thinking-visibility toggle even when an extension registers the same shortcut; unbinding it in the keymap still yields to extensions.
 - `/todo expand` now pages through long todo lists on short terminals in detailed, concise, and clean display modes.
 - Undoing a rewind now restores pending audio attachments, including replacement audio when the draft text has not changed.
-- Leaving a collaboration room now returns a temporary conversation to its selected history branch.
 - Uninstalling through a linked state directory keeps your profile without an error.
 - SDK sessions no longer advertise slash commands whose mode requires a terminal host controller, such as `/plan`, `/goal`, and `/loop`.
 - SDK `/mcp disable` completion now includes servers discovered for the current session.

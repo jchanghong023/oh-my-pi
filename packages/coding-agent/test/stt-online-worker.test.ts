@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import * as dirs from "@oh-my-pi/pi-utils/dirs";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { MemoizedRuntime } from "../src/subprocess/worker-runtime";
 import type { SttTransport, SttWorkerInbound, SttWorkerOutbound } from "../src/stt/asr-protocol";
 import { startSttWorker } from "../src/stt/asr-worker";
@@ -9,6 +11,7 @@ import * as registry from "../src/stt/models";
 import * as device from "../src/tiny/device";
 import * as runtime from "../src/stt/sherpa-runtime";
 import * as workerRuntime from "../src/subprocess/worker-runtime";
+import { restoreEnvValue } from "./helpers/settings-test-state";
 
 // A stateful native-API double: each positive sample introduces a token, -1
 // ends an utterance, and token 3 needs inputFinished before it becomes ready.
@@ -133,8 +136,8 @@ const nativeRuntime: runtime.SherpaRuntime = {
 	OfflineRecognizer: { createAsync: async () => offlineRecognizer },
 	Vad,
 };
-const onlineSpec = registry.getSttModelSpec("nemotron-streaming-en-0.6b")!;
-const offlineSpec = registry.getSttModelSpec("fluid-speech-pro")!;
+const onlineSpec = registry.STT_MODELS.find(model => model.key === "nemotron-streaming-en-0.6b")!;
+const offlineSpec = registry.STT_MODELS.find(model => model.key === "fluid-speech-pro")!;
 const limitedSpec = registry.getSttModelSpec("gigaam-multilingual-v2")!;
 let nextKey = 0;
 let key: registry.SttModelKey;
@@ -245,6 +248,8 @@ afterEach(() => mock.restore());
 
 describe("native online STT worker", () => {
 	it("emits changing words before Stop and feeds each chunk only once", async () => {
+		spyOn(dirs, "intranetFallbackPath").mockReturnValue(undefined);
+		const stat = spyOn(fs, "stat");
 		const h = harness();
 		h.start("live");
 		h.audio("live", 1);
@@ -260,6 +265,7 @@ describe("native online STT worker", () => {
 		h.stop("live");
 		expect(await h.done("live")).toBe("hello world");
 		expect(recognizer.streams[0]!.finishCalls).toBe(1);
+		expect(stat).toHaveBeenCalledTimes(Object.keys(onlineSpec.files).length);
 	});
 
 	it("commits endpoints once and drains buffered tail tokens on Stop", async () => {
@@ -322,15 +328,64 @@ describe("native online STT worker", () => {
 		expect(OnlineRecognizer.instances[0]!.streams[0]!.finishCalls).toBe(0);
 	});
 
-	it("retries the complete model in persistent storage when the shared directory is full", async () => {
-		const mkdir = spyOn(fs, "mkdir").mockRejectedValueOnce(Object.assign(new Error("full"), { code: "ENOSPC" }));
-		spyOn(dirs, "intranetFallbackPath").mockReturnValue("/mock-persistent");
+	it("warms the model and voice detector offline from persistent files with one scan and no writes", async () => {
+		const primaryRoot = path.resolve("unused-sherpa-primary");
+		const fallbackRoot = path.resolve("unused-sherpa-fallback");
+		const primary = path.join(primaryRoot, offlineSpec.repo);
+		const fallback = path.join(fallbackRoot, offlineSpec.repo);
+		const vad = path.join(fallbackRoot, "istupakov/silero-vad-onnx", "silero_vad.onnx");
+		const cached = [
+			...Object.values(offlineSpec.files).map(file => path.join(fallback, file)),
+			...offlineSpec.externalData.map(file => path.join(fallback, file)),
+			vad,
+		];
+		spyOn(registry, "sttModelCacheDir").mockReturnValue(primary);
+		spyOn(dirs, "getTinyModelsCacheDir").mockReturnValue(primaryRoot);
+		spyOn(dirs, "intranetFallbackPath").mockImplementation(target =>
+			target.startsWith(`${primaryRoot}${path.sep}`)
+				? path.join(fallbackRoot, path.relative(primaryRoot, target))
+				: undefined,
+		);
+		const files: { stat(path: string): Promise<typeof presentFile> } = fs;
+		const stat = spyOn(files, "stat").mockImplementation(async target => {
+			if (cached.includes(target)) return presentFile;
+			throw Object.assign(new Error("missing"), { code: "ENOENT" });
+		});
+		const mkdir = spyOn(fs, "mkdir").mockRejectedValue(new Error("persistent cache is read-only"));
+		const fetch = spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
 		const h = harness();
-		h.start("storage-fallback");
-		h.audio("storage-fallback", 1);
-		await h.waitFor("partial", "storage-fallback");
-		expect(mkdir.mock.calls.some(([dir]) => dir === "/mock-persistent")).toBe(true);
-		h.cancel("storage-fallback");
+		h.send({ type: "transcribe", id: "warm-fallback", modelKey: offlineKey, audio: Float32Array.of(1, 2) });
+		expect(await h.waitFor("transcription", "warm-fallback")).toMatchObject({ text: "hello world" });
+		expect(
+			stat.mock.calls
+				.map(([target]) => target)
+				.filter(target => cached.includes(target))
+				.sort(),
+		).toEqual(cached.sort());
+		expect(mkdir).not.toHaveBeenCalled();
+		expect(fetch).not.toHaveBeenCalled();
+	});
+
+	it("downloads missing files into the persistent model cache when the shared directory is full", async () => {
+		spyOn(fs, "mkdir").mockRestore();
+		spyOn(fs, "stat").mockRestore();
+		await using root = await TempDir.create();
+		const primary = root.join("shared");
+		const fallback = root.join("persistent");
+		spyOn(registry, "sttModelCacheDir").mockReturnValue(primary);
+		spyOn(dirs, "intranetFallbackPath").mockImplementation(target => (target === primary ? fallback : undefined));
+		for (const file of [onlineSpec.files.encoder, onlineSpec.files.decoder, onlineSpec.files.joiner]) {
+			await Bun.write(path.join(fallback, file), "cached");
+		}
+		const full = Object.assign(new Error("full"), { code: "ENOSPC" });
+		spyOn(fs, "mkdir").mockRejectedValueOnce(full);
+		const fetch = spyOn(globalThis, "fetch").mockResolvedValue(new Response("downloaded tokens"));
+		const h = harness();
+		h.send({ type: "download", id: "storage-fallback", modelKey: key });
+		expect(await h.waitFor("downloaded", "storage-fallback")).toEqual({ type: "downloaded", id: "storage-fallback" });
+		expect(await Bun.file(path.join(fallback, onlineSpec.files.tokens)).text()).toBe("downloaded tokens");
+		expect(await Bun.file(path.join(primary, onlineSpec.files.tokens)).exists()).toBe(false);
+		expect(fetch).toHaveBeenCalledTimes(1);
 	});
 
 	it("reports startup failure without waiting for audio and suppresses cancelled failure", async () => {
@@ -509,7 +564,7 @@ describe("Whisper language detection in live sessions", () => {
 	 * finishes loading once `loaded` settles.
 	 */
 	function fakeWhisper(loaded: Promise<void> = Promise.resolve()) {
-		const record = { forwards: 0, decodeLanguages: [] as unknown[] };
+		const record = { forwards: 0, decodeLanguages: [] as unknown[], cacheDirs: [] as string[] };
 		const model = Object.assign(
 			async () => {
 				record.forwards++;
@@ -554,7 +609,8 @@ describe("Whisper language detection in live sessions", () => {
 		const transformers = {
 			env: {},
 			LogLevel: { ERROR: 0 },
-			pipeline: async () => {
+			pipeline: async (_task: string, _repo: string, { cache_dir }: { cache_dir: string }) => {
+				record.cacheDirs.push(cache_dir);
 				await loaded;
 				return pipeline;
 			},
@@ -600,6 +656,36 @@ describe("Whisper language detection in live sessions", () => {
 		// Two previews and the final segment, each one decode that found German itself.
 		expect(whisper.decodeLanguages).toEqual(["de", "de", "de"]);
 		expect(whisper.forwards).toBe(0);
+	});
+
+	it.each([
+		{ name: "matches the model default", suffix: "_quantized", override: undefined, reuse: true },
+		{ name: "matches the override", suffix: "_fp16", override: "FP16", reuse: true },
+		{ name: "has only the old precision", suffix: "_quantized", override: "FP16", reuse: false },
+	])("chooses the right Whisper cache when the persistent cache $name", async ({ suffix, override, reuse }) => {
+		await using root = await TempDir.create();
+		const primary = root.join("shared");
+		const fallback = root.join("persistent");
+		spyOn(dirs, "getTinyModelsCacheDir").mockReturnValue(primary);
+		spyOn(dirs, "intranetFallbackPath").mockImplementation(target => (target === primary ? fallback : undefined));
+		for (const file of [
+			"config.json",
+			`onnx/encoder_model${suffix}.onnx`,
+			`onnx/decoder_model_merged${suffix}.onnx`,
+		]) {
+			await Bun.write(root.join("persistent", whisperSpec.repo, file), "cached");
+		}
+		const savedDtype = Bun.env.PI_TINY_DTYPE;
+		restoreEnvValue("PI_TINY_DTYPE", override);
+		try {
+			const whisper = fakeWhisper();
+			const h = harness();
+			h.send({ type: "transcribe", id: "whisper-cache", modelKey: whisperKey, audio: chunk(ENGLISH) });
+			expect(await h.waitFor("transcription", "whisper-cache")).toMatchObject({ text: "hello" });
+			expect(whisper.cacheDirs).toEqual([reuse ? fallback : primary]);
+		} finally {
+			restoreEnvValue("PI_TINY_DTYPE", savedDtype);
+		}
 	});
 
 	it("loads the Whisper model before the Sherpa VAD shares its process", async () => {

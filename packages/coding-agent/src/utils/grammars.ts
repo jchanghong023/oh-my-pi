@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { __ompSetGrammarDir, type WasmGrammarInfo, type WasmGrammarQuery, wasmGrammarFor } from "@oh-my-pi/pi-natives";
 import { resolveCacheRoot, resolveRuntimeCachePath } from "@oh-my-pi/pi-natives/offline-root";
 import { getNativeGrammarsDir, logger, withFileLock } from "@oh-my-pi/pi-utils";
-import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
+import { selectedCachePath, withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import {
 	getActiveProfile,
 	getConfigRootDir,
@@ -116,9 +116,11 @@ function readableStartupGrammarDir(persistent: string): string | undefined {
 }
 
 async function installLocked(info: WasmGrammarInfo, dir: string, dest: string): Promise<boolean> {
+	let attempted = dest;
 	try {
 		return await withCacheFallback(dir, async target => {
 			const file = path.join(target, info.file);
+			attempted = file;
 			await fs.mkdir(target, { recursive: true });
 			await withFileLock(
 				`${file}.install`,
@@ -142,7 +144,9 @@ async function installLocked(info: WasmGrammarInfo, dir: string, dest: string): 
 			return true;
 		});
 	} catch (error) {
-		failedAt.set(dest, Date.now());
+		const failed = Date.now();
+		failedAt.set(dest, failed);
+		if (attempted !== dest) failedAt.set(attempted, failed);
 		const storageFailure = isCompanyOffline() && isIntranetStorageError(error);
 		// Both locations failed: the shared fallback helper already warned without paths.
 		if (storageFailure && (intranetFallbackPath(dir) || isInitialIntranetFallbackPath(dir))) return false;
@@ -165,13 +169,16 @@ async function installLocked(info: WasmGrammarInfo, dir: string, dest: string): 
  * resolved info directly (test seam).
  */
 export function installGrammar(info: WasmGrammarInfo, dir: string = getNativeGrammarsDir()): Promise<boolean> {
-	const dest = path.join(dir, info.file);
-	const pending = inflight.get(dest);
+	// A different language may redirect the directory while this one is still installing.
+	const key = path.join(dir, info.file);
+	const pending = inflight.get(key);
 	if (pending) return pending;
+	const selected = selectedCachePath(dir);
+	const dest = selected === dir ? key : path.join(selected, info.file);
 	const failed = failedAt.get(dest);
 	if (failed !== undefined && Date.now() - failed < RETRY_AFTER_FAILURE_MS) return Promise.resolve(false);
-	const install = installLocked(info, dir, dest).finally(() => inflight.delete(dest));
-	inflight.set(dest, install);
+	const install = installLocked(info, dir, dest).finally(() => inflight.delete(key));
+	inflight.set(key, install);
 	return install;
 }
 
@@ -194,14 +201,19 @@ export async function ensureGrammar(query: WasmGrammarQuery): Promise<boolean> {
  * installed, i.e. a caller that saw them missing should re-run.
  */
 export async function ensureGrammars(languages: readonly string[]): Promise<boolean> {
-	const installed = await Promise.all(
-		languages.map(lang => {
-			const info = wasmGrammarFor({ lang });
-			if (!info) return false;
-			return info.installed || installGrammar(info);
-		}),
-	);
-	return installed.includes(true);
+	const dir = getNativeGrammarsDir();
+	const startedIn = selectedCachePath(dir);
+	const ensure = (lang: string) => {
+		const info = wasmGrammarFor({ lang });
+		return !!info && (info.installed || installGrammar(info, dir));
+	};
+	const installed = await Promise.all(languages.map(ensure));
+	if (selectedCachePath(dir) === startedIn) return installed.includes(true);
+
+	// A sibling install can redirect native lookup after another language succeeds
+	// in the old directory. Reuse those verified grammars in the final directory.
+	const ready = await Promise.all(languages.map((lang, index) => installed[index] && ensure(lang)));
+	return ready.includes(true);
 }
 
 /**

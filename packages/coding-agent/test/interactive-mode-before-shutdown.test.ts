@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type {
@@ -15,6 +16,7 @@ import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/inp
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionRecorder } from "@oh-my-pi/pi-coding-agent/stream/recording";
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
@@ -124,6 +126,33 @@ describe("InteractiveMode pre-quit extension gate", () => {
 		expect(metadataAtShutdown).toEqual({ goal: "a" });
 		expect(laterHandlers).toBe(1);
 		expectClosed();
+	});
+
+	it("keeps the exit lifetime live after a recording write fails, then ends it on retry", async () => {
+		const start = SessionRecorder.start;
+		vi.spyOn(SessionRecorder, "start").mockImplementationOnce(options =>
+			start({ ...options, path: path.join(h.dir, "failing.ompcast") }),
+		);
+		await h.mode.toggleRecording();
+		const stop = SessionRecorder.prototype.stop;
+		vi.spyOn(SessionRecorder.prototype, "stop").mockImplementationOnce(async function (this: SessionRecorder) {
+			await stop.call(this);
+			throw new Error("recording disk full");
+		});
+		const showError = vi.spyOn(h.mode, "showError");
+		const exitSignal = h.mode.exitSignal;
+		const stopReceiving = vi.fn();
+		exitSignal.addEventListener("abort", stopReceiving);
+
+		await h.mode.shutdown();
+		expectOpen();
+		expect(showError).toHaveBeenCalledWith("Could not close session: recording disk full");
+		expect(exitSignal.aborted).toBe(false);
+		expect(stopReceiving).not.toHaveBeenCalled();
+
+		await h.mode.shutdown();
+		expectClosed();
+		expect(stopReceiving).toHaveBeenCalledTimes(1);
 	});
 
 	it("cancels before anything is stopped and asks again on the next quit", async () => {

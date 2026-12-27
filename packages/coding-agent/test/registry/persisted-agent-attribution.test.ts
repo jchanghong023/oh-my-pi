@@ -6,6 +6,7 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { currentThreadId } from "../../src/thread/identity";
 
 const SONNET = { provider: "anthropic", model: "claude-sonnet-5" };
 const SOL = { provider: "openai-codex", model: "gpt-5.6-sol" };
@@ -161,14 +162,15 @@ describe("persisted agent model attribution", () => {
 			assistant("a1", "si", SONNET, "stop", text("completed"), 0.6),
 		]);
 		expect(staleScan?.directCost).toBeCloseTo(0.6);
-		const session = (cost: number, subagentCost = 0) =>
+		const session = (id: string, cost: number, subagentCost = 0) =>
 			({
-				sessionManager: { getUsageStatistics: () => ({ cost, subagentCost }) },
+				instanceKey: `${currentThreadId()}:${id}`,
+				sessionManager: { getSessionId: () => id, getUsageStatistics: () => ({ cost, subagentCost }) },
 				dispose: async () => {},
 			}) as unknown as AgentSession;
 
 		const ref = registry.get("BuildThing")!;
-		expect(registry.attachSession("BuildThing", session(1.25, 0.25), transcriptFile, ref)).toBe(true);
+		expect(registry.attachSession("BuildThing", session("BuildThing", 1.25, 0.25), transcriptFile, ref)).toBe(true);
 		expect(registry.setStatus("BuildThing", "idle", ref)).toBe(true);
 		const lifecycle = new AgentLifecycleManager(registry);
 		lifecycle.adopt("BuildThing", { idleTtlMs: 0 }, ref);
@@ -183,7 +185,7 @@ describe("persisted agent model attribution", () => {
 		expect(ref.history?.metrics?.cost).toBeCloseTo(0.6);
 
 		const replacementFile = path.join(tempDir.path(), "replacement.jsonl");
-		expect(registry.attachSession("BuildThing", session(0.1), replacementFile, ref)).toBe(true);
+		expect(registry.attachSession("BuildThing", session("replacement", 0.1), replacementFile, ref)).toBe(true);
 		expect(ref.history?.directCost).toBeUndefined();
 		expect(registry.setHistory("BuildThing", { directCost: 0.1 }, replacementFile)).toBe(true);
 		// A late scan from the superseded transcript cannot update the new ref.

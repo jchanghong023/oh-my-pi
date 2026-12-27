@@ -6,6 +6,7 @@ import {
 	isIntranetStorageError,
 	isRecord,
 	logger,
+	Serial,
 	workerHostEntry,
 } from "@oh-my-pi/pi-utils";
 import { selectedCachePath } from "@oh-my-pi/pi-utils/cache-fallback";
@@ -77,6 +78,8 @@ import { computeUsageWindowStats, fetchUsageData, type UsageDataSnapshot } from 
 
 const STATS_SYNC_LOCK_RETRY_MS = 25;
 const STATS_SYNC_LOCK_WAIT_MS = 60 * 60 * 1000;
+// Sync reads and writes through the module's live connection across awaits.
+const sessionSync = new Serial();
 // Bound queued results by both file count and derived rows; never hold a SQLite transaction across I/O.
 const SYNC_BATCH_FILES = 512;
 const SYNC_BATCH_ROWS = 8192;
@@ -263,7 +266,11 @@ export async function smokeTestSyncWorker({ timeoutMs = 5_000 }: { timeoutMs?: n
  * `onProgress` fires once per completed file (skipped files included so the
  * bar walks at a steady rate).
  */
-export async function syncAllSessions(opts?: SyncOptions): Promise<{ processed: number; files: number }> {
+export function syncAllSessions(opts?: SyncOptions): Promise<{ processed: number; files: number }> {
+	return sessionSync.run(() => syncSessions(opts));
+}
+
+async function syncSessions(opts?: SyncOptions): Promise<{ processed: number; files: number }> {
 	const preferred = currentDb()?.filename ?? selectedCachePath(preferredStatsDbPath());
 	let locked = false;
 	const sync = async (filename: string, options?: SyncOptions) =>
@@ -310,10 +317,12 @@ export async function writeDerivedStats(write: () => void | Promise<void>): Prom
 			!intranetFallbackPath(database.filename)
 		)
 			throw error;
-		await withStatsSyncLock(database.filename, async () => {
+		// Wait for local ingestion to leave the old connection. Its filesystem
+		// may no longer allow acquiring the old sync lock in the first place.
+		await sessionSync.run(async () => {
 			if (currentDb() === database) fallbackStatsDb(database.filename, error);
+			await syncSessions();
 		});
-		await syncAllSessions();
 		await write();
 	}
 }

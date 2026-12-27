@@ -23,9 +23,11 @@
 - Node and managed Git requests default to relaxed certificate checks unless explicit certificate authorities or verification settings are configured. Standalone release requests still skip certificate verification and retain applicable artifact checks.
 
 ### Fixed
+- Codex HTTP requests again wait up to 15 minutes by default for a slow first response instead of repeatedly restarting the request.
+- With `--max-context`, an explicit WebSocket size rejection after response creation but before generation can still trigger compression.
 - With `--max-context`, Codex switches to HTTP streaming on WebSocket failures when safe to replay, then tries WebSocket again on the next request.
 - Bounded prompts are counted as dispatched only after the HTTP body or WebSocket frame passes the local size check.
-- Explicit stream idle timeouts now floor the tiered first-response budget (the larger value wins) on Anthropic and Codex paths, and OpenAI-compatible providers' internal retries now use the tiered first-response budget per attempt.
+- Explicit stream idle timeouts now floor the tiered first-response budget (the larger value wins) on Anthropic and Codex WebSocket paths, and OpenAI-compatible providers' internal retries now use the tiered first-response budget per attempt.
 - Spotlight gateway credential selection now scans all saved OAuth logins for a Stencil Cloud issuer instead of giving up on the first non-matching login, and company offline mode refuses default public Spotlight requests.
 - Spotlight credential resolution no longer refreshes or disables unrelated Stencil logins.
 - OpenAI-compatible chat usage now counts cache writes reported as `prompt_tokens_details.created_cache_tokens`.

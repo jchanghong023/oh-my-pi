@@ -1016,17 +1016,6 @@ describe("CompactDock lifecycle", () => {
 		expect(omp?.text).toBe("Waiting for advisor review");
 	});
 
-	it("reports interruption without offering an unusable retry to a collaboration guest", () => {
-		const { dock } = makeDock({
-			abortedTail: true,
-			prepare: context => Object.defineProperty(context, "collabGuest", { value: {} }),
-		});
-		dock.observe({ type: "agent_end", messages: [{ ...assistant, stopReason: "aborted" }] });
-		const outcome = dock.render(120).find(row => row.tag === "omp")?.text;
-		expect(outcome).toContain("已中断");
-		expect(outcome).not.toContain("重试");
-	});
-
 	it("reports a failed or interrupted run and the retry hint", () => {
 		const { dock } = makeDock({ abortedTail: true });
 		const failed: AssistantMessage = {

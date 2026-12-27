@@ -648,6 +648,15 @@ class DirResolver {
 		return result;
 	}
 
+	/** Native runtime code must stay on disk, even when model weights go to /dev/shm. */
+	persistentAgentCacheSubdir(subdir: string): string {
+		const base =
+			process.platform === "linux" && isCompanyOffline()
+				? path.join(this.configRoot, "agent")
+				: this.#agentDirs.cache;
+		return path.join(base, subdir);
+	}
+
 	/** Agent subdirectory, with optional XDG override. */
 	agentSubdir(userAgentDir: string | undefined, subdir: string, xdg?: XdgCategory): string {
 		if (!userAgentDir || userAgentDir === this.agentDir) {
@@ -1613,6 +1622,11 @@ export function getModelCatalogCachePath(agentDir?: string): string {
 /** Get the tiny title model cache directory (~/.omp/agent/cache/tiny-models; XDG default: $XDG_CACHE_HOME/omp/cache/tiny-models). */
 export function getTinyModelsCacheDir(agentDir?: string): string {
 	return path.join(getAgentCacheDir(agentDir), "tiny-models");
+}
+
+/** Get the persistent speech runtime install root (a sibling of the model cache on disk). */
+export function getSttRuntimeDir(): string {
+	return dirs.persistentAgentCacheSubdir(path.join("cache", "stt-runtime"));
 }
 
 /** Get the document conversion cache directory (~/.omp/agent/cache/document-conversions; XDG default: $XDG_CACHE_HOME/omp/cache/document-conversions). */

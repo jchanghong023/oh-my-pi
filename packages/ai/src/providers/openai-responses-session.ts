@@ -140,15 +140,12 @@ export class StandardResponsesWebSocketSession {
 					options.onSseEvent,
 				)) {
 					const event = raw as unknown as ResponseStreamEvent;
-					if (first && serialized?.oversizedAppendBudget) {
+					if (serialized?.oversizedAppendBudget?.rejected?.remote) {
 						// A definite pre-generation size refusal did not consume the anchor.
-						if (serialized.oversizedAppendBudget.rejected?.remote) {
-							exchangeEnded = true;
-							this.#completed = true;
-							yield event;
-							return;
-						}
-						this.#clearBaseline();
+						exchangeEnded = true;
+						this.#completed = true;
+						yield event;
+						return;
 					}
 					const anchorError = event.type === "response.failed" ? event.response.error : raw;
 					if (
@@ -159,6 +156,7 @@ export class StandardResponsesWebSocketSession {
 					) {
 						const status = extractHttpStatusFromError(raw) ?? extractHttpStatusFromError(anchorError);
 						if (status === undefined || status === 400 || status === 422) {
+							this.#clearBaseline();
 							exchangeEnded = true;
 							staleRetry = true;
 							options.onChainResult?.(false);
@@ -168,6 +166,7 @@ export class StandardResponsesWebSocketSession {
 					if (first) {
 						const rejection = readOpenAIResponsesRequestRejection(event);
 						if (rejection) {
+							this.#clearBaseline();
 							exchangeEnded = true;
 							throw rejection;
 						}
@@ -178,6 +177,7 @@ export class StandardResponsesWebSocketSession {
 					const terminal =
 						type === "response.completed" || type === "response.incomplete" || type === "response.done";
 					if (terminal) {
+						if (serialized?.oversizedAppendBudget) this.#clearBaseline();
 						exchangeEnded = true;
 						this.#completed = true;
 						if (chained) options.onChainResult?.(true);

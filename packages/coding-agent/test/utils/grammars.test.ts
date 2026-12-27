@@ -1,10 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
+import * as asyncFs from "node:fs/promises";
 import * as path from "node:path";
 import * as natives from "@oh-my-pi/pi-natives";
 import * as offlineRoot from "@oh-my-pi/pi-natives/offline-root";
 import * as dirs from "@oh-my-pi/pi-utils/dirs";
-import { installGrammar } from "@oh-my-pi/pi-coding-agent/utils/grammars";
+import { installGrammar, rerunWithGrammars } from "@oh-my-pi/pi-coding-agent/utils/grammars";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { DIRECTORY_MODE, mockSharedMemory, UID } from "../../../utils/test/helpers/offline-cache";
 
@@ -31,14 +32,16 @@ describe("wasm grammar install", () => {
 	let server: Bun.Server<undefined>;
 	let previousUrl: string | undefined;
 	const requests: string[] = [];
+	let beforeResponse: ((pathname: string) => Promise<void>) | undefined;
 
 	beforeAll(() => {
 		const compressed = Bun.zstdCompressSync(WASM);
 		server = Bun.serve({
 			port: 0,
-			fetch(request) {
+			async fetch(request) {
 				const { pathname } = new URL(request.url);
 				requests.push(pathname);
+				if (beforeResponse) await beforeResponse(pathname);
 				if (pathname.startsWith(`/${RELEASE}/`) && pathname.endsWith(".wasm.zst")) return new Response(compressed);
 				return new Response("not found", { status: 404 });
 			},
@@ -79,6 +82,41 @@ describe("wasm grammar install", () => {
 		}
 	});
 
+	it("shares a pending fallback download and preserves its backoff after a sibling redirects the directory", async () => {
+		using temp = TempDir.createSync("omp-grammar-backoff-");
+		const primary = temp.join("blocked");
+		const fallback = temp.join("fallback");
+		await Bun.write(primary, "not a directory");
+		const redirect = spyOn(dirs, "intranetFallbackPath").mockImplementation(dir =>
+			dir === primary ? fallback : undefined,
+		);
+		const lookup = spyOn(natives, "__ompSetGrammarDir").mockImplementation(() => {});
+		const started = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		const broken = grammarInfo("broken.wasm", "0".repeat(64));
+		beforeResponse = async pathname => {
+			if (!pathname.endsWith(`${broken.file}.zst`)) return;
+			started.resolve();
+			await resume.promise;
+		};
+		try {
+			requests.length = 0;
+			const first = installGrammar(broken, primary);
+			await started.promise;
+			expect(await installGrammar(grammarInfo("working.wasm", WASM_SHA256), primary)).toBe(true);
+			const second = installGrammar(broken, primary);
+			resume.resolve();
+			expect(await Promise.all([first, second])).toEqual([false, false]);
+			expect(await installGrammar(broken, primary)).toBe(false);
+			expect(requests.filter(url => url.endsWith(`${broken.file}.zst`))).toHaveLength(1);
+		} finally {
+			resume.resolve();
+			beforeResponse = undefined;
+			lookup.mockRestore();
+			redirect.mockRestore();
+		}
+	});
+
 	it("reuses the requested grammar from the readable primary directory instead of downloading it", async () => {
 		using temp = TempDir.createSync("omp-grammar-reuse-");
 		const primary = path.join(temp.path(), "primary");
@@ -112,6 +150,52 @@ describe("wasm grammar install", () => {
 		} finally {
 			lookup.mockRestore();
 			redirect.mockRestore();
+		}
+	});
+
+	it("reruns a mixed-language search with grammars installed on both sides of a redirect", async () => {
+		using temp = TempDir.createSync("omp-grammar-mixed-");
+		const primary = temp.join("shared");
+		const fallback = temp.join("personal");
+		const first = { ...grammarInfo("mixed-first.wasm", WASM_SHA256), language: "first" };
+		const second = { ...grammarInfo("mixed-second.wasm", WASM_SHA256), language: "second" };
+		const grammars = [first, second];
+		fs.mkdirSync(path.join(primary, second.file), { recursive: true });
+		let lookupDir = primary;
+		const getDir = spyOn(dirs, "getNativeGrammarsDir").mockReturnValue(primary);
+		const redirect = spyOn(dirs, "intranetFallbackPath").mockImplementation(dir =>
+			dir === primary ? fallback : undefined,
+		);
+		const lookup = spyOn(natives, "__ompSetGrammarDir").mockImplementation(dir => {
+			lookupDir = dir;
+		});
+		const isInstalled = (info: natives.WasmGrammarInfo) =>
+			fs.statSync(path.join(lookupDir, info.file), { throwIfNoEntry: false })?.isFile() ?? false;
+		const grammar = spyOn(natives, "wasmGrammarFor").mockImplementation(({ lang }) => {
+			const info = grammars.find(item => item.language === lang);
+			return info ? { ...info, installed: isInstalled(info) } : null;
+		});
+		const firstInstalled = Promise.withResolvers<void>();
+		const originalRename = asyncFs.rename;
+		const rename = spyOn(asyncFs, "rename").mockImplementation(async (from, to) => {
+			if (to === path.join(primary, second.file)) await firstInstalled.promise;
+			await originalRename(from, to);
+			if (to === path.join(primary, first.file)) firstInstalled.resolve();
+		});
+		try {
+			requests.length = 0;
+			const result = await rerunWithGrammars(async () => ({
+				missingGrammars: grammars.filter(info => !isInstalled(info)).map(info => info.language),
+				matches: grammars.filter(isInstalled).map(info => info.language),
+			}));
+			expect(result).toEqual({ missingGrammars: [], matches: ["first", "second"] });
+			expect(requests.filter(url => url.endsWith(`${first.file}.zst`))).toHaveLength(1);
+		} finally {
+			rename.mockRestore();
+			grammar.mockRestore();
+			lookup.mockRestore();
+			redirect.mockRestore();
+			getDir.mockRestore();
 		}
 	});
 

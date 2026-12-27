@@ -1412,8 +1412,16 @@ const STOP_INSTALL_OMP_PROCESS_SCRIPT = `$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $process = Get-Process -Id ([int]$env:OMP_UPDATE_PROCESS_ID)
 $null = $process.Handle
-if (-not [string]::Equals($process.Path, $env:OMP_UPDATE_PROCESS_PATH, [StringComparison]::OrdinalIgnoreCase)) {
-    throw 'The process no longer matches the install executable.'
+$expected = $env:OMP_UPDATE_PROCESS_PATH
+$actual = $process.Path
+if (-not [string]::Equals($actual, $expected, [StringComparison]::Ordinal)) {
+    # For spelling differences, verify against the same image-path source used for consent.
+    if ([string]::Equals($actual, $expected, [StringComparison]::OrdinalIgnoreCase)) {
+        $actual = (Get-CimInstance Win32_Process -Filter "ProcessId = $($process.Id)").ExecutablePath
+    }
+    if (-not [string]::Equals($actual, $expected, [StringComparison]::Ordinal)) {
+        throw 'The process no longer matches the install executable.'
+    }
 }
 Stop-Process -InputObject $process -Force
 if (-not $process.WaitForExit(5000)) { throw 'The process did not exit after being stopped.' }`;
@@ -1538,20 +1546,25 @@ function asideCleanupCommand(filePath: string): string {
 	return `rm -- '${filePath.replace(/'/g, "'\\''")}'`;
 }
 
+function isBackupImage(name: string, launcher: string): boolean {
+	return name.startsWith(`${launcher}.`) && /^(?:\.\d+)*\.bak$/.test(name.slice(launcher.length));
+}
+
 /**
- * Installs normally use the launcher name `omp.exe`, but a standalone target
- * keeps whatever name it was downloaded under (for example
- * `omp-windows-x64.exe`). Match instances of the target itself and the
- * backups named after it, plus the installer's aside and retained candidate
- * images for the standard launcher.
+ * A downloaded standalone target may have a different name from `omp.exe`.
+ * Include both launchers, their backups, and the installer's aside and
+ * retained candidate images.
  */
-function isInstallOmpImage(executablePath: string, targetDir: string, targetName: string): boolean {
-	if (normalizePathForComparison(path.dirname(executablePath)) !== normalizePathForComparison(targetDir)) return false;
+function isInstallOmpImage(executablePath: string, targetName: string): boolean {
 	const name = path.basename(executablePath).toLowerCase();
 	const target = targetName.toLowerCase();
-	if (name === target) return true;
-	if (target === "omp.exe" && /^\.omp\.(?:old\..+|tmp\.\d+\.[0-9a-f]{32})\.exe$/.test(name)) return true;
-	return name.startsWith(`${target}.`) && /^(?:\.\d+)*\.bak$/.test(name.slice(target.length));
+	return (
+		name === target ||
+		name === "omp.exe" ||
+		/^\.omp\.(?:old|tmp\.\d+)\.[0-9a-f]{32}\.exe$/.test(name) ||
+		isBackupImage(name, target) ||
+		(target !== "omp.exe" && isBackupImage(name, "omp.exe"))
+	);
 }
 
 async function listInstallOmpProcesses(
@@ -1577,7 +1590,17 @@ async function listInstallOmpProcesses(
 		const executablePath = entry.ExecutablePath;
 		if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) continue;
 		if (typeof executablePath !== "string" || pid === process.pid) continue;
-		if (!isInstallOmpImage(executablePath, targetDir, targetName)) continue;
+		if (!isInstallOmpImage(executablePath, targetName)) continue;
+		// The PowerShell prefilter is case-insensitive. Compare canonical paths
+		// exactly to distinguish different directories on case-sensitive volumes.
+		const imageDir = path.dirname(executablePath);
+		if (
+			imageDir !== targetDir &&
+			(normalizePathForComparison(imageDir) !== normalizePathForComparison(targetDir) ||
+				tryRealpath(imageDir) !== targetDir)
+		) {
+			continue;
+		}
 		found.push({ pid, executablePath });
 	}
 	return found;

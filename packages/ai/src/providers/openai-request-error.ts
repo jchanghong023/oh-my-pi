@@ -27,9 +27,8 @@ export class OpenAIResponsesRequestRejection extends Error {
 	}
 }
 
-export function hasOpenAIResponsesGenerationEvidence(event: ResponseStreamEvent): boolean {
-	const envelope = event as unknown as Record<string, unknown>;
-	const response = isRecord(envelope.response) ? envelope.response : undefined;
+export function hasOpenAIResponsesGenerationEvidence(event: unknown): boolean {
+	const response = isRecord(event) && isRecord(event.response) ? event.response : undefined;
 	if (!response) return false;
 	if (Array.isArray(response.output) && response.output.length > 0) return true;
 	const usage = isRecord(response.usage) ? response.usage : undefined;

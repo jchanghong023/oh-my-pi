@@ -9,15 +9,12 @@
  * are insert-only and expire by the hard TTL counted from when they were retained.
  */
 
-import type { Database } from "bun:sqlite";
+import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getGithubCacheDbPath, isEnoent, logger } from "@oh-my-pi/pi-utils";
-import { intranetFallbackPath } from "@oh-my-pi/pi-utils/dirs";
-import { openSqliteDatabaseSync, openSqliteReader } from "@oh-my-pi/pi-utils/sqlite";
 import type { Settings } from "../config/settings";
-import { DerivedCache } from "../utils/derived-cache";
 import { defaultGhHost, parseRepoRef } from "./gh-common";
 import { cfgGithubCacheEnabled, cfgGithubCacheHardTtlSec, cfgGithubCacheSoftTtlSec } from "./settings";
 import { ToolAbortError } from "./tool-errors";
@@ -70,9 +67,8 @@ const TABLE_RETENTION = [
 const KEY_WHERE = "auth_key = ? AND repo = ? AND kind = ? AND number = ? AND include_comments = ?";
 const GENERATION_WHERE = `${KEY_WHERE} AND fetched_at = ?`;
 
-let cachedDb: DerivedCache<Database> | null = null;
+let cachedDb: Database | null = null;
 let openAttempted = false;
-let primaryDbPath: string | undefined;
 
 /**
  * Bumped by every invalidation; a fetch started before a bump returns its result but
@@ -80,7 +76,7 @@ let primaryDbPath: string | undefined;
  */
 let invalidationEpoch = 0;
 
-function protectDbFiles(dbPath: string): void {
+function protectDbFiles(dbPath = getGithubCacheDbPath()): void {
 	for (const file of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
 		try {
 			fs.chmodSync(file, 0o600);
@@ -90,14 +86,18 @@ function protectDbFiles(dbPath: string): void {
 	}
 }
 
-function openCache(dbPath: string): Database {
+export function openDb(): Database | null {
+	if (cachedDb) return cachedDb;
+	if (openAttempted) return null;
+	openAttempted = true;
 	try {
-		fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
-	} catch (err) {
-		// `:memory:` (tests) resolves its parent to `.`, which Windows Bun rejects as EEXIST.
-		logger.debug("github cache: failed to create private parent dir", { err: String(err) });
-	}
-	return openSqliteDatabaseSync(dbPath, db => {
+		const dbPath = getGithubCacheDbPath();
+		try {
+			fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
+		} catch (err) {
+			logger.debug("github cache: failed to create private parent dir", { err: String(err) });
+		}
+		const db = new Database(dbPath);
 		// Install the busy handler BEFORE any lock-taking statement. See #2421.
 		db.run("PRAGMA busy_timeout = 5000");
 		db.run("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
@@ -158,31 +158,22 @@ function openCache(dbPath: string): Database {
 		}).immediate();
 		db.run("PRAGMA user_version = 6");
 		protectDbFiles(dbPath);
+		cachedDb = db;
 		// No eviction on open: settings are not loaded yet, so only the default hard TTL
 		// is known. `sweepIfDue()` enforces the configured `github.cache.hardTtlSec`.
 		return db;
-	});
-}
-
-export function openDb(): Database | null {
-	return withDb("open", null, db => db);
+	} catch (err) {
+		logger.warn("github cache: failed to open DB; cache disabled", { err: String(err) });
+		return null;
+	}
 }
 
 /** Run `fn` against the cache DB; `fallback` when it is unavailable or `fn` throws. */
 function withDb<R>(action: string, fallback: R, fn: (db: Database) => R): R {
-	if (!cachedDb) {
-		if (openAttempted) return fallback;
-		openAttempted = true;
-		try {
-			primaryDbPath = getGithubCacheDbPath();
-			cachedDb = new DerivedCache(primaryDbPath, openCache);
-		} catch {
-			logger.warn("github cache: failed to open DB; cache disabled");
-			return fallback;
-		}
-	}
+	const db = openDb();
+	if (!db) return fallback;
 	try {
-		return cachedDb.run(fn);
+		return fn(db);
 	} catch (err) {
 		logger.debug(`github cache: ${action} failed`, { err: String(err) });
 		return fallback;
@@ -390,18 +381,11 @@ export function retainCachedGeneration<T = unknown>(input: PutCachedInput<T>): n
 				return fetchedAt;
 			}
 			if (existing) continue;
-			// Don't reuse an ID that already names a different revision on the other mount.
-			const occupied = readGenerationPeer(db.filename, peer =>
-				peer.query(`SELECT 1 FROM github_view_cache_generation WHERE ${GENERATION_WHERE}`).get(...key, fetchedAt)
-					? true
-					: null,
-			);
-			if (occupied) continue;
 			try {
 				db.query(
 					"INSERT INTO github_view_cache_generation (auth_key, repo, kind, number, include_comments, fetched_at, retained_at, payload, rendered, source_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 				).run(...key, fetchedAt, retainedAt, payloadJson, input.rendered, input.sourceUrl ?? null);
-				protectDbFiles(db.filename);
+				protectDbFiles();
 				return fetchedAt;
 			} catch (err) {
 				if (!isSqliteConstraint(err)) throw err;
@@ -414,32 +398,6 @@ export function retainCachedGeneration<T = unknown>(input: PutCachedInput<T>): n
 		});
 		return null;
 	});
-}
-
-/**
- * Retained links may outlive a write redirect. Read the other store without
- * applying migrations, creating a new DB, or copying a live DB and its WAL.
- */
-function readGenerationPeer<T>(activeFile: string | undefined, read: (db: Database) => T | null): T | null {
-	const primary = primaryDbPath;
-	if (!primary) return null;
-	const persistent = intranetFallbackPath(primary);
-	if (!persistent) return null;
-	for (const file of [primary, persistent]) {
-		if (file === activeFile) continue;
-		try {
-			const reader = openSqliteReader(file);
-			try {
-				const value = read(reader);
-				if (value !== null) return value;
-			} finally {
-				reader.close();
-			}
-		} catch {
-			// This store may not exist, may predate pinned generations, or may be unreadable too.
-		}
-	}
-	return null;
 }
 
 /** A generation stored by {@link retainCachedGeneration}, with the time it was saved. */
@@ -456,24 +414,15 @@ export function getCachedGeneration<T = unknown>(
 	fetchedAt: number,
 	authKey: string = DEFAULT_CACHE_AUTH_KEY,
 ): CachedGeneration<T> | null {
-	const key = rowKey({ repo, kind, number, includeComments, authKey });
-	const read = (db: Database) =>
-		db.query(`SELECT * FROM github_view_cache_generation WHERE ${GENERATION_WHERE}`).get(...key, fetchedAt) as
+	return withDb("generation read", null, db => {
+		const row = db
+			.query(`SELECT * FROM github_view_cache_generation WHERE ${GENERATION_WHERE}`)
+			.get(...rowKey({ repo, kind, number, includeComments, authKey }), fetchedAt) as
 			| (Row & { retained_at: number })
-			| null;
-	let activeFile: string | undefined;
-	const current = withDb("generation read", null, db => {
-		const value = read(db);
-		activeFile = db.filename;
-		return value;
+			| undefined;
+		const view = row && toView<T>(row, "generation");
+		return view ? { ...view, retainedAt: row.retained_at } : null;
 	});
-	const peer = readGenerationPeer(activeFile, read);
-	// Older writers did not check the other store before allocating an ID.
-	// A link with two incompatible matches must never silently retarget.
-	if (current && peer && (current.payload !== peer.payload || current.rendered !== peer.rendered)) return null;
-	const row = peer && (!current || peer.retained_at > current.retained_at) ? peer : current;
-	const view = row && toView<T>(row, "generation");
-	return row && view ? { ...view, retainedAt: row.retained_at } : null;
 }
 
 /** Read a generation under the kill switch and hard TTL (from retention); expired ones are deleted. */
@@ -587,7 +536,7 @@ export function upsertForgeIndex(repo: string, entries: readonly ForgeIndexSumma
 	if (authKey === null || entries.length === 0) return;
 	withDb("forge index write", undefined, db => {
 		upsertForgeIndexRows(db, authKey ?? DEFAULT_CACHE_AUTH_KEY, normalizeRepo(repo), entries, Date.now());
-		protectDbFiles(db.filename);
+		protectDbFiles();
 	});
 }
 
@@ -607,7 +556,7 @@ export function putCached<T = unknown>(input: PutCachedInput<T>): void {
 		);
 		const summary = extractForgeIndexSummary(input.kind, input.number, input.payload);
 		if (summary) upsertForgeIndexRows(db, key[0], key[1], [summary], fetchedAt);
-		protectDbFiles(db.filename);
+		protectDbFiles();
 	});
 }
 
@@ -676,7 +625,6 @@ export function resetForTests(): void {
 	}
 	cachedDb = null;
 	openAttempted = false;
-	primaryDbPath = undefined;
 	lastSweepAt = 0;
 	authKeyMemo.clear();
 }

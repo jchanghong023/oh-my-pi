@@ -2,7 +2,7 @@ import { createRequire } from "node:module";
 import * as path from "node:path";
 import {
 	ensureRuntimeInstalled,
-	getTinyModelsCacheDir,
+	getSttRuntimeDir,
 	resolveRuntimeModule,
 	type RuntimeInstallPhase,
 } from "@oh-my-pi/pi-utils";
@@ -111,7 +111,7 @@ export interface SherpaRuntime {
  */
 export async function loadSherpaRuntime(onPhase?: (phase: RuntimeInstallPhase) => void): Promise<SherpaRuntime> {
 	const runtimeDir = await ensureRuntimeInstalled({
-		runtimeDir: path.join(path.dirname(getTinyModelsCacheDir()), "stt-runtime", `sherpa-${SHERPA_VERSION}`),
+		runtimeDir: path.join(getSttRuntimeDir(), `sherpa-${SHERPA_VERSION}`),
 		install: { dependencies: { [SHERPA_PACKAGE]: SHERPA_VERSION } },
 		probePackage: sherpaProbePackages(),
 		onPhase,

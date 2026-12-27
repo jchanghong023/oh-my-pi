@@ -1,8 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { errorMessage, getTinyModelsCacheDir } from "@oh-my-pi/pi-utils";
-import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
+import { errorMessage, getSttRuntimeDir, getTinyModelsCacheDir } from "@oh-my-pi/pi-utils";
 import type {
 	AutomaticSpeechRecognitionOutput,
 	AutomaticSpeechRecognitionPipeline,
@@ -17,11 +16,12 @@ import {
 	sendProgress,
 	TRANSFORMERS_VERSION,
 } from "../subprocess/worker-runtime";
-import { resolveTinyModelDevicePreference, type TinyModelDevice, tinyModelDeviceLoadOrder } from "../tiny/device";
+import { resolveTinyModelDevicePreference, tinyModelDeviceLoadOrder, type TinyOnnxDevice } from "../tiny/device";
 import { resolveTinyModelDtypeOverride, type TinyModelDtype } from "../tiny/dtype";
 import { runFramedStdioWorker } from "../daemon/modules/speech-frames";
 import type { SttTransport, SttWorkerInbound, SttWorkerOutbound } from "./asr-protocol";
 import { type EndpointerEvent, StreamEndpointer } from "./endpointer";
+import { isCachedHubFile, isSttModelComplete, withSttModelCache } from "./model-cache";
 import {
 	getSttModelSpec,
 	type SherpaSttModelSpec,
@@ -75,7 +75,6 @@ const SILERO_VAD_SETTINGS = {
 const VAD_BUFFER_SECONDS = 60;
 
 const sttModelDevicePreference = resolveTinyModelDevicePreference();
-const sttModelDtypeOverride = resolveTinyModelDtypeOverride();
 
 /**
  * Subset of the transformers.js ASR call options we set. The index signature
@@ -109,7 +108,7 @@ interface TransformersRuntime {
 		model: string,
 		options: {
 			cache_dir: string;
-			device: TinyModelDevice;
+			device: TinyOnnxDevice;
 			dtype: TinyModelDtype;
 			progress_callback: (info: ProgressInfo) => void;
 		},
@@ -149,9 +148,9 @@ function runOnModel<T>(work: () => Promise<T>): Promise<T> {
 const transformersRuntime = new MemoizedRuntime<TransformersRuntime>();
 const sherpaRuntime = new MemoizedRuntime<SherpaRuntime>();
 
-function getSttRuntimeDir(): string {
+function getTransformersSttRuntimeDir(): string {
 	const key = TRANSFORMERS_VERSION.replace(/[^A-Za-z0-9._-]/g, "_");
-	return path.join(path.dirname(getTinyModelsCacheDir()), "stt-runtime", `transformers-${key}`);
+	return path.join(getSttRuntimeDir(), `transformers-${key}`);
 }
 
 async function loadPipelineOnDevice(
@@ -160,15 +159,19 @@ async function loadPipelineOnDevice(
 	modelKey: SttModelKey,
 	transport: SttTransport,
 	requestId: string,
-	device: TinyModelDevice,
+	device: TinyOnnxDevice,
+	dtype: TinyModelDtype,
 ): Promise<WhisperPipeline> {
-	return withCacheFallback(getTinyModelsCacheDir(), cache_dir =>
-		transformers.pipeline(ASR_TASK, spec.repo, {
-			cache_dir,
-			device,
-			dtype: sttModelDtypeOverride ?? spec.dtype,
-			progress_callback: info => sendProgress(transport, requestId, modelKey, info),
-		}),
+	return withSttModelCache(
+		getTinyModelsCacheDir(),
+		dir => isSttModelComplete(spec, sttModelCacheDir(spec, dir), dtype, device),
+		cache_dir =>
+			transformers.pipeline(ASR_TASK, spec.repo, {
+				cache_dir,
+				device,
+				dtype,
+				progress_callback: info => sendProgress(transport, requestId, modelKey, info),
+			}),
 	);
 }
 
@@ -178,7 +181,8 @@ async function loadPipelineWithDeviceFallback(
 	modelKey: SttModelKey,
 	transport: SttTransport,
 	requestId: string,
-): Promise<{ pipeline: WhisperPipeline; device: TinyModelDevice }> {
+	dtype: TinyModelDtype,
+): Promise<{ pipeline: WhisperPipeline; device: TinyOnnxDevice }> {
 	const devices = tinyModelDeviceLoadOrder(sttModelDevicePreference);
 	if (devices[0] !== sttModelDevicePreference.device) {
 		sendLog(transport, "warn", "stt: requested device is unsafe in the worker; using CPU", {
@@ -192,7 +196,7 @@ async function loadPipelineWithDeviceFallback(
 		const device = devices[i]!;
 		try {
 			return {
-				pipeline: await loadPipelineOnDevice(transformers, spec, modelKey, transport, requestId, device),
+				pipeline: await loadPipelineOnDevice(transformers, spec, modelKey, transport, requestId, device, dtype),
 				device,
 			};
 		} catch (error) {
@@ -229,15 +233,17 @@ async function loadTransformersModel(
 		transport,
 		requestId,
 		modelKey,
-		getSttRuntimeDir,
+		getTransformersSttRuntimeDir,
 	);
 	const startedAt = performance.now();
+	const dtype = resolveTinyModelDtypeOverride() ?? spec.dtype;
 	const { pipeline, device } = await loadPipelineWithDeviceFallback(
 		transformers,
 		spec,
 		modelKey,
 		transport,
 		requestId,
+		dtype,
 	);
 	sendLog(transport, "debug", "stt: local model loaded", {
 		modelKey,
@@ -245,7 +251,7 @@ async function loadTransformersModel(
 		engine: "transformers",
 		device,
 		requestedDevice: sttModelDevicePreference.device,
-		dtype: sttModelDtypeOverride ?? spec.dtype,
+		dtype,
 		elapsedMs: Math.round(performance.now() - startedAt),
 	});
 	const languageDetector = spec.englishOnly ? undefined : new WhisperLanguageDetector(pipeline.model);
@@ -326,37 +332,49 @@ async function ensureSherpaModelFiles(
 	transport: SttTransport,
 	requestId: string,
 ): Promise<{ encoder: string; decoder: string; joiner: string; tokens: string }> {
-	return withCacheFallback(sttModelCacheDir(spec), async dir => {
-		const revision = spec.revision ?? "main";
-		await fs.mkdir(dir, { recursive: true });
-		const resolved = {} as { encoder: string; decoder: string; joiner: string; tokens: string };
-		for (const role in spec.files) {
-			const key = role as keyof typeof spec.files;
-			resolved[key] = await ensureHubFile(spec.repo, revision, dir, spec.files[key], modelKey, transport, requestId);
-		}
-		for (const filename of spec.externalData) {
-			await ensureHubFile(spec.repo, revision, dir, filename, modelKey, transport, requestId);
-		}
-		return resolved;
-	});
+	return withSttModelCache(
+		sttModelCacheDir(spec),
+		dir => isSttModelComplete(spec, dir),
+		async (dir, ready) => {
+			const revision = spec.revision ?? "main";
+			if (!ready) await fs.mkdir(dir, { recursive: true });
+			const resolved = {} as { encoder: string; decoder: string; joiner: string; tokens: string };
+			for (const role in spec.files) {
+				const key = role as keyof typeof spec.files;
+				const filename = spec.files[key];
+				const dest = path.join(dir, filename);
+				if (!ready) await ensureHubFile(spec.repo, revision, filename, dest, modelKey, transport, requestId);
+				resolved[key] = dest;
+			}
+			if (!ready) {
+				for (const filename of spec.externalData) {
+					await ensureHubFile(
+						spec.repo,
+						revision,
+						filename,
+						path.join(dir, filename),
+						modelKey,
+						transport,
+						requestId,
+					);
+				}
+			}
+			return resolved;
+		},
+	);
 }
 
-/** Cache path of one Hub file in `dir`, downloading it first when missing or empty. */
+/** Download one Hub file when its destination is missing or empty. */
 async function ensureHubFile(
 	repo: string,
 	revision: string,
-	dir: string,
 	filename: string,
+	dest: string,
 	modelKey: SttModelKey,
 	transport: SttTransport,
 	requestId: string,
-): Promise<string> {
-	const dest = path.join(dir, filename);
-	const present = await fs
-		.stat(dest)
-		.then(stats => stats.size > 0)
-		.catch(() => false);
-	if (!present) {
+): Promise<void> {
+	if (!(await isCachedHubFile(dest))) {
 		try {
 			await downloadSherpaFile(repo, revision, filename, dest, modelKey, transport, requestId);
 		} catch (error) {
@@ -364,7 +382,6 @@ async function ensureHubFile(
 			throw error;
 		}
 	}
-	return dest;
 }
 
 // One VAD fetch per process: the model prefetch and a session start may both ask
@@ -373,10 +390,18 @@ let vadModel: Promise<string> | undefined;
 function ensureVadModel(modelKey: SttModelKey, transport: SttTransport, requestId: string): Promise<string> {
 	if (!vadModel) {
 		const dir = path.join(getTinyModelsCacheDir(), SILERO_VAD_REPO);
-		const pending = withCacheFallback(dir, async target => {
-			await fs.mkdir(target, { recursive: true });
-			return ensureHubFile(SILERO_VAD_REPO, "main", target, SILERO_VAD_FILE, modelKey, transport, requestId);
-		});
+		const pending = withSttModelCache(
+			dir,
+			target => isCachedHubFile(path.join(target, SILERO_VAD_FILE)),
+			async (target, ready) => {
+				const dest = path.join(target, SILERO_VAD_FILE);
+				if (!ready) {
+					await fs.mkdir(target, { recursive: true });
+					await ensureHubFile(SILERO_VAD_REPO, "main", SILERO_VAD_FILE, dest, modelKey, transport, requestId);
+				}
+				return dest;
+			},
+		);
 		pending.catch(() => {
 			if (vadModel === pending) vadModel = undefined;
 		});

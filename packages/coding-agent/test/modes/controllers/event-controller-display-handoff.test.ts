@@ -30,10 +30,6 @@ function reply(text: string, timestamp: number, completedAt: number): AssistantM
 	return assistantMessage([{ type: "text", text }], { usage: USAGE, timestamp, completedAt });
 }
 
-function elapsedRows(text: string): string[] {
-	return text.match(/Δ [^\s]+/g) ?? [];
-}
-
 function withHelpers(ctx: ReturnType<typeof createInteractiveModeContext>): UiHelpers {
 	const helpers = new UiHelpers(ctx);
 	ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
@@ -58,36 +54,53 @@ describe("EventController live turn usage footer", () => {
 });
 
 describe("EventController in-run loop handoff", () => {
-	it("keeps the previous reply's Δ row when the next loop of the run starts after a pause", async () => {
-		cfgDisplayUsageItems.set(settings, ["request.delta"]);
+	it("keeps each reply's metrics under that reply across pauses and the run end", async () => {
+		cfgDisplayUsageItems.set(settings, ["request.delta", "request.input"]);
 		const ctx = createInteractiveModeContext();
 		withHelpers(ctx);
 		const controller = new EventController(ctx);
 		ctx.eventController = controller;
-		const first = reply("first", AT + 1_000, AT + 3_000);
-		const second = reply("second", AT + 5_000, AT + 8_000);
+		const first = reply("first answer", AT + 1_000, AT + 3_000);
+		const second = reply("second answer", AT + 5_000, AT + 8_000);
+		const third = reply("third answer", AT + 9_000, AT + 11_000);
 
 		await controller.handleEvent({ type: "agent_start" });
 		await controller.handleEvent({ type: "message_start", message: prompt() });
 		await controller.handleEvent({ type: "message_start", message: first });
 		await controller.handleEvent({ type: "message_end", message: first });
-		await controller.handleEvent({
-			type: "agent_pause",
-			messages: [first],
-			yielded: false,
-			awaiting: false,
-		});
-		await controller.handleEvent({ type: "agent_start" });
-		await controller.handleEvent({ type: "message_start", message: second });
-		await controller.handleEvent({ type: "message_end", message: second });
-		await controller.handleEvent({ type: "agent_end", messages: [first, second] });
+		for (const [previous, next] of [
+			[first, second],
+			[second, third],
+		] as const) {
+			await controller.handleEvent({ type: "agent_pause", messages: [previous], yielded: true, awaiting: true });
+			await controller.handleEvent({ type: "agent_start" });
+			await controller.handleEvent({ type: "message_start", message: next });
+			await controller.handleEvent({ type: "message_end", message: next });
+		}
 
-		expect(elapsedRows(renderTranscript(ctx).join("\n"))).toEqual(["Δ 3.0s", "Δ 8.0s"]);
+		const expectPairedRows = () => {
+			const screen = renderTranscript(ctx).join("\n");
+			const rows = screen
+				.split("\n")
+				.filter(line => /answer|Δ /.test(line))
+				.map(line => line.trim());
+			expect(rows).toEqual([
+				"first answer",
+				expect.stringMatching(/Δ 3\.0s.*1K/),
+				"second answer",
+				expect.stringMatching(/Δ 8\.0s.*1K/),
+				"third answer",
+				expect.stringMatching(/Δ 11\.0s.*1K/),
+			]);
+		};
+		expectPairedRows();
+		await controller.handleEvent({ type: "agent_end", messages: [first, second, third] });
+		expectPairedRows();
 	});
 });
 
 describe("EventController replay handoff", () => {
-	it("keeps a saved step summary on a deferred request row after a view switch", async () => {
+	it("keeps a saved step summary on its request row after a view switch", async () => {
 		const sessionManager = SessionManager.inMemory(process.cwd());
 		const step: AssistantMessage = {
 			...createAssistantMessage(""),
