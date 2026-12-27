@@ -2034,6 +2034,31 @@ function attachVerdictStore(database: Database, schema: string, filename: string
 	);
 }
 
+function hasLegacyVerdictStore(database: Database): boolean {
+	const legacy = legacySharedStatsDbPath();
+	if (!legacy) return false;
+	try {
+		if (!attachVerdictStore(database, "legacy_verdicts", legacy)) return false;
+		// Compile only the legacy side of the ownership join: old schemas may
+		// lack message references, and checking them must not scan cached rows.
+		database
+			.prepare(`
+			SELECT old.session_file, old.entry_id, old.prose_hash, paid.p_annoyed, paid.p_angry, paid.target
+			FROM legacy_verdicts.user_messages old
+			JOIN legacy_verdicts.frustration_verdicts paid ON paid.prose_hash = old.prose_hash
+			LIMIT 0
+		`)
+			.finalize();
+		return true;
+	} catch {
+		// A leftover cache is optional. Do not hide errors from the active or durable stores.
+		if (attachedVerdictStores.get(database)?.delete("legacy_verdicts")) {
+			database.run("DETACH DATABASE legacy_verdicts");
+		}
+		return false;
+	}
+}
+
 function frustrationVerdictJoin(database: Database): { withVerdicts: string; joinVerdicts: string } {
 	const sources: string[] = [];
 	const fields = "prose_hash, p_annoyed, p_angry, target";
@@ -2050,8 +2075,7 @@ function frustrationVerdictJoin(database: Database): { withVerdicts: string; joi
 		}
 	}
 
-	const legacy = legacySharedStatsDbPath();
-	if (legacy && attachVerdictStore(database, "legacy_verdicts", legacy)) {
+	if (hasLegacyVerdictStore(database)) {
 		// This old cache may contain several config roots. A hash alone cannot
 		// establish ownership; use only verdicts whose old message references
 		// all match currently ingested messages of this scope. Never copy them.

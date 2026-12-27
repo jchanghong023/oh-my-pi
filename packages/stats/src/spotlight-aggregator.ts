@@ -14,7 +14,7 @@
 
 import type { Database, Statement } from "bun:sqlite";
 import * as path from "node:path";
-import { getStatsDbPath, workerHostEntry } from "@oh-my-pi/pi-utils";
+import { workerHostEntry } from "@oh-my-pi/pi-utils";
 import { getTimeRangeConfig } from "./aggregator";
 import { initDb } from "./db";
 import { classifyAgentType } from "./parser";
@@ -1867,8 +1867,8 @@ export async function buildSpotlightDashboardJson(
 	signal?: AbortSignal,
 ): Promise<string> {
 	// The worker opens the database read-only, so it must already exist with the current schema.
-	await initDb();
-	const response = await askSpotlightWorker({ kind: "build", dbPath: getStatsDbPath(), range, agent }, signal);
+	const database = await initDb();
+	const response = await askSpotlightWorker({ kind: "build", dbPath: database.filename, range, agent }, signal);
 	if (response.kind !== "build") throw new Error(`spotlight worker: expected a build, got ${response.kind}`);
 	return response.json;
 }

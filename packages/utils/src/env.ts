@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseEnv } from "node:util";
 import {
+	getActiveProfile,
 	getAgentDir,
 	getBaseConfigRoot,
 	getConfigRootDir,
@@ -387,7 +388,10 @@ export function withOmpOtelEnv<T>(fn: () => T): T {
 	}
 }
 
-// Keep the provenance of OMP's dotenv policy separate from a launch or project override.
+// Keep launch directory and encryption overrides separate from the active profile's dotenv.
+const inheritedXdgDataHome = Bun.env.XDG_DATA_HOME;
+let profileDotenvXdgDataHome: string | undefined;
+let defaultProfileDotenv: [Record<string, string>, Record<string, string>] | undefined;
 let authEncryptFromOmpDotenv: string | undefined;
 for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 	for (const key in file) {
@@ -397,6 +401,9 @@ for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 			Bun.env[key] = file[key];
 			if (file === projectEnv) projectEnvNamesLoadedByOmp.add(key);
 			else if (isAuthEncryptEnvName(key)) authEncryptFromOmpDotenv = file[key];
+			else if (key === "XDG_DATA_HOME" && getActiveProfile() && (file === agentEnv || file === piEnv)) {
+				profileDotenvXdgDataHome = file[key];
+			}
 		}
 	}
 }
@@ -406,7 +413,7 @@ for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 // resolver cached its paths at module load — before this file ran — so rebuild
 // it now from the updated env. `getAgentDir()` already located the `.env` from
 // the profile name + home, so this re-reads only the directory vars.
-refreshDirsFromEnv(readDefaultAgentDirOverride);
+refreshDirsFromEnv(readDefaultProfileDotenv, inheritedXdgDataHome);
 
 /**
  * Intentional re-export of Bun.env.
@@ -416,6 +423,11 @@ refreshDirsFromEnv(readDefaultAgentDirOverride);
  * overrides (project, home) have been applied, so $env always reflects the correct values.
  */
 export const $env: Record<string, string> = Bun.env as Record<string, string>;
+
+/** A fork reloads the same profile's dotenv. Don't export its private data root as a shared-store override. */
+export function getForkXdgDataHome(live: string | undefined): string | undefined {
+	return live === profileDotenvXdgDataHome ? undefined : live;
+}
 
 function isAuthEncryptEnvName(name: string): boolean {
 	return (process.platform === "win32" ? name.toUpperCase() : name) === "OMP_AUTH_ENCRYPT";
@@ -429,16 +441,20 @@ function readDotenvValue(values: Record<string, string>, name: string): string |
 	return undefined;
 }
 
-function readDefaultAgentDirOverride(): string | undefined {
-	const key = "PI_CODING_AGENT_DIR";
+function readDefaultProfileDotenv(key: string): string | undefined {
+	// Read these paths from the initial resolver, just as default does before applying dotenv.
+	defaultProfileDotenv ??= [
+		parseEnvFile(path.join(getDefaultProfileAgentDir(), ".env")),
+		parseEnvFile(path.join(getBaseConfigRoot(), ".env")),
+	];
 	// The named agent/root files configure that environment only, even when selected before dotenv loads.
 	const isSharedProject =
 		path.relative(launchProjectDir, getAgentDir()) !== "" &&
 		path.relative(launchProjectDir, getConfigRootDir()) !== "";
 	return (
 		(isSharedProject ? readDotenvValue(projectEnv, key) : undefined) ??
-		readDotenvValue(parseEnvFile(path.join(getDefaultProfileAgentDir(), ".env")), key) ??
-		readDotenvValue(parseEnvFile(path.join(getBaseConfigRoot(), ".env")), key) ??
+		readDotenvValue(defaultProfileDotenv[0], key) ??
+		readDotenvValue(defaultProfileDotenv[1], key) ??
 		readDotenvValue(homeEnv, key)
 	);
 }

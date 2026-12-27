@@ -27,6 +27,7 @@ import {
 } from "@oh-my-pi/pi-ai/utils/proxy";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { windowsSystemProgram } from "@oh-my-pi/pi-utils/windows-system-program";
 
 const PROXY = "http://127.0.0.1:24560";
 
@@ -354,6 +355,21 @@ describe("installGlobalProxyFetch", () => {
 		expect(calls[0].proxy).toBeUndefined();
 	});
 
+	it.skipIf(process.platform !== "win32")("queries the Windows static proxy from the OS system directory", () => {
+		__resetWindowsSystemProxy();
+		const originalSystemRoot = process.env.SystemRoot;
+		const spawn = vi.spyOn(Bun, "spawnSync");
+		try {
+			process.env.SystemRoot = path.join(os.tmpdir(), "omp-not-the-windows-root");
+			installGlobalProxyFetch();
+			expect(spawn.mock.calls[0]?.[0]).toEqual([windowsSystemProgram("reg.exe"), "query", expect.any(String)]);
+		} finally {
+			spawn.mockRestore();
+			if (originalSystemRoot === undefined) delete process.env.SystemRoot;
+			else process.env.SystemRoot = originalSystemRoot;
+		}
+	});
+
 	it("serves the deferred retry's trigger request direct, then routes through the recovered proxy", async () => {
 		let reads = 0;
 		__setWindowsSystemProxyReader(() => {
@@ -450,6 +466,15 @@ describe("installGlobalProxyFetch", () => {
 			PROXY,
 			undefined,
 		]);
+	});
+
+	it("honors NO_PROXY IPv6 hosts and ports over the Windows static proxy", async () => {
+		__setWindowsSystemProxyReader(() => ({ https: PROXY }));
+		installGlobalProxyFetch();
+		Bun.env.NO_PROXY = "[2001:db8::1]:443";
+		await fetch("https://[2001:db8::1]/");
+		await fetch("https://[2001:db8::1]:8443/");
+		expect(calls.map(call => call.proxy)).toEqual([undefined, PROXY]);
 	});
 
 	it("re-evaluates the system proxy when a redirect enters and leaves the intranet", async () => {

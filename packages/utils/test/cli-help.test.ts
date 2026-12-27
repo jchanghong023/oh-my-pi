@@ -59,6 +59,16 @@ it("loads only the requested command for per-command help", async () => {
 	expect(text).toContain("--verbose");
 });
 
+it.each(["--help", "-h"])("passes %s after the separator to the command", async flag => {
+	class EchoCommand extends Command {
+		async run(): Promise<void> {
+			process.stdout.write(this.argv.slice(1).join(" "));
+		}
+	}
+	const { text } = await runCli(["echo", "--", flag], [{ name: "echo", load: async () => EchoCommand }]);
+	expect(text).toBe(flag);
+});
+
 it("renders static root help without loading command modules", async () => {
 	let loads = 0;
 	const load = async () => {

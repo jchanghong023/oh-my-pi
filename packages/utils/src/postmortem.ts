@@ -815,7 +815,13 @@ function writeRecoveryHints(providers: readonly FatalRecoveryHintProvider[], hea
 
 let fatalStarted = false;
 
-async function exitAfterFatal(label: string, logMessage: string, error: unknown, reason: Reason): Promise<never> {
+async function exitAfterFatal(
+	label: string,
+	logMessage: string,
+	error: unknown,
+	reason: Reason,
+	options?: { exitCode?: number; hint?: string },
+): Promise<never> {
 	// Cleanup may itself cause an unhandled rejection. The first failure owns the report and exit.
 	if (fatalStarted) return new Promise<never>(() => {});
 	fatalStarted = true;
@@ -835,8 +841,9 @@ async function exitAfterFatal(label: string, logMessage: string, error: unknown,
 	function reportAndExit(): never {
 		const hints = recoveryHintsWritten ? "" : redact(formatFatalRecoveryHints(hintProviders));
 		recoveryHintsWritten ||= hints !== "";
-		writeTerminalReport(`${output}${hints}`);
-		return exitProcess(1);
+		const correctiveHint = options?.hint ? `${diagnosticLine(options.hint, redact)}\n` : "";
+		writeTerminalReport(`${output}${correctiveHint}${hints}`);
+		return exitProcess(options?.exitCode ?? 1);
 	}
 	// The forced exit backs up the pass deadline, so it waits while a callback with
 	// its own `deadlineMs` holds the pass open; that pass still ends at its deadline.
@@ -866,7 +873,7 @@ function handleWorkerSendEpipe(err: Error): boolean {
 /**
  * Reports a caught top-level failure after terminal owners restore their display, then exits.
  */
-export async function fatal(error: unknown): Promise<never> {
+export async function fatal(error: unknown, options?: { exitCode?: number; hint?: string }): Promise<never> {
 	if (!Bun.isMainThread) {
 		const redact = createDiagnosticRedactor();
 		const lines = formatErrorChain(error, redact);
@@ -874,9 +881,9 @@ export async function fatal(error: unknown): Promise<never> {
 		const reported = new Error(lines[0]?.replace(/^[\w.]+: /, ""));
 		reported.stack = lines.join("\n");
 		reportError(reported);
-		process.exit(1);
+		process.exit(options?.exitCode ?? 1);
 	}
-	return exitAfterFatal("Fatal Error", "Fatal error", error, Reason.UNHANDLED_REJECTION);
+	return exitAfterFatal("Fatal Error", "Fatal error", error, Reason.UNHANDLED_REJECTION, options);
 }
 
 // Exit-time cleanup is safe in any host: it neither delays nor triggers an exit. Signal and fatal

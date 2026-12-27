@@ -133,6 +133,28 @@ describe("global --profile flag", () => {
 		30_000,
 	);
 
+	it.each([
+		[["--cwd", "../work", "--profile", "work"], {}],
+		[["--cwd=../work"], { OMP_PROFILE: "home" }],
+	] as const)(
+		"resolves a relative session owner from --cwd under OMP_CONFIG_ROOT (%j)",
+		async (args, env) => {
+			using root = TempDir.createSync("omp-profile-cli-relative-resume-");
+			const launch = root.join("profiles", "home");
+			await Bun.write(root.join("profiles", "home", "agent", ".env"), "");
+			await Bun.write(root.join("profiles", "work", "agent", "sessions", "s.jsonl"), "");
+			const [stdout, stderr, exit] = await runProbe(
+				[...args, "--resume", "agent/sessions/s.jsonl", "--help"],
+				'"\\nPROFILE=" + process.env.OMP_PROFILE',
+				{ ...env, OMP_CONFIG_ROOT: root.path() },
+				launch,
+			);
+			expect(exit, stderr).toBe(0);
+			expect(stdout).toContain("PROFILE=work");
+		},
+		30_000,
+	);
+
 	it("refuses an explicit --profile other than the session file's owner", async () => {
 		using root = TempDir.createSync("omp-profile-cli-resume-conflict-");
 		const file = root.join("home", ".test-config", "profiles", "work", "agent", "sessions", "s.jsonl");

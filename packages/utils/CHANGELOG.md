@@ -14,6 +14,8 @@
 
 ### Fixed
 
+- 内网错误日志跟随另行挂载的项目会话目录，移动项目后迟到的日志不再重建旧目录。
+- `--` 后的 `--help` 和 `-h` 保留为正文，不会抢先显示帮助或掩盖错误参数。
 - Linux 内网模式自动将本人旧版 0750、0755 缓存目录安全收紧至 0700。
 - Shared model logins honor the default profile's relocated agent directory without moving other profiles' data.
 - Runtime logging preserves warning and error delivery when lower-priority messages back up. Rotation keeps the latest complete records and safely reclaims abandoned temporary files from exited local writers.

@@ -23,6 +23,7 @@ import { JSONL_SUFFIX } from "../advisor/transcript-names";
 import { AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
 import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
 import { readSessionHeaderId } from "../session/session-loader";
+import { resolveInteractiveRootSessionFile } from "../session/session-manager";
 import { isSubSessionTranscriptName, listSubSessionFiles } from "../session/sub-sessions";
 import { type AgentDebugSnapshot, formatAgentSnapshots, rawSseFileName } from "./agents";
 import type { CpuProfile, MemoryStats } from "./profiler";
@@ -243,8 +244,16 @@ async function listLogFiles(sessionFile: string | undefined): Promise<{ files: S
 	);
 	if (isCompanyOffline()) {
 		const configured = process.env.PI_CODING_AGENT_SESSION_DIR;
-		const sessions = sessionFile ? path.dirname(path.resolve(sessionFile)) : configured && path.resolve(configured);
-		if (sessions) {
+		const directories: string[] = [];
+		if (sessionFile) {
+			const own = path.dirname(path.resolve(sessionFile));
+			const interactive = path.dirname(resolveInteractiveRootSessionFile(sessionFile));
+			directories.push(own);
+			if (interactive !== own) directories.push(interactive);
+		} else if (configured) {
+			directories.push(path.resolve(configured));
+		}
+		for (const sessions of directories) {
 			try {
 				const root = await fs.realpath(sessions);
 				const directory = getRegisteredSessionLogsDir(root, getConfigRootDir());
@@ -284,11 +293,20 @@ async function listLogFiles(sessionFile: string | undefined): Promise<{ files: S
 	return { files, incomplete };
 }
 
-interface TimedLogLine {
+interface LogPosition {
+	time: number;
+	file: string;
+	offset: number;
+}
+
+interface TimedLogLine extends LogPosition {
 	line: string;
 	bytes: number;
-	time: number;
 	sessionId: unknown;
+}
+
+function compareLogPositions(a: LogPosition, b: LogPosition): number {
+	return a.time - b.time || (a.file < b.file ? -1 : a.file > b.file ? 1 : a.offset - b.offset);
 }
 
 /** Keep the newest records, even when files contain late or interleaved records. */
@@ -299,6 +317,10 @@ class RecentLogLines {
 	#oldest = -Infinity;
 	constructor(private readonly maxLines: number) {}
 
+	get hasOlder(): boolean {
+		return this.#oldest !== -Infinity;
+	}
+
 	add(record: TimedLogLine): void {
 		if (record.time < this.#oldest || record.bytes > MAX_LOG_BYTES) return;
 		this.#lines.push(record);
@@ -307,7 +329,7 @@ class RecentLogLines {
 	}
 
 	#trim(): void {
-		this.#lines.sort((a, b) => a.time - b.time);
+		this.#lines.sort(compareLogPositions);
 		let bytes = 0;
 		let start = this.#lines.length;
 		while (start > 0 && this.#lines.length - start < this.maxLines) {
@@ -323,10 +345,17 @@ class RecentLogLines {
 		this.#bytes = bytes;
 	}
 
-	records(warning?: string): TimedLogLine[] {
+	records(warning?: string, keepOne = false): TimedLogLine[] {
 		this.#trim();
 		const budget = warning ? MAX_LOG_BYTES - Buffer.byteLength(warning) - 1 : MAX_LOG_BYTES;
-		while (this.#bytes > budget) this.#bytes -= this.#lines.shift()!.bytes;
+		let start = 0;
+		while (this.#bytes > budget && start < this.#lines.length - Number(keepOne)) {
+			this.#bytes -= this.#lines[start++]!.bytes;
+		}
+		if (start > 0) {
+			this.#oldest = this.#lines[start - 1]!.time;
+			this.#lines.splice(0, start);
+		}
 		return this.#lines;
 	}
 }
@@ -354,6 +383,7 @@ async function scanLogFile(
 		const stream = legacy && filePath.endsWith(".gz") ? input.compose(createGunzip()) : input;
 		const parts: Buffer[] = [];
 		let length = 0;
+		let readBytes = 0;
 		for await (const chunk of stream as AsyncIterable<Buffer>) {
 			for (let start = 0; start < chunk.length;) {
 				const newline = chunk.indexOf(10, start);
@@ -368,7 +398,7 @@ async function scanLogFile(
 						parts.push(chunk.subarray(start, end));
 						line = Buffer.concat(parts, length).toString("utf8");
 					}
-					const record = parseLogLine(line.trimEnd(), legacy);
+					const record = parseLogLine(line.trimEnd(), legacy, filePath, readBytes + end);
 					if (record) accept(record, localDay(new Date(record.time)));
 				}
 				if (newline === -1) break;
@@ -376,6 +406,7 @@ async function scanLogFile(
 				length = 0;
 				start = newline + 1;
 			}
+			readBytes += chunk.length;
 		}
 		return true;
 	} catch (error) {
@@ -383,14 +414,14 @@ async function scanLogFile(
 	}
 }
 
-function parseLogLine(line: string, legacy: boolean): TimedLogLine | undefined {
+function parseLogLine(line: string, legacy: boolean, file: string, offset: number): TimedLogLine | undefined {
 	try {
 		const record = JSON.parse(line) as { timestamp?: unknown; sessionId?: unknown } | null;
 		if (typeof record?.timestamp !== "string") return;
 		const time = Date.parse(record.timestamp);
 		if (!Number.isFinite(time)) return;
 		if (legacy) line = JSON.stringify(record, logger.redactRuntimeLogValue);
-		return { line, bytes: Buffer.byteLength(line) + 1, time, sessionId: record.sessionId };
+		return { line, bytes: Buffer.byteLength(line) + 1, time, file, offset, sessionId: record.sessionId };
 	} catch {
 		// A failed write can leave a malformed JSONL record.
 	}
@@ -474,8 +505,8 @@ export async function createDebugLogSource(
 			? liveSessionIds(sessionId, registry ?? AgentRegistry.global())
 			: await collectSessionIds(sessionFile, sessionId);
 	const locations = await listLogFiles(sessionFile);
-	let olderDay: string | undefined;
-	const readDay = async (target: string, storageWarning?: string): Promise<string> => {
+	let older: { day: string; before?: LogPosition } | undefined;
+	const readPage = async (target: string, before?: LogPosition, storageWarning?: string): Promise<string> => {
 		const recent = new RecentLogLines(MAX_LOG_LINES);
 		const seen = new Set<string>();
 		let incomplete = locations.incomplete;
@@ -483,19 +514,26 @@ export async function createDebugLogSource(
 		for (const file of locations.files) {
 			const read = await scanLogFile(file, seen, (record, day) => {
 				if (!includesLogRecord(record, sessionIds)) return;
-				if (day === target) recent.add(record);
+				if (day === target && (!before || compareLogPositions(record, before) < 0)) recent.add(record);
 				else if (day < target && (!previous || day > previous)) previous = day;
 			});
 			incomplete ||= !read;
 		}
-		olderDay = previous;
-		const warning = logWarnings(incomplete, storageWarning);
-		return logText(recent.records(warning), warning);
+		let warning = logWarnings(incomplete, storageWarning);
+		const records = recent.records(warning, true);
+		const first = records[0];
+		if (first && warning && first.bytes + Buffer.byteLength(warning) + 1 > MAX_LOG_BYTES) warning = undefined;
+		if (recent.hasOlder && first) {
+			older = { day: target, before: { time: first.time, file: first.file, offset: first.offset } };
+		} else {
+			older = previous ? { day: previous } : undefined;
+		}
+		return logText(records, warning);
 	};
 	return {
-		getInitialText: () => readDay(localDay(new Date()), logger.logStorageWarning()),
-		hasOlderLogs: () => olderDay !== undefined,
-		loadOlderLogs: async () => (olderDay ? readDay(olderDay) : ""),
+		getInitialText: () => readPage(localDay(new Date()), undefined, logger.logStorageWarning()),
+		hasOlderLogs: () => older !== undefined,
+		loadOlderLogs: async () => (older ? readPage(older.day, older.before) : ""),
 	};
 }
 

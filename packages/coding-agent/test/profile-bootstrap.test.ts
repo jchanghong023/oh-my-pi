@@ -9,7 +9,7 @@ describe("extractProfileFlags", () => {
 	const alias = ["--alias", "omp-work"];
 	const end = ["--", ...profile, ...alias];
 
-	it.each<[string, string[], string[], string?, string?, string?]>([
+	it.each<[string, string[], string[], string?, string?, string?, string?]>([
 		["separate profile value", profile, [], "work"],
 		["inline profile value", ["foo", "--profile=work", "bar"], ["foo", "bar"], "work"],
 		["literal string flag value", ["--system-prompt", ...profile], ["--system-prompt", ...profile]],
@@ -30,12 +30,24 @@ describe("extractProfileFlags", () => {
 			undefined,
 			"grep",
 		],
-		["explicit ACP behind launch flags", ["--cwd=repo", "acp", ...profile], ["--cwd=repo", "acp"], "work"],
+		[
+			"explicit ACP behind launch flags",
+			["--cwd=repo", "acp", ...profile],
+			["--cwd=repo", "acp"],
+			"work",
+			undefined,
+			undefined,
+			"repo",
+		],
 		["top-level help before command-like text", ["--help", "grep", ...profile], ["--help", "grep"], "work"],
 		[
 			"end-of-options before command-like text",
 			["--cwd", "repo", "--", "grep", ...profile],
 			["--cwd", "repo", "--", "grep", ...profile],
+			undefined,
+			undefined,
+			undefined,
+			"repo",
 		],
 		["subcommand-like profile name", ["--profile", "config", "later"], ["later"], "config"],
 		["extension value", ["--ext", "config", ...profile], ["--ext", "config"], "work"],
@@ -43,9 +55,18 @@ describe("extractProfileFlags", () => {
 		["alias after an extension flag", ["--ext", ...alias], ["--ext"], undefined, "omp-work"],
 		["end-of-options after an extension flag", ["--ext", ...end], ["--ext", ...end]],
 		["inline extension value", ["--ext=x", ...profile], ["--ext=x"], "work"],
-	])("handles %s", (_case, input, argv, profile = undefined, aliasName = undefined, resume = undefined) => {
-		expect(extractProfileFlags(input)).toEqual({ argv, profile, aliasName, ...(resume !== undefined && { resume }) });
-	});
+	])(
+		"handles %s",
+		(_case, input, argv, profile = undefined, aliasName = undefined, resume = undefined, cwd = undefined) => {
+			expect(extractProfileFlags(input)).toEqual({
+				argv,
+				profile,
+				aliasName,
+				...(resume !== undefined && { resume }),
+				...(cwd !== undefined && { cwd }),
+			});
+		},
+	);
 
 	it.each<[string, string[]]>([
 		["without leading flags", []],
@@ -90,15 +111,18 @@ describe("extractProfileFlags", () => {
 		expect(extractProfileFlags([flag, ...profile])).toEqual({ argv: [flag], profile: "work", aliasName: undefined });
 	});
 
-	it("selects a leading profile after an extension-owned --skill without consuming the prompt", () => {
-		const extracted = extractProfileFlags(["--skill", "--profile", "work", "follow up"]);
-		expect(extracted.profile).toBe("work");
-		const parsed = parseArgs(extracted.argv, new Map([["skill", { type: "boolean" }]]));
-		expect(parsed.unknownFlags.get("skill")).toBe(true);
-		expect(parsed.skillPaths).toBeUndefined();
-		expect(parsed.messages).toEqual(["follow up"]);
-		expect(parseArgs(extracted.argv).skillPaths).toBeUndefined();
-	});
+	it.each(["--profile", "-P"])(
+		"selects a leading %s after extension-owned --skill without consuming the prompt",
+		flag => {
+			const extracted = extractProfileFlags(["--skill", flag, "work", "follow up"]);
+			expect(extracted.profile).toBe("work");
+			const parsed = parseArgs(extracted.argv, new Map([["skill", { type: "boolean" }]]));
+			expect(parsed.unknownFlags.get("skill")).toBe(true);
+			expect(parsed.skillPaths).toBeUndefined();
+			expect(parsed.messages).toEqual(["follow up"]);
+			expect(parseArgs(extracted.argv).skillPaths).toBeUndefined();
+		},
+	);
 
 	it("keeps built-in --skill paths and the end-of-options boundary", () => {
 		const extracted = extractProfileFlags(["--skill", "./local-skill", "--skill=-local", ...end]);

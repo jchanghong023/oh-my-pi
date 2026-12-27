@@ -467,7 +467,8 @@ export async function run(opts: RunOptions): Promise<void> {
 	// Per-command help: load only the requested command. Loading the full
 	// command table here would make `omp <cmd> --help` hang or crash whenever
 	// any *unrelated* command module misbehaves at import time.
-	if (commandArgv.includes("--help") || commandArgv.includes("-h")) {
+	const metaIndex = commandArgv.findIndex(arg => arg === "--help" || arg === "-h" || arg === "--");
+	if (metaIndex >= 0 && commandArgv[metaIndex] !== "--") {
 		const entry = findEntry(opts.commands, commandId);
 		if (entry) {
 			const Cmd = await loadEntry(entry);

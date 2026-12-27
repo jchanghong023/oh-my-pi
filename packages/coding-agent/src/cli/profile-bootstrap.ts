@@ -54,6 +54,7 @@ export interface ProfileBootstrapResult {
 	argv: string[];
 	profile?: string;
 	aliasName?: string;
+	cwd?: string;
 	/** The session `--resume`/`--session`/`-r`/`--restore` names (ID prefix or path); its file may pick the profile. */
 	resume?: string;
 }
@@ -78,6 +79,7 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 	let profile: string | undefined;
 	let aliasName: string | undefined;
 	let sawPositional = false;
+	let cwd: string | undefined;
 	let resume: string | undefined;
 	let insertBoundaryBeforeNextValue = false;
 	let index = 0;
@@ -96,10 +98,10 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 		// downstream tools without the bootstrap stealing them.
 		if (arg === "--") break;
 
-		if (arg === "--profile") {
+		if (arg === "--profile" || arg === "-P") {
 			const value = argv[index + 1];
 			if (!value || value.startsWith("-")) {
-				throw new Error("--profile requires a profile name");
+				throw new Error(`${arg} requires a profile name`);
 			}
 			profile = value;
 			insertBoundaryBeforeNextValue = needsBoundaryAfterGlobalStrip(stripped);
@@ -138,17 +140,19 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 		// Use the dispatcher's value-consumption rules, including for a string
 		// value that looks like a flag and an extension flag's value-like successor.
 		stripped.push(arg);
-		const inlineResumeIndex = arg.startsWith("--") ? arg.indexOf("=") : -1;
-		const inlineOptionalFlag = inlineResumeIndex > 0 ? arg.slice(0, inlineResumeIndex) : undefined;
-		if (inlineOptionalFlag !== undefined && OPTIONAL_VALUE_FLAGS.has(inlineOptionalFlag)) {
+		const inlineIndex = arg.startsWith("--") ? arg.indexOf("=") : -1;
+		const inlineFlag = inlineIndex > 0 ? arg.slice(0, inlineIndex) : undefined;
+		if (inlineFlag === "--cwd") cwd = arg.slice(inlineIndex + 1);
+		if (inlineFlag !== undefined && OPTIONAL_VALUE_FLAGS.has(inlineFlag)) {
 			// An empty inline value is a bare selector in parseArgs: it opens the picker
 			// and clears a previously named session. A bare/empty `--restore` keeps it.
-			const value = arg.slice(inlineResumeIndex + 1);
+			const value = arg.slice(inlineIndex + 1);
 			if (value.length > 0) resume = value;
-			else if (inlineOptionalFlag !== "--restore") resume = undefined;
+			else if (inlineFlag !== "--restore") resume = undefined;
 		}
 		if (flagConsumesValue(arg, argv[index + 1])) {
 			stripped.push(argv[++index]);
+			if (arg === "--cwd") cwd = argv[index];
 			if (OPTIONAL_VALUE_FLAGS.has(arg)) resume = argv[index];
 		} else {
 			if (OPTIONAL_VALUE_FLAGS.has(arg) && arg !== "--restore") resume = undefined;
@@ -166,5 +170,11 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 
 	for (; index < argv.length; index += 1) stripped.push(argv[index]);
 
-	return { argv: stripped, profile, aliasName, ...(resume !== undefined && { resume }) };
+	return {
+		argv: stripped,
+		profile,
+		aliasName,
+		...(cwd !== undefined && { cwd }),
+		...(resume !== undefined && { resume }),
+	};
 }

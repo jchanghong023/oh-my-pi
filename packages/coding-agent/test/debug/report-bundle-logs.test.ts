@@ -138,6 +138,21 @@ describe("report bundle logs", () => {
 		expect(logMessages(await text("logs.txt"))).toEqual(["before fallback", "after fallback"]);
 	});
 
+	it("pages through retained records on the same day, including timestamp ties, before older dates", async () => {
+		const root = await isolatedRoot();
+		const line = (message: string, day = 0) => `${JSON.stringify({ timestamp: recordTime(12, day), message })}\n`;
+		await writeLog(root, "debug_omp.log", Array.from({ length: 5001 }, (_, i) => line(`debug ${i}`)).join(""));
+		await writeLog(root, "error_omp.log", line("same timestamp in another file") + line("yesterday", 1));
+
+		const source = await createDebugLogSource();
+		const first = logMessages(await source.getInitialText());
+		expect(first).toHaveLength(5000);
+		expect(first.at(-1)).toBe("same timestamp in another file");
+		expect(logMessages(await source.loadOlderLogs())).toEqual(["debug 0", "debug 1"]);
+		expect(logMessages(await source.loadOlderLogs())).toEqual(["yesterday"]);
+		expect(source.hasOlderLogs()).toBe(false);
+	});
+
 	it("keeps focused and parked subagent logs scoped when /new replaces an unsaved session", async () => {
 		const root = await isolatedRoot();
 		const timestamp = recordTime(12);
@@ -224,8 +239,11 @@ describe("report bundle logs", () => {
 		vi.spyOn(dirs, "getConfigRootDir").mockReturnValue(config);
 		const custom = path.join(root, "custom");
 		const sessionFile = path.join(custom, "chat.jsonl");
-		const log = (message: string) => `${JSON.stringify({ timestamp: recordTime(12), message, sessionId: "chat" })}\n`;
+		const childFile = path.join(custom, "chat", "child.jsonl");
+		const log = (message: string) =>
+			`${JSON.stringify({ timestamp: recordTime(12), message, sessionId: "child" })}\n`;
 		await Bun.write(sessionFile, '{"type":"session","id":"chat"}\n');
+		await Bun.write(childFile, '{"type":"session","id":"child"}\n');
 		for (const [configRoot, message] of [
 			[config, "our error"],
 			[path.join(root, "other-config", "profiles", "alpha"), "other configuration's error"],
@@ -236,8 +254,8 @@ describe("report bundle logs", () => {
 				log(message),
 			);
 		}
-		const source = await createDebugLogSource({ sessionFile });
-		const { text } = await bundle({ sessionFile });
+		const source = await createDebugLogSource({ sessionFile: childFile });
+		const { text } = await bundle({ sessionFile: childFile });
 		expect(logMessages(await source.getInitialText())).toEqual(["our error"]);
 		expect(logMessages(await text("session-logs.txt"))).toEqual(["our error"]);
 	});

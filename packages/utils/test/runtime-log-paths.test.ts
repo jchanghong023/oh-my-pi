@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
+import { resolveCacheRoot } from "@oh-my-pi/pi-natives/offline-root";
 
 const moduleUrl = pathToFileURL(path.resolve(import.meta.dir, "../src/dirs.ts")).href;
 const writerUrl = pathToFileURL(path.resolve(import.meta.dir, "../src/logger/runtime-files.ts")).href;
@@ -132,6 +133,44 @@ describe("runtime log destinations", () => {
 		expect((await fs.stat(blockedLog)).isDirectory()).toBe(true);
 	});
 
+	it.skipIf(process.platform !== "linux")("keeps simultaneous configuration roots' shared logs separate", async () => {
+		await using first = await privateRoot();
+		await using second = await privateRoot();
+		const profile = `test-${crypto.randomUUID()}`;
+		const profileRoot = resolveCacheRoot(profile, true);
+		if (!profileRoot) return;
+		try {
+			const results = await Promise.all(
+				[first.dir, second.dir].map((root, index) =>
+					probe(
+						root,
+						`
+						import { RuntimeLogFiles } from ${JSON.stringify(writerUrl)};
+						d.setProfile(${JSON.stringify(profile)});
+						const writer = new RuntimeLogFiles();
+						const line = JSON.stringify({ level: "warn", message: "${index}" });
+						writer.write(d.runtimeLogSource(), "omp", [{ level: "warn", line }], () => {});
+						await writer.drain();
+						console.log(JSON.stringify(d.getLogsDir()));`,
+					),
+				),
+			);
+			expect(results[0]).not.toBe(results[1]);
+			for (const [index, directory] of results.entries()) {
+				expect(directory).toStartWith(path.join(profileRoot, "logs") + path.sep);
+				const contents = await Bun.file(path.join(directory, "warn_omp.log")).text();
+				expect(
+					contents
+						.trim()
+						.split("\n")
+						.map(line => JSON.parse(line).message),
+				).toEqual([String(index)]);
+			}
+		} finally {
+			await fs.rm(profileRoot, { recursive: true, force: true });
+		}
+	});
+
 	it("persists both services' errors after shared logs disappear and falls back on a failed warn write", async () => {
 		await using root = await privateRoot();
 		const profile = `test-${crypto.randomUUID()}`;
@@ -172,12 +211,62 @@ describe("runtime log destinations", () => {
 				}
 				console.log(JSON.stringify({messages,failures,warn,shared:shared!==persistent}));
 			} finally {
-				if(shared !== persistent && path.basename(path.dirname(shared))===source.profile) await fs.rm(path.dirname(shared),{recursive:true,force:true});
+				const profileRoot = path.dirname(path.dirname(shared));
+				if(shared !== persistent && path.basename(profileRoot)===source.profile) await fs.rm(profileRoot,{recursive:true,force:true});
 			}`,
 		);
 		expect(actual.messages).toEqual(["omp", "daemon"]);
 		expect(actual.failures).toBe(0);
 		if (actual.shared) expect(actual.warn).toBe("fallback");
+	});
+
+	it("reports a late custom-session error after a move without recreating the old project", async () => {
+		await using root = await privateRoot();
+		const actual = await probe(
+			root.dir,
+			`
+			import fs from "node:fs/promises";
+			import * as path from "node:path";
+			import { RuntimeLogFiles } from ${JSON.stringify(writerUrl)};
+			const config = await fs.realpath(d.getConfigRootDir());
+			const custom = path.join(config, "before");
+			const moved = path.join(config, "after");
+			const oldFile = path.join(custom, "chat.jsonl");
+			const writer = new RuntimeLogFiles();
+			await Bun.write(path.join(config, "logs"), "force session-volume routing");
+			const realpath = fs.realpath;
+			async function record(file, message) {
+				const key = d.hashPath(file);
+				const digest = Bun.CryptoHasher.hash("sha256", file, "hex");
+				await Bun.write(path.join(d.getCustomSessionFilesDir(), key), file);
+				let failures = 0;
+				writer.write(d.runtimeLogSource(), "omp", [{level:"error", line:JSON.stringify({level:"error", message})}],
+					() => failures++, {key, digest});
+				await writer.drain();
+				return failures;
+			}
+			await Bun.write(oldFile, "session");
+			const oldLogs = d.getRegisteredSessionLogsDir(custom, d.getConfigRootDir());
+			fs.realpath = async (file, ...args) => {
+				const resolved = await realpath(file, ...args);
+				if (file === oldLogs) await fs.rename(custom, moved);
+				return resolved;
+			};
+			const failures = await record(oldFile, "late");
+			fs.realpath = realpath;
+			const existing = await fs.lstat(custom).then(() => true, error => {
+				if (error.code !== "ENOENT") throw error;
+				return false;
+			});
+			const movedFile = path.join(moved, "chat.jsonl");
+			const nextFailures = await record(movedFile, "new");
+			const newLog = path.join(d.getRegisteredSessionLogsDir(moved, d.getConfigRootDir()), "error_omp.log");
+			console.log(JSON.stringify({
+				failures, existing, nextFailures, session: await Bun.file(movedFile).text(),
+				messages: (await Bun.file(newLog).text()).trim().split("\\n").map(line => JSON.parse(line).message),
+			}));`,
+		);
+		expect(actual).toEqual({ failures: 1, existing: false, nextFailures: 0, session: "session", messages: ["new"] });
 	});
 
 	it("keeps error logs on a separately mounted session volume", async () => {

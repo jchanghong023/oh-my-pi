@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
 import { closeDb, initDb } from "@oh-my-pi/omp-stats/db";
+import * as dbPaths from "@oh-my-pi/omp-stats/db-paths";
 import { handleApi, startServer } from "@oh-my-pi/omp-stats/server";
 import type { SpotlightAgentScope, SpotlightDashboardStats } from "@oh-my-pi/omp-stats/shared-types";
 import {
@@ -15,7 +16,7 @@ import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { type ShapeSpec, SpotlightSessionBuilder } from "./helpers/spotlight-session";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("pi-stats-spotlight-");
+const sandbox = installStatsTestIsolation("pi-stats-spotlight-");
 
 const DAY = 24 * 60 * 60 * 1000;
 const T0 = Date.parse("2026-10-20T10:00:00Z");
@@ -514,6 +515,19 @@ describe("Spotlight generic tools", () => {
 });
 
 describe("Spotlight experiment sessions", () => {
+	it("serves the Spotlight data from the actual scoped stats database", async () => {
+		using preferred = vi
+			.spyOn(dbPaths, "preferredStatsDbPath")
+			.mockReturnValue(sandbox.current()!.join("scoped", "stats-scope.db"));
+		const { file } = await writeCut("scoped.jsonl");
+		await syncAllSessions({ workers: 1 });
+
+		const response = await spotlightRoute("range=all");
+		expect(response.status).toBe(200);
+		const stats = (await response.json()) as SpotlightDashboardStats;
+		expect(stats.sessionList.map(session => session.sessionFile)).toEqual([file]);
+	});
+
 	it("counts sessions marked by spotlight:session or a legacy shipped-arm assignment, never another legacy arm", async () => {
 		const { file: markedFile } = await writeCut("marked.jsonl");
 		// A legacy session of the arm that shipped (the literal is the persisted arm value), and a legacy control

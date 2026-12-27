@@ -2,7 +2,8 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ipcEndpoint } from "@oh-my-pi/pi-natives";
-import { getDaemonDir, hasFsCode, isEacces, isEisdir, isEnoent } from "@oh-my-pi/pi-utils";
+import { resolveCacheRoot } from "@oh-my-pi/pi-natives/offline-root";
+import { getDaemonDir, hasFsCode, isCompanyOffline, isEacces, isEisdir, isEnoent } from "@oh-my-pi/pi-utils";
 import { DAEMON_DEFAULT_DIR_ENV, DAEMON_DIR_ENV, DAEMON_TCP_ENV } from "./protocol";
 
 /** Runtime directory: explicit override, parent-resolved default, or this process's default. */
@@ -10,14 +11,32 @@ export function daemonDir(): string {
 	return process.env[DAEMON_DIR_ENV] || process.env[DAEMON_DEFAULT_DIR_ENV] || getDaemonDir();
 }
 
+function localEndpoint(name: "daemon" | "touch"): string {
+	const dir = path.resolve(daemonDir());
+	const normal = ipcEndpoint(dir, name);
+	if (process.platform !== "linux" || path.dirname(normal) === dir) return normal;
+
+	// Both modes share the daemon lock and must agree on its endpoints.
+	// Shorten the filename first; relocate only if the persistent path still cannot fit.
+	const compact = ipcEndpoint(dir, name === "daemon" ? "d" : "t");
+	if (path.dirname(compact) === dir) return compact;
+	const shared = resolveCacheRoot(undefined, true);
+	if (!shared) {
+		if (!isCompanyOffline()) return normal;
+		throw new Error("OMP daemon socket path is too long and private shared memory is unavailable");
+	}
+	const id = Bun.CryptoHasher.hash("sha256", dir, "hex").slice(0, 32);
+	return ipcEndpoint(shared, `${name}-${id}`);
+}
+
 /** Unix socket or Windows named pipe the daemon listens on. */
 export function daemonEndpoint(): string {
-	return ipcEndpoint(daemonDir(), "daemon");
+	return localEndpoint("daemon");
 }
 
 /** Local endpoint for the daemon's shared file-touch broker. */
 export function daemonTouchEndpoint(): string {
-	return ipcEndpoint(daemonDir(), "touch");
+	return localEndpoint("touch");
 }
 
 /** The daemon's sqlite store. */

@@ -1,8 +1,8 @@
 import * as net from "node:net";
-import * as path from "node:path";
 import * as tls from "node:tls";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils/tls-fetch";
+import { windowsSystemProgram } from "@oh-my-pi/pi-utils/windows-system-program";
 import { AbortError } from "../error/abort";
 import { StreamTimeoutError, ValidationError } from "../error/validation";
 import type { FetchImpl } from "../types";
@@ -79,7 +79,7 @@ export function shouldBypassProxy(urlObj: URL): boolean {
 		.split(/[,\s]+/)
 		.map(r => r.trim())
 		.filter(Boolean);
-	const targetHost = urlObj.hostname.toLowerCase();
+	const targetHost = urlObj.hostname.toLowerCase().replace(/^\[|\]$/g, "");
 	const targetPort = urlObj.port || (urlObj.protocol === "https:" || urlObj.protocol === "wss:" ? "443" : "80");
 
 	for (const rule of rules) {
@@ -100,7 +100,7 @@ export function shouldBypassProxy(urlObj: URL): boolean {
 			ruleHost = ruleHost.slice(0, lastColon);
 		}
 
-		// Strip IPv6 brackets
+		// Strip IPv6 brackets, as on the target hostname above.
 		ruleHost = ruleHost.replace(/^\[|\]$/g, "");
 
 		if (rulePort && rulePort !== targetPort) {
@@ -327,11 +327,6 @@ export function __resetWindowsSystemProxy(): void {
 	__setWindowsSystemProxyReader(undefined);
 }
 
-/** `reg.exe` next to the running Windows install; honors a non-C: `SystemRoot`. */
-function windowsSystemProxyRegExe(): string {
-	return path.join(process.env.SystemRoot || "C:\\Windows", "System32", "reg.exe");
-}
-
 /** Record a resolved read; only failures (which never get here) leave the cache `null`. */
 function cacheWindowsSystemProxy(proxy: WindowsSystemProxy | undefined): WindowsSystemProxy | undefined {
 	windowsSystemProxyCache = proxy;
@@ -350,7 +345,7 @@ function readWindowsSystemProxy(): WindowsSystemProxy | undefined {
 		if (windowsSystemProxyCache !== null) return windowsSystemProxyCache;
 		if (windowsSystemProxyReaderOverride) return cacheWindowsSystemProxy(windowsSystemProxyReaderOverride());
 		if (process.platform !== "win32") return cacheWindowsSystemProxy(undefined);
-		const result = Bun.spawnSync([windowsSystemProxyRegExe(), "query", INTERNET_SETTINGS_KEY], {
+		const result = Bun.spawnSync([windowsSystemProgram("reg.exe"), "query", INTERNET_SETTINGS_KEY], {
 			stdout: "pipe",
 			stderr: "ignore",
 			timeout: 2000,
@@ -374,7 +369,7 @@ async function readWindowsSystemProxyAsync(): Promise<WindowsSystemProxy | undef
 	if (windowsSystemProxyCache !== null) return windowsSystemProxyCache;
 	if (windowsSystemProxyReaderOverride || process.platform !== "win32") return readWindowsSystemProxy();
 	try {
-		const proc = Bun.spawn([windowsSystemProxyRegExe(), "query", INTERNET_SETTINGS_KEY], {
+		const proc = Bun.spawn([windowsSystemProgram("reg.exe"), "query", INTERNET_SETTINGS_KEY], {
 			stdout: "pipe",
 			stderr: "ignore",
 			timeout: 2000,

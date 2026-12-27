@@ -384,6 +384,29 @@ describe("frustration dashboard", () => {
 		expect(await estimateFrustrationRun("all")).toMatchObject({ messages: 1, chars: ambiguous.prose.length });
 	});
 
+	it.each(["invalid SQLite", "missing message table"] as const)(
+		"reads current Frustration data when the legacy cache has %s",
+		async problem => {
+			const legacy = sandbox.current()!.join("outdated", "stats.db");
+			await Bun.write(legacy, problem === "invalid SQLite" ? "incomplete cache" : "");
+			if (problem === "missing message table") {
+				using old = new Database(legacy);
+				old.run("CREATE TABLE frustration_verdicts (prose_hash, p_annoyed, p_angry, target)");
+			}
+			vi.spyOn(dbPaths, "legacySharedStatsDbPath").mockReturnValue(legacy);
+			await initDb();
+			const local = userMessage("a persisted, judged message");
+			insertUserMessageStats([local]);
+			verdict(local.prose, 1, 1, "assistant");
+
+			expect((await getFrustrationDashboardStats("all")).overall).toMatchObject({
+				messages: 1,
+				judged: 1,
+				angry: 1,
+			});
+		},
+	);
+
 	it("refuses a second run while one is active and cancels in-flight judgments", async () => {
 		await initDb();
 		insertUserMessageStats([userMessage("stop it")]);

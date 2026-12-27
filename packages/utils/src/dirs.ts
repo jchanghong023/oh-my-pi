@@ -369,9 +369,14 @@ export function getProjectDir(): string {
 	return projectDir;
 }
 
+/** Resolve a project directory against the current working directory. */
+export function resolveProjectDir(dir: string): string {
+	return standardizeProjectPath(path.resolve(dir));
+}
+
 /** Set the project directory. Only the main thread may change the process's OS cwd. */
 export function setProjectDir(dir: string): void {
-	const resolved = standardizeProjectPath(path.resolve(dir));
+	const resolved = resolveProjectDir(dir);
 	if (isMainThread) process.chdir(resolved);
 	projectDir = resolved;
 }
@@ -494,7 +499,14 @@ class DirResolver {
 		cache: new Map(),
 	};
 
-	constructor(options: { agentDirOverride?: string; profile?: string; existingXdgRoots?: ReadonlySet<string> } = {}) {
+	constructor(
+		options: {
+			agentDirOverride?: string;
+			profile?: string;
+			existingXdgRoots?: ReadonlySet<string>;
+			defaultProfileXdgDataHome?: string;
+		} = {},
+	) {
 		const profile = normalizeProfileName(options.profile);
 		this.#profile = profile;
 		this.configRoot = getProfileConfigRoot(profile);
@@ -548,9 +560,8 @@ class DirResolver {
 		// profile and any agent-dir override, so every omp process on the machine
 		// agrees on one location. These hold process-scoped runtime state
 		// (sockets, tokens), so there is no migration to protect.
-		const resolveBase = (envVar: string) => {
+		const resolveBase = (envVar: string, value = process.env[envVar]) => {
 			if (!useXdg) return undefined;
-			const value = process.env[envVar];
 			if (!value) return undefined;
 			try {
 				const appRoot = path.join(value, APP_NAME);
@@ -578,7 +589,9 @@ class DirResolver {
 				? path.resolve(options.agentDirOverride)
 				: standardDefaultAgent;
 			this.defaultAgentDataDir =
-				this.defaultAgentDir === standardDefaultAgent ? (baseData ?? this.defaultAgentDir) : this.defaultAgentDir;
+				this.defaultAgentDir === standardDefaultAgent
+					? (resolveBase("XDG_DATA_HOME", options.defaultProfileXdgDataHome) ?? this.defaultAgentDir)
+					: this.defaultAgentDir;
 		} else {
 			this.defaultAgentDir = this.agentDir;
 			this.defaultAgentDataDir = this.#agentDirs.data;
@@ -608,8 +621,12 @@ class DirResolver {
 	/** A shared daemon may serve clients whose intranet setting differs from its own. */
 	logDirectory(offline: boolean): string {
 		if (!offline || process.platform !== "linux") return this.rootSubdir("logs", "state");
-		if (offline === isCompanyOffline()) return this.rootSubdir("logs", "cache");
-		return this.#runtimePath(resolveCacheRoot(this.#profile, offline) ?? this.configRoot, "logs");
+		const persistent = this.rootSubdir("logs");
+		const shared = offline === isCompanyOffline() ? this.cacheRoot : resolveCacheRoot(this.#profile, offline);
+		if (!shared || shared === this.configRoot) return persistent;
+		// Separate daemons for different configuration roots must not append to the same file.
+		const id = Bun.CryptoHasher.hash("sha256", this.configRoot, "hex").slice(0, 32);
+		return resolveRuntimeCachePath(shared, path.join("logs", id), persistent);
 	}
 
 	/** Check existing runtime components once on selection. Writers still handle later storage failures. */
@@ -753,15 +770,22 @@ const RESOLVER_HOME = os.homedir();
  * the dotenv bootstrap supplies the default environment's directory fallback,
  * which must not be taken from the named profile's live environment.
  */
-export function refreshDirsFromEnv(readDefaultDotenvAgentDir?: () => string | undefined): void {
-	if (readDefaultDotenvAgentDir) {
+export function refreshDirsFromEnv(
+	readDefaultDotenv?: (name: string) => string | undefined,
+	inheritedXdgDataHome?: string,
+): void {
+	if (readDefaultDotenv) {
 		preProfileAgentDirEnv = activeProfile
-			? preProfileAgentDirEnv || readDefaultDotenvAgentDir()
+			? preProfileAgentDirEnv || readDefaultDotenv("PI_CODING_AGENT_DIR")
 			: resolveDefaultAgentDirOverride();
 	}
 	dirs = new DirResolver({
 		agentDirOverride: resolveDefaultAgentDirOverride(),
 		profile: activeProfile,
+		defaultProfileXdgDataHome:
+			activeProfile && readDefaultDotenv
+				? inheritedXdgDataHome || readDefaultDotenv("XDG_DATA_HOME") || ""
+				: undefined,
 	});
 }
 
@@ -988,7 +1012,7 @@ export interface RuntimeLogSource {
 	offline: boolean;
 }
 
-/** An exact custom-session path already recorded in the profile's persistent registry. */
+/** An exact session path already recorded in the profile's persistent registry. */
 export interface RegisteredLogSession {
 	key: string;
 	digest: string;
@@ -1077,6 +1101,8 @@ export interface RuntimeLogPaths {
 	directory: string;
 	fallback?: string;
 	sessionFallback?: true;
+	/** The resolver created these directories without recreating an absent session tree. */
+	sessionDirectory?: true;
 }
 
 /** Resolve on the daemon, never accept a destination path from a client. */
@@ -1152,7 +1178,7 @@ export async function runtimeLogPaths(
 			if (path.relative(directory, await fs.promises.realpath(directory))) {
 				throw new Error("Cannot verify session volume for error logs");
 			}
-			return { directory };
+			return { directory, sessionDirectory: true };
 		}
 		const directory = path.join(sessions, "logs");
 		if (!(await usable(directory))) throw new Error("Cannot verify session volume for error logs");
@@ -1625,7 +1651,7 @@ export function getSttRuntimeDir(): string {
 
 /** Get the document conversion cache directory (~/.omp/agent/cache/document-conversions; XDG default: $XDG_CACHE_HOME/omp/cache/document-conversions). */
 export function getDocumentConversionCacheDir(agentDir?: string): string {
-	return path.join(getAgentCacheDir(agentDir), "document-conversions");
+	return dirs.agentSubdir(agentDir, path.join("cache", "document-conversions"), "cache");
 }
 /** Get the composer speculative cache database (~/.omp/agent/cache/composer.db; XDG default: $XDG_CACHE_HOME/omp/cache/composer.db). */
 export function getComposerCacheDbPath(agentDir?: string): string {
@@ -1751,10 +1777,10 @@ function adoptLegacyDir(legacyPath: string, targetPath: string): void {
 	}
 }
 
-/** Get the secret placeholder key path (~/.omp/agent/secret-placeholder.key; XDG default: $XDG_STATE_HOME/omp/secret-placeholder.key). Adopts a legacy key on first XDG resolution. */
-export function getSecretPlaceholderKeyPath(): string {
+/** Get the secret placeholder key path, adopting a legacy key on first XDG resolution unless only reading. */
+export function getSecretPlaceholderKeyPath(adoptLegacy = true): string {
 	const keyPath = dirs.agentSubdir(undefined, "secret-placeholder.key", "state");
-	adoptLegacyFile(path.join(dirs.agentDir, "secret-placeholder.key"), keyPath);
+	if (adoptLegacy) adoptLegacyFile(path.join(dirs.agentDir, "secret-placeholder.key"), keyPath);
 	return keyPath;
 }
 

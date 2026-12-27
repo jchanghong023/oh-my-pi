@@ -15,8 +15,13 @@ if (process.env.OMP_TEST_READY === "1") {
 	const init = Settings.init;
 	Settings.init = async options => {
 		const settings = await init.call(Settings, options);
-		logger.warn("runtime readiness probe");
+		logger.warn("configuration initialization probe");
 		return settings;
+	};
+	const flush = Settings.prototype.flush;
+	Settings.prototype.flush = function () {
+		logger.warn("runtime readiness probe");
+		return flush.call(this);
 	};
 } else {
 	Settings.init = async () => {

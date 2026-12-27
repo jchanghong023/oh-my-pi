@@ -5,6 +5,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { IpcConnection, IpcServer, Process } from "@oh-my-pi/pi-natives";
+import { resolveCacheRoot } from "@oh-my-pi/pi-natives/offline-root";
 import * as utils from "@oh-my-pi/pi-utils";
 import { procmgr, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
@@ -18,6 +19,7 @@ import {
 	daemonLaunchClaimPath,
 	daemonStartFailurePath,
 	daemonTokenPath,
+	daemonTouchEndpoint,
 } from "../../src/daemon/paths";
 import {
 	DAEMON_DEFAULT_DIR_ENV,
@@ -603,6 +605,31 @@ describe("daemon client", () => {
 		} finally {
 			await fs.writeFile(daemonTokenPath(), realToken);
 			keep.close();
+		}
+	});
+
+	it.skipIf(process.platform !== "linux")("uses the same long-directory sockets in ordinary and intranet mode", () => {
+		const shared = resolveCacheRoot(undefined, true);
+		if (!shared) return;
+		const offline = process.env.OMP_OFFLINE;
+		const runtimeDir = process.env[DAEMON_DIR_ENV];
+		try {
+			process.env[DAEMON_DIR_ENV] = path.join(harness.dir, "long-".repeat(30));
+			process.env.OMP_OFFLINE = "0";
+			const control = daemonEndpoint();
+			const touch = daemonTouchEndpoint();
+			expect(path.dirname(control)).toBe(shared);
+			expect(path.dirname(touch)).toBe(shared);
+			expect(control).not.toBe(touch);
+
+			process.env.OMP_OFFLINE = "1";
+			expect(daemonEndpoint()).toBe(control);
+			expect(daemonTouchEndpoint()).toBe(touch);
+		} finally {
+			if (offline === undefined) delete process.env.OMP_OFFLINE;
+			else process.env.OMP_OFFLINE = offline;
+			if (runtimeDir === undefined) delete process.env[DAEMON_DIR_ENV];
+			else process.env[DAEMON_DIR_ENV] = runtimeDir;
 		}
 	});
 

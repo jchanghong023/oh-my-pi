@@ -3,6 +3,7 @@ import type { Context } from "@oh-my-pi/pi-ai";
 import { renderToolInventory } from "@oh-my-pi/pi-ai/dialect";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { renderToolHelp } from "@oh-my-pi/pi-coding-agent/exec/tool-cli";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { COMMITTED_HEAD_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { PersistedHeadData } from "@oh-my-pi/pi-coding-agent/session/session-tools";
@@ -26,6 +27,7 @@ it.each(["resume", "fork"] as const)("does not advertise Auto-QA after a same-ve
 			messages: sessionManager.buildSessionContext().messages,
 			tools: [stubTool("read")],
 			agent: {
+				convertToLlm,
 				streamFn: (requestModel, context, options) => {
 					requests.push(context);
 					return mock.stream(requestModel, context, options);
@@ -42,7 +44,14 @@ it.each(["resume", "fork"] as const)("does not advertise Auto-QA after a same-ve
 		transition === "resume"
 			? `# Tool Inventory\nread, report_issue\n\n## report_issue\n\n${shellHelp}\n\n- \`report_issue\` — ${retired.description}`
 			: renderToolInventory([read, { ...retired, parameters: { ...retired.parameters, ...reportSchema } }]);
-	manager.appendMessage(userMessage("first"));
+	const userText = "Can report_issue still run?";
+	manager.appendCustomMessageEntry(
+		"tool-roster-notice",
+		"<system-notice>Tool availability changed. Enabled: report_issue, grep.</system-notice>",
+		false,
+		{ added: [QA_NAME, "grep"], removed: [], changed: [] },
+	);
+	manager.appendMessage(userMessage(userText));
 	manager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, {
 		version: VERSION,
 		modelKey: wire.modelKey,
@@ -67,6 +76,10 @@ it.each(["resume", "fork"] as const)("does not advertise Auto-QA after a same-ve
 	await session.prompt("next");
 
 	const request = requests.at(-1)!;
+	const history = JSON.stringify(request.messages);
+	expect(history).toContain(userText);
+	expect(history).toContain("declares them: grep.");
+	expect(history).not.toContain("Enabled: report_issue");
 	const prompt = request.systemPrompt?.join("\n");
 	// The unrelated old prompt survives: this was a cached replay, not a cold rebuild.
 	expect(prompt).toContain("legacy project policy");

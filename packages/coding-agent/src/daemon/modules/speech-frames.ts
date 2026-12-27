@@ -11,6 +11,7 @@
  * Samples are always little-endian on the wire: copied through a `DataView` on
  * a big-endian host, passed through as-is on a little-endian one.
  */
+import { getTinyModelsCacheDir } from "@oh-my-pi/pi-utils";
 import { startParentWatchdog } from "../../subprocess/parent-watchdog";
 import type { WorkerSpawnCommand } from "../../subprocess/worker-client";
 
@@ -42,9 +43,9 @@ export interface SpeechUnitParams {
 /** Which speech worker a unit runs. */
 export type SpeechFlavor = "stt" | "tts";
 
-/** Unit key: the worker flavor plus the effective tiny-model device/dtype it was started under. */
+/** Unit key: worker flavor, effective device/dtype, and the client's model cache. */
 export function speechUnitKey(flavor: SpeechFlavor, env: Record<string, string>): string {
-	return `${flavor}:${env.PI_TINY_DEVICE || "auto"}:${env.PI_TINY_DTYPE || "auto"}`;
+	return `${flavor}:${env.PI_TINY_DEVICE || "auto"}:${env.PI_TINY_DTYPE || "auto"}:${getTinyModelsCacheDir()}`;
 }
 
 /** Build {@link SpeechUnitParams} from a worker spawn command and env; `fallbackCwd` when the command has none. */

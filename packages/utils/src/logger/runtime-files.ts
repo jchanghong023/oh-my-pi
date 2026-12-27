@@ -218,7 +218,9 @@ async function prepareExistingLogs(directory: string): Promise<void> {
 			const before = await fs.lstat(file);
 			if (!before.isFile() || (pid === undefined && before.mtimeMs >= cutoff.getTime())) continue;
 			if (!prepared) {
-				await fs.mkdir(archive, { recursive: true, mode: 0o700 });
+				await fs.mkdir(archive, { mode: 0o700 }).catch(error => {
+					if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+				});
 				if (!(await fs.lstat(archive)).isDirectory()) return;
 				prepared = true;
 			}
@@ -382,7 +384,7 @@ export class RuntimeLogFiles {
 			paths = runtimeLogPaths(source, level, registeredSession);
 			if (!registeredSession) this.#paths.set(key, paths);
 		}
-		const { directory, fallback, sessionFallback }: RuntimeLogPaths = failover
+		const { directory, fallback, sessionFallback, sessionDirectory }: RuntimeLogPaths = failover
 			? { directory: failover }
 			: await paths!.catch(error => {
 					this.#paths.delete(key);
@@ -390,28 +392,44 @@ export class RuntimeLogFiles {
 				});
 		const progress = { committed: 0 };
 		try {
-			await this.#append(directory, filename, batch, progress);
+			await this.#append(directory, filename, batch, progress, sessionDirectory);
 		} catch (error) {
 			this.#paths.delete(key);
 			if (!isIntranetStorageError(error)) throw error;
-			const recovery = sessionFallback
-				? (await runtimeLogPaths(source, level, registeredSession, true)).directory
-				: fallback;
-			if (!recovery || recovery === directory) throw error;
+			const recovery: RuntimeLogPaths | undefined = sessionFallback
+				? await runtimeLogPaths(source, level, registeredSession, true)
+				: fallback
+					? { directory: fallback }
+					: undefined;
+			if (!recovery || recovery.directory === directory) throw error;
 			if (fallback) this.#fallbacks.set(key, fallback);
 			if (progress.committed < batch.length) {
-				await this.#append(recovery, filename, batch.subarray(progress.committed), { committed: 0 });
+				await this.#append(
+					recovery.directory,
+					filename,
+					batch.subarray(progress.committed),
+					{ committed: 0 },
+					recovery.sessionDirectory,
+				);
 			}
 		}
 	}
 
-	async #append(directory: string, filename: string, batch: Buffer, progress: { committed: number }): Promise<void> {
+	async #append(
+		directory: string,
+		filename: string,
+		batch: Buffer,
+		progress: { committed: number },
+		sessionDirectory?: true,
+	): Promise<void> {
 		const file = path.join(directory, filename);
 		const previous = this.#files.get(file);
 		const write = async () => {
 			try {
 				if (!this.#prepared.has(directory)) {
-					await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+					// A project move can remove the verified custom-session location
+					// before this queued append. Let the write fail rather than recreate it.
+					if (!sessionDirectory) await fs.mkdir(directory, { recursive: true, mode: 0o700 });
 					if (!(await fs.lstat(directory)).isDirectory()) throw errno("Invalid log directory", "ELOOP");
 					this.#prepared.add(directory);
 					if (!this.#migrationStarted.has(directory)) {

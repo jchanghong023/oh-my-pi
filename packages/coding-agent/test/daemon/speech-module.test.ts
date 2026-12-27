@@ -2,13 +2,15 @@
  * The daemon `speech` module against a real isolated daemon and a fake frame
  * worker (`test/fixtures/fake-frame-worker.ts`).
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as piUtils from "@oh-my-pi/pi-utils";
 import { daemonClient } from "../../src/daemon/client";
 import { encodeFrame, FrameDecoder, type SpeechFrame } from "../../src/daemon/modules/speech-frames";
 import { type DaemonTunnel, GLOBAL_SCOPE } from "../../src/daemon/protocol";
+import { TtsClient } from "../../src/tts/tts-client";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
 const FIXTURES = path.join(import.meta.dir, "..", "fixtures");
@@ -115,6 +117,30 @@ describe("daemon speech module", () => {
 		const starts = (await workerLog()).filter(header => header.type === "stream_start");
 		expect(new Set(starts.map(header => header.id)).size).toBe(2);
 	}, 60_000);
+
+	it("keeps TTS clients with different model caches on separate speech workers", async () => {
+		const client = await daemonClient();
+		daemon.track(client.welcome.daemon.pid);
+		const workers = async () => (await client.request({ op: "list", kind: "speech" })).units;
+		const normal = new TtsClient();
+		const intranet = new TtsClient();
+		const cache = spyOn(piUtils, "getTinyModelsCacheDir").mockReturnValue(path.join(tempDir, "normal-cache"));
+		try {
+			await normal.ping(8_000);
+			const [original] = await workers();
+			daemon.track(...original.pids);
+
+			cache.mockReturnValue(path.join(tempDir, "intranet-cache"));
+			await intranet.ping(8_000);
+			const both = await workers();
+			for (const unit of both) daemon.track(...unit.pids);
+			expect(both).toHaveLength(2);
+			expect(both.some(unit => unit.id === original.id)).toBe(true);
+		} finally {
+			cache.mockRestore();
+			await Promise.all([normal.terminate(), intranet.terminate()]);
+		}
+	}, 20_000);
 
 	it("delivers a stream's audio chunks only to the originating tunnel, in order", async () => {
 		const attach = await openSpeech("tts:auto:auto");
