@@ -52,6 +52,7 @@ import {
 	refreshStoredManagedMcpOAuthCredential,
 } from "./oauth-credentials";
 import type { MCPStoredOAuthCredential } from "./oauth-flow";
+import { cfgMcpEnableProjectConfig } from "./settings";
 import type { McpConnectionStatusEvent } from "./startup-events";
 import { resolveMCPStartupTimeoutMs } from "./timeout";
 
@@ -537,6 +538,7 @@ export class MCPManager implements MCPManagerApi {
 	/** Servers mounted at runtime ({@link mountServer}), by name; kept across {@link disconnectAll}, never written to config. */
 	#mounts = new Map<string, MountedServer>();
 	#discoverOptions: MCPDiscoverOptions | undefined;
+	#research?: { settings: Settings; revision: number; revoked: Map<string, number> };
 	#browserFilterMutationTail: Promise<void> = Promise.resolve();
 	/** Settles when the latest {@link MCPManager.discoverAndConnect} call does; reconciles wait on it. */
 	#discoveryInFlight: Promise<unknown> = Promise.resolve();
@@ -581,6 +583,50 @@ export class MCPManager implements MCPManagerApi {
 		/** Where this manager's servers are hosted; the process-wide host when absent. Tests script their own. */
 		private hostAccess?: McpHostAccess,
 	) {}
+
+	/** Keep this PI research manager's worker proxies subject to live project policy. */
+	setResearchSettings(settings: Settings): void {
+		this.#research = { settings, revision: 0, revoked: new Map() };
+	}
+
+	#researchServerAllowed(name: string, source: SourceMeta | undefined, snapshot = Infinity): boolean {
+		const research = this.#research;
+		return (
+			!research ||
+			((cfgMcpEnableProjectConfig.get(research.settings) || (source !== undefined && source.level !== "project")) &&
+				(research.revoked.get(name) ?? 0) <= snapshot)
+		);
+	}
+
+	/** Apply a persisted PI server toggle without touching any other connection. */
+	async setResearchServerEnabled(name: string, enabled: boolean): Promise<void> {
+		const research = this.#research;
+		const options = this.#discoverOptions;
+		if (!research || !options) return;
+		if (!enabled) {
+			// Any older config read must not reconnect this name after teardown.
+			research.revoked.set(name, ++research.revision);
+			await this.disconnectServer(name);
+			return;
+		}
+		if (this.getConnectionStatus(name) !== "disconnected") return;
+		const epoch = this.#epoch;
+		const snapshot = research.revision;
+		const { configs, sources } = await this.#discoverConfigs({
+			...options,
+			enableProjectConfig: cfgMcpEnableProjectConfig.get(research.settings),
+		});
+		const config = configs[name];
+		const source = sources[name];
+		if (config && this.#epoch === epoch && this.#researchServerAllowed(name, source, snapshot)) {
+			await this.connectServers(
+				{ [name]: config },
+				source ? { [name]: source } : {},
+				options.onStatus,
+				options.startupTimeoutMs,
+			);
+		}
+	}
 
 	/**
 	 * Re-point project config discovery and the advertised roots at `cwd` after
@@ -914,10 +960,14 @@ export class MCPManager implements MCPManagerApi {
 	}
 
 	async #discoverAndConnect(options?: MCPDiscoverOptions): Promise<MCPLoadResult> {
+		if (this.#research) {
+			options = { ...options, enableProjectConfig: cfgMcpEnableProjectConfig.get(this.#research.settings) };
+		}
 		this.#discoverOptions = options ? { ...options } : undefined;
 		// A dispose/reload that lands while config files are loading invalidates this pass:
 		// connecting afterwards would resurrect servers for a torn-down owner.
 		const epoch = this.#epoch;
+		const snapshot = this.#research?.revision;
 		let loadedConfigs: LoadMCPConfigsResult;
 		try {
 			loadedConfigs = await this.#discoverConfigs({
@@ -940,6 +990,19 @@ export class MCPManager implements MCPManagerApi {
 		const merged = this.#epoch === epoch ? await this.#withMounts(configs) : undefined;
 		if (!merged || this.#epoch !== epoch) {
 			return { tools: [], errors: new Map(), connectedServers: [], exaApiKeys };
+		}
+		if (this.#research && snapshot !== undefined) {
+			const projectEnabled = cfgMcpEnableProjectConfig.get(this.#research.settings);
+			for (const name in merged) {
+				const source = sources[name];
+				if (this.#researchServerAllowed(name, source, snapshot)) continue;
+				// Keep skipped project origins discoverable by the queued reconcile so
+				// it can restore any user-level definition they shadowed.
+				if (!projectEnabled && source?.level === "project" && !this.#sources.has(name)) {
+					this.#sources.set(name, source);
+				}
+				delete merged[name];
+			}
 		}
 		const result = await this.connectServers(
 			merged,
@@ -1012,16 +1075,27 @@ export class MCPManager implements MCPManagerApi {
 	 * no-op before the first discovery, which reads the flag itself.
 	 */
 	reconcileProjectConfig(enabled: boolean): Promise<void> {
-		const reconcile = this.#browserFilterMutationTail.then(() => this.#applyProjectConfig(enabled));
+		const researchEpoch = this.#research ? this.#epoch : undefined;
+		// Revoke known research links now, rather than waiting for unrelated startup handshakes.
+		const revoked =
+			this.#research && !enabled
+				? this.getAllServerNames().filter(name => this.getSource(name)?.level === "project")
+				: undefined;
+		const ready = revoked?.length
+			? Promise.all([this.#browserFilterMutationTail, ...revoked.map(name => this.disconnectServer(name))])
+			: this.#browserFilterMutationTail;
+		const reconcile = ready.then(() => this.#applyProjectConfig(enabled, revoked, researchEpoch));
 		this.#browserFilterMutationTail = reconcile.catch(() => undefined);
 		return reconcile;
 	}
 
-	async #applyProjectConfig(enabled: boolean): Promise<void> {
+	async #applyProjectConfig(enabled: boolean, revoked?: readonly string[], researchEpoch?: number): Promise<void> {
 		await this.#discoveryInFlight;
+		if (researchEpoch !== undefined && researchEpoch !== this.#epoch) return;
 		const options = this.#discoverOptions;
 		if (!options || (options.enableProjectConfig ?? true) === enabled) return;
 		this.#discoverOptions = { ...options, enableProjectConfig: enabled };
+		const snapshot = this.#research?.revision;
 		const loaded = await this.#discoverConfigs({
 			enableProjectConfig: enabled,
 			filterExa: options.filterExa,
@@ -1033,7 +1107,7 @@ export class MCPManager implements MCPManagerApi {
 		});
 		// Every server whose resolution depends on the flag: project-level ones
 		// known now, plus project-level ones the enabled load resolves.
-		const affected = new Set<string>();
+		const affected = new Set(revoked);
 		for (const name of this.getAllServerNames()) {
 			if (this.getSource(name)?.level === "project") affected.add(name);
 		}
@@ -1041,17 +1115,22 @@ export class MCPManager implements MCPManagerApi {
 			if (loaded.sources[name]?.level === "project") affected.add(name);
 		}
 		for (const name of this.#mounts.keys()) affected.delete(name);
-		if (affected.size === 0) return;
-		await Promise.all([...affected].map(name => this.disconnectServer(name)));
+		if (affected.size === 0 || (researchEpoch !== undefined && researchEpoch !== this.#epoch)) return;
+		await Promise.all(
+			[...affected]
+				.filter(name => !revoked?.includes(name) || this.getSource(name)?.level === "project")
+				.map(name => this.disconnectServer(name)),
+		);
+		if (researchEpoch !== undefined && researchEpoch !== this.#epoch) return;
 		const configs: Record<string, MCPServerConfig> = {};
 		const sources: Record<string, SourceMeta> = {};
 		let reconnect = false;
 		for (const name of affected) {
 			const config = loaded.configs[name];
-			if (!config) continue;
+			const source = loaded.sources[name];
+			if (!config || !this.#researchServerAllowed(name, source, snapshot)) continue;
 			configs[name] = config;
 			reconnect = true;
-			const source = loaded.sources[name];
 			if (source) sources[name] = source;
 		}
 		if (!reconnect) return;
@@ -1390,8 +1469,17 @@ export class MCPManager implements MCPManagerApi {
 	 * it provoked lands, then its session sees every tool the server now serves,
 	 * if the open of its view the call started in still lasts.
 	 */
-	#observeToolCall(name: string): MCPToolCallObserver {
+	#observeToolCall(name: string, connection: MCPServerConnection): MCPToolCallObserver {
 		return toolCallId => {
+			// Worker-side tool handles may outlive their catalog snapshot. Gate them again on main.
+			if (
+				this.#research &&
+				(this.#connections.get(name) !== connection ||
+					!this.#serverConfigs.has(name) ||
+					!this.#researchServerAllowed(name, this.getSource(name)))
+			) {
+				throw new Error(`MCP server "${name}" is no longer available to this worker`);
+			}
 			const scope = this.#toolCallScopes.get(toolCallId) ?? OWNER_TOOL_SCOPE;
 			const open = this.#toolScopes.get(scope);
 			this.#inFlightToolCalls.set(name, (this.#inFlightToolCalls.get(name) ?? 0) + 1);
@@ -1575,9 +1663,16 @@ export class MCPManager implements MCPManagerApi {
 	}
 
 	getTools(scope: MCPToolScope = OWNER_TOOL_SCOPE): CustomTool<TSchema, MCPToolDetails>[] {
-		if (this.#scopedTools.size === 0) return this.#tools;
+		if (!this.#research && this.#scopedTools.size === 0) return this.#tools;
 		return this.#tools.filter(tool => {
-			const entry = this.#scopedTools.get(tool.mcpServerName ?? "")?.get(tool.mcpToolName ?? "");
+			const name = tool.mcpServerName ?? "";
+			if (
+				this.#research &&
+				(!this.#serverConfigs.has(name) || !this.#researchServerAllowed(name, this.getSource(name)))
+			) {
+				return false;
+			}
+			const entry = this.#scopedTools.get(name)?.get(tool.mcpToolName ?? "");
 			return entry === undefined || entry.scopes.has(scope);
 		});
 	}
@@ -2311,7 +2406,7 @@ export class MCPManager implements MCPManagerApi {
 		const reconnect: MCPReconnect = options => this.reconnectServer(name, options);
 		this.#replaceServerTools(
 			name,
-			MCPTool.fromTools(connection, serverTools, reconnect, this.#observeToolCall(name)),
+			MCPTool.fromTools(connection, serverTools, reconnect, this.#observeToolCall(name, connection)),
 		);
 		this.#ready.add(name);
 	}
@@ -2549,8 +2644,14 @@ export class MCPManager implements MCPManagerApi {
 			if (callProvoked) this.#callProvokedToolRefreshes.add(name);
 			throw error;
 		}
+		if (this.#research && this.#connections.get(name) !== connection) return;
 		const reconnect: MCPReconnect = options => this.reconnectServer(name, options);
-		const customTools = MCPTool.fromTools(connection, serverTools, reconnect, this.#observeToolCall(name));
+		const customTools = MCPTool.fromTools(
+			connection,
+			serverTools,
+			reconnect,
+			this.#observeToolCall(name, connection),
+		);
 		if (callProvoked) this.#scopeAddedTools(name, customTools);
 
 		// Replace tools from this server

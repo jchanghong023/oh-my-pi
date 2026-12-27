@@ -4,6 +4,7 @@ import * as tls from "node:tls";
 import { compareRecordIds, parseBatchName } from "./batch-name";
 
 const IDLE_TIMEOUT_MS = 30_000;
+const MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024;
 
 function batches(listing: Buffer, present?: Set<string>) {
 	const files: { name: string; first: string; size: number }[] = [];
@@ -29,7 +30,8 @@ function batches(listing: Buffer, present?: Set<string>) {
 					const value = fact.slice(separator + 1);
 					if (!/^[0-9]+$/.test(value)) continue entries;
 					const number = Number(value);
-					if (!Number.isSafeInteger(number) || (size !== undefined && size !== number)) continue entries;
+					if (!Number.isSafeInteger(number) || number > MAX_DOWNLOAD_BYTES || (size !== undefined && size !== number))
+						continue entries;
 					size = number;
 					break;
 				}
@@ -99,7 +101,7 @@ async function receive(socket: tls.TLSSocket) {
 	let size = 0;
 	for await (const chunk of socket) {
 		size += chunk.length;
-		if (size > 256 * 1024 * 1024) throw new WeLinkInboxError("too-large", "WeLink ZIP exceeds 256 MiB");
+		if (size > MAX_DOWNLOAD_BYTES) throw new WeLinkInboxError("too-large", "WeLink ZIP exceeds 256 MiB");
 		chunks.push(chunk);
 	}
 	return Buffer.concat(chunks);

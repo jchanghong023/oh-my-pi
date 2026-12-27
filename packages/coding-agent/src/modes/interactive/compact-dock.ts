@@ -620,7 +620,13 @@ export class CompactDock {
 					this.#generating = { index, id: block.id };
 					this.#stageStart = Date.now();
 				} else if (this.#generating.id !== block.id) {
-					this.#calls.delete(this.#generating.id);
+					const oldId = this.#generating.id;
+					if (
+						!this.#calls.get(oldId)?.started &&
+						!event.message.content.some(part => part.type === "toolCall" && part.id === oldId)
+					) {
+						this.#calls.delete(oldId);
+					}
 					this.#generating.id = block.id;
 				}
 			}
@@ -938,8 +944,22 @@ export class CompactDock {
 				this.#calls.delete(event.toolCallId);
 				return;
 			}
+			case "message_end":
 			case "message_update": {
 				if (event.message.role !== "assistant") return;
+				if (
+					this.#calls.size > 0 &&
+					(event.type === "message_end" ||
+						event.assistantMessageEvent?.type === "toolcall_end" ||
+						event.assistantMessageEvent?.type === "start")
+				) {
+					const ids = new Set<string>();
+					for (const block of event.message.content) if (block.type === "toolCall") ids.add(block.id);
+					for (const call of this.#calls.values()) {
+						if (!call.started && !ids.has(call.id)) this.#calls.delete(call.id);
+					}
+				}
+				if (event.type === "message_end") return;
 				for (const block of event.message.content) {
 					if (block.type !== "toolCall" || !block.name) continue;
 					const call = this.#calls.get(block.id);
@@ -1502,6 +1522,7 @@ export class CompactDock {
 					previous = undefined;
 				continue;
 			}
+			if (entry.fileChange) continue;
 			const { call, group } = entry.tool;
 			if (call) {
 				retained.delete(call.id);

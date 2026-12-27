@@ -8,7 +8,7 @@ import {
 	ptree,
 	writeRuntimeManifest,
 } from "@oh-my-pi/pi-utils";
-import { selectedCachePath, withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
+import { findReadyCachePath, selectedCachePath, withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import { ToolError } from "../../tools/tool-errors";
 import { trackDownload } from "../../downloads/activity";
 import { resolveExecutablePath } from "../../subprocess/worker-client";
@@ -144,7 +144,15 @@ function installFailure(
  */
 export async function installJsPackages(options: InstallJsPackagesOptions): Promise<JsPackageInstallResult> {
 	const mode = options.environment ?? "managed";
-	const requested = resolveJsPackageEnvironment(options.cwd, mode);
+	let requested = resolveJsPackageEnvironment(options.cwd, mode);
+	// A previous process may have installed in the persistent cache. Use that
+	// environment rather than resolving imports or adding packages in an empty one.
+	if (mode === "managed" && intranetFallbackPath(requested.root)) {
+		const ready = await findReadyCachePath(requested.root, async root =>
+			(await fs.promises.stat(path.join(root, "node_modules"))).isDirectory(),
+		);
+		if (ready !== undefined && ready !== requested.root) requested = managedEnvironment(ready);
+	}
 	const packages = normalizePackageRequirements(options.packages);
 	if (packages.length === 0) return { environment: requested };
 

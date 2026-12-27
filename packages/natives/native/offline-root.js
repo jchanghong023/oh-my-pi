@@ -135,19 +135,26 @@ function isTrustedSharedMemoryRoot() {
 
 /**
  * Intranet cache root in `/dev/shm`; named profiles keep the usual layout.
- * Any unsafe or uncreatable level falls back to the persistent root.
+ * Readers validate existing directories without creating or repairing them.
+ * Writers fall back to the persistent root when a level is unsafe or uncreatable.
  */
-export function resolveCacheRoot(profile, offline = offlineFromEnv()) {
+export function resolveCacheRoot(profile, offline = offlineFromEnv(), access = "write") {
 	if (!offline) return undefined;
 	const root = resolveLinuxPrivateCacheRoot();
 	const uid = typeof process.geteuid === "function" ? process.geteuid() : undefined;
-	if (!root || uid === undefined || !isTrustedSharedMemoryRoot() || !ensurePrivateCacheRoot(root, uid)) return undefined;
+	if (!root || uid === undefined || !isTrustedSharedMemoryRoot()) return undefined;
+	const usable = directory => {
+		if (access === "write") return ensurePrivateCacheRoot(directory, uid);
+		const stat = lstat(directory);
+		return stat?.isDirectory() && stat.uid === uid && (stat.mode & 0o522) === 0o500;
+	};
+	if (!usable(root)) return undefined;
 	if (!profile) return root;
 	if (safeProfile(profile) !== profile) return undefined;
 	const profilesDir = path.join(root, "profiles");
-	if (!ensurePrivateCacheRoot(profilesDir, uid)) return undefined;
+	if (!usable(profilesDir)) return undefined;
 	const profileRoot = path.join(profilesDir, profile);
-	return ensurePrivateCacheRoot(profileRoot, uid) ? profileRoot : undefined;
+	return usable(profileRoot) ? profileRoot : undefined;
 }
 
 /** Validate an existing descendant of the private profile root before using it as a cache target. */

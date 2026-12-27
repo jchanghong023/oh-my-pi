@@ -1,4 +1,4 @@
-import type { Api, Model, ProviderResponseMetadata, StreamOptions } from "../types";
+import type { Api, FetchImpl, Model, ProviderResponseMetadata, StreamOptions } from "../types";
 
 /** Associate sizes with the exact attempt, including concurrent requests and plain retries. */
 export const requestBodySizes = new WeakMap<Response, NonNullable<ProviderResponseMetadata["requestBody"]>>();
@@ -32,6 +32,19 @@ export async function notifyProviderResponse(
 ): Promise<void> {
 	if (!options?.onResponse) return;
 	await options.onResponse(normalizeProviderResponse(response, requestId, metadata), model);
+}
+
+/** Retain a failed response's upload metadata until the adapter has handled its error. */
+export function captureFailedUpload(fetch: FetchImpl, capture?: (response?: Response) => void): FetchImpl {
+	if (!capture) return fetch;
+	const observed: FetchImpl = async (input, init) => {
+		capture();
+		const response = await fetch(input, init);
+		if (!response.ok && requestBodySizes.has(response)) capture(response);
+		return response;
+	};
+	if (fetch.preconnect) observed.preconnect = fetch.preconnect;
+	return observed;
 }
 
 /**

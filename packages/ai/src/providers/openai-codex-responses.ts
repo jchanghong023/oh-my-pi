@@ -78,7 +78,7 @@ import {
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
 import { getProxyForUrl } from "../utils/proxy";
-import { notifyProviderResponse } from "../utils/provider-response";
+import { notifyProviderResponse, requestBodySizes } from "../utils/provider-response";
 import { type RequestCompressionDiagnostics, wrapFetchForRequestCompression } from "../utils/request-compression";
 import { getHeadersFromError, getRetryAfterMsFromHeaders, type HeadersLike } from "../utils/retry-after";
 import { adaptSchemaForStrict, NO_STRICT, sanitizeSchemaForOpenAIResponses, toolWireSchema } from "../utils/schema";
@@ -851,6 +851,7 @@ class CodexStreamRuntime {
 	websocketStreamRetries = 0;
 	providerRetryAttempt = 0;
 	sawTerminalEvent = false;
+	sentText = false;
 	canSafelyReplayWebsocketOverSse = true;
 	toolInputGuard?: CodexToolInputGuard;
 	degenerateToolCallRetries = 0;
@@ -2558,15 +2559,18 @@ class CodexStreamProcessor {
 		if (eventType === "response.output_text.delta" || eventType === "response.refusal.delta") {
 			const entry = this.runtime.openItemForEvent(rawEvent);
 			if (entry?.item.type === "message" && entry.block?.type === "text") {
+				// appendMessageTextDelta validates the wire value before emitting it.
+				const { delta } = rawEvent as { delta?: string };
 				appendMessageTextDelta(
 					entry.item,
 					entry.block,
-					(rawEvent as { delta?: string }).delta || "",
+					delta || "",
 					stream,
 					output,
 					entry.contentIndex,
 					eventType === "response.refusal.delta" ? "refusal" : "output_text",
 				);
+				if (entry.block.text) this.runtime.sentText = true;
 			}
 			return firstTokenTime;
 		}
@@ -2770,6 +2774,7 @@ class CodexStreamProcessor {
 			block.text = finalizeMessageText(item, block.text);
 			const phase = parseAssistantMessagePhase(item.phase);
 			block.textSignature = encodeTextSignatureV1(item.id, phase);
+			if (block.text) runtime.sentText = true;
 			stream.push({
 				type: "text_end",
 				contentIndex,
@@ -3016,6 +3021,10 @@ class CodexStreamProcessor {
 			this.runtime.transport === "websocket" &&
 			(this.options?.requestBudget?.rejected?.remote || error instanceof ResponsesWebSocketTransportError)
 		) {
+			return false;
+		}
+		if (this.runtime.transport === "websocket" && this.options?.requestBudget && this.runtime.sentText) {
+			if (error instanceof CodexDegenerateToolCallError) this.#dropTrailingDegenerateToolCall();
 			return false;
 		}
 		if (
@@ -4605,6 +4614,7 @@ async function openCodexSseEventStream(
 			throw await CodexApiError.fromResponse(response);
 		} finally {
 			clearPreResponseTimeout?.();
+			if (onResponse && requestBodySizes.has(response)) void onResponse(response).catch(() => {});
 		}
 	}
 	updateCodexSessionMetadataFromHeaders(turnState, state, response.headers);

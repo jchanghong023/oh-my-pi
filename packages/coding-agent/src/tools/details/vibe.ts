@@ -11,7 +11,7 @@ export interface VibeToolDetails {
 	spawned?: { id: string; cli: VibeCli; jobId: string };
 	send?: VibeSendOutcome;
 	wait?: {
-		settled: Array<{ id: string; jobId: string; status: "completed" | "failed" | "cancelled" }>;
+		settled: Array<{ id: string; jobId?: string; status: "completed" | "failed" | "cancelled" }>;
 		stillRunning: string[];
 		timedOut: boolean;
 		/** True on interim progress emissions while the wait is still blocking. */
@@ -84,8 +84,8 @@ export interface VibeKillOutcome {
 /** Settled and still-running worker turns observed by a wait. */
 export interface VibeWaitOutcome {
 	/** Watched sessions whose snapshotted turn settled during (or before) the wait.
-	 * May overlap `stillRunning` when a queued follow-up turn already started. */
-	settled: Array<{ id: string; jobId: string; status: "completed" | "failed" | "cancelled"; resultText: string }>;
+	 * A follow-up cancelled before admission has no job id. May overlap `stillRunning`. */
+	settled: Array<{ id: string; jobId?: string; status: "completed" | "failed" | "cancelled"; resultText: string }>;
 	/** Watched sessions with a turn in flight when the wait returned. */
 	stillRunning: string[];
 	timedOut: boolean;

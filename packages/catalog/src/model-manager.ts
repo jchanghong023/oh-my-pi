@@ -5,13 +5,20 @@ import { collapseBuiltVariants } from "./compat/collapse";
 import { isRosterManagedModel } from "./compat/providers";
 import { OpenAICompatibleDiscoveryHttpError } from "./discovery/openai-compatible";
 import { applyCatalogMetrics, CatalogMetricsIndex } from "./identity/metrics";
-import { type CacheEntry, forEachInSlices, readCacheForHeaderRestore, writeModelCacheAsync } from "./model-cache";
+import {
+	type CacheEntry,
+	forEachInSlices,
+	readCacheForHeaderRestore,
+	REJECTED_MODEL_CACHE_UPDATED_AT,
+	writeModelCacheAsync,
+} from "./model-cache";
 import {
 	getBundledModelSlice,
 	getBundledModelSliceHash,
 	getBundledProviderModelHash,
 	isBundledModelSlice,
 } from "./models";
+import { isCredentialScopedModelCacheProvider } from "./provider-models/cache-provider-id";
 import { TimeBasedCostShape } from "./pricing";
 import {
 	type Api,
@@ -391,6 +398,31 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 			])
 		: [null, undefined];
 	throwIfAborted(signal);
+	const credentialScopedCache =
+		options.cacheProviderId !== undefined && isCredentialScopedModelCacheProvider(options.providerId);
+	if (dynamicFetch?.authRejected && credentialScopedCache) {
+		// Do not restore a roster the endpoint has rejected, including after restart.
+		// Keep the empty snapshot expired so correcting auth can retry immediately.
+		await writeModelCacheAsync(
+			cacheProviderId,
+			REJECTED_MODEL_CACHE_UPDATED_AT,
+			[],
+			false,
+			staticFingerprint,
+			dbPath,
+			[],
+			undefined,
+			signal,
+		);
+		throwIfAborted(signal);
+		return {
+			models: [],
+			stale: true,
+			source: "bundled",
+			fetchError: dynamicFetch.error,
+			fetchAuthRejected: true,
+		};
+	}
 	const fetchedDynamicModels = dynamicFetch?.models ?? null;
 	const modelsDevFetchSucceeded = fetchedModelsDevModels !== null;
 	const normalizedModelsDevModels = fetchedModelsDevModels?.models ?? [];
@@ -488,6 +520,9 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 			// mark the remainder fresh, while the untouched row keeps forcing a
 			// refetch that recovers them (#18227).
 			const latestCache = readCacheForHeaderRestore<TApi>(cacheProviderId, ttlMs, now, dbPath);
+			if (credentialScopedCache && latestCache?.updatedAt === REJECTED_MODEL_CACHE_UPDATED_AT) {
+				return { models: [], stale: true, source: "bundled", fetchError: dynamicFetch?.error };
+			}
 			const latestRestoredCache = latestCache
 				? restoreCachedModelHeaders(
 						latestCache.models,
@@ -538,7 +573,15 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 					staticModels,
 					restorableHeaderFallback,
 					signal,
+					credentialScopedCache,
 				);
+			}
+			if (credentialScopedCache) {
+				throwIfAborted(signal);
+				const current = readCacheForHeaderRestore<TApi>(cacheProviderId, ttlMs, now, dbPath);
+				if (current?.updatedAt === REJECTED_MODEL_CACHE_UPDATED_AT) {
+					return { models: [], stale: true, source: "bundled", fetchError: dynamicFetch?.error };
+				}
 			}
 		}
 		// A write the signal cancelled stored nothing; the caller has already given up.

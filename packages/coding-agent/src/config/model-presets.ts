@@ -25,7 +25,12 @@ import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser
 import { errorMessage, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../session/agent-session";
 import { cfgDefaultThinkingLevel } from "../session/settings";
-import { pickDefaultAvailableModel, resolveModelRoleValue, scopeAllowList } from "./model-resolver";
+import {
+	findUnavailableCompanyDefault,
+	pickDefaultAvailableModel,
+	resolveModelRoleValue,
+	scopeAllowList,
+} from "./model-resolver";
 import {
 	cfgModelPreset,
 	cfgModelPresets,
@@ -355,9 +360,19 @@ function resolvePresetDefault(
 	preview: Settings,
 ): { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined } | string {
 	const fallbackLevel = parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(preview));
+	const explicitScope = !session.scopedModelsFromSettings && session.scopedModels.length > 0;
+	const companyBlock = findUnavailableCompanyDefault(
+		preview,
+		session.modelRegistry,
+		candidates,
+		explicitScope ? candidates : undefined,
+	);
 	const roleValue = preview.getModelRole("default");
 	if (roleValue) {
 		const resolved = resolveModelRoleValue(roleValue, candidates, { settings, roleLookup: preview });
+		if (companyBlock && (!resolved.model || (resolved.matchedPatternIndex ?? 0) >= companyBlock.index)) {
+			return companyBlock.error;
+		}
 		if (resolved.model && session.modelRegistry.hasConfiguredAuth(resolved.model)) {
 			return {
 				model: resolved.model,
@@ -373,6 +388,7 @@ function resolvePresetDefault(
 				: `default model \`${roleValue}\` is not available`;
 		}
 	}
+	if (companyBlock) return companyBlock.error;
 	const model = pickAutomaticDefault(session, candidates);
 	return model
 		? { model, thinkingLevel: automaticThinkingLevel(model, fallbackLevel) }

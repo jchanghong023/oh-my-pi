@@ -293,6 +293,22 @@ describe("CompactDock six-row content", () => {
 		]);
 	});
 
+	it("keeps derived file changes out of the tool history", () => {
+		const { dock, context } = makeDock({});
+		const bash = presentTool(context, "bash", { command: "format project files" });
+		const details = {
+			changes: ["one.ts", "two.ts"].map(path => ({
+				tool: "edit",
+				args: { path },
+				inner: { path, op: "update", diff: "@@ -1 +1 @@\n-old\n+new\n" },
+			})),
+		};
+		finish(bash, { details });
+		context.presentFileChanges(bash.call!.id, "bash", details);
+		expect(dock.handleKey("f4")).toBe(true);
+		expect(dock.render(120).map(row => row.tool?.name)).toEqual(["bash"]);
+	});
+
 	it("uses newest call order across history pages, even when calls are still running or finish out of order", () => {
 		const { dock, context } = makeDock({});
 		context.keybindings.setUserBindings({ "app.tools.activity": "up" });
@@ -1531,6 +1547,43 @@ describe("CompactDock wait and timing", () => {
 		expect(omp).toContain("正在生成编辑内容");
 		expect(omp).toContain("9s");
 		expect(omp).not.toContain("1s");
+		dock.setActive(false);
+	});
+
+	it("does not keep preparing a provisional call after the final tool finishes", () => {
+		const { dock } = makeDock({ runActive: true });
+		const preview: ToolCall = { type: "toolCall", id: "preview", name: "edit", arguments: { path: "app.ts" } };
+		const partial: AssistantMessage = { ...assistant, content: [preview] };
+		dock.observe({ type: "turn_start" });
+		dock.observe({
+			type: "message_update",
+			message: partial,
+			assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, partial },
+		});
+		const toolCall = { ...preview, id: "edit-final" };
+		const final: AssistantMessage = { ...partial, content: [toolCall], stopReason: "toolUse" };
+		dock.observe({
+			type: "message_update",
+			message: final,
+			assistantMessageEvent: { type: "toolcall_end", contentIndex: 0, toolCall, partial: final },
+		});
+		dock.observe({ type: "message_end", message: final });
+		dock.observe({
+			type: "tool_execution_start",
+			toolCallId: toolCall.id,
+			toolName: toolCall.name,
+			args: toolCall.arguments,
+		});
+		dock.observe({
+			type: "tool_execution_end",
+			toolCallId: toolCall.id,
+			toolName: toolCall.name,
+			result: { content: [] },
+			isError: false,
+		});
+		const omp = dock.render(120).find(row => row.tag === "omp")?.text ?? "";
+		expect(omp).not.toContain("准备调用");
+		expect(omp).not.toContain("app.ts");
 		dock.setActive(false);
 	});
 

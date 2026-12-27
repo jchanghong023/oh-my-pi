@@ -60,9 +60,12 @@ export class YellowCommands {
 			case "/stop": {
 				if (pending) mode.yellowChat?.clear?.();
 				const withdrewSteer = session.withdrawUndeliveredSteering("yellow-welink");
+				const loopPaused = mode.pauseLoop();
+				if (loopPaused) mode.cancelPendingSubmission();
+				const loopStatus = loopPaused ? "\n已暂停循环" : "";
 				if (mode.eventController.isAwaitingAsyncWork()) {
-					await mode.eventController.stopAwaitingAsyncWork();
-					return "已停止等待，后台任务继续运行";
+					const stopped = await mode.eventController.stopAwaitingAsyncWork();
+					return (stopped ? "已停止等待，后台任务继续运行" : "未能停止等待，请重试或查看本机状态") + loopStatus;
 				}
 				if (session.isRunActive || session.isStreaming) {
 					await session.abort({ reason: USER_INTERRUPT_LABEL });
@@ -70,9 +73,10 @@ export class YellowCommands {
 					session.abortBash();
 					session.abortEval();
 				} else {
-					return pending || withdrewSteer ? "已取消待提交的群消息" : "当前没有运行中的主任务";
+					if (pending || withdrewSteer) return "已取消待提交的群消息" + loopStatus;
+					return loopPaused ? "已暂停循环" : "当前没有运行中的主任务";
 				}
-				return "已中断当前任务";
+				return "已中断当前任务" + loopStatus;
 			}
 			case "/new": {
 				if (busy()) return "当前忙碌，请先停止任务或等待完成";

@@ -2,6 +2,7 @@ import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } 
 import * as path from "node:path";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import * as loopCondition from "@oh-my-pi/pi-coding-agent/modes/loop-condition";
@@ -308,7 +309,7 @@ describe("InteractiveMode loop auto-submit", () => {
 		});
 	});
 
-	it("resubmits a /skill: prompt dispatched inline by the submit handler", async () => {
+	it("resubmits an inline /skill: prompt but drops the repeat if stopped during skill preparation", async () => {
 		new InputController(mode).setupEditorSubmitHandler();
 		const promptCustomMessage = vi.spyOn(session, "promptCustomMessage").mockResolvedValue(true);
 		mode.disableLoopMode();
@@ -321,6 +322,24 @@ describe("InteractiveMode loop auto-submit", () => {
 
 		await tick();
 		expect(resolved.map(input => input.text)).toEqual(["/skill:recap go"]);
+
+		const preparing = Promise.withResolvers<void>();
+		const resumeBuild = Promise.withResolvers<void>();
+		const build = session.buildUserSkillPrompt.bind(session);
+		vi.spyOn(session, "buildUserSkillPrompt").mockImplementation(async (...args) => {
+			preparing.resolve();
+			await resumeBuild.promise;
+			return build(...args);
+		});
+		const dispatch = submitInteractiveInput(mode, session, resolved[0]!);
+		try {
+			await preparing.promise;
+			mode.pauseLoop();
+		} finally {
+			resumeBuild.resolve();
+			await dispatch;
+		}
+		expect(promptCustomMessage).toHaveBeenCalledTimes(1);
 	});
 
 	// A plain loop prompt paints an optimistic user row; a skill's row comes from

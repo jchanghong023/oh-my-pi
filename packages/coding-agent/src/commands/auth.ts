@@ -13,15 +13,11 @@ import {
 	type AuthCredential,
 	type AuthCredentialStore,
 	CredentialRekeyError,
-	isSameOAuthAccount,
-	matchesReplacementCredential,
 	type OAuthCredential,
 	REMOTE_REFRESH_SENTINEL,
-	resolveCredentialIdentityKey,
 	SqliteAuthCredentialStore,
 } from "@oh-my-pi/pi-ai";
-import { openAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
-import { isProfileLocalCredential } from "@oh-my-pi/pi-ai/auth-storage";
+import { openProfileAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
 import { readCredentialMasterKey } from "@oh-my-pi/pi-ai/auth/credential-cipher";
 import { getAgentDbPath, getProfileCredentialDbPath, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
@@ -129,42 +125,18 @@ export function parseAuthExport(text: string, source = "credential file"): AuthE
 	return { version: AUTH_EXPORT_VERSION, credentials };
 }
 
-/**
- * Whether importing `incoming` for `provider` replaces the stored `existing`
- * credential. Model logins use the same identity as a login; profile-local
- * API key settings still replace the previous key for that tool.
- */
-function replacesCredential(provider: string, existing: AuthCredential, incoming: AuthCredential): boolean {
-	return (
-		matchesReplacementCredential(provider, existing, resolveCredentialIdentityKey(provider, existing), incoming) ||
-		(incoming.type === "api_key" && existing.type === "api_key" && isProfileLocalCredential(provider)) ||
-		(incoming.type === "oauth" && existing.type === "oauth" && isSameOAuthAccount(existing, incoming))
-	);
-}
-
-/**
- * Merge `data` into `store`, one provider at a time: stored credentials that
- * an imported one replaces (same provider and account) are swapped for it,
- * all others are kept. Each provider is written in one store transaction.
- */
-export async function importAuthCredentials(
-	store: Pick<AuthCredentialStore, "listAuthCredentials" | "replaceAuthCredentials">,
+/** Merge only matching accounts, in one store transaction per provider. */
+export function importAuthCredentials(
+	store: Pick<SqliteAuthCredentialStore, "mergeAuthCredentials">,
 	data: AuthExport,
-): Promise<AuthImportSummary> {
+): AuthImportSummary {
 	const byProvider = new Map<string, AuthCredential[]>();
 	for (const { provider, credential } of data.credentials) {
 		const list = byProvider.get(provider);
 		if (list) list.push(credential);
 		else byProvider.set(provider, [credential]);
 	}
-	for (const [provider, incoming] of byProvider) {
-		let merged = store.listAuthCredentials(provider).map(row => row.credential);
-		for (const credential of incoming) {
-			merged = merged.filter(existing => !replacesCredential(provider, existing, credential));
-			merged.push(credential);
-		}
-		await store.replaceAuthCredentials(provider, merged);
-	}
+	for (const [provider, incoming] of byProvider) store.mergeAuthCredentials(provider, incoming);
 	return { imported: data.credentials.length, providers: [...byProvider.keys()] };
 }
 
@@ -276,7 +248,7 @@ export default class Auth extends Command {
 		}
 
 		if (action === "export") {
-			const { store } = await openAuthCredentialStore({ brokerConfig: null });
+			const { store } = await openProfileAuthCredentialStore();
 			let data: AuthExport;
 			try {
 				data = exportAuthCredentials(store);
@@ -312,9 +284,9 @@ export default class Auth extends Command {
 			process.exitCode = 1;
 			return;
 		}
-		const { store } = await openAuthCredentialStore({ brokerConfig: null });
+		const { store } = await openProfileAuthCredentialStore();
 		try {
-			const summary = await importAuthCredentials(store, data);
+			const summary = importAuthCredentials(store, data);
 			process.stderr.write(
 				summary.imported === 0
 					? "No credentials to import.\n"

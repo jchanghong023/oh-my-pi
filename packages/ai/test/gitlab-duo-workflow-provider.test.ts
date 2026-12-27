@@ -41,6 +41,7 @@ import type {
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { REQUEST_BODY_LIMIT, REQUEST_SIZE_EXCEEDED, type RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { extractHttpStatusFromError } from "@oh-my-pi/pi-utils";
@@ -935,6 +936,31 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		await reply.result();
 		expect(beforePromptDispatch).toHaveBeenCalledTimes(1);
 		expect(ws.sent[0]).toContain("Help me update the code.");
+	});
+
+	it("refuses an oversized GitLab workflow start before sending the prompt", async () => {
+		const rest = duoFetch();
+		const sockets = socketFactory(socket => socket.open());
+		const beforePromptDispatch = vi.fn();
+		const requestBudget: RequestBudget = { httpOnly: false };
+		const options: GitLabDuoWorkflowOptions = {
+			apiKey: "[REDACTED]",
+			rootNamespaceId: ROOT,
+			fetch: rest.fetch,
+			webSocketFactory: sockets.factory,
+			beforePromptDispatch,
+			requestBudget,
+		};
+		const result = await streamSimple(
+			model,
+			{ messages: [{ role: "user", content: "界".repeat(34_000), timestamp: 1 }] },
+			options,
+		).result();
+		expect(result.errorMessage).toContain(REQUEST_SIZE_EXCEEDED);
+		expect(requestBudget.rejected?.bytes).toBeGreaterThan(REQUEST_BODY_LIMIT);
+		expect((await sockets.at(0)).sent).toEqual([]);
+		expect(beforePromptDispatch).not.toHaveBeenCalled();
+		expect(rest.stopped).toContain("workflow-1");
 	});
 
 	it("aborts stalled REST setup fetches when the caller cancels the request (#4227)", async () => {

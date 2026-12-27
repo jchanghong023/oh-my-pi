@@ -1349,6 +1349,23 @@ function pruneOtherPolicies(db: Database, providerId: string, policy: string): v
  */
 export type ModelCacheWriteOutcome = "written" | "refreshed" | "skipped" | "superseded" | "aborted" | "failed";
 
+/** Reserved timestamp for an empty credential-scoped roster explicitly rejected by its endpoint. */
+export const REJECTED_MODEL_CACHE_UPDATED_AT = -1;
+
+function hasRejectedCacheRow(db: Database, providerId: string): boolean {
+	return (
+		db
+			.query(
+				`WITH wanted(id) AS (VALUES (?))
+				SELECT 1 ${CACHE_ROW_FROM}
+				WHERE m.version = ${CACHE_SCHEMA_VERSION} AND m.models_hash = ? AND m.models = '[]'
+					AND CASE WHEN f.payload_updated_at = m.updated_at THEN f.updated_at ELSE m.updated_at END = ?`,
+			)
+			.get(providerId, compactModelPolicy, plainModelPolicy, payloadHash("[]"), REJECTED_MODEL_CACHE_UPDATED_AT) !==
+		null
+	);
+}
+
 /** A provider snapshot serialized for storage as one payload row. */
 interface CacheRowWrite {
 	providerId: string;
@@ -1637,6 +1654,7 @@ export async function writeModelCacheAsync<TApi extends Api>(
 	staticHeaderSources: readonly Model<TApi>[] = [],
 	restorableHeaderFallback?: Record<string, string>,
 	signal?: AbortSignal,
+	skipIfRejected = false,
 ): Promise<ModelCacheWriteOutcome> {
 	if (signal?.aborted) return "aborted";
 	let target: { resolvedPath: string; shared: boolean };
@@ -1656,13 +1674,13 @@ export async function writeModelCacheAsync<TApi extends Api>(
 		if (signal?.aborted) return "aborted";
 		const write = builder.finish(providerId, updatedAt, authoritative, staticFingerprint);
 		if (isSuperseded(key, claim)) return "superseded";
-		if (runModelCacheDb(resolvedPath, shared, db => storedRowUnchanged(db, write))) {
+		if (!skipIfRejected && runModelCacheDb(resolvedPath, shared, db => storedRowUnchanged(db, write))) {
 			recordLandedClaim(key, claim);
 			recordWriteOutcome(write, "skipped");
 			return "skipped";
 		}
 		const { promise, resolve } = Promise.withResolvers<ModelCacheWriteOutcome>();
-		enqueueCacheWrite({ resolvedPath, shared, key, claim, write, signal, settle: resolve });
+		enqueueCacheWrite({ resolvedPath, shared, key, claim, write, signal, skipIfRejected, settle: resolve });
 		return await promise;
 	} catch {
 		return "failed";
@@ -1676,6 +1694,8 @@ interface QueuedCacheWrite {
 	key: string;
 	claim: number;
 	write: CacheRowWrite;
+	/** A failed refresh must not backfill a credential roster rejected while it was running. */
+	skipIfRejected: boolean;
 	/** Cancels the row while it waits; it settles `aborted` and is never stored. */
 	signal?: AbortSignal;
 	/** Removes the abort listener `enqueueCacheWrite` attached to `signal`. */
@@ -1777,7 +1797,11 @@ function landQueuedWrites(db: Database, resolvedPath: string): boolean {
 		for (const job of writeQueue) {
 			if (job.resolvedPath !== resolvedPath) continue;
 			failing = job;
-			const outcome = isSuperseded(job.key, job.claim, landedNow) ? "superseded" : applyCacheRowWrite(db, job.write);
+			const outcome =
+				isSuperseded(job.key, job.claim, landedNow) ||
+				(job.skipIfRejected && hasRejectedCacheRow(db, job.write.providerId))
+					? "superseded"
+					: applyCacheRowWrite(db, job.write);
 			failing = undefined;
 			if (outcome !== "superseded") recordLandedClaim(job.key, job.claim, landedNow);
 			landed.push({ job, outcome });

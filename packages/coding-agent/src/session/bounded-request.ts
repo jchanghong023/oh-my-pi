@@ -122,17 +122,24 @@ async function reduceRequest(
 		const latestRequest = preserveLastUser
 			? messages.findLastIndex((message, i) => i < lastUser && message.role === "user")
 			: -1;
-		const question = messages[latestRequest - 1];
-		const keepQuestion = question?.role === "assistant" && question.content.every(block => block.type === "text");
+		const decisionIndex = latestRequest >= 0 ? latestRequest : lastUser;
+		const questionIndex = messages.findLastIndex((message, i) => i < decisionIndex && message.role !== "developer");
+		const question = messages[questionIndex];
+		const keepQuestion =
+			question?.role === "assistant" &&
+			question.content.some(block => block.type === "text") &&
+			!question.content.some(block => block.type === "toolCall" || block.type === "anthropicServerTool");
 		const kept = messages.filter(
 			(m, i) =>
 				i >= lastUser ||
 				m.role === "developer" ||
 				i === firstUser ||
 				i === latestRequest ||
-				(keepQuestion && m === question),
+				(keepQuestion && i === questionIndex),
 		);
 		if (kept.length < messages.length) return { ...context, messages: kept };
+		// If the question and decision alone still do not fit, retain the user's input.
+		if (keepQuestion) return { ...context, messages: messages.toSpliced(questionIndex, 1) };
 	}
 	return undefined;
 }

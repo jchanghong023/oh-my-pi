@@ -10,9 +10,11 @@ import {
 	readCacheForHeaderRestore,
 	readModelCache,
 	readModelCaches,
+	REJECTED_MODEL_CACHE_UPDATED_AT,
 	retainModelCacheConnection,
 	staticCatalogSources,
 	writeModelCache,
+	writeModelCacheAsync,
 } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels, resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModels, getBundledProviders } from "@oh-my-pi/pi-catalog/models";
@@ -135,6 +137,24 @@ const policyRows = () =>
 	).map(row => row.policy);
 
 describe("model cache write churn", () => {
+	it("keeps a rejected credential roster empty when an older attempt queues a failure backfill", async () => {
+		write(1_000, ["old"]);
+		const rejection = writeModelCacheAsync(P, REJECTED_MODEL_CACHE_UPDATED_AT, [], false, "fp", dbPath);
+		const olderBackfill = writeModelCacheAsync(
+			P,
+			2_000,
+			[model("old")],
+			false,
+			"fp",
+			dbPath,
+			[],
+			undefined,
+			undefined,
+			true,
+		);
+		await Promise.all([rejection, olderBackfill]);
+		expect(readIds(2_000)).toEqual([]);
+	});
 	it("advances freshness of an unchanged refresh without rewriting the payload row", () => {
 		const before = payloadWrites();
 		write(1_000, ["a", "b"]);

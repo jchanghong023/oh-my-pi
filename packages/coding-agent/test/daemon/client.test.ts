@@ -5,10 +5,11 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { IpcConnection, IpcServer, Process } from "@oh-my-pi/pi-natives";
-import { resolveCacheRoot } from "@oh-my-pi/pi-natives/offline-root";
+import * as offlineRoot from "@oh-my-pi/pi-natives/offline-root";
 import * as utils from "@oh-my-pi/pi-utils";
 import { procmgr, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
+import { probeSessionLeases, tryAcquireSessionLease } from "../../src/session/lease-client";
 import { SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND } from "../../src/session/move-control";
 import { sessionDirForCwd } from "../../src/session/session-paths";
 import { daemonBuildId } from "../../src/daemon/build";
@@ -609,7 +610,7 @@ describe("daemon client", () => {
 	});
 
 	it.skipIf(process.platform !== "linux")("uses the same long-directory sockets in ordinary and intranet mode", () => {
-		const shared = resolveCacheRoot(undefined, true);
+		const shared = offlineRoot.resolveCacheRoot(undefined, true);
 		if (!shared) return;
 		const offline = process.env.OMP_OFFLINE;
 		const runtimeDir = process.env[DAEMON_DIR_ENV];
@@ -626,6 +627,39 @@ describe("daemon client", () => {
 			expect(daemonEndpoint()).toBe(control);
 			expect(daemonTouchEndpoint()).toBe(touch);
 		} finally {
+			if (offline === undefined) delete process.env.OMP_OFFLINE;
+			else process.env.OMP_OFFLINE = offline;
+			if (runtimeDir === undefined) delete process.env[DAEMON_DIR_ENV];
+			else process.env[DAEMON_DIR_ENV] = runtimeDir;
+		}
+	});
+
+	it.skipIf(process.platform !== "linux")("keeps local session ownership when no private socket address fits", () => {
+		const offline = process.env.OMP_OFFLINE;
+		const runtimeDir = process.env[DAEMON_DIR_ENV];
+		const unavailable = vi.spyOn(offlineRoot, "resolveCacheRoot").mockReturnValue(undefined);
+		try {
+			process.env.OMP_OFFLINE = "1";
+			process.env[DAEMON_DIR_ENV] = path.join(harness.dir, "long-".repeat(30));
+			const id = Bun.randomUUIDv7();
+			const lease = tryAcquireSessionLease(id);
+			try {
+				expect(lease).not.toBeNull();
+				expect(tryAcquireSessionLease(id)).toBeNull();
+				lease!.assertHeld();
+				const other = Bun.randomUUIDv7();
+				expect(probeSessionLeases([id, other])).toEqual({ held: [id], unknown: [other] });
+			} finally {
+				lease?.release();
+			}
+			const reopened = tryAcquireSessionLease(id);
+			try {
+				expect(reopened).not.toBeNull();
+			} finally {
+				reopened?.release();
+			}
+		} finally {
+			unavailable.mockRestore();
 			if (offline === undefined) delete process.env.OMP_OFFLINE;
 			else process.env.OMP_OFFLINE = offline;
 			if (runtimeDir === undefined) delete process.env[DAEMON_DIR_ENV];

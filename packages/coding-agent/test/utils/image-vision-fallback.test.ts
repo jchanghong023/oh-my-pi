@@ -175,6 +175,28 @@ describe("describeAttachedImagesForTextModel", () => {
 		expect(await savedImage(block!.text)).toBe(original.data);
 	});
 
+	it("does not request or cache a description when the rejected payload cannot retain the image", async () => {
+		const settings = Settings.isolated();
+		settings.maxContext = 30_000;
+		const complete = (async (_model, _context, options) => {
+			const budget = options!.requestBudget!;
+			budget.rejected = { bytes: REQUEST_BODY_LIMIT * 2, incremental: false };
+			return assistantMessage([], { stopReason: "error", errorMessage: REQUEST_SIZE_EXCEEDED });
+		}) satisfies typeof completeSimple;
+		const sent = vi.fn(complete);
+		const deps = makeDeps([textModel, visionModel], sent, settings);
+		const [block] = await describeAttachedImagesForTextModel([TINY], deps);
+
+		expect(sent).toHaveBeenCalledTimes(1);
+		expect(block!.text).toContain("Image description unavailable");
+		expect(await savedImage(block!.text)).toBe(TINY_PNG_BASE64);
+
+		const later = makeCompleteStub("A fresh description.");
+		const [retry] = await describeAttachedImagesForTextModel([TINY], makeDeps([textModel, visionModel], later.fn));
+		expect(retry!.text).toContain("A fresh description.");
+		expect(later.calls).toHaveLength(1);
+	});
+
 	it("does not resend a bounded image on an authentication failure and keeps the original available", async () => {
 		const settings = Settings.isolated();
 		settings.maxContext = 30_000;

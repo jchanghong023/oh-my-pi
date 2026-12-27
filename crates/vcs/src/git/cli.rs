@@ -460,6 +460,15 @@ pub(crate) async fn run(cwd: &Path, args: &[String], options: &RunOptions) -> Re
 		deny_lazy_fetch(&mut cmd);
 	}
 	detach_from_terminal(cmd.as_std_mut());
+	// The TLS probe may have waited while the caller canceled.
+	if managed_network
+		&& options
+			.cancel
+			.as_ref()
+			.is_some_and(CancellationToken::is_cancelled)
+	{
+		return Err(Error::Canceled);
+	}
 	let mut child = cmd.spawn().map_err(|err| spawn_error(cwd, err))?;
 
 	if let Some(stdin) = &options.stdin

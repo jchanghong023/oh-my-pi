@@ -5,6 +5,7 @@
  */
 import type { AuthStorage, Model } from "@oh-my-pi/pi-ai";
 import type { Accessor, JSXNode, UiNode } from "@oh-my-pi/pi-tui";
+import type { AscendLoginVerification } from "../../config/model-registry";
 import type { ModelBrowserSource } from "../../modes/view-model/overlays/model-browser";
 import type { PreviewStatusSource } from "../overlays/composer-shape-preview";
 
@@ -62,7 +63,7 @@ export interface SetupHost {
 	getModels(): HostModels;
 	refreshModels(): Promise<void>;
 	selectModel(model: Model, selector: string): Promise<void>;
-	refreshProvider?(provider: string, credentialId?: number): Promise<void> | void;
+	refreshProvider?(provider: string, credentialId?: number): Promise<AscendLoginVerification | void> | void;
 	openInBrowser?(url: string): void;
 }
 

@@ -376,7 +376,7 @@ async function relocateHeadlessSession(
 			return;
 		}
 		try {
-			memoryWarning = await rescopeHeadlessToCwd(runtime, resolvedPath);
+			memoryWarning = await rescopeSessionToCwd(runtime.session, runtime.settings, resolvedPath);
 		} catch (err) {
 			try {
 				await runtime.sessionManager.rollbackMove(previousState);

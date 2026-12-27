@@ -444,6 +444,10 @@ const TASK_GOAL_SLASH_COMMAND: SlashCommandSpec = {
 				ctx.showWarning("Usage: /task-goal set <objective>");
 				return;
 			}
+			if (ctx.isSessionChanging) {
+				ctx.showWarning("Wait for the session change to finish before setting a task goal.");
+				return;
+			}
 			try {
 				await ctx.session.setTaskGoal(rest, runtime.followUp ? "followUp" : "steer");
 			} catch (error) {

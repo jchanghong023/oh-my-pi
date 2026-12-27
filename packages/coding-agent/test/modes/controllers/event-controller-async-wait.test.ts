@@ -179,7 +179,7 @@ describe("EventController — run paused on outside work", () => {
 		await emit(yieldedPause());
 		expect(markActivityEnd).not.toHaveBeenCalled();
 
-		await controller.stopAwaitingAsyncWork();
+		expect(await controller.stopAwaitingAsyncWork()).toBe(true);
 		expect(abort).toHaveBeenCalledWith({ reason: USER_INTERRUPT_LABEL });
 		end();
 		await emit(agentEnd([assistantMessage()]));
@@ -190,6 +190,14 @@ describe("EventController — run paused on outside work", () => {
 		expect(notify).not.toHaveBeenCalled();
 		expect(predict).not.toHaveBeenCalled();
 		expect(ctx.showStatus).toHaveBeenCalledWith("Stopped waiting · 1 background job still running (/jobs)");
+	});
+
+	it("reports a failed stop without ending the wait", async () => {
+		const { controller, abort } = makeAwaitingContext(["bg_1"]);
+		await controller.handleEvent(yieldedPause());
+		abort.mockRejectedValueOnce(new Error("interrupt failed"));
+		expect(await controller.stopAwaitingAsyncWork()).toBe(false);
+		expect(controller.asyncWaitLabel).toContain("bg_1");
 	});
 
 	it("does not mount the wait row for a yielded pause nothing outside can resume", async () => {

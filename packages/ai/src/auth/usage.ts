@@ -1207,6 +1207,9 @@ export class UsageService implements UsageApi {
 	 * blocks say ({@link blockUsageReports}).
 	 */
 	async reports(options?: UsageReportsOptions): Promise<UsageReport[] | null> {
+		// Live reports must probe the current logins, not the pool from the last model request.
+		// Cached-only reads must not trigger the pool reload's credential housekeeping.
+		if (!options?.cachedOnly) await this.#deps.pool.adoptExternalChanges();
 		const reports = await this.#fetchReports(options);
 		const derived = this.#blockReports(reports, options?.provider);
 		return derived.length === 0 ? reports : [...(reports ?? []), ...derived];

@@ -511,6 +511,10 @@ describe("SDK session context and dispatch", () => {
 		const text = `FIRST-FINDING ${" server evidence".repeat(logCopies)} LAST-FINDING`;
 
 		expect(await compressMessages(session, [{ role: "user", content: text, timestamp: Date.now() }])).toBe("ok");
+		const journal = session.sessionManager
+			.getEntries()
+			.filter(entry => entry.type === "model_usage" && entry.purpose === "compaction:compress");
+		expect(journal).toHaveLength(bodies.length);
 		expect(bodies[0]).toContain("FIRST-FINDING");
 		expect(bodies.at(-1)).toContain("LAST-FINDING");
 		if (sameOrigin) {

@@ -239,17 +239,24 @@ describe("enumerateEvalPythonRuntimes company-offline ordering", () => {
 				"python3.9": python39,
 			};
 			vi.spyOn(piUtils, "getPythonEnvDir").mockReturnValue(managedDir);
-			vi.spyOn(piUtils, "$whichAll").mockImplementation(bin =>
-				pathInterpreters[bin] ? [pathInterpreters[bin]] : [],
-			);
+			const condaDir = path.join(path.sep, "opt", "conda");
+			const condaBin = path.join(condaDir, "bin");
+			vi.spyOn(piUtils, "$whichAll").mockImplementation((bin, options) => {
+				const matches = pathInterpreters[bin] ? [pathInterpreters[bin]] : [];
+				if (bin === "python3" && options?.PATH?.split(path.delimiter).includes(condaBin)) {
+					matches.unshift(path.join(condaBin, bin));
+				}
+				return matches;
+			});
 			vi.spyOn(fs, "existsSync").mockImplementation(
 				candidate => candidate === venvPy || candidate === managedPy || candidate === companyPy,
 			);
 
+			const systemBin = path.dirname(systemPy);
 			const baseEnv = {
-				PATH: path.join(path.sep, "usr", "bin"),
+				PATH: [venvBin, condaBin, systemBin].join(path.delimiter),
 				VIRTUAL_ENV: venvDir,
-				CONDA_PREFIX: "/opt/conda",
+				CONDA_PREFIX: condaDir,
 				CONDA_DEFAULT_ENV: "base",
 				PYTHONPATH: "/stale/py",
 				PYTHONHOME: "/stale/home",
@@ -274,7 +281,7 @@ describe("enumerateEvalPythonRuntimes company-offline ordering", () => {
 				expect(cleaned.env.CONDA_DEFAULT_ENV).toBeUndefined();
 				expect(cleaned.env.PYTHONPATH).toBeUndefined();
 				expect(cleaned.env.PYTHONHOME).toBeUndefined();
-				expect(cleaned.env.PATH).toBe(baseEnv.PATH);
+				expect(cleaned.env.PATH).toBe(systemBin);
 			}
 			// The automatically managed env is a fallback too: it starts from the
 			// clean env and keeps only its own activation.
@@ -284,7 +291,7 @@ describe("enumerateEvalPythonRuntimes company-offline ordering", () => {
 			expect(managed.env.CONDA_DEFAULT_ENV).toBeUndefined();
 			expect(managed.env.PYTHONPATH).toBeUndefined();
 			expect(managed.env.PYTHONHOME).toBeUndefined();
-			expect(managed.env.PATH).toBe(`${managedBin}${path.delimiter}${baseEnv.PATH}`);
+			expect(managed.env.PATH).toBe(`${managedBin}${path.delimiter}${systemBin}`);
 			// The detected venv keeps its activation environment.
 			expect(venv.venvPath).toBe(venvDir);
 			expect(venv.env.VIRTUAL_ENV).toBe(venvDir);

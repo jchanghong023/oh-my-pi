@@ -26,7 +26,6 @@ export async function reloadTuiPluginState(
 	return ctx.session.reloadSources(restartExtensions, {
 		beforeExtensionStart: () => setExtensionTerminalTitle(""),
 		reconnectMcpServers: async () => {
-			if (!ctx.mcpManager) return;
 			const { MCPCommandController } = await import("../modes/controllers/mcp-command-controller");
 			await new MCPCommandController(ctx).reloadServers();
 		},

@@ -93,6 +93,7 @@ import {
 } from "../utils/proxy";
 import {
 	dispatchBudgetedPrompt,
+	recordSizeRefusal,
 	rejectOversize,
 	REQUEST_BODY_LIMIT,
 	type RequestBudget,
@@ -665,10 +666,11 @@ function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): Curso
 	// error JSON (the service answers 415 to the streaming `application/connect+proto` envelope RunSSE uses).
 	const sendAppend = async (append: CursorPendingAppend): Promise<void> => {
 		const body = initialBody ?? encodeAppend(append.seqno, append.data);
-		if (initialBody && budget) {
-			initialBody = undefined;
+		initialBody = undefined;
+		if (budget) {
 			signal.throwIfAborted();
-			dispatchBudgetedPrompt(budget);
+			if (body.byteLength > REQUEST_BODY_LIMIT) rejectOversize(budget, body.byteLength, false);
+			if (append.seqno === 0n) dispatchBudgetedPrompt(budget);
 		}
 		const timeoutMs =
 			CURSOR_HTTP1_APPEND_BASE_TIMEOUT_MS +
@@ -683,10 +685,15 @@ function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): Curso
 			await response.body?.cancel();
 			return;
 		}
+		const boundedRefusal = budget && append.seqno === 0n && response.status === 413 && !signal.aborted;
+		if (boundedRefusal) recordSizeRefusal(budget, body.byteLength, false);
 		const error = await response.json().catch(() => undefined);
-		throw isRecord(error)
-			? classifyConnectError(error)
-			: new AIError.ProviderHttpError(`Cursor BidiAppend failed with HTTP ${response.status}`, response.status);
+		const cause = isRecord(error) ? classifyConnectError(error) : undefined;
+		const message = `Cursor BidiAppend failed with HTTP ${response.status}`;
+		if (boundedRefusal && cause) {
+			throw new AIError.ProviderHttpError(`${message}: ${cause.message}`, response.status, { cause });
+		}
+		throw cause ?? new AIError.ProviderHttpError(message, response.status);
 	};
 
 	const pumpAppends = (): void => {
@@ -1828,6 +1835,13 @@ function streamCursorWithWireMode(
 			if (error instanceof ConnectEndStreamError) {
 				output.errorClassificationMessage = result.message;
 				output.errorMessage = error.diagnosticMessage;
+			} else if (
+				error instanceof AIError.ProviderHttpError &&
+				error.status === 413 &&
+				error.cause instanceof ConnectEndStreamError
+			) {
+				output.errorClassificationMessage = result.message;
+				output.errorMessage = `Cursor BidiAppend failed with HTTP 413: ${error.cause.diagnosticMessage}`;
 			}
 			stampTiming();
 			stream.push({ type: "error", reason: result.stopReason, error: output });

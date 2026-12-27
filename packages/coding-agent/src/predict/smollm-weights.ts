@@ -3,7 +3,12 @@ import * as path from "node:path";
 import { getTinyModelsCacheDir, logger } from "@oh-my-pi/pi-utils";
 import { selectedCachePath } from "@oh-my-pi/pi-utils/cache-fallback";
 import { withDownload } from "../downloads/activity";
-import { installPinnedHubFiles, type PinnedHubFile, pinnedHubFilesReady } from "../downloads/pinned-hub-files";
+import {
+	findPinnedHubFilesDir,
+	installPinnedHubFiles,
+	type PinnedHubFile,
+	pinnedHubFilesReady,
+} from "../downloads/pinned-hub-files";
 
 /**
  * On-demand weights for the `smollm` word-completion engine
@@ -99,7 +104,8 @@ export interface EnsureSmolLmWeightsOptions {
 export async function ensureSmolLmWeights(options: EnsureSmolLmWeightsOptions = {}): Promise<string> {
 	const { signal, onProgress } = options;
 	const target = getSmolLmModelDir();
-	if (await pinnedHubFilesReady(target, SMOLLM_FILES)) return target;
+	const ready = await findPinnedHubFilesDir(target, SMOLLM_FILES);
+	if (ready) return ready;
 	const dir = await installPinnedHubFiles(target, SMOLLM_FILES, {
 		signal,
 		onProgress: progress => onProgress?.(progress.totalLoaded, progress.target),
@@ -126,7 +132,7 @@ export function prefetchSmolLmWeights(): void {
 	if (weightsReady || prefetching || Date.now() < prefetchRetryAt) return;
 	prefetching = true;
 	void (async () => {
-		if (await smolLmWeightsReady()) return;
+		if (await findPinnedHubFilesDir(getSmolLmModelDir(), SMOLLM_FILES)) return;
 		await withDownload(
 			SMOLLM_LABEL,
 			tracker => ensureSmolLmWeights({ onProgress: (loaded, file) => tracker.update({ loaded, detail: file }) }),

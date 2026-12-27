@@ -56,15 +56,17 @@ async function verifySource(wsl: string | undefined, host: Host, commit: string)
 		throw new Error(`${host} worktree changed during the build; refusing to publish.`);
 }
 
-async function pullHost(wsl: string | undefined, host: Host): Promise<string> {
+async function prepareHost(wsl: string | undefined, host: Host, pull: boolean): Promise<string> {
 	const git = (...args: string[]) => safeGit(wsl, host, args);
 	if (await sourceStatus(wsl, host))
 		throw new Error(`${host} working tree is dirty; preserve local changes before publishing.`);
-	await git("pull", "--ff-only");
-	if (await sourceStatus(wsl, host)) throw new Error(`${host} source is not clean after Git synchronization.`);
+	if (pull) {
+		await git("pull", "--ff-only");
+		if (await sourceStatus(wsl, host)) throw new Error(`${host} source is not clean after Git synchronization.`);
+		console.log(`${host} git pull --ff-only completed.`);
+	}
 	const commit = await git("rev-parse", "HEAD");
 	if (!commit) throw new Error(`${host} Git source identity is incomplete.`);
-	console.log(`${host} git pull --ff-only completed.`);
 	return commit;
 }
 
@@ -272,11 +274,11 @@ async function upload(
 	{ url, token, assetPath }: Upload,
 ): Promise<void> {
 	const started = performance.now();
-	// curl reads its configuration over stdin; signed URLs never appear in argv.
+	// Disable curlrc (including trace files) before supplying the signed URL on stdin.
 	const escape = (value: string) => `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
 	const curl = Bun.which("curl.exe");
 	if (!curl) throw new Error("curl.exe is required.");
-	const proc = Bun.spawn([curl, "--config", "-"], { stdin: "pipe", stdout: "ignore", stderr: "ignore" });
+	const proc = Bun.spawn([curl, "--disable", "--config", "-"], { stdin: "pipe", stdout: "ignore", stderr: "ignore" });
 	proc.stdin.write(
 		`silent\nshow-error\nfail\nproto = "=https"\nmax-time = ${UPLOAD_TIMEOUT_SECONDS}\nurl = ${escape(url.href)}\nupload-file = ${escape(file)}\n`,
 	);
@@ -362,27 +364,30 @@ async function main(): Promise<void> {
 		// Reserve the legacy mkdir path as a file. A running older publisher
 		// holds a directory there, and older scripts refuse the reserved path.
 		releaseLegacyLock = acquirePublicationLock(path.join(cache, "lock"));
+		// Linux-only publication still runs this script from the Windows checkout.
+		// Check it without pulling or building Windows assets.
+		const coordinatorOnly = windowsAssets.length ? undefined : await prepareHost(wsl, "Windows", false);
 		const [windows, linux] = await timed("Git synchronization", () =>
 			Promise.allSettled([
-				windowsAssets.length ? pullHost(wsl, "Windows") : undefined,
-				wsl ? pullHost(wsl, "Linux") : undefined,
+				windowsAssets.length ? prepareHost(wsl, "Windows", true) : undefined,
+				wsl ? prepareHost(wsl, "Linux", true) : undefined,
 			]),
 		);
 		if (windows.status === "rejected") throw windows.reason;
 		if (linux.status === "rejected") throw linux.reason;
 		const commit = (windows.value ?? linux.value)!;
 		const remoteBun = windows.value && wsl ? await linuxBun(wsl) : undefined;
-		if (windows.value && linux.value) {
+		if (remoteBun) {
 			if (windows.value !== linux.value)
 				throw new Error("Windows and WSL Git identities differ; synchronize them through Git before publishing.");
-			if (Bun.version !== remoteBun!.version || Bun.revision !== remoteBun!.revision)
+			if (Bun.version !== remoteBun.version || Bun.revision !== remoteBun.revision)
 				throw new Error("Windows and WSL Bun version and revision must match before building both hosts.");
 		}
 		const release = await getRelease(repo, tag, assets);
 		temp = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cnb-"));
 		const stage = temp;
 		const builds: Promise<void>[] = [];
-		if (windows.value) {
+		if (windowsAssets.length) {
 			builds.push(
 				run(
 					[process.execPath, "scripts/cnb-build.ts", stage, commit, Bun.version, Bun.revision, ...windowsAssets],
@@ -427,7 +432,7 @@ async function main(): Promise<void> {
 			return result.value;
 		});
 		await Promise.all([
-			windows.value ? verifySource(wsl, "Windows", commit) : undefined,
+			verifySource(wsl, "Windows", (windows.value ?? coordinatorOnly)!),
 			wsl ? verifySource(wsl, "Linux", commit) : undefined,
 		]);
 		console.log(`Publishing ${repo} tag ${tag}, source commit ${commit}; overwriting selected attachments.`);

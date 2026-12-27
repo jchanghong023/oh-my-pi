@@ -7,15 +7,35 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import type { Context, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import reminder from "../prompts/system/context-limit.md" with { type: "text" };
+import { assistantTurnProducedOutput } from "./messages";
 import { textContent } from "./transcript/transcript-entry";
 
 export const NO_CONTEXT_ROOM = "--max-context: not enough room for instructions, tools and a reply";
 export const kStreamResumeReminder = Symbol("stream-resume-reminder");
+export const kBoundedAnswerReminder = Symbol("bounded-answer-reminder");
 
 interface ReducedHistory {
 	source: Message[];
 	sent: Message[];
 	notice?: Message;
+}
+
+/** The loop can still hold the reminder in its own copy after the live session removes it. */
+function withoutExpiredBoundedAnswerReminder(messages: Message[]): Message[] {
+	const lastReminder = messages.findLastIndex(message => kBoundedAnswerReminder in message);
+	if (lastReminder < 0) return messages;
+	for (let i = lastReminder + 1; i < messages.length; i++) {
+		const message = messages[i]!;
+		if (
+			message.role === "user" ||
+			(message.role === "assistant" &&
+				(message.stopReason === "stop" || message.stopReason === "toolUse") &&
+				assistantTurnProducedOutput(message))
+		) {
+			return messages.filter(message => !(kBoundedAnswerReminder in message));
+		}
+	}
+	return messages;
 }
 
 /** One session, not one model. Only the wire projection is shortened. */
@@ -34,10 +54,24 @@ export class ContextLimit {
 		this.#accepted = this.#pending = undefined;
 	}
 
+	/** Keep the accepted reduction when its temporary continuation instruction expires. */
+	removeBoundedAnswerReminder(): void {
+		for (const history of [this.#accepted, this.#pending]) {
+			if (!history) continue;
+			history.source = history.source.filter(message => !(kBoundedAnswerReminder in message));
+			history.sent = history.sent.filter(message => !(kBoundedAnswerReminder in message));
+		}
+	}
+
 	/** Commit only on a successful assistant turn, just like a token-budget reduction. */
 	stageRequest(source: Message[], sent: Message[]): void {
 		const notice = this.#pending?.notice ?? this.#accepted?.notice;
-		this.#pending = { source: source.slice(), sent, notice: notice && sent.includes(notice) ? notice : undefined };
+		const normalized = withoutExpiredBoundedAnswerReminder(source);
+		this.#pending = {
+			source: normalized === source ? source.slice() : normalized,
+			sent,
+			notice: notice && sent.includes(notice) ? notice : undefined,
+		};
 	}
 
 	accept(): void {
@@ -66,7 +100,7 @@ export class ContextLimit {
 		const room = window - countFramingTokens(context, tokenizer) - headway;
 		const requested = Math.min(options.maxTokens ?? Infinity, model.maxTokens || window);
 		const reserve = Math.min(requested, MIN_FITTED_OUTPUT_TOKENS);
-		const source = context.messages;
+		const source = withoutExpiredBoundedAnswerReminder(context.messages);
 		let messages = source;
 		if (main) {
 			this.#pending = undefined;
@@ -119,7 +153,7 @@ export class ContextLimit {
 		if (input + reserve > room) throw new Error(NO_CONTEXT_ROOM);
 		const output = Math.min(room - input, requested);
 		options.maxTokens = Math.max(reserve, Math.floor(output / divisor));
-		return messages === source ? context : { ...context, messages };
+		return messages === context.messages ? context : { ...context, messages };
 	}
 }
 

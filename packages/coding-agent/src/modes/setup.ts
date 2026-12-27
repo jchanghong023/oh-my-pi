@@ -144,9 +144,7 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 			if (projectScope) ctx.settings.setProjectModelRole("default", selector);
 			await ctx.settings.flush();
 		},
-		refreshProvider: async (provider, credentialId) => {
-			await ctx.session.refreshAfterLogin(provider, credentialId);
-		},
+		refreshProvider: (provider, credentialId) => ctx.session.refreshAfterLogin(provider, credentialId),
 		openInBrowser: url => ctx.openInBrowser(url),
 	};
 }

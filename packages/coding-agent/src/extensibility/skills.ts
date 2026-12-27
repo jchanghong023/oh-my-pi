@@ -228,6 +228,8 @@ export async function loadSkillsFromDir(options: LoadSkillsFromDirOptions): Prom
 export interface LoadSkillsOptions extends SkillsSettings {
 	/** Working directory for project-local skills. Default: getProjectDir() */
 	cwd?: string;
+	/** Agent directory for bundled skill resources. Default: getAgentDir() */
+	agentDir?: string;
 	/** Disabled extension ids (`disabledExtensions`); `skill:<name>` entries hide those skills. */
 	disabledExtensions?: string[];
 	/**
@@ -245,6 +247,7 @@ export interface LoadSkillsOptions extends SkillsSettings {
 export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadSkillsResult> {
 	const {
 		cwd = getProjectDir(),
+		agentDir,
 		enabled = true,
 		enableClaudeProject = true,
 		enablePiUser = true,
@@ -280,6 +283,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 	// Use capability API to load all skills
 	const result = await loadCapability<CapabilitySkill>(skillCapability.id, {
 		cwd,
+		agentDir,
 		disabledExtensions,
 		extensionRoots,
 	});
@@ -513,6 +517,7 @@ export interface SkillRediscoveryHost {
 	/** Settings for a one-off discovery; without them a fixed list cannot be re-pointed. */
 	settings?: Settings;
 	cwd?: string;
+	agentDir?: string;
 	extensionRoots?: EffectiveExtensionRoots;
 }
 
@@ -558,6 +563,7 @@ async function rediscoverHostSkills(host: SkillRediscoveryHost): Promise<readonl
 	const discovered = await loadSkills({
 		...cfgSkills.get(host.settings),
 		cwd: host.cwd,
+		agentDir: host.agentDir,
 		disabledExtensions: cfgDisabledExtensions.get(host.settings),
 		extensionRoots: host.extensionRoots,
 	});

@@ -70,6 +70,7 @@ export class SpawnRun {
 	readonly #admission = Promise.withResolvers<void>();
 	#admissionSettled = false;
 	#onAdmissionAbort: (() => void) | undefined;
+	#jobSettled: Promise<void> | undefined;
 	/**
 	 * The subagent's finished tool calls with their results, as the `tools`
 	 * source of its job widget; closed once the run settles.
@@ -125,7 +126,12 @@ export class SpawnRun {
 					tools: this.tools,
 				});
 			} finally {
-				permit.release();
+				const jobSettled = this.#jobSettled;
+				this.#jobSettled = undefined;
+				// The next detached run must not acquire this permit before the
+				// current job stops occupying its background execution slot.
+				if (jobSettled) void jobSettled.then(() => permit.release());
+				else permit.release();
 			}
 		});
 		// Close the tap once the run settles. The rejection handler also keeps an
@@ -167,7 +173,7 @@ export class SpawnRun {
 	 * rejected it, so the caller observes the abort instead of reporting a
 	 * start that never happens.
 	 */
-	async admit(confirm: () => void | Promise<void>): Promise<void> {
+	async admit(confirm: () => void | Promise<void>, jobSettled: Promise<void> | undefined): Promise<void> {
 		if (!this.#admissionSettled) {
 			try {
 				await confirm();
@@ -176,8 +182,11 @@ export class SpawnRun {
 				this.#admission.reject(error);
 				throw error;
 			}
-			this.#closeAdmissionGate();
-			this.#admission.resolve();
+			if (!this.#admissionSettled) {
+				this.#jobSettled = jobSettled;
+				this.#closeAdmissionGate();
+				this.#admission.resolve();
+			}
 		}
 		await this.#admission.promise;
 	}

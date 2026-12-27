@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { cnbBinaryBuildArgs } from "./cnb-build";
-import { resolveLocalHostAddon } from "./host-detect";
+import { detectHostMusl, resolveLocalHostAddon } from "./host-detect";
 import { hasVersionStampSlot, stampNativeVersion } from "./stamp-native-version";
 
 const root = path.resolve(import.meta.dir, "..");
@@ -147,6 +147,7 @@ it.skipIf(!supportsSdk)(
 			"packages/natives/package.json": '{"version":"3.4.5"}',
 			"packages/natives/native/version-sentinel.js": null,
 			"packages/coding-agent/src/sdk-entry.ts": "export const answer = 42;\n",
+			"scripts/host-detect.ts": null,
 			"packages/coding-agent/test/private-fixture.txt": "tracked test fixture\n",
 			"packages/typescript-edit-benchmark/package.json": '{"name":"sdk-benchmark-fixture"}',
 			"packages/typescript-edit-benchmark/fixtures.tar.gz": "benchmark inputs\n",
@@ -210,6 +211,7 @@ it.skipIf(!supportsSdk)(
 			bun: Bun.version,
 			platform: process.platform,
 			arch: "x64",
+			...(process.platform === "linux" ? { libc: detectHostMusl() ? "musl" : "glibc" } : {}),
 			addons: [canonical],
 		});
 		expect(await Bun.file(path.join(unpacked, "packages/natives/native", canonical)).exists()).toBe(true);

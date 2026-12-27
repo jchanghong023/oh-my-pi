@@ -48,6 +48,7 @@ import {
 	cacheRetentionSettings,
 	compactionThresholdSettings,
 	createSubagentSettings,
+	expandSubagentExecTools,
 	followMCPTools,
 	MEMORY_OFF_SETTINGS,
 	recordMCPToolGrants,
@@ -539,7 +540,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		const piDefaultTools = ["read", "bash", "edit", "write"];
 		const crossingIntoPi = spec.piMode === true && init.restrictToolNames !== true;
 		if (crossingIntoPi) {
-			const granted = configuredAgent?.tools ?? piDefaultTools;
+			const granted = expandSubagentExecTools(configuredAgent?.tools ?? piDefaultTools, spec.settings);
 			toolNames = toolNames.filter(
 				name => granted.includes(name) || (name === "yield" && usesYield(init.outputSchema)),
 			);

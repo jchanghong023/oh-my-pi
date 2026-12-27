@@ -1,11 +1,12 @@
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { MessageChannel, receiveMessageOnPort } from "node:worker_threads";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { SESSION_LEASE_WORKER_ARG } from "../cli/worker-selectors";
-import { daemonDir, daemonEndpoint } from "../daemon/paths";
+import { daemonDir, daemonEndpoint, DaemonSocketUnavailableError } from "../daemon/paths";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient } from "../daemon/protocol";
 import type * as LiveProjectMove from "./live-project-move";
 import { SESSION_LEASES_KIND, type MoveControl, type SessionOwnerInfo } from "./move-control";
@@ -285,11 +286,22 @@ function stalled(endpoint: string): boolean {
 
 function daemonTarget() {
 	const tcp = process.env[DAEMON_TCP_ENV];
-	const socket = daemonEndpoint();
-	return { endpoint: tcp ? `${socket}\u0000${tcp}` : socket, socket, tcp };
+	const dir = path.resolve(daemonDir());
+	// The daemon lock and token stay in this directory even when its socket
+	// moves to shared memory. Keep the enrollment key stable across that move.
+	const endpoint = tcp ? `${dir}\u0000${tcp}` : dir;
+	let socket: string | undefined;
+	if (!tcp) {
+		try {
+			socket = daemonEndpoint();
+		} catch (error) {
+			if (!(error instanceof DaemonSocketUnavailableError)) throw error;
+		}
+	}
+	return { endpoint, dir, socket, tcp };
 }
 
-function bridge({ endpoint, socket, tcp } = daemonTarget()): LeaseBridge | undefined {
+function bridge({ endpoint, dir, socket, tcp } = daemonTarget()): LeaseBridge | undefined {
 	if (stalled(endpoint)) return undefined;
 	const existing = bridges.get(endpoint);
 	if (existing && !existing.lost) return existing;
@@ -299,8 +311,10 @@ function bridge({ endpoint, socket, tcp } = daemonTarget()): LeaseBridge | undef
 	// The test runner must never reach the user's daemon, only one a test isolated via the env.
 	if (!tcp && isBunTestRuntime() && !process.env[DAEMON_DIR_ENV]) return undefined;
 	// No daemon to probe; avoid even creating a thread in an offline Unix process.
-	if (!tcp && process.platform !== "win32" && !fs.lstatSync(socket, { throwIfNoEntry: false })) return undefined;
-	const client = new LeaseBridge(endpoint, daemonDir(), tcp);
+	if (!tcp && (!socket || (process.platform !== "win32" && !fs.lstatSync(socket, { throwIfNoEntry: false })))) {
+		return undefined;
+	}
+	const client = new LeaseBridge(endpoint, dir, tcp);
 	bridges.set(endpoint, client);
 	return client;
 }
@@ -484,13 +498,16 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 	if (!ids.length) return report;
 	let remote: boolean[] | undefined;
 	let failed = false;
+	const target = daemonTarget();
 	// A daemon that just left a request unanswered may hold any of them.
-	if (stalled(daemonTarget().endpoint)) failed = true;
+	if (stalled(target.endpoint)) failed = true;
 	else if (!ids.every(id => heldKeys.has(`session:${id}`))) {
 		try {
-			const client = enrolledBridge();
+			const client = enrolledBridge(target);
 			const result = client?.request({ method: "probe", params: { profile, ids } });
 			if (Array.isArray(result)) remote = result;
+			// Losing the socket location is not proof that the daemon's leases expired.
+			else if (!target.tcp && !target.socket) failed = true;
 		} catch {
 			failed = true;
 		}

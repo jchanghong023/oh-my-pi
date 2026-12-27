@@ -1299,6 +1299,34 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelFallbackMessage).toBe(COMPANY_AUTH_ERROR);
 	});
 
+	test("switching a preset refuses to skip an unavailable company model", async () => {
+		vi.spyOn(companyProvider, "getCompanyConfigError").mockReturnValue(COMPANY_AUTH_ERROR);
+		const publicModel = "openai/gpt-4o-mini";
+		const settings = Settings.isolated({
+			modelRoleStorage: "session",
+			modelPresets: {
+				companyFirst: { modelRoles: { default: `${COMPANY}, ${publicModel}` } },
+				publicFirst: { modelRoles: { default: `${publicModel}, ${COMPANY}` } },
+			},
+		});
+		const env = authed(["anthropic", "openai"]);
+		const { session } = await start({ ...env, settings, model: sonnet() });
+		expect(await applyModelPreset(settings, session, "companyFirst")).toEqual({
+			kind: "unavailable",
+			reason: COMPANY_AUTH_ERROR,
+		});
+		expect(modelKey(session.model)).toBe(SONNET);
+		expect((await applyModelPreset(settings, session, "publicFirst")).kind).toBe("switched");
+		expect(modelKey(session.model)).toBe(publicModel);
+
+		const parsed = parseArgs(["--models", publicModel]);
+		const scopedModels = await resolveScopedModels(parsed, env.modelRegistry, settings);
+		const cli = await cliOptions(parsed, env.modelRegistry, settings, scopedModels);
+		const { session: scoped } = await start({ ...env, settings, ...cli });
+		expect((await applyModelPreset(settings, scoped, "companyFirst")).kind).toBe("switched");
+		expect(modelKey(scoped.model)).toBe(publicModel);
+	});
+
 	test("keeps a genuinely matching available model with the same bare ID", async () => {
 		vi.spyOn(companyProvider, "getCompanyConfigError").mockReturnValue(COMPANY_AUTH_ERROR);
 		const sameName = "Qwen3.8-27B";
@@ -1604,6 +1632,28 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(calls.gateway).toBeGreaterThan(0);
 		expect(calls["other-gateway"]).toBeUndefined();
 		expect(modelKey(session.model)).toBe("gateway/dynamic-model");
+	});
+
+	test.skipIf(process.platform !== "win32")("restores a saved Ascend model with no catalog cache", async () => {
+		const modelId = "ascend-resume-test-model";
+		const authStorage = auth("anthropic");
+		await authStorage.oauth.login("ascend", { onAuth: () => {}, onPrompt: async () => "ascend-resume-test-key" });
+		const fetch = vi.fn<FetchImpl>(async input => {
+			if (String(input) !== "https://models.ascend.huawei.com/v1/models") throw new Error("Unexpected discovery");
+			return Response.json({ data: [{ id: modelId }] });
+		});
+		const modelRegistry = new ModelRegistry(authStorage, modelsPath(), {
+			fetch,
+			cacheDbPath: path.join(tempDir, "ascend-restore.db"),
+		});
+		const { session } = await start({
+			authStorage,
+			modelRegistry,
+			sessionManager: await openSaved([`ascend/${modelId}`]),
+			settings: Settings.isolated({ modelRoles: { default: SONNET } }),
+		});
+		expect(modelKey(session.model)).toBe(`ascend/${modelId}`);
+		expect(fetch).toHaveBeenCalledTimes(1);
 	});
 
 	test("keeps the default-model fallback inside path-scoped enabledModels", async () => {

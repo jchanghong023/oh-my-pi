@@ -1505,6 +1505,7 @@ export function findUnavailableCompanySelector(
 		settings?: Settings;
 		allowedProvider?: string | null;
 		scopeCatalog?: () => Model<Api>[];
+		explicitScope?: readonly Model<Api>[];
 		/** Live routing candidates used to disambiguate a new bare ID. */
 		bareIdLookup?: ModelLookupRegistry;
 		saved?: boolean;
@@ -1514,8 +1515,9 @@ export function findUnavailableCompanySelector(
 	if (!error || disabledProviderIds(options.settings).has(COMPANY_PROVIDER_ID)) return undefined;
 	if (options.allowedProvider !== undefined && options.allowedProvider !== COMPANY_PROVIDER_ID) return undefined;
 	const patterns = options.settings && cfgEnabledModels.get(options.settings);
-	const scopedCompanyModels =
-		patterns?.length && options.scopeCatalog
+	const scopedCompanyModels = options.explicitScope
+		? options.explicitScope.filter(model => model.provider === COMPANY_PROVIDER_ID)
+		: patterns?.length && options.scopeCatalog
 			? filterAvailableModelsByEnabledPatterns(
 					[...options.scopeCatalog(), ...seedModels(COMPANY_PROVIDER_ID).map(spec => buildModel(spec))],
 					patterns,
@@ -1563,6 +1565,7 @@ export function findUnavailableCompanyDefault(
 	settings: Settings,
 	registry: ModelLookupRegistry,
 	candidates?: Model<Api>[],
+	explicitScope?: readonly Model<Api>[],
 ): { index: number; error: string } | undefined {
 	const configured = settings.getModelRole("default");
 	return findUnavailableCompanySelector(
@@ -1572,6 +1575,7 @@ export function findUnavailableCompanyDefault(
 		{
 			settings,
 			scopeCatalog: () => registry.getAvailable(),
+			explicitScope,
 			bareIdLookup: candidates ? { getAvailable: () => candidates } : registry,
 		},
 	);

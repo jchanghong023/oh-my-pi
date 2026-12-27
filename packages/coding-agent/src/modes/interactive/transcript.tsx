@@ -816,7 +816,11 @@ export class TranscriptPresenter {
 				);
 			},
 		};
-		this.register(mounted.block, { kind: "tool", tool: mounted });
+		this.register(mounted.block, {
+			kind: "tool",
+			tool: mounted,
+			...(kind === "file-change" && { fileChange: true }),
+		});
 		transcript.remember(mounted.block, () => `${kind}:${call.id}`);
 		return mounted;
 	}

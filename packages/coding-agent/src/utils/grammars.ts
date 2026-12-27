@@ -72,10 +72,8 @@ async function fetchGrammar(
 }
 
 /**
- * Reuse one grammar already installed in the readable primary directory when
- * installing into the fallback, so an unloaded language or one the native
- * directory no longer scans is not downloaded again. Only a file matching the
- * grammar's pinned size and digest is reused.
+ * Reuse a grammar from the other cache when the native directory does not
+ * hold it. Only a file matching the grammar's pinned size and digest is reused.
  */
 async function reuseInstalledGrammar(info: WasmGrammarInfo, from: string, dest: string): Promise<boolean> {
 	let wasm: Uint8Array;
@@ -127,8 +125,8 @@ async function installLocked(info: WasmGrammarInfo, dir: string, dest: string): 
 				async () => {
 					// Another process may have finished the install while we waited.
 					if (await Bun.file(file).exists()) return;
-					// A write failure at startup or later can leave a readable, trusted source.
-					const source = target === dir ? readableStartupGrammarDir(target) : dir;
+					const source =
+						target === dir ? (intranetFallbackPath(dir) ?? readableStartupGrammarDir(target)) : dir;
 					if (source && (await reuseInstalledGrammar(info, source, file))) return;
 					await withDownload(
 						`${info.language} grammar`,

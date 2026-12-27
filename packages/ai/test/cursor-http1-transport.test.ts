@@ -1,8 +1,13 @@
 import { expect, it } from "bun:test";
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { REQUEST_BODY_LIMIT, REQUEST_SIZE_EXCEEDED, type RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
-import { AgentClientMessageSchema } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
-import { fromBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
+import {
+	AgentClientMessageSchema,
+	AgentServerMessageSchema,
+	ExecServerMessageSchema,
+	ListMcpResourcesExecArgsSchema,
+} from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
+import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import {
 	cursorConnectFrame,
 	cursorTextFrame,
@@ -74,6 +79,69 @@ it.each(["http1", "http2"] as const)(
 		}
 	},
 );
+
+it.each([true, false])("reports Cursor initial append HTTP 413 diagnostics (bounded: %s)", async bounded => {
+	const runSse = startCursorRunSse({
+		onAppend: () =>
+			Response.json(
+				{ code: "resource_exhausted", message: "Too large", details: [{ type: "fixture.Limit", debug: { limit: 1000 } }] },
+				{ status: 413 },
+			),
+	});
+	try {
+		const requestBudget: RequestBudget | undefined = bounded ? { httpOnly: false } : undefined;
+		const result = await runSse.turn({ transport: "http1", requestBudget }).result();
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("fixture.Limit");
+		if (bounded) {
+			expect(result.errorMessage).toContain("HTTP 413");
+			expect(requestBudget?.rejected).toEqual({ bytes: expect.any(Number), incremental: false, remote: true });
+		} else {
+			expect(result.errorMessage).toStartWith("Connect error resource_exhausted: Too large");
+		}
+	} finally {
+		runSse.stop();
+	}
+}, 2_000);
+
+it("does not upload an oversized Cursor tool reply after starting generation", async () => {
+	const appends: bigint[] = [];
+	const runSse = startCursorRunSse({
+		onAppend(_request, append) {
+			appends.push(append.appendSeqno);
+		},
+		onRun(controller) {
+			const args = create(ListMcpResourcesExecArgsSchema, { server: "fixture" });
+			const exec = create(ExecServerMessageSchema, {
+				id: 1,
+				execId: "fixture",
+				message: { case: "listMcpResourcesExecArgs", value: args },
+			});
+			const frame = create(AgentServerMessageSchema, { message: { case: "execServerMessage", value: exec } });
+			controller.enqueue(cursorTextFrame("partial"));
+			controller.enqueue(cursorConnectFrame(toBinary(AgentServerMessageSchema, frame)));
+		},
+	});
+	try {
+		const requestBudget: RequestBudget = { httpOnly: false };
+		const { result } = await drain(
+			runSse.turn({
+				transport: "http1",
+				requestBudget,
+				execHandlers: {
+					listMcpResources: async () => [
+						{ uri: "fixture://result", server: "fixture", description: "a".repeat(REQUEST_BODY_LIMIT) },
+					],
+				},
+			}),
+		);
+		expect(result.errorMessage).toContain(REQUEST_SIZE_EXCEEDED);
+		expect(result.content).toContainEqual(expect.objectContaining({ type: "text", text: "partial" }));
+		expect(appends).toEqual([0n]);
+	} finally {
+		runSse.stop();
+	}
+}, 2_000);
 
 it("settles a turn with the error an end-stream frame carries", async () => {
 	const runSse = startCursorRunSse({

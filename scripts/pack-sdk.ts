@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { containsLegacyVersionSentinel, containsVersionStamp } from "../packages/natives/native/version-sentinel.js";
 import { verifyHostAddonLoads } from "./bazel-natives";
-import { resolveLocalHostAddon } from "./host-detect";
+import { detectHostMusl, resolveLocalHostAddon } from "./host-detect";
 
 const root = path.resolve(import.meta.dir, "..");
 const nativePath = "packages/natives/native";
@@ -24,6 +24,7 @@ const sdkInputs = [
 	"docs",
 	"python/robomp/web/package.json",
 	"scripts/compile-sdk-host.ts",
+	"scripts/host-detect.ts",
 	"vendor/openspec",
 ];
 
@@ -146,6 +147,7 @@ async function pack(output: string | undefined): Promise<void> {
 			bun: Bun.version,
 			platform,
 			arch,
+			...(platform === "linux" ? { libc: detectHostMusl() ? "musl" : "glibc" } : {}),
 			addons: [canonical],
 		};
 		await Bun.write(path.join(stage, "omp-sdk.json"), `${JSON.stringify(manifest, null, 2)}\n`);

@@ -9,7 +9,8 @@
  */
 import * as path from "node:path";
 import { errorMessage, getTinyModelsCacheDir, logger, setProcessName } from "@oh-my-pi/pi-utils";
-import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
+import { findReadyCachePath, withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
+import { intranetFallbackPath } from "@oh-my-pi/pi-utils/dirs";
 import { claimWorkerStdout } from "../daemon/modules/speech-frames";
 import { startParentWatchdog } from "../subprocess/parent-watchdog";
 import { lineReader } from "../utils/line-reader";
@@ -159,14 +160,30 @@ class OnnxModel {
 			});
 		}
 		let cudaDiagnostics: string | null = null;
+		const cacheDir = getTinyModelsCacheDir();
+		const repoDir = path.join(cacheDir, this.#spec.repo);
+		const hasAlternate = intranetFallbackPath(repoDir) !== undefined;
+		const dtype = this.#dtypeOverride ?? this.#spec.dtype;
 		for (let i = 0; i < devices.length; i += 1) {
 			const device = devices[i]!;
 			try {
-				const generator = await withCacheFallback(getTinyModelsCacheDir(), cache_dir =>
+				const ready = hasAlternate
+					? await findReadyCachePath(repoDir, async dir => {
+							const precision = dtype === "auto" ? (device === "wasm" ? "q8" : "fp32") : dtype;
+							const suffix = precision === "fp32" ? "" : precision === "q8" ? "_quantized" : `_${precision}`;
+							return (
+								(await Bun.file(path.join(dir, `onnx/model${suffix}.onnx`)).exists()) &&
+								(await Bun.file(path.join(dir, "config.json")).exists()) &&
+								(await Bun.file(path.join(dir, "tokenizer.json")).exists()) &&
+								(await Bun.file(path.join(dir, "tokenizer_config.json")).exists())
+							);
+						})
+					: undefined;
+				const generator = await withCacheFallback(ready ?? repoDir, dir =>
 					transformers.pipeline("text-generation", this.#spec.repo, {
-						cache_dir,
+						cache_dir: path.resolve(dir, "..", ".."),
 						device,
-						dtype: this.#dtypeOverride ?? this.#spec.dtype,
+						dtype,
 						progress_callback: info => sendProgress(reply, requestId, this.#modelKey, info),
 					}),
 				);

@@ -158,6 +158,7 @@ export interface SessionToolsHost {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
+	agentDir?: string;
 	/** Session-local extension roots (explicit + mode + configured) for post-startup reloads. */
 	effectiveExtensionRoots(): EffectiveExtensionRoots;
 	modelRegistry: ModelRegistry;
@@ -251,6 +252,7 @@ interface SessionToolsOptions {
 	/** Creates the native `video_read` tool when a model switch lands on a model that supports it. */
 	createVideoReadTool?: () => Promise<AgentTool | null>;
 	builtInToolNames?: Iterable<string>;
+	onToolBuiltInChanged?: (name: string, builtIn: boolean) => void;
 	/**
 	 * Whether a native built-in of this name is still available behind a same-name
 	 * extension override; the command transport needs one to run its commands.
@@ -676,7 +678,7 @@ export class SessionTools {
 	#createThinkTool: SessionToolsOptions["createThinkTool"];
 	#createVideoReadTool: SessionToolsOptions["createVideoReadTool"];
 	#installedVibeToolNames = new Set<string>();
-	#displacedVibeTools: Map<string, AgentTool> | undefined;
+	#displacedVibeTools: Map<string, { tool: AgentTool | undefined; builtIn: boolean; deactivate: boolean }> | undefined;
 	#documentToolNames: ReadonlySet<string> | undefined;
 	#documentToolModeState: VibeModeState | undefined;
 	/** Settings changes affect the ordinary roster without enabling new tools in a document mode. */
@@ -684,6 +686,7 @@ export class SessionTools {
 	/** An MCP refresh landed while vibe narrowed the active set; vibe exit activates its manager tools. */
 	#vibeDeferredMcpRefresh = false;
 	#builtInToolNames: Set<string>;
+	#onToolBuiltInChanged: SessionToolsOptions["onToolBuiltInChanged"];
 	#hasNativeTool: SessionToolsOptions["hasNativeTool"];
 	#rpcHostToolNames = new Set<string>();
 	#mcpManagerToolNames = new Set<string>();
@@ -835,6 +838,7 @@ export class SessionTools {
 		this.#createThinkTool = options.createThinkTool;
 		this.#createVideoReadTool = options.createVideoReadTool;
 		this.#builtInToolNames = new Set(options.builtInToolNames ?? []);
+		this.#onToolBuiltInChanged = options.onToolBuiltInChanged;
 		this.#hasNativeTool = options.hasNativeTool;
 		this.#mcpManagerToolNames = new Set(options.mcpManagerToolNames ?? []);
 		if (options.mcpManagerToolNames === undefined) {
@@ -1120,6 +1124,7 @@ export class SessionTools {
 		const discovered = await loadSkills({
 			...skillsSettings,
 			cwd: this.#host.sessionManager.getCwd(),
+			agentDir: this.#host.agentDir,
 			disabledExtensions: cfgDisabledExtensions.get(this.#host.settings),
 			extensionRoots: this.#host.effectiveExtensionRoots(),
 		});
@@ -1382,6 +1387,7 @@ export class SessionTools {
 		} else {
 			this.#builtInToolNames.delete(name);
 		}
+		this.#onToolBuiltInChanged?.(name, builtIn);
 	}
 
 	/** Whether the live registry entry is owned by the RPC host. */
@@ -1518,6 +1524,13 @@ export class SessionTools {
 		return this.#documentToolNames?.has(name) === true;
 	}
 
+	/** Applies extension reloads to the ordinary slot without replacing an active document tool. */
+	setDisplacedDocumentTool(name: string, tool: AgentTool | undefined, builtIn: boolean, deactivate = false): boolean {
+		if (!this.#documentToolNames?.has(name)) return false;
+		(this.#displacedVibeTools ??= new Map()).set(name, { tool, builtIn, deactivate });
+		return true;
+	}
+
 	/** Installs and activates the ephemeral vibe tool set. */
 	activateVibeTools(baseToolNames: string[], mode?: WorkModeId): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
@@ -1545,12 +1558,12 @@ export class SessionTools {
 					if (registered) {
 						if (!documentMode || this.#builtInToolNames.has(tool.name)) continue;
 						// Document modes must run the native writer, not a same-named extension tool.
-						(this.#displacedVibeTools ??= new Map()).set(tool.name, registered);
+						this.setDisplacedDocumentTool(tool.name, registered, false);
 					} else {
 						this.#installedVibeToolNames.add(tool.name);
 					}
 					this.#toolRegistry.set(tool.name, this.#wrapRuntimeTool(tool));
-					this.#builtInToolNames.add(tool.name);
+					this.setToolBuiltIn(tool.name, true);
 				}
 
 				await this.#applyActiveToolsByName([...activeToolNames], documentMode ? "mode" : undefined);
@@ -1619,13 +1632,15 @@ export class SessionTools {
 	#uninstallVibeTools(): void {
 		for (const name of this.#installedVibeToolNames) {
 			this.#toolRegistry.delete(name);
-			this.#builtInToolNames.delete(name);
+			this.setToolBuiltIn(name, false);
 		}
 		this.#installedVibeToolNames.clear();
 		if (this.#displacedVibeTools) {
-			for (const [name, tool] of this.#displacedVibeTools) {
-				this.#toolRegistry.set(name, tool);
-				this.#builtInToolNames.delete(name);
+			for (const [name, { tool, builtIn, deactivate }] of this.#displacedVibeTools) {
+				if (tool) this.#toolRegistry.set(name, tool);
+				else this.#toolRegistry.delete(name);
+				this.setToolBuiltIn(name, builtIn);
+				if (deactivate) (this.#documentDeferredToolSelection ??= new Map()).set(name, false);
 			}
 			this.#displacedVibeTools = undefined;
 		}
@@ -3372,8 +3387,10 @@ export class SessionTools {
 				enabled.delete(name);
 				if (inDocumentMode || deferred?.has(name)) deferred?.set(name, false);
 				this.#builtInToolNames.delete(name);
+				if (this.#displacedVibeTools?.get(name)?.builtIn) this.#displacedVibeTools.delete(name);
 			}
 			for (const { name, builtIn, activate } of delta.added) {
+				if (builtIn && !this.#displacedVibeTools?.get(name)?.tool) this.#displacedVibeTools?.delete(name);
 				this.setToolBuiltIn(name, builtIn);
 				if (!activate) continue;
 				if (inDocumentMode || deferred?.has(name)) deferred?.set(name, true);

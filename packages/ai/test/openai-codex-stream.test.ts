@@ -3465,6 +3465,78 @@ describe("openai-codex streaming", () => {
 		}
 	});
 
+	it.each(["closed", "cleared text then closed", "degenerate tool"] as const)(
+		"does not replay a bounded Codex response after streaming text: %s",
+		async mode => {
+			const ws = installScriptedWebSocket(socket => {
+				for (const event of codexResponseEvents({ text: "partial", responseId: "resp_partial" }).slice(0, 4)) {
+					socket.sendJson(event);
+				}
+				if (mode === "degenerate tool") {
+					socket.sendJson(itemAdded(stalledCall("ws_whitespace")));
+					sendWhitespaceFlood(socket, "fc_ws_whitespace");
+					return;
+				}
+				if (mode === "cleared text then closed") {
+					socket.sendJson(itemDone(message("msg_resp_partial", "completed", [{ type: "output_text", text: "" }])));
+				}
+				socket.close();
+				socket.emit("close", new CloseEvent("close", { code: 1006 }));
+			});
+			const fetchMock = captureFetch(() => sseResponse(createCompletedCodexSse("replacement")));
+			using options = wsSession("bounded-interrupted-answer", { fetch: fetchMock, codexSocketErrorFallback: true });
+			const stream = streamOpenAICodexResponses(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), {
+				...options,
+				requestBudget: { httpOnly: false },
+			});
+			const deltas: string[] = [];
+			const finishedText: string[] = [];
+			for await (const event of stream) {
+				if (event.type === "text_delta") deltas.push(event.delta);
+				if (event.type === "text_end") finishedText.push(event.content);
+			}
+			const result = await stream.result();
+			expect(deltas).toEqual(["partial"]);
+			if (mode === "cleared text then closed") expect(finishedText).toEqual([""]);
+			expect(result.stopReason).toBe("error");
+			if (mode === "degenerate tool") {
+				expect(result.errorMessage).toContain("whitespace-only tool-call");
+				expect(result.content).toEqual([expect.objectContaining({ type: "text", text: "partial" })]);
+			}
+			expect(ws.requests).toHaveLength(1);
+			expect(fetchMock.requests).toHaveLength(0);
+		},
+	);
+
+	it("reports a failed Codex upload when the error body is interrupted", async () => {
+		const onResponse = vi.fn();
+		const result = await streamSimple(createSseTestModel(), createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
+			requestBudget: { httpOnly: true },
+			fetch: async () =>
+				new Response(
+					new ReadableStream({
+						start(controller) {
+							controller.error(new Error("fixture interrupted error body"));
+						},
+					}),
+					{ status: 413, headers: { "x-request-id": "interrupted-upload" } },
+				),
+			onResponse,
+		}).result();
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("fixture interrupted error body");
+		expect(onResponse).toHaveBeenCalledTimes(1);
+		expect(onResponse).toHaveBeenCalledWith(
+			expect.objectContaining({
+				status: 413,
+				requestId: "interrupted-upload",
+				requestBody: expect.objectContaining({ uploadBytes: expect.any(Number) }),
+			}),
+			expect.objectContaining({ api: "openai-codex-responses" }),
+		);
+	});
+
 	it.each(["closed", "idle", "token-refresh"] as const)(
 		"replays the full transcript instead of a delta when the websocket reconnects (%s)",
 		async mode => {

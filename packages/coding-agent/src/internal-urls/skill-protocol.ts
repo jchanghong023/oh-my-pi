@@ -176,6 +176,7 @@ function contextRediscoveryHost(skills: readonly Skill[], context: ResolveContex
 				: undefined,
 		settings: context?.settings ?? session?.settings,
 		cwd: session?.cwd ?? context?.cwd,
+		agentDir: session?.agentDir,
 		extensionRoots: session?.effectiveExtensionRoots?.(),
 	};
 }

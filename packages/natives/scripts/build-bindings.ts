@@ -165,7 +165,7 @@ function tailSection(label: string, text: string): string {
 	return `\n--- ${label}${capped ? ` (last ${BUILD_LOG_TAIL_LINES} lines)` : ""} ---\n${shown.join("\n")}`;
 }
 
-let cleanupBackups: (() => Promise<void>) | undefined;
+let cleanupBackups: () => Promise<void>;
 try {
 	// The package declares Bun as its build runtime. Invoke napi's JavaScript
 	// entry through this Bun process instead of its `#!/usr/bin/env node` shim so
@@ -183,10 +183,8 @@ try {
 	// under its canonical name, so a version bump never recompiles the crate.
 	const { version } = (await Bun.file(packageJsonPath).json()) as { version: string };
 	await stampNativeVersion(builtAddonPath, version);
-	if (builtAddonPath !== canonicalAddonPath) {
-		console.log(`Normalizing native addon filename: ${path.basename(builtAddonPath)} → ${canonicalAddonFilename}`);
-		cleanupBackups = await installBinary(builtAddonPath, canonicalAddonPath);
-	}
+	console.log(`Normalizing native addon filename: ${path.basename(builtAddonPath)} → ${canonicalAddonFilename}`);
+	cleanupBackups = await installBinary(builtAddonPath, canonicalAddonPath);
 
 	await installGeneratedBindings(buildOutputDir);
 	await generateEnumExports();
@@ -195,5 +193,5 @@ try {
 	await fs.rm(buildOutputDir, { recursive: true, force: true });
 }
 
-await cleanupBackups?.();
+await cleanupBackups();
 console.log("Bindings build complete.");

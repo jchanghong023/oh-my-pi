@@ -463,18 +463,14 @@ export class MarketplaceManager {
 			// resolves to the same dir, so cachePlugin would clobber it. Reject before
 			// replacing the cache, checking both scopes' installed registries.
 			const prospectiveCachePath = getCachedPluginPath(this.#opts.pluginsCacheDir, marketplace, name, version);
-			if (
-				tempCloneRoot &&
-				!pluginEntry.version &&
-				isCompanyOffline() &&
-				(await this.#hasInstalledCachePath(prospectiveCachePath))
-			) {
-				throw new Error(`Cannot replace installed plugin "${pluginId}" from an online source in offline mode.`);
-			}
 			const registriesToCheck =
 				otherRegistryPath && otherRegistryPath !== registryPath
 					? [targetReg, await readInstalledPluginsRegistry(otherRegistryPath)]
 					: [targetReg];
+			// Another scope can install this version while the online source is being resolved.
+			if (tempCloneRoot && isCompanyOffline() && (await this.#hasInstalledCachePath(prospectiveCachePath))) {
+				throw new Error(`Cannot replace installed plugin "${pluginId}" from an online source in offline mode.`);
+			}
 			this.#assertCachePathAvailable(prospectiveCachePath, pluginId, registriesToCheck);
 			cachePath = await cachePlugin(sourcePath, this.#opts.pluginsCacheDir, marketplace, name, version);
 			await this.#writeEmbeddedLspConfig(pluginEntry, cachePath);

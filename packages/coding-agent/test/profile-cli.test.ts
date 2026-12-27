@@ -20,7 +20,13 @@ import * as profileAliasCli from "../src/cli/profile-alias";
 const repoRoot = path.resolve(import.meta.dir, "..", "..", "..");
 const cliEntry = path.join(repoRoot, "packages", "coding-agent", "src", "cli.ts");
 
-async function runProbe(args: string[], marker: string, env: Record<string, string | undefined>, cwd: string) {
+async function runProbe(
+	args: string[],
+	marker: string,
+	env: Record<string, string | undefined>,
+	cwd: string,
+	bunArgs: string[] = [],
+) {
 	const probe = path.join(cwd, "probe.ts");
 	await Bun.write(
 		probe,
@@ -30,7 +36,7 @@ async function runProbe(args: string[], marker: string, env: Record<string, stri
 			`process.stdout.write(${marker});`,
 		].join("\n"),
 	);
-	return spawnProfileCli([probe], cwd, env);
+	return spawnProfileCli([...bunArgs, probe], cwd, env);
 }
 
 async function spawnProfileCli(args: string[], cwd: string, env: Record<string, string | undefined> = {}) {
@@ -137,7 +143,7 @@ describe("global --profile flag", () => {
 		[["--cwd", "../work", "--profile", "work"], {}],
 		[["--cwd=../work"], { OMP_PROFILE: "home" }],
 	] as const)(
-		"resolves a relative session owner from --cwd under OMP_CONFIG_ROOT (%j)",
+		"renders help without native addons and resolves a relative session owner from --cwd (%j)",
 		async (args, env) => {
 			using root = TempDir.createSync("omp-profile-cli-relative-resume-");
 			const launch = root.join("profiles", "home");
@@ -148,8 +154,10 @@ describe("global --profile flag", () => {
 				'"\\nPROFILE=" + process.env.OMP_PROFILE',
 				{ ...env, OMP_CONFIG_ROOT: root.path() },
 				launch,
+				["--no-addons"],
 			);
 			expect(exit, stderr).toBe(0);
+			expect(stdout).toContain("--max-context");
 			expect(stdout).toContain("PROFILE=work");
 		},
 		30_000,

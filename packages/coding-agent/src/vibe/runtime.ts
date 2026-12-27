@@ -1209,6 +1209,7 @@ export class VibeSessionRegistry {
 			if (job?.status === "running") runningTurns.push({ record, job });
 		}
 
+		const cancelledBeforeStart: VibeWaitOutcome["settled"] = [];
 		let waitEndedByTimeout = false;
 		if ((runningTurns.length > 0 || queuedTurns.length > 0) && collectSettled().length === 0) {
 			let timeoutMs = args.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
@@ -1232,7 +1233,14 @@ export class VibeSessionRegistry {
 				const settled = Promise.withResolvers<"settled">();
 				const listener = (jobId?: string) => {
 					awaitingAdmission--;
-					const job = jobId ? manager.getJob(jobId) : undefined;
+					if (jobId === undefined) {
+						cancelledBeforeStart.push({
+							id: record.id,
+							status: "cancelled",
+							resultText: "Queued follow-up was cancelled before it started.",
+						});
+					}
+					const job = jobId === undefined ? undefined : manager.getJob(jobId);
 					if (!job) {
 						settled.resolve("settled");
 						return;
@@ -1292,7 +1300,8 @@ export class VibeSessionRegistry {
 		}
 
 		const settled = collectSettled();
-		manager.consumeJobResults(settled.map(entry => entry.jobId));
+		manager.consumeJobResults(settled.flatMap(entry => (entry.jobId === undefined ? [] : [entry.jobId])));
+		settled.push(...cancelledBeforeStart);
 		// Current in-flight state, independent of the snapshot: a session whose
 		// watched turn settled may already be mid queued follow-up.
 		const stillRunning = watched.filter(record => record.turn || record.queuedTurn).map(record => record.id);

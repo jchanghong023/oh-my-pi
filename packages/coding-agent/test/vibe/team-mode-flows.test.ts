@@ -74,7 +74,13 @@ it.each([
 		expect((await first).details?.wait?.settled).toEqual([{ id, jobId, status: "completed" }]);
 		if (exiting) {
 			expect(registry.screens(parent)).toMatchObject([{ id, queued: 1, state: "idle" }]);
+			const pending = wait.execute("wait-queued", { sessions: [id], timeout: 1 });
 			await registry.killAll(parent, scope);
+			const cancelled = await pending;
+			expect(cancelled.details?.wait?.settled).toEqual([{ id, status: "cancelled" }]);
+			expect(cancelled.content[0]).toMatchObject({
+				text: expect.stringContaining("Queued follow-up was cancelled before it started."),
+			});
 			expect(registry.screens(parent)).toMatchObject([{ id, queued: 0, state: "dead" }]);
 			expect(followUp).not.toHaveBeenCalled();
 			return;
@@ -106,7 +112,7 @@ it.each([
 		const { settled } = await nextWait;
 		expect(settled).toMatchObject([{ id, status: "completed" }]);
 		expect(settled[0]?.jobId).not.toBe(jobId);
-		expect(manager.isJobResultConsumed(settled[0]!.jobId)).toBe(true);
+		expect(manager.isJobResultConsumed(settled[0]!.jobId!)).toBe(true);
 		expect(followUp.mock.calls.map(([options]) => ({ id: options.id, message: options.message }))).toEqual([
 			{ id, message: nextMessage },
 		]);

@@ -117,6 +117,26 @@ describe("wasm grammar install", () => {
 		}
 	});
 
+	it("reuses a persisted grammar when the shared directory is empty", async () => {
+		using temp = TempDir.createSync("omp-grammar-persistent-");
+		const primary = temp.join("shared");
+		const fallback = temp.join("personal");
+		const grammar = grammarInfo("persisted.wasm", WASM_SHA256);
+		await fs.promises.mkdir(primary);
+		await Bun.write(path.join(fallback, grammar.file), WASM);
+		const redirect = spyOn(dirs, "intranetFallbackPath").mockImplementation(dir =>
+			dir === primary ? fallback : undefined,
+		);
+		try {
+			requests.length = 0;
+			expect(await installGrammar(grammar, primary)).toBe(true);
+			expect(await Bun.file(path.join(primary, grammar.file)).bytes()).toEqual(WASM);
+			expect(requests).toEqual([]);
+		} finally {
+			redirect.mockRestore();
+		}
+	});
+
 	it("reuses the requested grammar from the readable primary directory instead of downloading it", async () => {
 		using temp = TempDir.createSync("omp-grammar-reuse-");
 		const primary = path.join(temp.path(), "primary");

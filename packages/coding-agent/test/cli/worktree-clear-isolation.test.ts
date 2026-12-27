@@ -10,6 +10,7 @@ import {
 	writeIsolationOwner,
 	writeRetainedBackend,
 } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
+import { managedGitWorktrees, sessionWorktreeMarker } from "@oh-my-pi/pi-coding-agent/worktree/git-managed";
 import { setWorktreesDir } from "@oh-my-pi/pi-utils";
 
 // #6761: `omp worktree clear` (no `--all`) deletes only task-isolation sandboxes whose owner is gone;
@@ -195,6 +196,31 @@ describe("worktree clear PR checkouts", () => {
 		await Bun.write(path.join(dir, ".git"), `gitdir: ${path.relative(dir, adminDir)}\n`);
 		return dir;
 	}
+
+	it.each(["adjacent", "managed base"])("keeps a replacement checkout in the %s after scanning", async location => {
+		const repo = path.join(root, "repo");
+		const checkout = path.join(location === "adjacent" ? root : path.join(root, "wt"), "linked");
+		await fs.mkdir(repo);
+		await fs.mkdir(path.dirname(checkout), { recursive: true });
+		await Bun.$`git init -q -b main`.cwd(repo).quiet();
+		await Bun.$`git -c user.email=t@e -c user.name=T commit -q --allow-empty -m init`.cwd(repo).quiet();
+		const createCheckout = async () => {
+			await Bun.$`git worktree add --detach ${checkout}`.cwd(repo).quiet();
+			await Bun.write(sessionWorktreeMarker(path.join(repo, ".git", "worktrees", "linked")), "owned");
+		};
+		await createCheckout();
+		const [scanned] = await managedGitWorktrees(repo);
+
+		// The old directory still exists, but Git has reused its administrative path.
+		await fs.rename(checkout, path.join(root, "previous-checkout"));
+		await Bun.$`git worktree prune --expire now`.cwd(repo).quiet();
+		await createCheckout();
+		const newFile = path.join(checkout, "keep.txt");
+		await Bun.write(newFile, "new local work");
+
+		await expect(scanned!.remove()).rejects.toThrow("changed since it was listed");
+		expect(await Bun.file(newFile).text()).toBe("new local work");
+	});
 
 	it("keeps a tracked checkout with a relative gitdir and still clears an untracked one", async () => {
 		const live = await relativeCheckout("pr-live", true);

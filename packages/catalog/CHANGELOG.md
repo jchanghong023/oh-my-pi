@@ -23,6 +23,7 @@
 - 内网模型 Deepseek-v4.1-Flash 和 Qwen3.6-27B-public 的上下文窗口分别扩大到 548,576 和 262,144 token，Qwen3.6-35B-A3B 的窗口下调至网关上限 149,826 token。
 - OpenCode Go 的 `beam-contributor` 不再因 Slint 预览工具要求文件路径和源码二选一而拒绝整轮请求。
 - Linux 内网模型缓存数据库无法在共享内存中创建或写入时，改用个人持久缓存。
+- Ascend 明确拒绝密钥后，清除对应账号的型号缓存；短时服务故障仍可保留已有目录。
 - Fireworks, Fireworks Nexus, and Fire Pass now send `prompt_cache_key` for KV-cache session affinity, replay `reasoning_content` across multi-turn tool calls for MiniMax, Qwen, GLM, and router models, and replay Kimi K3.1 Pro reasoning natively on its `-ultrafast`, `-fast` and `-us` lanes ([#24574](https://github.com/can1357/oh-my-pi/pull/24574) by [@eggpeat](https://github.com/eggpeat)).
 - Kimi models no longer stop thinking after a tool call that carried no reasoning: omp sends its `.` filler only to Moonshot and Kimi Code, whose APIs require one, and other hosts get Kimi's real reasoning or nothing ([#24574](https://github.com/can1357/oh-my-pi/pull/24574) by [@eggpeat](https://github.com/eggpeat)).
 - Custom chat models such as `deepseek` no longer lose native tool calls or inherit metadata from a bundled search engine with the same ID ([#24388](https://github.com/can1357/oh-my-pi/issues/24388)).

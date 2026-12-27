@@ -1723,7 +1723,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					// speculative run may already hold a permit, so `admit` runs
 					// the manager's `markRunning` before the first executor step
 					// and a refusal stops the run instead of cancelling it.
-					await activeRun.admit(markRunning);
+					await activeRun.admit(markRunning, manager.getJob(jobId)?.promise);
 					progress.status = "running";
 					await reportProgress(
 						`Running background task ${agentId}...`,
@@ -1785,12 +1785,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					if (error instanceof TaskJobError) {
 						throw error;
 					}
-					progress.status = "failed";
+					const cancelled = manager.getJob(jobId)?.status === "cancelled";
+					progress.status = cancelled ? "aborted" : "failed";
 					progress.durationMs = Math.max(0, Date.now() - startedAt);
-					const statusText = `Background task ${agentId} failed.`;
+					const statusText = `Background task ${agentId} ${cancelled ? "was aborted" : "failed"}.`;
 					await reportProgress(statusText, buildDetails() as unknown as Record<string, unknown>);
 					const message = error instanceof Error ? error.message : String(error);
-					const hint = AgentRegistry.global().get(agentId) ? await buildFollowUpHint(false) : "";
+					const hint = AgentRegistry.global().get(agentId) ? await buildFollowUpHint(cancelled) : "";
 					throw new TaskJobError(`${message}${hint}`);
 				}
 			},

@@ -92,10 +92,13 @@ it.skipIf(process.platform !== "win32")(
 			async () => {
 				const binaryName = "omp-windows-x64.exe";
 				const systemProxy = "http://proxy.example.test:8080/";
-				const resolveProxy = vi.spyOn(Bun, "spawn").mockReturnValue({
-					stdout: new Response(systemProxy).body!,
-					exited: Promise.resolve(0),
-				} as never);
+				const resolveProxy = vi.spyOn(Bun, "spawn").mockImplementation(
+					() =>
+						({
+							stdout: new Response(systemProxy).body!,
+							exited: Promise.resolve(0),
+						}) as never,
+				);
 				const requests = stubFetch(() =>
 					Response.json({
 						tag_name: "omp",
@@ -112,11 +115,17 @@ it.skipIf(process.platform !== "win32")(
 				);
 
 				await fetchCnbReleaseInfo(binaryName);
-				expect((requests[0]?.init as BunFetchRequestInit | undefined)?.proxy).toBe(systemProxy);
-
+				await withEnv({ PI_PROXY: '""', HTTPS_PROXY: "''", ALL_PROXY: '""' }, () =>
+					fetchCnbReleaseInfo(binaryName),
+				);
 				await withEnv({ HTTPS_PROXY: "http://explicit.example.test:8080" }, () => fetchCnbReleaseInfo(binaryName));
-				expect((requests[1]?.init as BunFetchRequestInit | undefined)?.proxy).toBeUndefined();
-				expect(resolveProxy).toHaveBeenCalledTimes(1);
+
+				expect(requests.map(request => (request.init as BunFetchRequestInit | undefined)?.proxy)).toEqual([
+					systemProxy,
+					systemProxy,
+					undefined,
+				]);
+				expect(resolveProxy).toHaveBeenCalledTimes(2);
 			},
 		);
 	},
@@ -229,22 +238,24 @@ describe("runUpdateCommand version source", () => {
 		return { ...build, installed, logs, binary: await Bun.file(ompPath).text() };
 	}
 
-	it.skipIf(process.platform === "win32" || cnbHostBinary === undefined)(
-		"updates a standalone binary from a newer CNB attachment at the same version",
-		async () => {
+	it.skipIf(process.platform !== "linux" || cnbHostBinary === undefined).each([false, true])(
+		"updates a standalone binary from a newer CNB attachment unless another update wins (concurrent: %s)",
+		async concurrent => {
 			const ompPath = path.join(await isolatePath(), "omp");
 			await Bun.write(ompPath, "#!/bin/sh\necho omp/1.0.0\n");
 			await fs.chmod(ompPath, 0o755);
 			const logs = quiet();
 			const installedAt = new Date("2026-10-01T00:00:00Z");
 			const publishedAt = new Date("2026-10-02T00:00:00Z");
+			const newerAt = new Date("2026-10-03T00:00:00Z");
 			const rebuilt = "#!/bin/sh\n# rebuilt under the same rolling tag\necho omp/1.0.0\n";
+			const newer = "#!/bin/sh\n# another update published later\necho omp/1.0.0\n";
 			await fs.utimes(ompPath, installedAt, installedAt);
 			process.env.PI_UPDATE_REPOSITORY = "jchanghong/bin@omp";
 			const metadataUrl = "https://cnb.cool/jchanghong/bin/-/releases/tags/omp";
 			const downloadUrl = `https://cnb.cool/jchanghong/bin/-/releases/download/omp/${cnbHostBinary}`;
 			const signedUrl = `https://r2.test/omp/${cnbHostBinary}?signature=1`;
-			const requests = stubFetch(url => {
+			const requests = stubFetch(async url => {
 				if (url === metadataUrl) {
 					return Response.json({
 						tag_name: "omp",
@@ -263,11 +274,20 @@ describe("runUpdateCommand version source", () => {
 				if (url === downloadUrl) {
 					return new Response(null, { status: 302, headers: { location: signedUrl } });
 				}
-				if (url === signedUrl) return new Response(rebuilt);
+				if (url === signedUrl) {
+					if (concurrent) {
+						const otherCandidate = `${ompPath}.other-update`;
+						await Bun.write(otherCandidate, newer);
+						await fs.chmod(otherCandidate, 0o755);
+						await fs.utimes(otherCandidate, newerAt, newerAt);
+						await fs.rename(otherCandidate, ompPath);
+					}
+					return new Response(rebuilt);
+				}
 				return NOT_FOUND();
 			});
 
-			await runUpdateCommand({ force: false, check: false });
+			const outcome = await runUpdateCommand({ force: false, check: false });
 
 			expect(urlsOf(requests)).toEqual([metadataUrl, downloadUrl, signedUrl]);
 			const [metadata, download, artifact] = requests;
@@ -279,10 +299,11 @@ describe("runUpdateCommand version source", () => {
 				expect((request.init as BunFetchRequestInit | undefined)?.tls).toEqual({ rejectUnauthorized: false });
 				expect(request.signal).toBeInstanceOf(AbortSignal);
 			}
-			expect(await Bun.file(ompPath).text()).toBe(rebuilt);
-			expect((await fs.stat(ompPath)).mtime).toEqual(publishedAt);
+			expect(outcome).toEqual(concurrent ? { kind: "current" } : { kind: "installed", version: "1.0.0" });
+			expect(await Bun.file(ompPath).text()).toBe(concurrent ? newer : rebuilt);
+			expect((await fs.stat(ompPath)).mtime).toEqual(concurrent ? newerAt : publishedAt);
 			expect(logs.some(line => line.includes("2026-10-02 08:00:00 (Beijing time, UTC+08:00)"))).toBe(true);
-			expect(logs.some(line => line.includes("Updated to 1.0.0"))).toBe(true);
+			expect(logs.some(line => line.includes("Updated to 1.0.0"))).toBe(!concurrent);
 		},
 	);
 

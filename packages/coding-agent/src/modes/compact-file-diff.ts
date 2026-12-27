@@ -58,6 +58,7 @@ interface TurnCall {
 	readonly name: string;
 	args?: unknown;
 	diffs?: readonly TurnToolDiff[];
+	omitted?: number;
 	/** A later batch flush can supersede an already persisted file result. */
 	formatted?: boolean;
 }
@@ -79,6 +80,7 @@ type CardView = "header" | "preview" | "expanded";
 /** Display facts the dock reads; the transcript keeps the full tool state. */
 export interface CompactDiffContext {
 	readonly displayMode: string;
+	readonly focusedAgentId?: string;
 	readonly viewSession: {
 		readonly sessionManager: Pick<
 			InteractiveModeContext["viewSession"]["sessionManager"],
@@ -119,15 +121,15 @@ function isToolDiffResultError(result: unknown): boolean {
 	return isRecord(result) && result.isError === true;
 }
 
-/** A real user turn boundary: typed/`/skill:` prompt, never an agent or synthetic message. */
-function isAuthoredPrompt(message: AgentMessage): boolean {
+/** A typed/`/skill:` prompt, or an assignment starting a focused worker's turn. */
+function isTurnPrompt(message: AgentMessage, worker: boolean): boolean {
 	if (!isUserAuthoredMessage(message)) return false;
-	return !(message.role === "user" && (message.attribution === "agent" || message.synthetic === true));
+	return message.role !== "user" || (message.synthetic !== true && (worker || message.attribution !== "agent"));
 }
 
-function turnStart(messages: readonly AgentMessage[], first = 0): number {
+function turnStart(messages: readonly AgentMessage[], worker: boolean, first = 0): number {
 	for (let index = messages.length - 1; index >= first; index--) {
-		if (isAuthoredPrompt(messages[index]!)) return index;
+		if (isTurnPrompt(messages[index]!, worker)) return index;
 	}
 	return -1;
 }
@@ -151,10 +153,12 @@ export class CompactFileDiff {
 	get #batch(): readonly TurnToolDiff[] {
 		return this.#changes();
 	}
-	set #batch(batch: readonly TurnToolDiff[]) {
+	#setBatch(batch: readonly TurnToolDiff[], omitted = 0): void {
+		this.#omitted = omitted;
 		this.#stats = undefined;
 		this.#changes.set(batch);
 	}
+	#omitted = 0;
 	#calls = new Map<string, TurnCall>();
 	#owner?: TurnOwner;
 	#toolOrigins = new WeakMap<ToolEvent, TurnOwner>();
@@ -211,7 +215,7 @@ export class CompactFileDiff {
 
 	/** Assign results to the original call, not to the batch that happens to be visible. */
 	observe(event: AgentSessionEvent): void {
-		if (event.type === "message_start" && isAuthoredPrompt(event.message)) {
+		if (event.type === "message_start" && isTurnPrompt(event.message, this.ctx.focusedAgentId !== undefined)) {
 			this.#enterTurn(this.#turnOwner(event.message));
 			return;
 		}
@@ -269,7 +273,7 @@ export class CompactFileDiff {
 	 * not yet in the transcript still belong at their original calls.
 	 */
 	restore(messages: readonly AgentMessage[], first = 0): void {
-		let start = turnStart(messages, first);
+		let start = turnStart(messages, this.ctx.focusedAgentId !== undefined, first);
 		if (start < 0 && first === 0) {
 			// A collapsed transcript may start after the request that opened the
 			// turn. Recover only that turn from the selected branch, not model context.
@@ -332,11 +336,14 @@ export class CompactFileDiff {
 				for (const [id, live] of previous) {
 					const call = this.#calls.get(id);
 					if (!call || live.formatted) this.#calls.set(id, live);
-					else call.diffs ??= live.diffs;
+					else if (call.diffs === undefined) {
+						call.diffs = live.diffs;
+						call.omitted = live.omitted;
+					}
 				}
 			}
 		}
-		this.#batch = NO_DIFFS;
+		this.#setBatch(NO_DIFFS);
 		this.#resetPreview();
 		this.#selectBatch(false);
 		this.onChange();
@@ -369,7 +376,16 @@ export class CompactFileDiff {
 		const call = this.#registerCall(id, name);
 		if (call.diffs !== undefined || (!isFileTool(name) && !isSnapshotTool(name))) return false;
 		call.diffs = this.#collectResult(call, result, isError);
-		let changed = call.diffs.length > 0 || isSnapshotTool(name);
+		const snapshot = isSnapshotTool(name);
+		if (
+			snapshot &&
+			isRecord(result) &&
+			isRecord(result.details) &&
+			typeof result.details.changesOmitted === "number"
+		) {
+			call.omitted = result.details.changesOmitted;
+		}
+		let changed = call.diffs.length > 0 || snapshot;
 		// The flushing tool carries final previews, including when formatting
 		// restored a file to its original contents.
 		if (
@@ -425,23 +441,33 @@ export class CompactFileDiff {
 		}
 		if (!last) {
 			if (this.#batch.length) {
-				this.#batch = NO_DIFFS;
+				this.#setBatch(NO_DIFFS);
 				this.#resetPreview();
 				if (notify) this.onChange();
 			}
 			return;
 		}
 		const batch: TurnToolDiff[] = [];
+		let omitted = 0;
 		let inBatch = batchBoundary === undefined;
 		for (const call of this.#calls.values()) {
-			if (inBatch && call.diffs?.length) batch.push(...call.diffs);
+			if (inBatch) {
+				if (call.diffs?.length) batch.push(...call.diffs);
+				omitted += call.omitted ?? 0;
+			}
 			if (call === last) break;
 			if (call === batchBoundary) inBatch = true;
 		}
 		const previous = this.#batch;
-		if (previous.length === batch.length && previous.every((diff, index) => diff === batch[index])) return;
+		if (
+			this.#omitted === omitted &&
+			previous.length === batch.length &&
+			previous.every((diff, index) => diff === batch[index])
+		) {
+			return;
+		}
 		if (previous.length > 0 && !batch.includes(previous[0]!)) this.#offset = 0;
-		this.#batch = batch;
+		this.#setBatch(batch, omitted);
 		if (notify) this.onChange();
 	}
 
@@ -450,7 +476,7 @@ export class CompactFileDiff {
 		const messages = this.ctx.viewSession.agent.state.messages;
 		for (let index = messages.length - 1; index >= 0; index--) {
 			const message = messages[index]!;
-			if (isAuthoredPrompt(message)) return false;
+			if (isTurnPrompt(message, this.ctx.focusedAgentId !== undefined)) return false;
 			if (
 				message.role === "toolResult" &&
 				message.toolName === toolName &&
@@ -471,14 +497,16 @@ export class CompactFileDiff {
 			if (entry.type !== "message" && entry.type !== "custom_message") continue;
 			const message = transcriptEntryMessage(entry);
 			if (!message) continue;
-			if (isAuthoredPrompt(message)) return message;
+			if (isTurnPrompt(message, this.ctx.focusedAgentId !== undefined)) return message;
 			if (message.role === "assistant" || message.role === "toolResult") reverseTail?.push(message);
 		}
 	}
 
 	#currentTurn(): TurnOwner {
 		const messages = this.ctx.viewSession.agent.state.messages;
-		return this.#turnOwner(messages[turnStart(messages)] ?? this.#branchPrompt());
+		return this.#turnOwner(
+			messages[turnStart(messages, this.ctx.focusedAgentId !== undefined)] ?? this.#branchPrompt(),
+		);
 	}
 
 	#turnOwner(prompt: AgentMessage | undefined): TurnOwner {
@@ -518,7 +546,7 @@ export class CompactFileDiff {
 			return true;
 		}
 		this.#owner = current;
-		this.#batch = NO_DIFFS;
+		this.#setBatch(NO_DIFFS);
 		this.#calls.clear();
 		return false;
 	}
@@ -712,7 +740,7 @@ export class CompactFileDiff {
 	}
 
 	clear(): void {
-		this.#batch = NO_DIFFS;
+		this.#setBatch(NO_DIFFS);
 		this.#calls.clear();
 		this.#launches.clear();
 		this.#jobs.clear();
@@ -938,9 +966,12 @@ export class CompactFileDiff {
 				known++;
 			}
 			const types = Object.entries(kinds)
-				.flatMap(([name, total]) => (total ? [this.#batch.length === 1 ? name : `${name} ${total}`] : []))
+				.flatMap(([name, total]) =>
+					total ? [this.#batch.length === 1 && !this.#omitted ? name : `${name} ${total}`] : [],
+				)
 				.join(" · ");
-			const lines = known ? ` +${added}/-${removed}${known < this.#batch.length ? "（部分统计）" : ""}` : "";
+			const partial = known < this.#batch.length || this.#omitted > 0;
+			const lines = known ? ` +${added}/-${removed}${partial ? "（部分统计）" : ""}` : "";
 			this.#stats = { types, lines };
 		}
 		const count = this.#batch.length;
@@ -948,7 +979,7 @@ export class CompactFileDiff {
 		const hint = key ? ` · ${key} 展开` : "";
 		let label: string;
 		let suffix = "";
-		if (count === 1) {
+		if (count === 1 && !this.#omitted) {
 			const change = this.#batch[0]!;
 			const file = compactDisplayPath(this.ctx.viewSession.sessionManager.getCwd(), change.move ?? change.path);
 			const prefix = `${types} `;
@@ -957,8 +988,8 @@ export class CompactFileDiff {
 			if (minimum + visibleWidth(stats + hint) <= width) suffix = hint;
 			label = prefix + truncateStart(file, width - visibleWidth(prefix + stats + suffix)) + stats;
 		} else {
-			label = `${count} 项变更`;
-			if (visibleWidth(`${label} · ${types}`) <= width) label += ` · ${types}`;
+			label = this.#omitted ? `已预览 ${count} 项 · 文件记录省略 ${this.#omitted} 项` : `${count} 项变更`;
+			if (types && visibleWidth(`${label} · ${types}`) <= width) label += ` · ${types}`;
 			if (visibleWidth(label + lines) <= width) label += lines;
 			if (visibleWidth(label + hint) <= width) suffix = hint;
 		}

@@ -12,6 +12,7 @@ import { batch, computed, type JSXNode, signal, untrack } from "@oh-my-pi/pi-tui
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import type { AscendLoginVerification } from "../../../config/model-registry";
 import { credentialStoreLabel } from "../../../session/auth-broker-config";
 import { LoginDialog, LoginDialogState } from "../../overlays/panels/login-dialog";
 import { OAuthSelector, type OAuthSelectorSheet } from "../../overlays/pickers/oauth-selector";
@@ -37,14 +38,32 @@ function doneKeyLabel(): string {
 	return glyph === name ? name : `${glyph} (${name})`;
 }
 
-/** How the last sign-in ended (`provider` is the display name). */
+const ASCEND_VERIFICATION_STATUS = {
+	pending: { s: "muted", t: "API key saved. Refreshing models…" },
+	unverified: { s: "warning", t: "The new API key has not been verified." },
+	rejected: { s: "error", t: "Ascend rejected authentication. Check the API key and try again." },
+	unavailable: { s: "warning", t: "Could not refresh models for Ascend. Try refreshing again later." },
+} as const;
+
 type Outcome =
 	| { readonly kind: "success"; readonly provider: string; readonly storage: string }
-	| { readonly kind: "error"; readonly provider: string; readonly message: string };
+	| { readonly kind: "error"; readonly provider: string; readonly message: string }
+	| {
+			readonly kind: "saved";
+			readonly storage: string;
+			readonly verification: Exclude<AscendLoginVerification, "verified"> | "pending";
+	  };
 
 /** The last outcome as lines under the list (terminal). */
 function outcomeLines(outcome: Outcome | undefined): SignInLine[] {
 	if (!outcome) return [];
+	if (outcome.kind === "saved") {
+		const status = ASCEND_VERIFICATION_STATUS[outcome.verification];
+		return [
+			{ text: status.t, color: status.s },
+			{ text: `Credentials saved to ${outcome.storage}`, color: "dim" },
+		];
+	}
 	if (outcome.kind === "success") {
 		return [
 			{
@@ -89,6 +108,7 @@ export const signInScene: SetupScene = {
 				];
 			else if (last?.kind === "error")
 				status = [{ s: "error", t: `Couldn't sign in to ${last.provider}: ${last.message}` }];
+			else if (last?.kind === "saved") status = [ASCEND_VERIFICATION_STATUS[last.verification]];
 			return {
 				title: SCENE_TITLE,
 				subtitle: "You can connect more than one.",
@@ -150,10 +170,29 @@ export const signInScene: SetupScene = {
 					authRevision.set(untrack(authRevision) + 1);
 					signedIn.set(true);
 				});
-				const storage = await credentialStoreLabel(getOAuthCredentialProvider(providerId));
+				const credentialProvider = getOAuthCredentialProvider(providerId);
+				const storage = await credentialStoreLabel(credentialProvider);
 				if (lifetime.signal.aborted) return;
-				outcome.set({ kind: "success", provider: providerDisplayName(providerId), storage });
-				await host.refreshProvider?.(providerId, identity?.credentialId);
+				const success: Outcome = { kind: "success", provider: providerDisplayName(providerId), storage };
+				if (credentialProvider !== "ascend") {
+					outcome.set(success);
+					await host.refreshProvider?.(providerId, identity?.credentialId);
+					return;
+				}
+				outcome.set({ kind: "saved", storage, verification: "pending" });
+				let verification: AscendLoginVerification | void;
+				try {
+					verification = await host.refreshProvider?.(providerId, identity?.credentialId);
+				} catch {
+					verification = "unavailable";
+				}
+				if (!lifetime.signal.aborted) {
+					outcome.set(
+						verification === "verified"
+							? success
+							: { kind: "saved", storage, verification: verification ?? "unverified" },
+					);
+				}
 			} catch (error) {
 				if (lifetime.signal.aborted || state.signal.aborted) return;
 				outcome.set({

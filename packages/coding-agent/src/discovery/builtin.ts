@@ -8,6 +8,7 @@ import {
 	getActiveProfile,
 	getAgentDir,
 	getDefaultProfileAgentDir,
+	isRecord,
 	logger,
 	normalizePathForComparison,
 	parseFrontmatter,
@@ -146,8 +147,11 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 		if (!data?.mcpServers) return result;
 
 		const expanded = expandEnvVarsDeep(data.mcpServers);
-		for (const [serverName, config] of Object.entries(expanded)) {
-			const serverConfig = config as Record<string, unknown>;
+		for (const [serverName, serverConfig] of Object.entries(expanded)) {
+			if (!isRecord(serverConfig)) {
+				warnings.push(`Invalid MCP server ${JSON.stringify(serverName)} in ${path}: expected an object`);
+				continue;
+			}
 
 			// Validate enabled: coerce string "true"/"false", warn on other types
 			let enabled: boolean | undefined;

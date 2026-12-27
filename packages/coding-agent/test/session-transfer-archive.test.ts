@@ -121,6 +121,27 @@ describe("omp session pack/unpack archive", () => {
 		}
 	});
 
+	it("does not publish a new journal when an attachment write is incomplete", async () => {
+		const { source, archive, id } = await packLaptopSession();
+		const sessionFile = path.join(SessionManager.getDefaultSessionDir(cloudCwd()), path.basename(source));
+		const attachment = path.join(sessionFile.slice(0, -".jsonl".length), "1.bash.log");
+		const write = Bun.write.bind(Bun);
+		const disk = spyOn(Bun, "write").mockImplementation(async (target, contents) => {
+			if (target === attachment) {
+				expect(await findSessionFiles(id)).toEqual([]);
+				return write(attachment, "par");
+			}
+			return Reflect.apply(write, Bun, [target, contents]);
+		});
+		try {
+			await expect(unpackSession(archive, { cwd: cloudCwd() })).rejects.toThrow(/Incomplete artifact 1\.bash\.log/);
+		} finally {
+			disk.mockRestore();
+		}
+		expect(await findSessionFiles(id)).toEqual([]);
+		expect(await Bun.file(attachment).exists()).toBe(false);
+	});
+
 	it("restores the previous journal and artifacts when unpack cannot write a complete attachment", async () => {
 		const { source, archive, id } = await packLaptopSession();
 		setAgentDir(dirs.dir);

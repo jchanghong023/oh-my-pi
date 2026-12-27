@@ -1,6 +1,6 @@
 import { environment, LOCAL_EMBEDDING_ENV, owned } from "./helpers/Umnemopi1";
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import {
 	available,
 	embed,
@@ -15,7 +15,8 @@ import {
 } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
 import { withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
-import { getFastembedCacheDir } from "@oh-my-pi/pi-utils";
+import { getFastembedCacheDir, TempDir } from "@oh-my-pi/pi-utils";
+import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import packageJson from "../package.json" with { type: "json" };
 
 beforeEach(resetEmbeddingProviderForTests);
@@ -261,6 +262,37 @@ describe("optional embeddings", () => {
 		expect(initCalls).toBe(2);
 		expect(observedCacheDirs).toEqual([getFastembedCacheDir(), getFastembedCacheDir()]);
 		expect(observedCacheDirs.some(cacheDir => cacheDir?.includes(".hermes") ?? false)).toBe(false);
+	});
+
+	it("reuses persisted multilingual weights when the shared cache is empty", async () => {
+		using _settings = environment(LOCAL_EMBEDDING_ENV);
+		using temp = TempDir.createSync("mnemopi-persisted-weights-");
+		const shared = temp.join("shared");
+		const persistent = temp.join("persistent");
+		for (const asset of [
+			"model.onnx",
+			"model.onnx_data",
+			"tokenizer.json",
+			"tokenizer_config.json",
+			"config.json",
+			"special_tokens_map.json",
+		]) {
+			await Bun.write(temp.join("persistent", "Qdrant_multilingual-e5-large-onnx", asset), "cached");
+		}
+		const cache = spyOn(dirs, "getFastembedCacheDir").mockReturnValue(shared);
+		const alternate = spyOn(dirs, "intranetFallbackPath").mockImplementation(target =>
+			target === shared ? persistent : undefined,
+		);
+		setLocalModelInitializerForTests(async ({ cacheDir }) => {
+			if (cacheDir !== persistent) throw new Error("weights unavailable");
+			return { embed: streamRows(texts => texts.map(text => [text.length, 1])) };
+		});
+		try {
+			expect(await embedMultilingual("你好")).toEqual([new Float32Array([2, 1])]);
+		} finally {
+			alternate.mockRestore();
+			cache.mockRestore();
+		}
 	});
 
 	it("loads a separate local encoder per configured model", async () => {

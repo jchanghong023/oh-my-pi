@@ -488,6 +488,15 @@ describe("executePython (per-call)", () => {
 		for (const kernel of kernels) expect(kernel.shutdown).toHaveBeenCalledTimes(1);
 	});
 
+	it("returns the timeout status and notice when an executing cell times out", async () => {
+		const kernel = new FakeKernel();
+		kernel.execute.mockResolvedValueOnce({ ...OK, status: "error", cancelled: true, timedOut: true });
+		stubStarts(kernel);
+		const result = await perCall();
+		expect(result).toMatchObject({ cancelled: true, timedOut: true });
+		expect(result.output).toContain("[timed out");
+	});
+
 	it("returns a cancelled timeout result when kernel startup exceeds the deadline", async () => {
 		stubStarts().mockImplementation(startUntilCancelled);
 		const result = await perCall({ timeoutMs: 25 });

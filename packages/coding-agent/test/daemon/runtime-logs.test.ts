@@ -103,7 +103,10 @@ test("routes level, sender PID and session to only the profile bound in the daem
 test("routes registered custom-session errors without trusting arbitrary paths or other profiles' markers", async () => {
 	const base = await persistentTempBase();
 	await using root = await TempDir.create(path.join(base, "omp-custom-log"));
-	const { daemon } = await TestDaemon.start({ env: daemonEnv(root) });
+	const daemonAgentDir = root.join("daemon-agent");
+	const { daemon } = await TestDaemon.start({
+		env: { ...daemonEnv(root), PI_CODING_AGENT_DIR: daemonAgentDir, OMP_PROFILE: "", PI_PROFILE: "" },
+	});
 	const file = root.join("selected-session", "chat.jsonl");
 	const orphan = root.join("unregistered", "chat.jsonl");
 	const token = (target: string) => ({
@@ -142,6 +145,39 @@ test("routes registered custom-session errors without trusting arbitrary paths o
 		expect(saved).toEqual([expected]);
 		expect(await logLines(root.join("profiles", "beta", "logs", "error_omp.log"))).toEqual([]);
 		expect(await Bun.file(orphan).exists()).toBe(false);
+
+		// When the daemon can't verify a different agent directory's marker,
+		// it must report lost diagnostics rather than write to its own disk.
+		const agentDir = root.join("another-agent");
+		const managed = path.join(agentDir, "sessions", "project", "chat.jsonl");
+		await Bun.write(managed, '{"type":"session","id":"managed"}\n');
+		const sessionPaths = path.resolve(import.meta.dir, "../../src/session/session-paths.ts");
+		const child = Bun.spawn(
+			[
+				process.execPath,
+				"-e",
+				`import { writeTerminalBreadcrumb } from ${JSON.stringify(sessionPaths)};
+				 writeTerminalBreadcrumb(${JSON.stringify(root.path())}, ${JSON.stringify(managed)});`,
+			],
+			{
+				env: {
+					...process.env,
+					...daemonEnv(root),
+					OMP_OFFLINE: "1",
+					OMP_PROFILE: "",
+					PI_PROFILE: "",
+					PI_CODING_AGENT_DIR: agentDir,
+				},
+				stdout: "ignore",
+				stderr: "pipe",
+			},
+		);
+		const [exit, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+		expect(exit, stderr).toBe(0);
+		const actual = await daemon.connect({ offline: true });
+		route(actual, managed, "registered under another agent dir");
+		await actual.event(event => event.ev === "runtime-log-storage-failed", "unverifiable agent directory", 2_000);
+		expect(await logLines(root.join("logs", "error_omp.log"))).toEqual([]);
 
 		// A second daemon can use the same profile name and session directory without
 		// reading or writing the first daemon's runtime log.

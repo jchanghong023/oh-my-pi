@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { existsSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { existsSync, promises as fileHandles } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getOrCreateSnapshot } from "@oh-my-pi/pi-coding-agent/utils/shell-snapshot";
+import { getOrCreateInitializerSnapshot, getOrCreateSnapshot } from "@oh-my-pi/pi-coding-agent/utils/shell-snapshot";
 import { procmgr } from "@oh-my-pi/pi-utils";
+import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import fnEnvHelper from "../src/utils/shell-snapshot-fn-env.sh" with { type: "text" };
 
 // macOS ships bash at `/bin/bash`, not `/usr/bin/bash`; resolve a real bash as
@@ -186,7 +187,28 @@ describe("getOrCreateSnapshot", () => {
 	});
 
 	it.skipIf(posixBash)("replays the initializer alongside the user's Bash startup state", async () => {
+		const shared = path.join(testRoot, "shared", "shell-snapshots");
+		const persistent = path.join(testRoot, "persistent", "shell-snapshots");
+		const captures = path.join(testRoot, "captures");
+		using cache = spyOn(dirs, "getAgentCacheSubdir").mockReturnValue(shared);
+		using fallback = spyOn(dirs, "intranetFallbackPath").mockImplementation(file =>
+			path.dirname(file) === shared ? path.join(persistent, path.basename(file)) : undefined,
+		);
+		const open = fileHandles.open;
+		using failSharedWrite = spyOn(fileHandles, "open").mockImplementation(async (file, flags, mode) => {
+			const handle = await open(file, flags, mode);
+			if (typeof file === "string" && path.dirname(file) === shared) {
+				const write = handle.writeFile.bind(handle);
+				handle.writeFile = async () => {
+					await write("# partial snapshot\n");
+					throw Object.assign(new Error("shared cache ran out of space"), { code: "ENOSPC" });
+				};
+			}
+			return handle;
+		});
 		await snapshotOf([
+			`printf 'startup\\n' >> "${captures}"`,
+			`printf 'startup noise\\n'`,
 			`export PATH="/omp-user's-bin:$PATH"`,
 			`export OMP_USER_VALUE=from-bashrc`,
 			`omp_user_fn () { printf '%s\\n' "$OMP_USER_VALUE"; }`,
@@ -205,6 +227,14 @@ describe("getOrCreateSnapshot", () => {
 		// A warm plain snapshot must not prevent the same shell from initializing Modules.
 		const snapshotPath = await getOrCreateSnapshot(path.join(testRoot, "bash-omp"), env(), undefined, initFile);
 		if (!snapshotPath) throw new Error("Expected a snapshot");
+		expect(path.dirname(snapshotPath)).toBe(persistent);
+		expect((await fs.stat(snapshotPath)).mode & 0o777).toBe(0o600);
+		expect(await fs.readdir(shared)).toEqual([]);
+		expect(await fs.readFile(captures, "utf8")).toBe("startup\nstartup\n");
+		const initializerOnly = await getOrCreateInitializerSnapshot(initFile);
+		if (!initializerOnly) throw new Error("Expected a standalone initializer snapshot");
+		expect(path.dirname(initializerOnly)).toBe(path.dirname(snapshotPath));
+		expect((await replay(initializerOnly, "module")).stdout).toBe("from-modules\n");
 		expect(
 			await replay(
 				snapshotPath,
@@ -217,7 +247,23 @@ describe("getOrCreateSnapshot", () => {
 		});
 	});
 
+	it.skipIf(posixBash)("still captures a plain Bash snapshot when Modules storage is unavailable", async () => {
+		const blocked = path.join(testRoot, "blocked");
+		await fs.writeFile(blocked, "unavailable cache");
+		using cache = spyOn(dirs, "getAgentCacheSubdir").mockReturnValue(path.join(blocked, "shell-snapshots"));
+		const shell = path.join(testRoot, "bash-omp");
+		await fs.symlink(REAL_BASH, shell);
+		await fs.writeFile(path.join(testRoot, ".bashrc"), "omp_user_fn () { printf 'from-bashrc\\n'; }\n");
+		const initFile = path.join(testRoot, "modules.sh");
+		await fs.writeFile(initFile, "module () { :; }\n");
+		expect(await getOrCreateSnapshot(shell, env(), undefined, initFile)).toBeNull();
+		const plain = await getOrCreateSnapshot(shell, env());
+		if (!plain) throw new Error("Expected a regular snapshot");
+		expect((await replay(plain, "omp_user_fn")).stdout).toBe("from-bashrc\n");
+	});
+
 	it.skipIf(posixBash)("keeps the shell environment when the initializer fails part-way", async () => {
+		using cache = spyOn(dirs, "getAgentCacheSubdir").mockReturnValue(path.join(testRoot, "shell-snapshots"));
 		await snapshotOf([`export PATH="/omp-user-bin:$PATH"`, `export OMP_USER_VALUE=from-bashrc`]);
 		const initFile = path.join(testRoot, "broken-modules.sh");
 		await fs.writeFile(

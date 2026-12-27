@@ -149,14 +149,17 @@ export async function completeSideRequest(
 	if (!offline) {
 		pool = roleCandidatePool(request.role, settings, modelRegistry);
 	} else {
-		// Offline mode reads only the session provider's catalog, and none without one.
+		// Offline mode admits candidates only from the session provider.
 		const provider = options.getSessionProvider?.();
 		if (provider) pool = providerRoleCandidatePool(request.role, settings, modelRegistry, provider);
 	}
 	let candidates = resolveRoleChain(request.role, settings, pool);
-	if (request.localBoundary) {
-		if (candidates[0]?.model.api === "local-inference") candidates = candidates.slice(0, 1);
-		else if (!offline) candidates = localBoundaryCandidates(request.role, settings, modelRegistry, candidates);
+	const primary = candidates[0];
+	if (request.localBoundary && primary) {
+		candidates =
+			primary.model.api === "local-inference"
+				? candidates.slice(0, 1)
+				: localBoundaryCandidates(request.role, settings, modelRegistry, candidates);
 	}
 	const capped = request.avoidCappedProviders ? cfgProvidersMaxInFlightRequests.get(settings) : undefined;
 	const maxAttempts = request.maxAttempts;

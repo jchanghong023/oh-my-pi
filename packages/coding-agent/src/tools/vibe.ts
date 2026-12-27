@@ -199,7 +199,7 @@ export class VibeWaitTool implements AgentTool<typeof vibeWaitSchema, VibeToolDe
 			op: "wait",
 			...wallOf(this.session, params.sessions, shown),
 			wait: {
-				settled: outcome.settled.map(({ id, jobId, status }) => ({ id, jobId, status })),
+				settled: outcome.settled.map(({ resultText: _resultText, ...entry }) => entry),
 				stillRunning: outcome.stillRunning,
 				timedOut: outcome.timedOut,
 			},

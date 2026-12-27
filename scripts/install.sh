@@ -456,7 +456,7 @@ release_asset_metadata() {
             json = substr(json, length(token) + 1)
         }
 
-        function value(scope, depth,    key, child, names, algorithms, hashes, timestamps, name, algorithm, hash, timestamp) {
+        function value(scope, depth,    key, child, names, algorithms, hashes, timestamps, sizes, name, algorithm, hash, timestamp, size) {
             if (depth > 64 || (scope == "release" && token != "{")) exit 1
             if ((scope == "assets" && token != "[") || (scope == "asset" && token != "{"))
                 invalid_assets = 1
@@ -494,6 +494,9 @@ release_asset_metadata() {
                             hashes++
                             if (length(token) == 66 && token ~ /^"[[:xdigit:]]+"$/)
                                 hash = tolower(substr(token, 2, 64))
+                        } else if (scope == "asset" && key == "size") {
+                            sizes++
+                            if (token ~ /^[1-9][0-9]*$/) size = token
                         } else if (scope == "asset" && key == "updated_at") {
                             timestamps++
                             if (length(token) == 22 && token ~ /^"[0-9]+-[0-9]+-[0-9]+T[0-9]+:[0-9]+:[0-9]+Z"$/)
@@ -512,6 +515,7 @@ release_asset_metadata() {
                         if (algorithms == 1 && hashes == 1 && (algorithm == "\"sha256\"" || algorithm == "\"sha-256\""))
                             asset_digest = hash
                         if (timestamps == 1) asset_timestamp = timestamp
+                        if (sizes == 1) asset_size = size
                     }
                 }
             } else if (token == "[") {
@@ -536,7 +540,7 @@ release_asset_metadata() {
             value("release", 0)
             if (token != "" || tags != 1 || tag == "" || draft || prerelease) exit 1
             if (invalid_assets || asset_arrays != 1 || matches != 1) asset_digest = ""
-            print tag, (asset_timestamp == "" ? "-" : asset_timestamp), asset_digest
+            print tag, (asset_timestamp == "" ? "-" : asset_timestamp), (asset_size == "" ? "-" : asset_size), asset_digest
         }
     '
 }
@@ -639,9 +643,11 @@ install_binary() {
         exit 1
     fi
     METADATA_TAG="${RELEASE_META%% *}"
-    TIME_AND_DIGEST="${RELEASE_META#* }"
-    UPDATED_AT="${TIME_AND_DIGEST%% *}"
-    EXPECTED_DIGEST="${TIME_AND_DIGEST#* }"
+    ASSET_METADATA="${RELEASE_META#* }"
+    UPDATED_AT="${ASSET_METADATA%% *}"
+    SIZE_AND_DIGEST="${ASSET_METADATA#* }"
+    EXPECTED_SIZE="${SIZE_AND_DIGEST%% *}"
+    EXPECTED_DIGEST="${SIZE_AND_DIGEST#* }"
 
     if [ "$METADATA_TAG" != "$RELEASE_TAG" ]; then
         echo "CNB metadata did not match the requested release tag." >&2
@@ -649,6 +655,10 @@ install_binary() {
     fi
     if [ -z "$EXPECTED_DIGEST" ]; then
         echo "Missing, invalid, or ambiguous SHA-256 digest for ${BINARY} in CNB release metadata." >&2
+        exit 1
+    fi
+    if ! [ "$EXPECTED_SIZE" -le 9007199254740991 ] 2>/dev/null; then
+        echo "Missing or invalid size for ${BINARY} in CNB release metadata." >&2
         exit 1
     fi
     if ! UPDATED_EPOCH=$(LC_ALL=C date -u -d "$UPDATED_AT" '+%s' 2>/dev/null) ||
@@ -761,6 +771,10 @@ install_binary() {
             echo "  Target: ${INSTALL_DIR}/omp" >&2
             exit 1
         fi
+    fi
+    if ! ACTUAL_SIZE="$(stat -Lc '%s' -- "$TMP_BINARY")" || [ "$ACTUAL_SIZE" != "$EXPECTED_SIZE" ]; then
+        echo "Size verification failed for ${BINARY}; the existing installation was not changed." >&2
+        exit 1
     fi
     if ! CHECKSUM="$(file_sha256 "$TMP_BINARY")" || [ "$CHECKSUM" != "$EXPECTED_DIGEST" ]; then
         echo "SHA-256 verification failed for ${BINARY}; the existing installation was not changed." >&2

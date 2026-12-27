@@ -140,5 +140,29 @@ describe("plugin install in company offline mode", () => {
 		const other = await otherManager.installPlugin("Demo", "test-market", { scope: "project" });
 		expect(other.version).toBe("2.0.0");
 		expect(await Bun.file(path.join(installed.installPath, "package.json")).json()).toEqual(plugin);
+
+		const parallel = { name: "parallel-demo", version: "3.0.0" };
+		await Bun.write(
+			marketplace.catalogPath,
+			JSON.stringify({ ...catalog, plugins: [{ ...parallel, source: remotePlugin.source }] }),
+		);
+		const waiting = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		remote
+			.mockImplementationOnce(async (_url, clonePath) => {
+				waiting.resolve();
+				await resume.promise;
+				await Bun.write(path.join(clonePath, "package.json"), JSON.stringify({ ...parallel, description: "late" }));
+			})
+			.mockImplementationOnce(async (_url, clonePath) => {
+				await Bun.write(path.join(clonePath, "package.json"), JSON.stringify(parallel));
+			});
+		const startedFirst = otherManager.installPlugin(parallel.name, "test-market", { scope: "project" });
+		await Promise.race([waiting.promise, startedFirst]);
+		const completedFirst = await manager
+			.installPlugin(parallel.name, "test-market", { scope: "project" })
+			.finally(resume.resolve);
+		await expect(startedFirst).rejects.toThrow(/offline mode/);
+		expect(await Bun.file(path.join(completedFirst.installPath, "package.json")).json()).toEqual(parallel);
 	});
 });

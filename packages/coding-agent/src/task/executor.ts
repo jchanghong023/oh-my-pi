@@ -915,6 +915,16 @@ export const SUBAGENT_WARNING_MISSING_YIELD =
 	"SYSTEM WARNING: Subagent exited without calling yield tool after 3 reminders.";
 export const SUBAGENT_WARNING_EMPTY_MESSAGE = "SYSTEM WARNING: Subagent ended without a final message.";
 
+/** Resolve a worker's configured exec alias before applying tool-name restrictions. */
+export function expandSubagentExecTools(toolNames: string[], settings: Settings): string[] {
+	if (!toolNames.includes("exec")) return toolNames;
+	const backends = resolveEvalBackends({ settings } as ToolSession);
+	const expanded = toolNames.filter(name => name !== "exec");
+	if (backends.python || backends.js) expanded.push("eval");
+	expanded.push("bash");
+	return Array.from(new Set(expanded));
+}
+
 /**
  * Whether a run returns its result through `yield`. Only a schema-bound result
  * needs the tool; without an output schema the child has no `yield` and its
@@ -5937,13 +5947,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	if (atMaxDepth && toolNames?.includes("task")) {
 		toolNames = toolNames.filter(name => name !== "task");
 	}
-	if (toolNames?.includes("exec")) {
-		const backends = resolveEvalBackends({ settings } as ToolSession);
-		const expanded = toolNames.filter(name => name !== "exec");
-		if (backends.python || backends.js) expanded.push("eval");
-		expanded.push("bash");
-		toolNames = Array.from(new Set(expanded));
-	}
+	if (toolNames) toolNames = expandSubagentExecTools(toolNames, settings);
 	// Agents that can start background work (`task`, `bash`) need `wait` to block on it;
 	// without it they `sleep`. Runs after `exec` expansion and the max-depth `task` strip.
 	// `createTools` still drops it when no wake source (async/IRC/services) is enabled.

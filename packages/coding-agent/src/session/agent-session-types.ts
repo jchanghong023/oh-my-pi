@@ -407,6 +407,8 @@ export interface AgentSessionConfig {
 	createVibeTools?: (mode?: WorkModeId) => AgentTool[];
 	/** Names whose current registry entry is the built-in implementation. */
 	builtInToolNames?: Iterable<string>;
+	/** Notify the SDK's separate tool-command registry when session provenance changes. */
+	onToolBuiltInChanged?: (name: string, builtIn: boolean) => void;
 	/**
 	 * Whether a native built-in of this name survives behind a same-name
 	 * extension override; the tool-command transport needs one to run commands.
@@ -486,6 +488,8 @@ export interface AgentSessionConfig {
 	setMcpServerInstructionsSource?: (source: (() => Map<string, string> | undefined) | undefined) => void;
 	/** Installs or clears a host-owned MCP manager; see {@link AgentSession.setHostMcpManager}. */
 	setHostMcpManager?: (manager: MCPManagerApi | undefined) => void;
+	/** Applies a persisted MCP server toggle to the session's separate research manager. */
+	setResearchMcpServerEnabled?: (name: string, enabled: boolean) => Promise<void>;
 	/** Time-traveling stream-rule manager. */
 	ttsrManager?: TtsrManager;
 	/** Secret obfuscator for provider and edit content. */
@@ -756,6 +760,7 @@ export interface SendUserMessageOptions {
 	idleOnly?: boolean;
 	/** Deferred submission may be superseded before it reaches the agent. */
 	isStillCurrent?: () => boolean;
+	onPromptQueued?: PromptOptions["onPromptQueued"];
 	onGoalQueueDelivered?: PromptOptions["onGoalQueueDelivered"];
 	/** Internal `/task-goal set` version: an in-memory user message that never lifts a manual pause. */
 	taskGoalSet?: string;

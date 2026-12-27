@@ -426,7 +426,7 @@ export class WorkPool {
 			jobId = manager.register(
 				"task",
 				batch.id,
-				async ({ signal, reportProgress, markRunning }) => {
+				async ({ jobId, signal, reportProgress, markRunning }) => {
 					try {
 						await permit.acquire(signal);
 						permitHeld = true;
@@ -439,7 +439,8 @@ export class WorkPool {
 						await markRunning();
 					} catch (error) {
 						launch?.release();
-						throw this.#rejectBatch(agent, batch, error);
+						const cancelled = manager.getJob(jobId)?.status === "cancelled";
+						throw this.#rejectBatch(agent, batch, error, cancelled ? "cancelled" : "failed");
 					}
 					if (signal.aborted || batch.items[0].status === "cancelled") {
 						launch?.release();

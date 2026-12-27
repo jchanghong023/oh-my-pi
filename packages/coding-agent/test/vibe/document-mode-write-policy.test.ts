@@ -548,7 +548,8 @@ it("accepts only ASCII case variants of fixed solution filenames on Windows", as
 it("refuses a mixed Magic edit before editing any solution document", async () => {
 	await using kit = new LeanSessionKit("@omp-solution-magic-");
 	const proposal = "docs/areq/draft_A/first release/proposal.md";
-	await fs.mkdir(path.dirname(kit.dir.join(proposal)), { recursive: true });
+	const directory = "docs/areq/draft_A/first release/design.md";
+	await fs.mkdir(kit.dir.join(directory), { recursive: true });
 	await fs.writeFile(kit.dir.join(relativeTarget), before);
 	await fs.writeFile(kit.dir.join(proposal), before);
 	const session = await kit.start({
@@ -565,6 +566,11 @@ it("refuses a mixed Magic edit before editing any solution document", async () =
 			input: `# ${proposal}\n- Replace the draft.\n# ${relativeTarget}\n- Replace the requirements.`,
 		}),
 	).rejects.toThrow(solutionRefusal);
+	await expect(
+		edit.execute("deny-magic-directory", {
+			input: `# ${proposal}\n- Replace the draft.\n# ${directory}\n- Replace the design.`,
+		}),
+	).rejects.toThrow("edit target must be a regular file");
 	expect(await fs.readFile(kit.dir.join(proposal), "utf8")).toBe(before);
 	expect(await fs.readFile(kit.dir.join(relativeTarget), "utf8")).toBe(before);
 });

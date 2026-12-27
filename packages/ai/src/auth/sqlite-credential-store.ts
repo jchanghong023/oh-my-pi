@@ -29,6 +29,7 @@ import {
 	readCredentialMasterKey,
 	storeCredentialMasterKey,
 } from "./credential-cipher";
+import { isProfileLocalCredential } from "./profile-store";
 import type { AuthCredentialStore, CredentialRefreshLeaseFence, CredentialRefreshLeaseHolder } from "./store";
 import type {
 	AuthCredential,
@@ -2026,6 +2027,65 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		const result = upsert(provider, credential);
 		this.#purgeSupersededDisabledRows(provider, result);
 		return result;
+	}
+
+	/** Import a batch without removing logins that do not match anything in that batch. */
+	mergeAuthCredentials(provider: string, credentials: readonly AuthCredential[]): void {
+		const privateProvider = isProfileLocalCredential(provider);
+		this.#db
+			.transaction(() => {
+				for (const credential of credentials) {
+					const serialized = serializeCredential(provider, credential);
+					if (!serialized) continue;
+					const singleKey = privateProvider && credential.type === "api_key";
+					// Prefer an exact stored identity over a legacy match to keep the account's row ID.
+					const matchRank = (row: AuthRow): number => {
+						if (row.credential_type !== credential.type) return 0;
+						const existing = deserializeCredential(row);
+						const identity =
+							normalizeStoredIdentityKey(row.identity_key) ??
+							(existing?.type === "oauth" ? resolveCredentialIdentityKey(provider, existing) : null);
+						if (serialized.identityKey !== null && identity === serialized.identityKey) return 2;
+						if (credential.type === "api_key" && existing?.type === "api_key" && credential.key === existing.key)
+							return 2;
+						if (
+							singleKey ||
+							matchesReplacementCredential(provider, existing, identity, credential) ||
+							(existing?.type === "oauth" &&
+								credential.type === "oauth" &&
+								isSameOAuthAccount(existing, credential))
+						) {
+							return 1;
+						}
+						return 0;
+					};
+
+					let targetId: number | undefined;
+					let bestRank = 0;
+					for (const row of this.#activeRows(provider)) {
+						// A private single-value setting can be replaced by provider and type alone.
+						// Leave unreadable shared credentials sealed and untouched.
+						if (!singleKey && row.salt !== null && row.data === "") continue;
+						const rank = matchRank(row);
+						if (rank > bestRank) {
+							if (targetId !== undefined) this.#deleteStmt.run("replaced by newer credential", targetId);
+							targetId = row.id;
+							bestRank = rank;
+						} else if (rank > 0) {
+							this.#deleteStmt.run("replaced by newer credential", row.id);
+						}
+					}
+					if (targetId === undefined) this.#insertRow(provider, serialized);
+					else this.#updateRow(targetId, serialized);
+
+					// A restored account no longer needs a re-login warning. Unmatched and
+					// unidentified tombstones still describe separate or unknown logins.
+					for (const row of this.#disabledRows(provider)) {
+						if (matchRank(row) > 0) this.#hardDeleteStmt.run(row.id);
+					}
+				}
+			})
+			.immediate();
 	}
 
 	/**

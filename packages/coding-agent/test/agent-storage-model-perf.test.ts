@@ -184,18 +184,23 @@ describe("AgentStorage model perf aggregates", () => {
 		expect(reopened.getModelPerf().get("saved")?.samples).toBe(3);
 	});
 
-	it("serves the model browser and subagents without touching an unreadable performance table", async () => {
-		const storage = await openStorage();
-		const settings = Settings.isolated({}, { storage });
-		// Invalidate both prepared statements without corrupting any real SQLite pages.
-		using db = new Database(dbPath());
-		db.run("DROP TABLE model_perf");
+	it("opens storage and serves the model browser and subagents with an unreadable performance table", async () => {
+		await openStorage();
+		AgentStorage.close();
+		{
+			using db = new Database(dbPath());
+			db.run("ALTER TABLE model_perf DROP COLUMN ttft_ms");
+		}
 		const previous = Bun.env.OMP_OFFLINE;
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		try {
 			restoreEnvValue("OMP_OFFLINE", "1");
+			const storage = await openStorage();
+			const settings = Settings.isolated({}, { storage });
 			await record(createSubagentSettings(settings).getStorage()!, ["sample", { outputTokens: 10, durationMs: 20 }]);
 			expect(createModelBrowserSource(settings).modelPerf.size).toBe(0);
+			storage.recordModelUsage("recent");
+			expect(storage.getModelUsageOrder()).toContain("recent");
 			AgentStorage.close();
 			expect(warn.mock.calls.filter(([msg]) => msg.includes("model perf"))).toEqual([]);
 		} finally {

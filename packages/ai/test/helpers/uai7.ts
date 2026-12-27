@@ -136,7 +136,7 @@ interface CursorRunSseOptions {
 	runSseStatus?: number;
 	onRun?: (controller: ReadableStreamDefaultController<Uint8Array>) => void;
 	onOpen?: (request: Request, requestId: string) => void;
-	onAppend?: (request: Request, append: BidiAppendRequest) => void;
+	onAppend?: (request: Request, append: BidiAppendRequest) => Response | void;
 }
 
 export function startCursorRunSse({ runSseStatus, onRun, onOpen, onAppend }: CursorRunSseOptions = {}) {
@@ -178,7 +178,8 @@ export function startCursorRunSse({ runSseStatus, onRun, onOpen, onAppend }: Cur
 						return new Response(null, { status: 415 });
 					}
 					const append = fromBinary(BidiAppendRequestSchema, body);
-					onAppend?.(request, append);
+					const refusal = onAppend?.(request, append);
+					if (refusal) return refusal;
 					const requestId = append.requestId?.requestId ?? "";
 					if (!answered.has(requestId)) {
 						answered.add(requestId);

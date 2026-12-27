@@ -309,16 +309,23 @@ test("terminates a running install's tree when the process quits", async () => {
 });
 
 // #10120: process crashes and legacy mkdir locks must not wedge later installs.
-test("reuses a complete fallback runtime if the shared install directory is blocked", async () => {
+test.each(["blocked", "empty"])("reuses a complete fallback runtime with a %s shared directory", async state => {
 	const fallback = path.dirname(await makeNodeModules({ demo: { manifest: { version: "1.0.0" }, files: [] } }));
-	const blocked = path.join(await tempDir(), "blocked");
-	await Bun.write(blocked, "file");
-	const runtimeDir = path.join(blocked, "runtime");
+	const parent = path.join(await tempDir(), "shared");
+	const runtimeDir = path.join(parent, "runtime");
+	if (state === "blocked") await Bun.write(parent, "file");
+	else await fs.mkdir(runtimeDir, { recursive: true });
 	const alternate = spyOn(dirs, "intranetFallbackPath").mockImplementation(file =>
 		file === runtimeDir ? fallback : undefined,
 	);
 	try {
-		const result = await ensureRuntimeInstalled({ runtimeDir, install: { dependencies: { demo: "1.0.0" } } });
+		const result = await ensureRuntimeInstalled({
+			runtimeDir,
+			install: { dependencies: { demo: "1.0.0" } },
+			onPhase() {
+				throw new Error("runtime already installed");
+			},
+		});
 		expect(result).toBe(fallback);
 	} finally {
 		alternate.mockRestore();

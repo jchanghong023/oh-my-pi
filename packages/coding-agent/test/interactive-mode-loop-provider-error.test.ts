@@ -11,7 +11,10 @@ import { submitDraft } from "./helpers/tcodingagen16";
 import { createModeHarness } from "./helpers/tcodingagen19";
 import { withEnv } from "./helpers/Ucodingagen4";
 
-it("/loopn sends automatic turns without reporting them as local usage", async () => {
+it.each([
+	['/loopn "Manual first" "Automatic second"', "Automatic second"],
+	["/loop Manual first", "Manual first"],
+] as const)("%s sends automatic turns without reporting them as local usage", async (command, nextPrompt) => {
 	await withEnv({ OMP_OFFLINE: undefined }, async () => {
 		using report = vi.spyOn(usage, "reportDailyOmpUsage").mockResolvedValue(false);
 		const model = createMockModel({ handler: { content: ["done"] } });
@@ -33,17 +36,40 @@ it("/loopn sends automatic turns without reporting them as local usage", async (
 		try {
 			await mode.init({ suppressWelcomeIntro: true });
 			pendingInput = mode.getUserInput();
-			await submitDraft(mode.composer, '/loopn "Manual first" "Automatic second"');
+			await submitDraft(mode.composer, command);
 			await dispatch(await pendingInput);
 			expect(model.calls).toHaveLength(1);
 			expect(report).toHaveBeenCalledTimes(1);
 
 			pendingInput = mode.getUserInput();
 			const automatic = await withTimeout(pendingInput, 2000, "next loop turn did not arrive");
-			expect(automatic.text).toBe("Automatic second");
+			expect(automatic.text).toBe(nextPrompt);
 			await dispatch(automatic);
 			expect(model.calls).toHaveLength(2);
 			expect(report).toHaveBeenCalledTimes(1);
+
+			if (command.startsWith("/loopn ")) {
+				// Keep the original loop's starting branch and first completed item but remove its latest reply.
+				const replies = session.sessionManager.getBranch().filter(
+					entry => entry.type === "message" && entry.message.role === "assistant",
+				);
+				expect(replies).toHaveLength(2);
+				expect(await session.navigateTree(replies[0]!.id, { requireIdle: true, exactLeaf: true })).toMatchObject({
+					cancelled: false,
+				});
+				vi.useFakeTimers();
+				try {
+					let next: SubmittedUserInput | undefined;
+					pendingInput = mode.getUserInput();
+					void pendingInput.then(input => (next = input));
+					vi.advanceTimersByTime(800);
+					await Promise.resolve();
+					expect(mode.loopNActive).toBe(false);
+					expect(next).toBeUndefined();
+				} finally {
+					vi.useRealTimers();
+				}
+			}
 		} finally {
 			mode.disableLoopMode();
 			mode.onInputCallback?.({ text: "", cancelled: true, started: false });

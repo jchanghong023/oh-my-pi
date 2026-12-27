@@ -42,7 +42,7 @@ import {
 	SHELL_PROCESS_SELECTOR,
 } from "@oh-my-pi/pi-utils/worker-host";
 import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
-import { commands, isHelpOrVersion, resolveCliArgv, resolveTopLevelCommand } from "./cli-commands";
+import { commands, isStaticCliRequest, loadLaunchHelp, type ResolvedCliArgv, resolveCliArgv } from "./cli-commands";
 import { isNativeShell, runNativeShell } from "./cli/native-shell";
 import { isSessionPathArg } from "./cli/flag-tables";
 import { extractProfileFlags } from "./cli/profile-bootstrap";
@@ -491,17 +491,27 @@ export async function runCli(argv: string[]): Promise<void> {
 		await runShellProcess(argv.slice(1));
 	}
 	let resolvedArgv = argv;
+	let resolved: ResolvedCliArgv;
+	let staticRequest: boolean;
 	cliPostmortem?.setStartupPhase("profile selection");
 	try {
 		const extracted = extractProfileFlags(resolvedArgv);
 		resolvedArgv = extracted.argv;
+		resolved = resolveCliArgv(resolvedArgv);
+		staticRequest =
+			resolvedArgv[0] !== "--smoke-test" && "argv" in resolved && isStaticCliRequest(resolved.argv);
 		// A session file under a named profile's root resumes in that profile: its models and
 		// credentials live there (#22120). An ID prefix names no file and picks nothing.
 		const owner =
 			extracted.resume !== undefined && isSessionPathArg(extracted.resume)
 				? profileOwningPath(
 						extracted.cwd && !path.isAbsolute(extracted.resume)
-							? path.resolve(resolveProjectDir(extracted.cwd), extracted.resume)
+							? path.resolve(
+									// Help still uses the selected profile, but must not load the
+									// Windows addon to expand the project's long path spelling.
+									staticRequest ? extracted.cwd : resolveProjectDir(extracted.cwd),
+									extracted.resume,
+								)
 							: extracted.resume,
 					)
 				: undefined;
@@ -601,16 +611,21 @@ export async function runCli(argv: string[]): Promise<void> {
 		process.stdout.write(formatLicenseOutput());
 		return;
 	}
-	const helpOrVersion = isHelpOrVersion(resolvedArgv[0]);
+	if ("error" in resolved) {
+		process.stderr.write(`error: ${resolved.error}\n`);
+		process.exitCode = 1;
+		return;
+	}
 	// Before any store opens (the prepaint composer's cache included): SQLite's POSIX
 	// locks would be released by any other close of the same file in this process
 	// (issue #15586); OFD locks are not. Help and version open no store and load no addon.
 	// A failed install is reported once the launch has a warning sink (`main.ts`,
 	// `ensureSqliteLockShim`); this module stays free of pi-utils' env snapshot.
 	cliPostmortem?.setStartupPhase("preparing the first frame");
-	if (isProcessEntry && !helpOrVersion) installSqliteLockShim();
+	if (isProcessEntry && !staticRequest) installSqliteLockShim();
 	let stopStartupComposer: (() => void) | undefined;
 	if (
+		!staticRequest &&
 		!process.env.PI_TIMING &&
 		process.stdin.isTTY === true &&
 		process.stdout.isTTY === true &&
@@ -625,7 +640,8 @@ export async function runCli(argv: string[]): Promise<void> {
 		cliPostmortem?.setStartupPhase("network and process initialization");
 		await Promise.all([
 			setFullProcessName(),
-			helpOrVersion ? Promise.resolve() : installNetworkBootstrap(resolveTopLevelCommand(resolvedArgv) !== "update"),
+			// Use the routed command, not raw argv[0]: `--cwd <dir> update` is still an updater.
+			staticRequest ? Promise.resolve() : installNetworkBootstrap(resolved.argv[0] !== "update"),
 		]);
 
 		if (resolvedArgv[0] === "--smoke-test") {
@@ -634,16 +650,14 @@ export async function runCli(argv: string[]): Promise<void> {
 		}
 
 		cliPostmortem?.setStartupPhase("command loading");
-		const { run } = await import("@oh-my-pi/pi-utils/cli");
-		// --help and --version are handled by run() directly; --license returned above.
-		// Everything else that isn't a known subcommand routes to "launch".
-		const resolved = resolveCliArgv(resolvedArgv);
-		if ("error" in resolved) {
-			process.stderr.write(`error: ${resolved.error}\n`);
-			process.exitCode = 1;
+		const { renderCommandHelp, run } = await import("@oh-my-pi/pi-utils/cli");
+		runningCommand = resolved.argv[0];
+		if (staticRequest && runningCommand === "launch") {
+			// Launch shares full help metadata with root help; loading its command
+			// constructor instead would import the session argument parser and addons.
+			renderCommandHelp(APP_NAME, runningCommand, loadLaunchHelp());
 			return;
 		}
-		runningCommand = resolved.argv[0];
 		await run({
 			bin: APP_NAME,
 			version: VERSION,

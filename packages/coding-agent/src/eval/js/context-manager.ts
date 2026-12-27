@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type * as WorkerThreads from "node:worker_threads";
 import type { MessagePort } from "node:worker_threads";
 
@@ -12,8 +12,9 @@ function workerThreads(): typeof WorkerThreads {
 	if (!workerThreadsCache) workerThreadsCache = require("node:worker_threads") as typeof WorkerThreads;
 	return workerThreadsCache;
 }
-import { isRecord, logger, raiseOomScore, Snowflake, workerHostEntry } from "@oh-my-pi/pi-utils";
+import { isBunVirtualPath, isRecord, logger, raiseOomScore, Snowflake, workerHostEntry } from "@oh-my-pi/pi-utils";
 import {
+	canSpawnOmpWorkers,
 	createWorkerHandle,
 	createWorkerSubprocess,
 	listenWorkerErrors,
@@ -50,8 +51,6 @@ import {
 import { BUN_STUB_MESSAGE, jsKernelEnv } from "./kernel-env";
 import { callSessionTool, describeBridgeCall, type JsStatusEvent } from "./tool-bridge";
 import type { FileChange } from "../../tools/file-changes";
-// Coding-agent binary/bundle workers route through the CLI entrypoint with a
-// hidden argv mode, so compiled/npm builds only need one JavaScript entry.
 import {
 	type EvalPreludeSource,
 	errorFromRunPayload,
@@ -1051,6 +1050,7 @@ async function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number, reason
 }
 
 function spawnJsWorker(sessionId?: string): JsEvalWorkerHandle {
+	if (!canSpawnOmpWorkers()) return workerFactories.spawnWorker();
 	try {
 		return workerFactories.spawnProcess(sessionId);
 	} catch (error) {
@@ -1076,12 +1076,19 @@ function bundledHostEntry(): string | null {
 
 function spawnBunWorker(): JsEvalWorkerHandle {
 	try {
-		const hostEntry = workerHostEntry() ?? bundledHostEntry();
-		// Both variants run model code under `jsKernelEnv`: the compiled binary's `bun` stub (kernel-env.ts).
+		const compiled = isBunVirtualPath(import.meta.url);
+		const hostEntry = workerHostEntry() ?? (compiled ? null : bundledHostEntry());
 		const env = jsKernelEnv(workerEnvFromParent());
+		// The SDK compiler embeds this additional entry without replacing the
+		// application's main module. Resolve it in the executable, not the cwd.
 		const worker = hostEntry
 			? new Worker(hostEntry, { type: "module", argv: ["__omp_worker_js_eval"], env })
-			: new Worker(SOURCE_WORKER_ENTRY.href, { type: "module", env });
+			: new Worker(
+					compiled
+						? new URL("./packages/coding-agent/src/eval/js/worker-entry.ts", pathToFileURL(Bun.main)).href
+						: SOURCE_WORKER_ENTRY.href,
+					{ type: "module", env },
+				);
 		const { MessageChannel } = workerThreads();
 		const channel = new MessageChannel();
 		const outbox: WorkerOutboxMessage = { type: "outbox", port: channel.port2 };

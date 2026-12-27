@@ -189,7 +189,7 @@ import type { SessionAccountPoolScope } from "../config/account-pools";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { initializeModelLane } from "../config/company-models";
 import { companyModelCredentialError } from "../config/company-provider";
-import type { ModelRegistry } from "../config/model-registry";
+import type { AscendLoginVerification, ModelRegistry } from "../config/model-registry";
 import {
 	disabledProviderIds,
 	findUnavailableCompanyDefault,
@@ -1806,6 +1806,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#reconcileBrowserMcpFilter: AgentSessionConfig["reconcileBrowserMcpFilter"];
 	#setMcpServerInstructionsSource: AgentSessionConfig["setMcpServerInstructionsSource"];
 	#setHostMcpManager: AgentSessionConfig["setHostMcpManager"];
+	#setResearchMcpServerEnabled: AgentSessionConfig["setResearchMcpServerEnabled"];
 	#mcpNamespaces: MCPEvalNamespaceCatalog | undefined;
 	#promptSkillsSource: readonly Skill[] | undefined;
 	#promptSkills: readonly Skill[] = [];
@@ -3230,6 +3231,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#reconcileBrowserMcpFilter = config.reconcileBrowserMcpFilter;
 		this.#setMcpServerInstructionsSource = config.setMcpServerInstructionsSource;
 		this.#setHostMcpManager = config.setHostMcpManager;
+		this.#setResearchMcpServerEnabled = config.setResearchMcpServerEnabled;
 		this.#customCommands = config.customCommands ?? [];
 		const recoveryHost: TurnRecoveryHost = {
 			agent: this.agent,
@@ -3576,6 +3578,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agent: this.agent,
 			sessionManager: this.sessionManager,
 			settings: this.settings,
+			agentDir: this.#evalToolSession?.agentDir,
 			effectiveExtensionRoots: () => this.effectiveExtensionRoots,
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: () => this.#extensionRunner,
@@ -3614,6 +3617,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			createThinkTool: config.createThinkTool,
 			createVideoReadTool: config.createVideoReadTool,
 			builtInToolNames: config.builtInToolNames,
+			onToolBuiltInChanged: config.onToolBuiltInChanged,
 			hasNativeTool: config.hasNativeTool,
 			mcpManagerToolNames: config.mcpManagerToolNames,
 			presentationPinnedToolNames: config.presentationPinnedToolNames,
@@ -3714,6 +3718,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agent: this.agent,
 			sessionManager: this.sessionManager,
 			settings: this.settings,
+			piMode: this.piMode,
 			model: () => this.model,
 			localProtocolOptions: () => this.#localProtocolOptions(),
 			imageDescriptions: config.imageDescriptions,
@@ -10878,6 +10883,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#tools.setToolBuiltIn(name, builtIn);
 	}
 
+	/** Updates the ordinary tool registration hidden by the active document mode. */
+	setDisplacedDocumentTool(
+		name: string,
+		tool: AgentTool | undefined,
+		builtIn: boolean,
+		deactivate?: boolean,
+	): boolean {
+		return this.#tools.setDisplacedDocumentTool(name, tool, builtIn, deactivate);
+	}
+
 	/** Whether the live registry entry is owned by the RPC host. */
 	hasRpcHostTool(name: string): boolean {
 		return this.#tools.hasRpcHostTool(name);
@@ -10977,6 +10992,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			shareRediscovery: rediscover => this.#tools.shareSkillRediscovery(rediscover),
 			rediscoverForUnknownName: reloadable ? () => this.#tools.rediscoverSkillsForUnknownName() : undefined,
 			settings: this.settings,
+			agentDir: this.#evalToolSession?.agentDir,
 			cwd: this.sessionManager.getCwd(),
 			extensionRoots: this.effectiveExtensionRoots,
 		};
@@ -11143,6 +11159,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	setHostMcpManager(manager: MCPManagerApi | undefined): void {
 		this.#setHostMcpManager?.(manager);
+	}
+
+	/** Applies a persisted server toggle to the separate research manager, if owned by this session. */
+	setResearchMcpServerEnabled(name: string, enabled: boolean): Promise<void> {
+		return this.#setResearchMcpServerEnabled?.(name, enabled) ?? Promise.resolve();
 	}
 
 	/** Makes turns start or join MCP discovery, with a bounded wait before building their system prompt. */
@@ -11715,18 +11736,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * a fresh authoritative cache row fetched before login would otherwise satisfy
 	 * the refresh and leave the new credential's models undiscovered (#5780).
 	 */
-	async refreshAfterLogin(providerId: string, credentialId?: number): Promise<void> {
+	async refreshAfterLogin(providerId: string, credentialId?: number): Promise<AscendLoginVerification | void> {
 		const provider = getOAuthCredentialProvider(providerId);
-		// An employee ID is a local sign-in, not consent to query a configured gateway.
-		if (provider !== "codeagent") {
-			await this.modelRegistry.refreshProvider(
-				provider,
-				"online",
-				provider === "ascend" && credentialId !== undefined ? { loginCredentialId: credentialId } : undefined,
-			);
+		let verification: AscendLoginVerification | void = undefined;
+		if (provider === "ascend" && credentialId !== undefined) {
+			verification = await this.modelRegistry.refreshProvider(provider, "online", {
+				loginCredentialId: credentialId,
+			});
+		} else if (provider !== "codeagent") {
+			// An employee ID is a local sign-in, not consent to query a configured gateway.
+			await this.modelRegistry.refreshProvider(provider, "online");
 		}
 		await this.refreshScopedModels();
 		await this.#models.adoptDefaultModel(provider);
+		return verification;
 	}
 
 	/** Prompt templates */
@@ -14652,7 +14675,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			role: "user",
 			content,
 			...(richText && { richText }),
-			...(mode === "steer" && { steering: true }),
+			...(mode === "steer" && taskGoalSet === undefined && { steering: true }),
 			attribution,
 			timestamp,
 		};
@@ -15555,6 +15578,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					richText: options?.richText,
 					rawText: text,
 					isStillCurrent: options?.isStillCurrent,
+					onPromptQueued: options?.onPromptQueued,
 					taskGoalSet: options?.taskGoalSet,
 				}))
 			) {
@@ -15582,6 +15606,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			streamingBehavior: options?.idleOnly ? undefined : deliveredAsAside ? "aside" : "steer",
 			throwOnDrop: true,
 			isStillCurrent: options?.isStillCurrent,
+			onPromptQueued: options?.onPromptQueued,
 			onGoalQueueDelivered: options?.onGoalQueueDelivered,
 			taskGoalSet: options?.taskGoalSet,
 			taskGoalDelivery: options?.taskGoalDelivery,
@@ -19288,7 +19313,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Rounds read as one reply: what the model wrote before its calls, then after them.
 				if (round > 0 && providerReplyText && !providerReplyText.endsWith("\n\n")) providerReplyText += "\n\n";
 				let roundMessage: AssistantMessage | undefined;
-				const source = await this.#sideStreamFn(model, context, options);
+				let roundOptions = options;
+				const limit = this.#recovery.limit;
+				if (round > 0 && limit) {
+					// The tool result is new input. Refit without replaying persistent controls
+					// or committing any of the isolated side turn to main history.
+					roundOptions = { ...options, maxTokens: args.maxTokens };
+					context = limit.fit(model, context, roundOptions, this.agent.tokenizer, "side");
+				}
+				const source = await this.#sideStreamFn(model, context, roundOptions);
 				const stream = obfuscateProviderStream(this.#obfuscator, source);
 				for await (const event of stream) {
 					if (event.type === "text_delta") {

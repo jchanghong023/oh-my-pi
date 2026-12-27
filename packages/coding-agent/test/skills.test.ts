@@ -363,15 +363,19 @@ describe("bundled JCH skill discovery", () => {
 		}
 	});
 
-	it("repairs the current JCH cache when a skill is invoked after its files are removed", async () => {
+	it("discovers and repairs JCH skills in the host's writable agent directory", async () => {
 		await using temp = await TempDir.create(path.join(isolatedHome, "jch-cache-repair-"));
 		const previousAgent = getAgentDir();
-		setAgentDir(temp.join("agent"));
+		const defaultAgent = temp.join("default");
+		const agentDir = temp.join("host");
+		await Bun.write(path.join(defaultAgent, "cache"), "Not a directory");
+		setAgentDir(defaultAgent);
 		restoreBundledSkills?.();
 		try {
-			const discover = async () => (await loadCustom([], { cwd: temp.path() })).skills;
+			const discover = async () => (await loadCustom([], { cwd: temp.path(), agentDir })).skills;
 			const skills = await discover();
 			const skill = skills.find(candidate => candidate.name === "jch-codebase-design")!;
+			expect(skill.filePath).toBe(path.join(getBundledJchResourceRoot(agentDir), "jch-codebase-design", "SKILL.md"));
 			const linkedDocument = path.join(skill.baseDir, "DEEPENING.md");
 			const originalBody = (await loadSkillPrompt(skill)).body;
 			await Promise.all([fs.unlink(skill.filePath), fs.unlink(linkedDocument)]);

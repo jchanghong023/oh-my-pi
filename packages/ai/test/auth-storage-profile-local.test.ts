@@ -318,6 +318,57 @@ test("refresh keeps a shared OAuth login sealed when default added it after the 
 	}
 });
 
+test("a running named profile probes only the current shared logins for live usage", async () => {
+	await using dir = await TempDir.create("pi-profile-live-usage-");
+	const provider = "anthropic";
+	const sharedPath = dir.join("default.db");
+	const writer = new SqliteAuthCredentialStore(new Database(sharedPath));
+	const seen: (string | undefined)[] = [];
+	const usageProvider: UsageProvider = {
+		id: provider,
+		async fetchUsage(params) {
+			seen.push(params.credential.accessToken);
+			return { provider, fetchedAt: Date.now(), limits: [] };
+		},
+	};
+	const auth = new AuthStorage(
+		profileCredentialStore(
+			new SqliteAuthCredentialStore(new Database(":memory:")),
+			new SqliteAuthCredentialStore(new Database(sharedPath)),
+		),
+		{ ...offlineOptions, usageProviderResolver: candidate => (candidate === provider ? usageProvider : undefined) },
+	);
+	const login: OAuthCredential = {
+		type: "oauth",
+		access: "initial-usage-access",
+		refresh: "synthetic-refresh",
+		expires: Date.now() + 3_600_000,
+		email: "quota@example.com",
+	};
+	try {
+		await withEnv({ ANTHROPIC_API_KEY: undefined, ANTHROPIC_OAUTH_TOKEN: undefined, OMP_OFFLINE: undefined }, async () => {
+			await auth.credentials.reload();
+			const options = { provider, background: true };
+			await writer.upsertAuthCredential(provider, login);
+			await auth.usage.reports(options);
+			expect(seen).toEqual([login.access]);
+
+			await writer.upsertAuthCredential(provider, { ...login, access: "updated-usage-access" });
+			await auth.usage.invalidate(provider);
+			await auth.usage.reports(options);
+			expect(seen).toEqual([login.access, "updated-usage-access"]);
+
+			await writer.deleteAuthCredentials(provider, "signed out");
+			await auth.usage.invalidate(provider);
+			expect(await auth.usage.reports(options)).toEqual([]);
+			expect(seen).toEqual([login.access, "updated-usage-access"]);
+		});
+	} finally {
+		auth.close();
+		writer.close();
+	}
+});
+
 test("manual usage refresh keeps the last report during a named profile's endpoint hold", async () => {
 	const provider = "anthropic";
 	let now = Date.now();

@@ -22,6 +22,7 @@ import type {
 } from "../types";
 import { normalizeSystemPrompts } from "../utils";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import { rejectOversize, REQUEST_BODY_LIMIT } from "../utils/request-budget";
 import { toolWireSchema } from "../utils/schema/wire";
 import chatmlHistoryNote from "./gitlab-duo-workflow-chatml-note.md" with { type: "text" };
 import { redactSensitiveCredentials } from "./transform-messages";
@@ -1732,14 +1733,22 @@ async function createGitLabDuoWorkflow(
 		workflowDefinition,
 	});
 	options.signal?.throwIfAborted();
-	if (body.goal) options.beforePromptDispatch?.();
+	const requestBody = JSON.stringify(body);
+	if (body.goal) {
+		const budget = options.requestBudget;
+		if (budget) {
+			const bytes = Buffer.byteLength(requestBody);
+			if (bytes > REQUEST_BODY_LIMIT) rejectOversize(budget, bytes, false);
+		}
+		options.beforePromptDispatch?.();
+	}
 	const response = await fetchImpl(gitLabApiUrl(baseUrl, "/api/v4/ai/duo_workflows/workflows"), {
 		method: "POST",
 		headers: {
 			Authorization: `Bearer ${apiKey}`,
 			"content-type": "application/json",
 		},
-		body: JSON.stringify(body),
+		body: requestBody,
 		signal: gitLabDuoWorkflowRestSignal(options.signal),
 	});
 	traceGitLabDuoWorkflow("workflow.create.response", {
@@ -2076,6 +2085,11 @@ export function runGitLabDuoWorkflowSocket(
 			if (settled || options.signal?.aborted) return;
 			try {
 				const frame = JSON.stringify({ startRequest: startPayload });
+				const budget = options.requestBudget;
+				if (budget) {
+					const bytes = Buffer.byteLength(frame);
+					if (bytes > REQUEST_BODY_LIMIT) rejectOversize(budget, bytes, false);
+				}
 				options.beforePromptDispatch?.();
 				ws.send(frame);
 			} catch (error) {

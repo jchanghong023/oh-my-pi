@@ -966,7 +966,7 @@ export class MCPCommandController {
 		});
 		const scopeSuffix = sourcePath && found ? ` (${found.scope} config)` : "";
 		if (this.#ctx.session.piMode) {
-			await this.reloadServers();
+			await this.#ctx.session.setResearchMcpServerEnabled(name, enabled);
 			this.#note(enabled ? "success" : "muted", `${enabled ? "Enabled" : "Disabled"} "${name}"${scopeSuffix}`);
 			return;
 		}

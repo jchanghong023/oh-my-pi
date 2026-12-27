@@ -271,7 +271,7 @@ export class DebugTools {
 			const result = await this.#working("Generating report…", async () => {
 				const cpuProfile = await session.stop();
 				return createReportBundle({
-					sessionFile: await this.#viewSessionFile(),
+					...(await this.#viewSessionLocation()),
 					settings: this.#resolvedSettings(),
 					agents: await snapshotAgents(),
 					cpuProfile,
@@ -304,7 +304,7 @@ export class DebugTools {
 		try {
 			const result = await this.#working("Creating report bundle…", async () =>
 				createReportBundle({
-					sessionFile: await this.#viewSessionFile(),
+					...(await this.#viewSessionLocation()),
 					settings: this.#resolvedSettings(),
 					agents: await snapshotAgents(),
 				}),
@@ -321,7 +321,7 @@ export class DebugTools {
 				const memoryStats = collectMemoryStats();
 				setLabel("Creating report bundle…");
 				return createReportBundle({
-					sessionFile: await this.#viewSessionFile(),
+					...(await this.#viewSessionLocation()),
 					settings: this.#resolvedSettings(),
 					agents: await snapshotAgents(),
 					memoryStats,
@@ -470,7 +470,7 @@ export class DebugTools {
 	}
 
 	async #openArtifacts(): Promise<void> {
-		const sessionFile = await this.#viewSessionFile();
+		const { sessionFile } = await this.#viewSessionLocation();
 		if (!sessionFile) {
 			this.#host.showWarning("No active session file.");
 			return;
@@ -524,11 +524,11 @@ export class DebugTools {
 		}
 	}
 
-	/** The viewed session's file after its writer flushed (a worker-homed session buffers there). */
-	async #viewSessionFile(): Promise<string | undefined> {
+	/** Flushing can relocate the transcript and assign a new session ID. */
+	async #viewSessionLocation() {
 		const manager = this.#host.viewSession.sessionManager;
 		await manager.flush();
-		return manager.getSessionFile();
+		return { sessionFile: manager.getSessionFile(), sessionId: manager.getSessionId() };
 	}
 
 	#resolvedSettings(): Record<string, unknown> {

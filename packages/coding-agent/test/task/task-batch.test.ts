@@ -622,7 +622,7 @@ describe("task.batch spawning", () => {
 		expect(text).toContain(":END");
 	});
 
-	it("settles the batch async aggregate when a queued spawn is cancelled mid-flight", async () => {
+	it.each([true, false])("settles a batch under a one-job cap (cancel queued spawn: %s)", async cancel => {
 		mockDiscovery();
 		const firstStarted = Promise.withResolvers<void>();
 		const releaseFirst = Promise.withResolvers<void>();
@@ -633,7 +633,9 @@ describe("task.batch spawning", () => {
 			await releaseFirst.promise;
 			return makeResult(options.id);
 		});
-		const { tool, manager } = await asyncTool({ "task.maxConcurrency": 1 });
+		const manager = new AsyncJobManager({ maxRunningJobs: 1, onJobComplete: () => {} });
+		managers.push(manager);
+		const tool = await taskTool({ "task.batch": true, "task.maxConcurrency": 1 }, { manager });
 		const updates: Array<{ state?: string; progress?: Array<{ id: string; status: string }> }> = [];
 
 		const result = await tool.execute(
@@ -660,17 +662,18 @@ describe("task.batch spawning", () => {
 		expect(started).toEqual(["First"]);
 		expect(secondJob.queued).toBe(true);
 
-		expect(manager.cancel(secondJob.id)).toBe(true);
-		await secondJob.promise;
+		if (cancel) {
+			expect(manager.cancel(secondJob.id)).toBe(true);
+			await secondJob.promise;
+		}
 		releaseFirst.resolve();
-		await firstJob.promise;
+		await Promise.all([firstJob.promise, secondJob.promise]);
 
-		expect(secondJob.status).toBe("cancelled");
-		// The acquire-time abort must flow through the same `onSettled` as the post-acquire one,
-		// or the aggregate sticks at "running" after the surviving spawn completes.
+		expect(started).toEqual(cancel ? ["First"] : ["First", "Second"]);
+		expect(secondJob.status).toBe(cancel ? "cancelled" : "completed");
 		const last = updates.at(-1);
-		expect(last?.state).toBe("failed");
-		expect(last?.progress?.find(p => p.id === "Second")?.status).toBe("aborted");
+		expect(last?.state).toBe(cancel ? "failed" : "completed");
+		expect(last?.progress?.find(p => p.id === "Second")?.status).toBe(cancel ? "aborted" : "completed");
 		expect(last?.progress?.find(p => p.id === "First")?.status).toBe("completed");
 	});
 });

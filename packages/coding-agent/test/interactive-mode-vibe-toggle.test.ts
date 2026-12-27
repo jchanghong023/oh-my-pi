@@ -771,6 +771,12 @@ describe("InteractiveMode vibe mode toggle", () => {
 			await stopWorker.promise;
 			return finishedVibeRun(options);
 		});
+		const waitingForCleanup = Promise.withResolvers<void>();
+		const waitForWorkerTeardown = registry.waitForWorkerTeardown.bind(registry);
+		using _cleanup = vi.spyOn(registry, "waitForWorkerTeardown").mockImplementation(scope => {
+			waitingForCleanup.resolve();
+			return waitForWorkerTeardown(scope);
+		});
 
 		let replacing: Promise<void> | undefined;
 		try {
@@ -794,19 +800,21 @@ describe("InteractiveMode vibe mode toggle", () => {
 			await started.promise;
 
 			replacing = memory ? mode.handleDeleteCommand() : mode.handleNewCommand();
-			await term.waitFor(() => !mode.vibeModeEnabled, 1500);
+			await waitingForCleanup.promise;
 			await term.settle();
 			expect(session.sessionId).toBe(id);
-			if (file) {
-				await mode.handleVibeModeCommand(undefined, undefined, "team");
-				await term.waitFor(rows => rows.some(row => row.includes("Wait for the session change")));
-				expect(mode.vibeModeEnabled).toBe(false);
-			} else {
+			await mode.handleVibeModeCommand(undefined, undefined, "team");
+			await term.waitFor(rows => rows.some(row => row.includes("Wait for the session change")));
+			if (memory) {
 				expect(term.text()).not.toContain("Nothing to delete");
+				await submitCommand("/task-goal set Finish before leaving", mode);
+				await term.waitFor(rows => rows.some(row => row.includes("before setting a task goal")));
+				expect(session.taskGoalState).toBeUndefined();
 			}
 
 			stopWorker.resolve();
 			await replacing;
+			expect(mode.vibeModeEnabled).toBe(false);
 			if (file) {
 				expect(session.sessionId).not.toBe(id);
 				expect(await Bun.file(file).exists()).toBe(true);
@@ -1818,7 +1826,17 @@ describe("InteractiveMode vibe mode toggle", () => {
 		"restores /$command when switching to a saved session and exits with the same command",
 		async ({ command, extraTools }) => {
 			const target = openMode(["read", "todo"]);
-			const file = await persistVibe(target, ["read", "todo"], command);
+			let file: string;
+			if (command === "team") {
+				await target.mode.init({ suppressWelcomeIntro: true });
+				await target.session.setActiveToolsByName(["read", "todo"]);
+				await target.mode.handleVibeModeCommand(undefined, undefined, command);
+				file = target.session.sessionFile!;
+				expect(await Bun.file(file).exists()).toBe(true);
+				expect(target.session.sessionManager.getBranch().some(entry => entry.type === "message")).toBe(false);
+			} else {
+				file = await persistVibe(target, ["read", "todo"], command);
+			}
 			await close(target);
 			await h.mode.init({ suppressWelcomeIntro: true });
 			await h.mode.handleVibeModeCommand();

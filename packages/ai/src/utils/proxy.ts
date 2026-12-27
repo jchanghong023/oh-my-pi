@@ -382,9 +382,14 @@ async function readWindowsSystemProxyAsync(): Promise<WindowsSystemProxy | undef
 	}
 }
 
+/** Treat literal empty quotes in proxy environment variables as unset. */
+export function hasProxyEnvValue(value: string | undefined): value is string {
+	return !!value && value !== '""' && value !== "''";
+}
+
 /** Bare host:port and HTTP(S) proxies are usable by Bun HTTP fetch, SOCKS is not. */
 function isHttpProxy(value: string | undefined): boolean {
-	return !!value && value !== '""' && value !== "''" && !/^(?!https?:\/\/)[a-z][a-z\d+.-]*:\/\//i.test(value);
+	return hasProxyEnvValue(value) && !/^(?!https?:\/\/)[a-z][a-z\d+.-]*:\/\//i.test(value);
 }
 
 /** WinInet permits `*` anywhere in a bypass host pattern. */
@@ -444,8 +449,7 @@ function systemProxyForUrl(
 	const { http_proxy, HTTP_PROXY, https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY } = Bun.env;
 	const protocolProxy = https ? https_proxy || HTTPS_PROXY : http_proxy || HTTP_PROXY;
 	const usableProtocolProxy = isHttpProxy(protocolProxy);
-	const unsupportedProtocolProxy =
-		!usableProtocolProxy && !!protocolProxy && protocolProxy !== '""' && protocolProxy !== "''";
+	const unsupportedProtocolProxy = !usableProtocolProxy && hasProxyEnvValue(protocolProxy);
 	const allProxy = all_proxy || ALL_PROXY;
 	const envProxy = usableProtocolProxy ? protocolProxy : isHttpProxy(allProxy) ? allProxy : undefined;
 	// Yield to Bun's native env routing (including its NO_PROXY syntax). An
@@ -837,7 +841,8 @@ function wrapFetchWithDeferredSystemProxy(fetchImpl: FetchImpl): FetchImpl {
  */
 export function installGlobalProxyFetch(): void {
 	if (globalProxyFetchInstalled) return;
-	const proxyUrl = Bun.env.PI_PROXY?.trim();
+	const configuredProxy = Bun.env.PI_PROXY?.trim();
+	const proxyUrl = hasProxyEnvValue(configuredProxy) ? configuredProxy : undefined;
 	// One line naming every proxy-relevant variable this process can see: a
 	// missing PI_PROXY and a NO_PROXY rule that silences it are otherwise
 	// indistinguishable from a working proxy that the peer rejected.

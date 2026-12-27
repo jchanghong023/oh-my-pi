@@ -1330,6 +1330,34 @@ describe("InteractiveMode goal mode integration", () => {
 			await waiter.done;
 		});
 
+		it.each(["manual", "speculative"] as const)(
+			"does not send an autopilot continuation until %s background compaction finishes",
+			async kind => {
+				await startAutopilotGoal();
+				using background = vi.spyOn(session, "isBackgroundCompacting", "get").mockReturnValue(kind === "manual");
+				using speculation = vi
+					.spyOn(session, "compactionSpeculation", "get")
+					.mockReturnValue(kind === "speculative" ? "running" : "idle");
+				vi.useFakeTimers();
+				const waiter = await armInputWaiter();
+				try {
+					vi.advanceTimersByTime(AUTOPILOT_DELAY);
+					await waitForMicrotasks();
+					expect(waiter.input()).toBeUndefined();
+
+					background.mockReturnValue(false);
+					speculation.mockReturnValue("idle");
+					vi.advanceTimersByTime(AUTOPILOT_DELAY);
+					await waitForMicrotasks();
+					expect(waiter.input()).toMatchObject({ customType: "goal-continuation" });
+				} finally {
+					vi.useRealTimers();
+					submitInput("cleanup");
+					await waiter.done;
+				}
+			},
+		);
+
 		it("cancels a pending autopilot continuation when the goal is paused during the delay", async () => {
 			await startAutopilotGoal();
 			vi.useFakeTimers();

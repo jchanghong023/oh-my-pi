@@ -416,7 +416,7 @@ it("delivers BMP attachments over 20 MiB and reports an unrecognizable HEIF with
 	}
 });
 
-it("delivers a scanned-only PDF as a page image without needing a local read path", async () => {
+it("keeps a scanned-only PDF queued until a storage read succeeds, then delivers a page image", async () => {
 	const sent: Parameters<WeLinkHost["send"]>[0][] = [];
 	const inbox = new WeLinkInbox(
 		":memory:",
@@ -425,8 +425,16 @@ it("delivers a scanned-only PDF as a page image without needing a local read pat
 			delivered();
 		}),
 	);
+	const offline = vi.spyOn(dirs, "isCompanyOffline").mockReturnValue(false);
+	const renderer = vi.spyOn(piNatives, "renderPdfPage").mockRejectedValueOnce(
+		Object.assign(new Error("Cannot read extracted file: Input/output error (os error 5)"), {
+			code: "ERR_PDF_LOAD",
+		}),
+	);
 	try {
 		inbox.enqueue(Buffer.from(await encodeArchive("zip", [["scan.pdf", attachmentPdf(true)]])));
+		await inbox.deliver();
+		expect(sent).toEqual([]);
 		await inbox.deliver();
 		await inbox.deliver();
 		expect(sent).toHaveLength(1);
@@ -435,6 +443,8 @@ it("delivers a scanned-only PDF as a page image without needing a local read pat
 		expect(parseImageMetadata(Buffer.from(image.data, "base64"))).toMatchObject({ mimeType: "image/png" });
 		expect(sent[0].text).not.toContain(":page");
 	} finally {
+		renderer.mockRestore();
+		offline.mockRestore();
 		inbox.stop();
 	}
 });
@@ -609,10 +619,11 @@ it("reuses healthy FTPS sessions and protects slow transfers, timeouts and shutd
 		expect(commands.some(c => c.startsWith("DELE"))).toBe(false);
 		await poll();
 		expect(saved).toEqual([""]);
-		// A gap in record IDs and an unrelated missing Size must not hold up either batch.
+		// A gap, a missing Size and a known oversized ZIP must not hold up either batch.
 		listing =
 			list(b, 6) +
 			"Type=file; omp_welink_1797327076178_120_120.zip\r\n" +
+			list("omp_welink_1797327076179_100_100.zip", 256 * 1024 * 1024 + 1) +
 			list("omp_welink.zip", 0) +
 			list(a + ".part", 0) +
 			list(a, 3);

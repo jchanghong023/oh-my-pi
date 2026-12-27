@@ -194,6 +194,23 @@ describe("reviewTaskGoal", () => {
 		expect(complete).not.toHaveBeenCalled();
 	});
 
+	it("does not send the report to the offline session provider when the reviewer is explicitly local", async () => {
+		configure({
+			"models.offline": true,
+			modelRoles: { smol: "local/lfm2.5-230m" },
+			retry: { fallbackChains: { smol: ["anthropic/claude-haiku-4-5"] } },
+		});
+		const complete = capture(createAssistantMessage('{"kind":"pass"}'));
+		const verdict = await reviewTaskGoal(
+			{ ...sideRequestOptions(), getSessionProvider: () => "anthropic" },
+			OBJECTIVE,
+			FINAL_REPLY,
+			new AbortController().signal,
+		);
+		expect(verdict).toBeUndefined();
+		expect(complete).not.toHaveBeenCalled();
+	});
+
 	it("keeps an online primary ahead of a later local fallback", async () => {
 		const local = getBundledModel("local", "lfm2.5-230m")!;
 		const remote = getBundledModel("anthropic", "claude-haiku-4-5")!;

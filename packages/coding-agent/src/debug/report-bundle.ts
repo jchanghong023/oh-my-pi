@@ -20,7 +20,7 @@ import {
 } from "@oh-my-pi/pi-utils/dirs";
 import { isLegacyRuntimeLog } from "@oh-my-pi/pi-utils/logger/runtime-files";
 import { JSONL_SUFFIX } from "../advisor/transcript-names";
-import { AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
 import { readSessionHeaderId } from "../session/session-loader";
 import { resolveInteractiveRootSessionFile } from "../session/session-manager";
@@ -38,6 +38,8 @@ const INCOMPLETE_LOGS = "Some OMP logs could not be read; these diagnostics may 
 export interface ReportBundleOptions {
 	/** Session file path */
 	sessionFile: string | undefined;
+	/** Session identity when a transcript is unavailable. */
+	sessionId?: string;
 	/** Settings to include */
 	settings?: Record<string, unknown>;
 	/** CPU profile (for performance reports) */
@@ -138,7 +140,16 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 		await addDirectoryToArchive(data, files, artifactsDir, "artifacts");
 	}
 
-	const { tails, sessionLines } = await collectSameDayLogs(options.sessionFile);
+	const { sessionFile } = options;
+	const registry = AgentRegistry.global();
+	// Signal-triggered process reports supply agent snapshots even without a transcript.
+	const main =
+		!sessionFile && options.sessionId === undefined && options.agents
+			? (registry.get(MAIN_AGENT_ID) ?? registry.list().find(ref => ref.kind === "main"))
+			: undefined;
+	const sessionId = options.sessionId ?? main?.session?.sessionManager.getSessionId();
+	const ids = (await diagnosticSessionIds(sessionFile, sessionId, registry)) ?? new Set<string>();
+	const { tails, sessionLines } = await collectSameDayLogs(sessionFile, ids);
 	if (tails) {
 		data["logs.txt"] = tails;
 		files.push("logs.txt");
@@ -442,8 +453,10 @@ function includesLogRecord(record: TimedLogLine, sessionIds: ReadonlySet<string>
 	return !sessionIds || typeof record.sessionId !== "string" || sessionIds.has(record.sessionId);
 }
 
-async function collectSameDayLogs(sessionFile: string | undefined): Promise<{ tails: string; sessionLines: string }> {
-	const sessionIds = await collectSessionIds(sessionFile);
+async function collectSameDayLogs(
+	sessionFile: string | undefined,
+	sessionIds: ReadonlySet<string>,
+): Promise<{ tails: string; sessionLines: string }> {
 	const locations = await listLogFiles(sessionFile);
 	let incomplete = locations.incomplete;
 	const today = localDay(new Date());
@@ -455,7 +468,7 @@ async function collectSameDayLogs(sessionFile: string | undefined): Promise<{ ta
 		const read = await scanLogFile(file, seen, (record, day) => {
 			if (day !== today || !includesLogRecord(record, sessionIds)) return;
 			recent.add(record);
-			if (sessionIds && typeof record.sessionId === "string") session.add(record);
+			if (typeof record.sessionId === "string") session.add(record);
 		});
 		incomplete ||= !read;
 		for (const record of recent.records()) tails.push(record);
@@ -496,14 +509,17 @@ function liveSessionIds(sessionId: string, registry: AgentRegistryApi): Set<stri
 	return ids;
 }
 
+function diagnosticSessionIds(sessionFile: string | undefined, sessionId: string | undefined, registry: AgentRegistryApi) {
+	return !sessionFile && sessionId !== undefined
+		? liveSessionIds(sessionId, registry)
+		: collectSessionIds(sessionFile, sessionId);
+}
+
 export async function createDebugLogSource(
 	{ sessionFile, sessionId }: { sessionFile?: string; sessionId?: string } = {},
-	registry?: AgentRegistryApi,
+	registry: AgentRegistryApi = AgentRegistry.global(),
 ): Promise<DebugLogSource> {
-	const sessionIds =
-		!sessionFile && sessionId !== undefined
-			? liveSessionIds(sessionId, registry ?? AgentRegistry.global())
-			: await collectSessionIds(sessionFile, sessionId);
+	const sessionIds = await diagnosticSessionIds(sessionFile, sessionId, registry);
 	const locations = await listLogFiles(sessionFile);
 	let older: { day: string; before?: LogPosition } | undefined;
 	const readPage = async (target: string, before?: LogPosition, storageWarning?: string): Promise<string> => {

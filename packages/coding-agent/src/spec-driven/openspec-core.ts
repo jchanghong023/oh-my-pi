@@ -25,10 +25,10 @@ export async function runBundledOpenSpec(
 	cwd: string,
 	agentDir: string | undefined,
 	request: OpenSpecRequest,
-	checkTargets?: () => void,
+	checkBeforeRun?: () => void,
 ): Promise<unknown> {
 	const schemasDir = path.join(await getBundledOpenSpecRoot(agentDir), "schemas");
-	checkTargets?.();
+	checkBeforeRun?.();
 	const core = bundledOpenSpecCore();
 	// Parallel sessions can use different agent caches without changing the
 	// schema path observed by in-flight operations.

@@ -207,6 +207,11 @@ describe("report bundle logs", () => {
 		expect(logMessages(await afterNew.getInitialText())).toEqual(["shared", "new main", "new child"]);
 		const focused = await createDebugLogSource({ sessionId: "child" }, registry);
 		expect(logMessages(await focused.getInitialText())).toEqual(["shared", "child", "nested"]);
+
+		vi.spyOn(AgentRegistry, "global").mockReturnValue(registry);
+		const report = await bundle({ sessionFile: undefined, sessionId: current });
+		expect(logMessages(await report.text("logs.txt"))).toEqual(["shared", "new main", "new child"]);
+		expect(logMessages(await report.text("session-logs.txt"))).toEqual(["new main", "new child"]);
 	});
 
 	it("redacts and merges archived records even when another log location or file cannot be read", async () => {

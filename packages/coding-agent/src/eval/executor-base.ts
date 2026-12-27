@@ -156,11 +156,10 @@ export function settleSessionReset(
 function kernelResultFromDump(
 	dumped: OutputSummary,
 	displayOutputs: EvalDisplayOutput[],
-	outcome: { exitCode: number | undefined; cancelled: boolean; stdinRequested: boolean },
+	outcome: Pick<KernelExecutionResult, "exitCode" | "cancelled" | "timedOut" | "stdinRequested">,
 ): KernelExecutionResult {
 	return {
-		exitCode: outcome.exitCode,
-		cancelled: outcome.cancelled,
+		...outcome,
 		truncated: dumped.truncated,
 		output: dumped.output,
 		artifactId: dumped.artifactId ?? undefined,
@@ -171,7 +170,6 @@ function kernelResultFromDump(
 		outputLines: dumped.outputLines,
 		outputBytes: dumped.outputBytes,
 		displayOutputs,
-		stdinRequested: outcome.stdinRequested,
 	};
 }
 
@@ -670,6 +668,7 @@ export async function executeWithKernelBase<
 			return kernelResultFromDump(await sink.dump(annotation), displayOutputs, {
 				exitCode: undefined,
 				cancelled: true,
+				timedOut,
 				stdinRequested: !!result.stdinRequested,
 			});
 		}
@@ -700,6 +699,7 @@ export async function executeWithKernelBase<
 			return kernelResultFromDump(dumped, displayOutputs, {
 				exitCode: undefined,
 				cancelled: true,
+				timedOut,
 				stdinRequested: false,
 			});
 		}

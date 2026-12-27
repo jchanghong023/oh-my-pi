@@ -1190,6 +1190,10 @@ function Install-Binary {
         throw "Expected exactly one $BinaryName asset in release $ReleaseTag."
     }
     $asset = $assets[0]
+    $expectedSize = $asset.size
+    if (($expectedSize -isnot [int] -and $expectedSize -isnot [long]) -or $expectedSize -le 0 -or $expectedSize -gt 9007199254740991L) {
+        throw "Release $ReleaseTag does not provide a valid size for $BinaryName."
+    }
     $expectedHash = $asset.hash_value
     if ($asset.hash_algo -isnot [string] -or $asset.hash_algo -notmatch '\Asha-?256\z' -or
         $expectedHash -isnot [string] -or $expectedHash -cnotmatch '\A[0-9a-fA-F]{64}\z') {
@@ -1275,7 +1279,12 @@ function Install-Binary {
             Write-Host "Downloading $BinaryName..."
             Save-InstallBinary -Uri $BinaryUrl -OutFile $TmpPath
             $candidateAvailable = $true
-
+        }
+        Set-InstallStage "candidate_size"
+        if ((Get-Item -LiteralPath $TmpPath -Force).Length -ne $expectedSize) {
+            throw "下载的 $BinaryName 与发布 $ReleaseTag 的文件大小不一致，原安装未被替换。请重新运行安装命令。"
+        }
+        if (-not $reusedCandidate) {
             Set-InstallStage "candidate_sha256"
             $actualHash = Get-InstallFileSha256 -Path $TmpPath
             if (-not [string]::Equals($actualHash, $expectedHash, [StringComparison]::OrdinalIgnoreCase)) {

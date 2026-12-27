@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import { detectHostMusl } from "./host-detect";
 
 const root = path.resolve(import.meta.dir, "..");
 const args = process.argv.slice(2);
@@ -7,9 +8,12 @@ const [entrypoint, outfile, extra] = compile ? args.slice(1) : args;
 if (!entrypoint || !outfile || extra !== undefined) {
 	throw new Error("Usage: bun scripts/compile-sdk-host.ts <entry.ts> <output>");
 }
-const sdk: { bun: string; platform: string; arch: string } = await Bun.file(path.join(root, "omp-sdk.json")).json();
-if (sdk.bun !== Bun.version || sdk.platform !== process.platform || sdk.arch !== process.arch) {
-	throw new Error(`OMP SDK requires Bun ${sdk.bun} on ${sdk.platform}-${sdk.arch}`);
+const sdk: { bun: string; platform: string; arch: string; libc?: "glibc" | "musl" } = await Bun.file(
+	path.join(root, "omp-sdk.json"),
+).json();
+const libc = process.platform === "linux" ? (detectHostMusl() ? "musl" : "glibc") : undefined;
+if (sdk.bun !== Bun.version || sdk.platform !== process.platform || sdk.arch !== process.arch || sdk.libc !== libc) {
+	throw new Error(`OMP SDK requires Bun ${sdk.bun} on ${sdk.platform}-${sdk.arch}${sdk.libc ? ` (${sdk.libc})` : ""}`);
 }
 
 async function run(...args: string[]): Promise<void> {
@@ -22,9 +26,10 @@ if (compile) {
 	await compileCodingAgent({
 		repoRoot: root,
 		entrypoint: path.resolve(entrypoint),
+		workerEntrypoint: path.join(root, "packages/coding-agent/src/eval/js/worker-entry.ts"),
 		outfile: path.resolve(outfile),
 		native: { platform: sdk.platform, arch: sdk.arch },
-		target: sdk.platform === "linux" ? "bun-linux-x64-baseline" : undefined,
+		target: libc === "musl" ? "bun-linux-x64-baseline-musl" : libc === "glibc" ? "bun-linux-x64-baseline" : undefined,
 	});
 } else {
 	// Bun can cache missing module paths before installation, so compile in a fresh process.

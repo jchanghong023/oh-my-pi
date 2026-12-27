@@ -213,8 +213,6 @@ type AgentConnection = {
 	setCache: Statement;
 	upsertModelUsage: Statement;
 	listModelUsage: Statement;
-	upsertModelPerf: Statement;
-	listModelPerf: Statement;
 	usage: Record<UsageKind, UsageStatements>;
 	authStore?: SqliteAuthCredentialStore;
 };
@@ -336,22 +334,6 @@ export class AgentStorage implements AgentStorageApi {
 					`INSERT INTO model_usage (model_key, last_used_at) VALUES (?, ${SQLITE_NOW_EPOCH}) ON CONFLICT(model_key) DO UPDATE SET last_used_at = ${SQLITE_NOW_EPOCH}`,
 				),
 				listModelUsage: prepare("SELECT model_key FROM model_usage ORDER BY last_used_at DESC"),
-				// Halve the aggregates after MODEL_PERF_DECAY_AT samples so old measurements fade.
-				upsertModelPerf: prepare(
-					`INSERT INTO model_perf (model_key, samples, output_tokens, gen_ms, ttft_samples, ttft_ms, updated_at)
-VALUES (?1, 1, ?2, ?3, ?4, ?5, ${SQLITE_NOW_EPOCH})
-ON CONFLICT(model_key) DO UPDATE SET
-	samples = (CASE WHEN model_perf.samples >= ${MODEL_PERF_DECAY_AT} THEN model_perf.samples / 2 ELSE model_perf.samples END) + 1,
-	output_tokens = (CASE WHEN model_perf.samples >= ${MODEL_PERF_DECAY_AT} THEN model_perf.output_tokens * 0.5 ELSE model_perf.output_tokens END) + excluded.output_tokens,
-	gen_ms = (CASE WHEN model_perf.samples >= ${MODEL_PERF_DECAY_AT} THEN model_perf.gen_ms * 0.5 ELSE model_perf.gen_ms END) + excluded.gen_ms,
-	ttft_samples = (CASE WHEN model_perf.samples >= ${MODEL_PERF_DECAY_AT} THEN model_perf.ttft_samples * 0.5 ELSE model_perf.ttft_samples END) + excluded.ttft_samples,
-	ttft_ms = (CASE WHEN model_perf.samples >= ${MODEL_PERF_DECAY_AT} THEN model_perf.ttft_ms * 0.5 ELSE model_perf.ttft_ms END) + excluded.ttft_ms,
-	updated_at = ${SQLITE_NOW_EPOCH}`,
-				),
-				// SQLite rowid tables allow NULL in TEXT PRIMARY KEY columns.
-				listModelPerf: prepare(
-					"SELECT model_key, samples, output_tokens, gen_ms, ttft_samples, ttft_ms FROM model_perf WHERE model_key IS NOT NULL",
-				),
 				usage: {
 					command: this.#prepareUsageStatements(db, prepare, "command"),
 					hint: this.#prepareUsageStatements(db, prepare, "hint"),
@@ -856,16 +838,27 @@ FROM model_usage_legacy
 		// the async stats import here could commit aggregates without its marker.
 		if (!this.#closing) this.#kickModelPerfBackfill();
 		try {
-			this.#db.transaction((batch: ModelPerfInsert[]) => {
-				for (const row of batch) this.#foldModelPerf(row);
+			const db = this.#db;
+			// Halve the aggregates after MODEL_PERF_DECAY_AT samples so old measurements fade.
+			const upsert = db.query(
+				`INSERT INTO model_perf (model_key, samples, output_tokens, gen_ms, ttft_samples, ttft_ms, updated_at)
+VALUES (?1, 1, ?2, ?3, ?4, ?5, ${SQLITE_NOW_EPOCH})
+ON CONFLICT(model_key) DO UPDATE SET
+	samples = (CASE WHEN model_perf.samples >= ${MODEL_PERF_DECAY_AT} THEN model_perf.samples / 2 ELSE model_perf.samples END) + 1,
+	output_tokens = (CASE WHEN model_perf.samples >= ${MODEL_PERF_DECAY_AT} THEN model_perf.output_tokens * 0.5 ELSE model_perf.output_tokens END) + excluded.output_tokens,
+	gen_ms = (CASE WHEN model_perf.samples >= ${MODEL_PERF_DECAY_AT} THEN model_perf.gen_ms * 0.5 ELSE model_perf.gen_ms END) + excluded.gen_ms,
+	ttft_samples = (CASE WHEN model_perf.samples >= ${MODEL_PERF_DECAY_AT} THEN model_perf.ttft_samples * 0.5 ELSE model_perf.ttft_samples END) + excluded.ttft_samples,
+	ttft_ms = (CASE WHEN model_perf.samples >= ${MODEL_PERF_DECAY_AT} THEN model_perf.ttft_ms * 0.5 ELSE model_perf.ttft_ms END) + excluded.ttft_ms,
+	updated_at = ${SQLITE_NOW_EPOCH}`,
+			);
+			db.transaction((batch: ModelPerfInsert[]) => {
+				for (const row of batch) {
+					upsert.run(row.modelKey, row.outputTokens, row.durationMs, row.ttftSamples, row.ttftMs);
+				}
 			})(rows);
 		} catch (error) {
 			logger.warn("AgentStorage failed to record model perf", { error: String(error) });
 		}
-	}
-
-	#foldModelPerf(row: ModelPerfInsert): void {
-		this.#connection.upsertModelPerf.run(row.modelKey, row.outputTokens, row.durationMs, row.ttftSamples, row.ttftMs);
 	}
 
 	/**
@@ -882,7 +875,13 @@ FROM model_usage_legacy
 		this.#kickModelPerfBackfill();
 		const stats = new Map<string, ModelPerfStats>();
 		try {
-			for (const row of this.#connection.listModelPerf.all() as ModelPerfRow[]) {
+			// SQLite rowid tables allow NULL in TEXT PRIMARY KEY columns.
+			const rows = this.#db
+				.query<ModelPerfRow, []>(
+					"SELECT model_key, samples, output_tokens, gen_ms, ttft_samples, ttft_ms FROM model_perf WHERE model_key IS NOT NULL",
+				)
+				.all();
+			for (const row of rows) {
 				if (row.gen_ms <= 0 || row.output_tokens <= 0) continue;
 				stats.set(row.model_key, {
 					samples: row.samples,

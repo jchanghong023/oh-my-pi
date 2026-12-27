@@ -324,6 +324,75 @@ describe("AgentLifecycleManager", () => {
 		}
 	});
 
+	it.each(["transcript check", "tombstone removal", "revival handoff"])(
+		"does not revive a killed agent after its root closes during %s",
+		async phase => {
+			const manager = new AgentLifecycleManager(registry);
+			const entered = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
+			const block = () => {
+				entered.resolve();
+				return finish.promise;
+			};
+			const rebuild = vi.fn(async () => makeSessionStub().session);
+			const ref = sub("Reopening-Root-Agent", { status: "aborted", history: { rootSessionId: "a" } });
+			using _rm = phase === "transcript check" ? undefined : vi.spyOn(fsp, "rm").mockImplementationOnce(block);
+			manager.setPersistedSubagentReviverFactory(async () => {
+				if (phase === "transcript check") await block();
+				return rebuild;
+			}, () => 0);
+			try {
+				const reopening = manager.ensureLive(ref.id);
+				const rejected = expect(reopening).rejects.toThrow(/changed while/);
+				await entered.promise;
+				if (phase === "revival handoff") {
+					finish.resolve();
+					// Reach the handoff: unlink has returned and the old reopen
+					// chain has resolved, but its caller has not resumed yet.
+					for (let i = 0; i < 3; i++) await Promise.resolve();
+				}
+				await manager.releaseRootSessions(new Set(["a"]));
+				finish.resolve();
+				await rejected;
+				expect(registry.get(ref.id)).toBeUndefined();
+				expect(rebuild).not.toHaveBeenCalled();
+			} finally {
+				finish.resolve();
+				await manager.dispose();
+			}
+		},
+	);
+
+	it("cancels a pending reopen when root shutdown joins another kill", async () => {
+		const manager = new AgentLifecycleManager(registry);
+		const check = Promise.withResolvers<void>();
+		const persisted = Promise.withResolvers<void>();
+		const rebuild = vi.fn(async () => makeSessionStub().session);
+		const ref = sub("Reopening-Then-Killed", { status: "aborted", history: { rootSessionId: "a" } });
+		using _write = vi.spyOn(fsp, "writeFile").mockReturnValueOnce(persisted.promise);
+		using _rm = vi.spyOn(fsp, "rm").mockResolvedValueOnce(undefined);
+		manager.setPersistedSubagentReviverFactory(async () => {
+			await check.promise;
+			return rebuild;
+		}, () => 0);
+		try {
+			const reopening = manager.ensureLive(ref.id);
+			const killing = manager.release(ref.id, ref, { tombstone: true });
+			const closing = manager.releaseRootSessions(new Set(["a"]));
+			persisted.resolve();
+			await Promise.all([killing, closing]);
+			check.resolve();
+			await expect(reopening).rejects.toThrow(/changed while/);
+			expect(registry.get(ref.id)).toBe(ref);
+			expect(ref.status).toBe("aborted");
+			expect(rebuild).not.toHaveBeenCalled();
+		} finally {
+			persisted.resolve();
+			check.resolve();
+			await manager.dispose();
+		}
+	});
+
 	it("waits for an in-flight worker removal before a root session close returns", async () => {
 		const manager = new AgentLifecycleManager(registry);
 		const gate = Promise.withResolvers<void>();

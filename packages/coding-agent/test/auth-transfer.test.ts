@@ -1,6 +1,8 @@
+import { Database } from "bun:sqlite";
 import { expect, it, spyOn } from "bun:test";
 import { type AuthCredential, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import * as vault from "@oh-my-pi/pi-ai/auth/credential-cipher";
+import { profileCredentialStore } from "@oh-my-pi/pi-ai/auth/profile-store";
 import Auth, {
 	AuthTransferError,
 	exportAuthCredentials,
@@ -43,7 +45,7 @@ it.each([[false], [true]])(
 				await cloud.upsertAuthCredential("anthropic", other);
 			}
 			const doc = parseAuthExport(JSON.stringify(exportAuthCredentials(laptop)));
-			expect((await importAuthCredentials(cloud, doc)).imported).toBe(3);
+			expect(importAuthCredentials(cloud, doc).imported).toBe(3);
 			const stored = (provider: string) => cloud.listAuthCredentials(provider).map(row => row.credential);
 			expect(stored("opencode-go")).toEqual(
 				expect.arrayContaining(seeded ? [cloudKey, apiKey, otherKey] : [apiKey, otherKey]),
@@ -57,6 +59,78 @@ it.each([[false], [true]])(
 		}
 	},
 );
+
+it("keeps inaccessible shared logins and the default profile's private key when importing from a named profile", async () => {
+	using dir = TempDir.createSync("omp-auth-transfer-shared-");
+	const sharedPath = dir.join("default.db");
+	const namedPath = dir.join("work.db");
+	const cipher = new vault.CredentialCipher(new Uint8Array(32).fill(9));
+	const defaultStore = new SqliteAuthCredentialStore(new Database(sharedPath), { cipher, encrypt: true });
+	const namedWriter = new SqliteAuthCredentialStore(new Database(namedPath), { cipher, encrypt: true });
+	const namedStore = profileCredentialStore(
+		new SqliteAuthCredentialStore(new Database(namedPath)),
+		new SqliteAuthCredentialStore(new Database(sharedPath)),
+	);
+	const privateKey = { ...apiKey, key: "default-exa-key" };
+	try {
+		await defaultStore.upsertAuthCredential("anthropic", other);
+		await defaultStore.upsertAuthCredential("exa", privateKey);
+		await namedWriter.upsertAuthCredential("exa", { ...apiKey, key: "old-exa-key" });
+		importAuthCredentials(namedStore, {
+			version: 1,
+			credentials: [
+				{ provider: "anthropic", credential: login },
+				{ provider: "exa", credential: apiKey },
+			],
+		});
+
+		expect(defaultStore.listAuthCredentials("anthropic").map(row => row.credential)).toEqual([other, login]);
+		expect(defaultStore.listAuthCredentials("exa").map(row => row.credential)).toEqual([privateKey]);
+		expect(namedWriter.listAuthCredentials("exa").map(row => row.credential)).toEqual([apiKey]);
+	} finally {
+		namedStore.close();
+		namedWriter.close();
+		defaultStore.close();
+	}
+});
+
+it("preserves the exact imported OAuth account's row ID over a legacy match", async () => {
+	const store = new SqliteAuthCredentialStore(new Database(":memory:"));
+	const provider = "openai-codex";
+	try {
+		const legacy = { ...login, email: undefined, access: "legacy-access" };
+		await store.upsertAuthCredential(provider, legacy);
+		const active = await store.upsertAuthCredential(provider, login);
+		expect(active.map(row => row.credential)).toEqual([legacy, login]);
+		const exactId = active[1]!.id;
+		const imported = { ...login, access: "imported-access", refresh: "imported-refresh" };
+		importAuthCredentials(store, { version: 1, credentials: [{ provider, credential: imported }] });
+
+		expect(store.listAuthCredentials(provider)).toEqual([
+			{ id: exactId, provider, credential: imported, disabledCause: null },
+		]);
+	} finally {
+		store.close();
+	}
+});
+
+it("clears re-login warnings only for accounts restored by the import", async () => {
+	const store = new SqliteAuthCredentialStore(new Database(":memory:"));
+	const provider = "anthropic";
+	try {
+		for (const credential of [{ ...login, accountId: undefined }, other]) {
+			const [row] = await store.upsertAuthCredential(provider, credential);
+			await store.deleteAuthCredential(row!.id, "oauth refresh failed: invalid_grant");
+		}
+		const claims = Buffer.from(JSON.stringify({ email: login.email })).toString("base64url");
+		const imported = { ...login, email: undefined, accountId: undefined, access: `synthetic.${claims}.token` };
+		importAuthCredentials(store, { version: 1, credentials: [{ provider, credential: imported }] });
+
+		expect((await store.listDisabledCredentials(provider)).map(row => row.email)).toEqual([other.email]);
+	} finally {
+		store.close();
+	}
+});
 
 it("refuses a different machine master key from a named profile without replacing the vault key", async () => {
 	using dir = TempDir.createSync("omp-auth-rekey-");

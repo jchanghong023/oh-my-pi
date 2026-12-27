@@ -12,10 +12,12 @@ import {
 	logger,
 	withLoopPhase,
 } from "@oh-my-pi/pi-utils";
-import { withCacheFallback, withCacheFallbackSync } from "@oh-my-pi/pi-utils/cache-fallback";
+import { findReadyCachePath, withCacheFallback, withCacheFallbackSync } from "@oh-my-pi/pi-utils/cache-fallback";
+import { intranetFallbackPath } from "@oh-my-pi/pi-utils/dirs";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { EmbeddingModel, FlagEmbedding } from "fastembed";
 import { DEFAULT_EMBEDDING_API_URL, isOfficialOpenRouterEmbeddingUrl, usesEmbeddingApi } from "../config";
+import { isFastembedModelCached } from "./fastembed-model-cache";
 import { loadFastembed, withEmbedSessionBudget } from "./fastembed-runtime";
 import {
 	type EmbeddingOutput,
@@ -404,15 +406,19 @@ async function getLocalModel(): Promise<LocalEmbeddingModel | null> {
 		return cached;
 	}
 
-	const cacheDir = withCacheFallbackSync(getFastembedCacheDir(), dir => {
-		mkdirSync(dir, { recursive: true, mode: 0o700 });
-		return dir;
-	});
-	const loading = localModelInitializer({
-		model: modelName,
-		cacheDir,
-		showDownloadProgress: false,
-	});
+	const target = getFastembedCacheDir();
+	const loading = (async () => {
+		const ready = intranetFallbackPath(target)
+			? await findReadyCachePath(target, dir => isFastembedModelCached(modelName, dir))
+			: undefined;
+		const cacheDir =
+			ready ??
+			withCacheFallbackSync(target, dir => {
+				mkdirSync(dir, { recursive: true, mode: 0o700 });
+				return dir;
+			});
+		return localModelInitializer({ model: modelName, cacheDir, showDownloadProgress: false });
+	})();
 	localModelPromises.set(modelName, loading);
 	try {
 		const model = await loading;
@@ -534,9 +540,6 @@ async function embedApi(
 	const size = embeddingBatchSize();
 	const rows: EmbeddingResult = [];
 	for (let offset = 0; offset < texts.length; offset += size) {
-		// A rebuild still needs one first request per document batch. Once the shared
-		// allowance is spent, let it send that request but do not give it retries.
-		if (role === "document" && budget?.remaining === 0) budget.remaining = 1;
 		const part = await embedApiFitted(texts.slice(offset, offset + size), role, false, budget);
 		if (part === null) return partialQueryEmbeddings(role, rows, texts.length);
 		rows.push(...part);

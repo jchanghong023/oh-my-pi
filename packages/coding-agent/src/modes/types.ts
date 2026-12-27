@@ -393,7 +393,7 @@ export interface PendingTool {
  */
 export type TranscriptEntry =
 	| { readonly kind: "assistant"; readonly view: AssistantView }
-	| { readonly kind: "tool"; readonly tool: PendingTool }
+	| { readonly kind: "tool"; readonly tool: PendingTool; readonly fileChange?: true }
 	| { readonly kind: "exec"; readonly run: ExecRun }
 	| { readonly kind: "message"; readonly message: AgentMessage };
 
@@ -717,6 +717,7 @@ export interface InteractiveModeContext {
 	todoExpanded: boolean;
 	planModeEnabled: boolean;
 	vibeModeEnabled: boolean;
+	readonly isSessionChanging: boolean;
 	preciseModeEnabled: boolean;
 	goalModeEnabled: boolean;
 	goalModePaused: boolean;

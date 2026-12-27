@@ -22,8 +22,10 @@ export const COMPILED_EXTERNAL_DEPENDENCIES: readonly string[] = Object.freeze([
 export interface CodingAgentCompileOptions {
 	/** Absolute repository root used for package resolution. */
 	readonly repoRoot: string;
-	/** Absolute CLI entrypoint. */
+	/** Absolute executable entrypoint. */
 	readonly entrypoint: string;
+	/** Additional JS worker entry embedded in an SDK host. */
+	readonly workerEntrypoint?: string;
 	/** Absolute standalone executable output path. */
 	readonly outfile: string;
 	/**
@@ -67,7 +69,7 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 	}
 	try {
 		const output = await Bun.build({
-			entrypoints: [options.entrypoint],
+			entrypoints: options.workerEntrypoint ? [options.entrypoint, options.workerEntrypoint] : [options.entrypoint],
 			root: options.repoRoot,
 			external: options.aot
 				? [...COMPILED_EXTERNAL_DEPENDENCIES, "proxy-agent", "yauzl"]

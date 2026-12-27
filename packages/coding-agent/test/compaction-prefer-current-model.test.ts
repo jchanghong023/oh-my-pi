@@ -13,6 +13,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import * as compressor from "@oh-my-pi/pi-coding-agent/session/compress-role";
+import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryBaseDelayMs, cfgRetryEnabled, cfgRetryMaxRetries } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -52,6 +53,7 @@ async function createSession(
 	settings: Settings,
 	keys: Record<string, string>,
 	promptCacheKey?: string,
+	piMode?: boolean,
 ): Promise<AgentSession> {
 	authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 	for (const provider in keys) authStorage.keys.setRuntime(provider, keys[provider]);
@@ -61,6 +63,7 @@ async function createSession(
 		sessionManager: SessionManager.inMemory(),
 		settings,
 		modelRegistry,
+		piMode,
 		// Compaction requests go through the session's side transport; recovery tests stub `completeSimple`.
 		sideStreamFn: completeSimpleSideStream,
 	});
@@ -627,6 +630,47 @@ describe("automatic soft-compaction summary recovery", () => {
 		const branchAfter = session!.sessionManager.getBranch();
 		expect(branchAfter.slice(0, branchBefore.length)).toEqual(branchBefore);
 		expect(branchAfter.slice(branchBefore.length).some(entry => entry.type === "compaction")).toBe(false);
+	});
+
+	it("keeps only manually invoked skill content in PI automatic soft compaction requests", async () => {
+		const current = getTestModel("anthropic");
+		const active = await createSession(
+			current,
+			makeSettings({
+				...SOFT,
+				"compaction.autoContinue": false,
+				"compaction.midTurnEnabled": false,
+				"contextPromotion.enabled": false,
+			}),
+			{ [current.provider]: "test-key" },
+			undefined,
+			true,
+		);
+		const automatic = `Automatically loaded skill ${"long instructions ".repeat(100)}`;
+		const manual = `Operator-invoked skill ${"chosen instructions ".repeat(100)}`;
+		for (const [content, attribution] of [[automatic, "agent"], [manual, "user"]] as const) {
+			await active.sendCustomMessage(
+				{ customType: SKILL_PROMPT_MESSAGE_TYPE, content, display: false, attribution },
+				{ triggerTurn: false },
+			);
+		}
+		for (const message of [userMsg("latest question"), assistantMsg("latest answer")]) {
+			active.agent.appendMessage(message);
+			active.sessionManager.appendMessage(message);
+		}
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([current]);
+		const requests: string[] = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
+			requests.push(JSON.stringify(context.messages));
+			return assistantMsg("The operator selected one skill.");
+		});
+
+		expect(await triggerAutoCompaction()).toBeUndefined();
+		expect(requests.join("\n")).toContain("Operator-invoked skill");
+		expect(requests.join("\n")).not.toContain("Automatically loaded skill");
+		expect(active.sessionManager.getBranch()).toContainEqual(
+			expect.objectContaining({ type: "custom_message", content: automatic }),
+		);
 	});
 
 	it("falls back to the next candidate when the first returns a blank summary", async () => {

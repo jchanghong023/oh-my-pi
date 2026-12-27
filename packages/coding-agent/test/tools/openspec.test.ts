@@ -144,6 +144,17 @@ it("blocks plan-mode workspace mutations while leaving reads and archive preview
 	expect(await fs.readdir(agent.path())).toEqual([]);
 });
 
+it("does not initialize a project when cancelled during bundled resource preparation", async () => {
+	await using project = await TempDir.create("@omp-openspec-cancel-");
+	const tool = new OpenSpecTool(toolSession(project.path(), { agentDir: project.join("agent") }));
+	const controller = new AbortController();
+
+	const initializing = tool.execute("init", { action: "init" }, controller.signal);
+	controller.abort();
+	await expect(initializing).rejects.toHaveProperty("name", "AbortError");
+	await expect(fs.access(project.join("openspec"))).rejects.toHaveProperty("code", "ENOENT");
+});
+
 it("requires approval to initialize OpenSpec under a protected directory, even with an explicit allow", async () => {
 	await using kit = new LeanSessionKit("@omp-openspec-init-approval-");
 	const session = await kit.start({

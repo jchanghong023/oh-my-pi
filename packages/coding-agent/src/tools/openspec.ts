@@ -247,27 +247,20 @@ export class OpenSpecTool implements AgentTool<typeof openSpecSchema, unknown> {
 		// A mode switch (e.g. ACP) can land while waiting for earlier calls of the batch; recheck live state.
 		assertPlanModeWritable(this.session, effect);
 		const cwd = this.session.cwd;
-		const details = await runBundledOpenSpec(
-			cwd,
-			this.session.agentDir,
-			parsed,
-			approvedTargets &&
-				(() => {
-					signal?.throwIfAborted();
-					assertPlanModeWritable(this.session, effect);
-					const current =
-						cwd === approvedTargets.cwd && this.session.cwd === cwd ? restrictionPaths(cwd, parsed) : undefined;
-					if (
-						!current ||
-						current.length !== approvedTargets.paths.length ||
-						current.some((target, i) => target !== approvedTargets.paths[i])
-					) {
-						throw new ToolError(
-							"OpenSpec targets changed during approval. Retry the call against the current project.",
-						);
-					}
-				}),
-		);
+		const details = await runBundledOpenSpec(cwd, this.session.agentDir, parsed, () => {
+			signal?.throwIfAborted();
+			assertPlanModeWritable(this.session, effect);
+			if (!approvedTargets) return;
+			const current =
+				cwd === approvedTargets.cwd && this.session.cwd === cwd ? restrictionPaths(cwd, parsed) : undefined;
+			if (
+				!current ||
+				current.length !== approvedTargets.paths.length ||
+				current.some((target, i) => target !== approvedTargets.paths[i])
+			) {
+				throw new ToolError("OpenSpec targets changed during approval. Retry the call against the current project.");
+			}
+		});
 		return {
 			content: [{ type: "text", text: JSON.stringify(details) }],
 			details,

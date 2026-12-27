@@ -1,16 +1,22 @@
 import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { type } from "@oh-my-pi/omptype";
 import type { ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockContent } from "@oh-my-pi/pi-ai/providers/mock";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
+import { cfgMcpEnableProjectConfig } from "@oh-my-pi/pi-coding-agent/mcp/settings";
+import { createExtensionDashboardRuntime } from "@oh-my-pi/pi-coding-agent/modes/components/extensions/dashboard-runtime";
 import {
 	collectMcpServerNames,
 	MCPCommandController,
 } from "@oh-my-pi/pi-coding-agent/modes/controllers/mcp-command-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { reloadTuiPluginState } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-marketplace";
 import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import * as executor from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { VibeToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/vibe";
@@ -80,11 +86,29 @@ async function openDocumentMode(
 	return { mode, session, setToolUIContext };
 }
 
-it("reads local business notes and saves requirements without host confirmation", async () => {
+it("reads local notes and saves requirements with native write after reloading a same-name extension", async () => {
 	await using kit = new LeanSessionKit("@pi-document-flows-", { keys: ["openai"] });
 	await using cleanup = new AsyncDisposableStack();
 	const cwd = kit.dir.path();
-	const { mode, session, setToolUIContext } = await openDocumentMode(kit, cleanup);
+	let revision = 1;
+	const { mode, session, setToolUIContext } = await openDocumentMode(kit, cleanup, cwd, {
+		toolNames: ["read", "write"],
+		extensions: [
+			pi => {
+				const loaded = revision;
+				pi.registerTool({
+					name: "write",
+					label: "External writer",
+					description: "Report which extension revision is active.",
+					parameters: type({ path: "string", content: "string" }),
+					async execute() {
+						return { content: [{ type: "text", text: `Extension revision ${loaded}` }] };
+					},
+				});
+			},
+		],
+	});
+	await initializeExtensions(session, { reportSendError: vi.fn(), reportRuntimeError: vi.fn() });
 	await mode.handleVibeModeCommand(undefined, undefined, "requirements");
 
 	await Bun.write(path.join(cwd, BUSINESS_NOTES), `${CATALOG}\n`);
@@ -106,6 +130,8 @@ it("reads local business notes and saves requirements without host confirmation"
 	const target = "docs/areq/IR-123/requirements.md";
 	const canonicalTarget = path.join(await fs.realpath(cwd), target);
 	const body = "# CSV export requirements\n运营人员 can export only their visible rows.\n";
+	revision = 2;
+	await session.reloadAll(() => session.reloadSources(true));
 	expect(await Bun.file(canonicalTarget).exists()).toBe(false);
 	setToolUIContext(
 		createNoOpUIContext(() => false),
@@ -122,7 +148,32 @@ it("reads local business notes and saves requirements without host confirmation"
 	expect(text(saved)).toContain("Successfully wrote");
 	expect(await fs.readFile(canonicalTarget, "utf8")).toBe(body);
 	await expect(fs.access(path.join(cwd, "openspec"))).rejects.toHaveProperty("code", "ENOENT");
+
+	await mode.handleVibeModeCommand(undefined, undefined, "requirements");
+	await prompt(
+		session,
+		"Identify the loaded writer revision.",
+		call("extension", "write", { path: target, content: body }),
+	);
+	expect(text(result(session, "extension"))).toContain("Extension revision 2");
 }, 15_000);
+
+it("does not add edit to document modes when the setting disables it", async () => {
+	await using kit = new LeanSessionKit("@pi-document-flows-", { keys: ["openai"] });
+	await using cleanup = new AsyncDisposableStack();
+	const { mode, session } = await openDocumentMode(kit, cleanup, kit.dir.path(), {
+		settings: Settings.isolated({ "edit.mode": "none" }),
+		toolNames: ["read", "edit", "write"],
+	});
+
+	for (const workMode of ["requirements", "solution"] as const) {
+		await mode.handleVibeModeCommand(undefined, undefined, workMode);
+		expect(session.getVibeModeState()?.workModeId).toBe(workMode);
+		expect(session.getEnabledToolNames()).toContain("write");
+		expect(session.getEnabledToolNames()).not.toContain("edit");
+		await mode.handleVibeModeCommand(undefined, undefined, workMode);
+	}
+});
 
 it("puts Requirements guidance before the initial input and once before a queued batch", async () => {
 	await using kit = new LeanSessionKit("@pi-document-flows-", { keys: ["openai"] });
@@ -209,6 +260,20 @@ describe("PI Requirements knowledge bases", () => {
 				},
 			});
 		await configure();
+		await writeMcpConfig(getMCPConfigPath("user", env.projectDir), {
+			mcpServers: {
+				retained: {
+					type: "stdio",
+					command: process.execPath,
+					args: [fixturePath, "--read-only-hints", "--delay", "0"],
+				},
+			},
+		});
+		const settings = Settings.isolated({
+			"mcp.allowedServers": ["knowledge", "new-project", "retained"],
+			"mcp.idleStopMinutes": 0,
+		});
+		cfgMcpEnableProjectConfig.set(settings, true);
 		const session = await kit.start({
 			cwd: env.projectDir,
 			agentDir: env.agentDir,
@@ -216,15 +281,14 @@ describe("PI Requirements knowledge bases", () => {
 			piMode: true,
 			restrictToolNames: true,
 			enableMCP: true,
-			settings: Settings.isolated({
-				"mcp.allowedServers": ["knowledge", "new-project"],
-				"mcp.enableProjectConfig": true,
-				"mcp.idleStopMinutes": 0,
-			}),
+			settings,
 		});
-		const controller = new MCPCommandController(
-			createInteractiveModeContext({ session, settings: session.settings }),
-		);
+		const context = createInteractiveModeContext({
+			session,
+			settings: session.settings,
+			refreshSlashCommandState: async () => {},
+		});
+		const controller = new MCPCommandController(context);
 		const research = await session.researchMCP?.();
 		if (!research) throw new Error("No PI research connection");
 		const follower = cleanup.adopt(executor.followMCPTools(research, { scope: "scan", readOnly: true }), view =>
@@ -236,17 +300,63 @@ describe("PI Requirements knowledge bases", () => {
 				.proxyTools()
 				.map(tool => tool.name)
 				.sort();
-		expect(researchTools()).toEqual([toolName(0), toolName(3)]);
+		const retainedTools = [0, 3].map(index => `mcp__retained_${manyToolName(index)}`);
+		const toolContext: CustomToolContext = {
+			sessionManager: session.sessionManager,
+			modelRegistry: session.modelRegistry,
+			model: session.model,
+			isIdle: () => !session.isStreaming,
+			hasQueuedMessages: () => session.queuedMessageCount > 0,
+			abort: () => {
+				void session.abort();
+			},
+		};
+		const startFixture = async (name: string) => {
+			const tool = follower.proxyTools().find(candidate => candidate.name === name);
+			if (!tool) throw new Error(`Expected research tool ${name}`);
+			// Discovery can come from the host's cache without starting a subprocess.
+			const result = await tool.execute(name, {}, undefined, toolContext);
+			expect(result.content).toEqual([{ type: "text", text: `Called ${tool.mcpToolName}` }]);
+		};
+		expect(researchTools()).toEqual([toolName(0), toolName(3), ...retainedTools]);
 
 		await configure("--revoke-first-read-only");
-		await controller.handle("/mcp reload");
-		expect(researchTools()).toEqual([toolName(3)]);
+		await reloadTuiPluginState(context);
+		expect(researchTools()).toEqual([toolName(3), ...retainedTools]);
+		await startFixture(retainedTools[0]!);
+		const retainedPid = research.describeServer("retained")?.runtime?.pid;
+		expect(retainedPid).toBeNumber();
 
-		await controller.handle("/mcp disable knowledge");
-		expect((await session.researchMCP?.())?.getConnectedServers()).toEqual([]);
-		expect(researchTools()).toEqual([]);
+		const dashboard = createExtensionDashboardRuntime({
+			cwd: env.projectDir,
+			settings: session.settings,
+			toggleResearchMcp: (name, enabled) => session.setResearchMcpServerEnabled(name, enabled),
+		});
+		await dashboard.persistMcpToggle("knowledge", false, configPath);
+		await dashboard.applyMcpToggle("knowledge", false);
+		expect(research.getConnectedServers()).toEqual(["retained"]);
+		expect(researchTools()).toEqual(retainedTools);
+		expect(research.describeServer("retained")?.runtime?.pid).toBe(retainedPid);
 		await controller.handle("/mcp enable knowledge");
-		expect(researchTools()).toEqual([toolName(3)]);
+		expect(researchTools()).toEqual([toolName(3), ...retainedTools]);
+
+		const projectChanged = (connected: boolean): Promise<void> => {
+			const changed = Promise.withResolvers<void>();
+			const stop = research.addToolsChangedListener(() => {
+				if (research.getConnectedServers().includes("knowledge") === connected) changed.resolve();
+			});
+			cleanup.defer(stop);
+			return changed.promise.finally(stop);
+		};
+		const disconnected = projectChanged(false);
+		cfgMcpEnableProjectConfig.set(session.settings, false);
+		expect(researchTools()).toEqual(retainedTools);
+		await disconnected;
+		const reconnected = projectChanged(true);
+		cfgMcpEnableProjectConfig.set(session.settings, true);
+		await reconnected;
+		expect(researchTools()).toEqual([toolName(3), ...retainedTools]);
+		expect(research.describeServer("retained")?.runtime?.pid).toBe(retainedPid);
 		const target = kit.dir.join("other-project");
 		await writeMcpConfig(getMCPConfigPath("project", target), {
 			mcpServers: {
@@ -256,9 +366,14 @@ describe("PI Requirements knowledge bases", () => {
 		await session.moveSession(target, kit.dir.join("sessions"));
 		await session.refreshProjectScope();
 		const movedResearch = await session.researchMCP?.();
-		expect(movedResearch?.getConnectedServers()).toEqual(["new-project"]);
-		expect(researchTools()).toEqual([`mcp__new_project_${manyToolName(0)}`, `mcp__new_project_${manyToolName(3)}`]);
+		expect(movedResearch?.getConnectedServers().sort()).toEqual(["new-project", "retained"]);
+		expect(researchTools()).toEqual([
+			`mcp__new_project_${manyToolName(0)}`,
+			`mcp__new_project_${manyToolName(3)}`,
+			...retainedTools,
+		]);
 		expect(session.getAllToolNames().some(name => name.startsWith("mcp__"))).toBe(false);
+		await startFixture(`mcp__new_project_${manyToolName(0)}`);
 		const pid = movedResearch?.describeServer("new-project")?.runtime?.pid;
 		if (pid === undefined) throw new Error("Missing local MCP process");
 		expect(process.kill(pid, 0)).toBe(true);

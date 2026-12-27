@@ -218,7 +218,12 @@ export async function compressMessages(
 				reasoning,
 				disableReasoning: shouldDisableReasoning(selectedLevel),
 			});
-			void inner.result().then(journal, () => {});
+			void inner.result().then(
+				response => {
+					if (!requestBudget?.rejected || requestBudget.rejected.remote) journal?.(response);
+				},
+				() => {},
+			);
 			const stream = session.costGate.meter(inner);
 			for await (const _ of stream) {
 			}

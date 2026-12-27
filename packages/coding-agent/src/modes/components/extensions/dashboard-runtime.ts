@@ -30,6 +30,7 @@ export function createExtensionDashboardRuntime(options: {
 	authStorage?: AuthStorage;
 	eventBus?: EventBus;
 	onMcpToolsChanged?: (tools: CustomTool[]) => Promise<void> | void;
+	toggleResearchMcp?: (name: string, enabled: boolean) => Promise<void>;
 	browserMcpFilterEnabled?: () => boolean;
 }): ExtensionDashboardRuntime {
 	const {
@@ -41,6 +42,7 @@ export function createExtensionDashboardRuntime(options: {
 		authStorage,
 		eventBus,
 		onMcpToolsChanged,
+		toggleResearchMcp,
 		browserMcpFilterEnabled,
 	} = options;
 	return {
@@ -93,23 +95,25 @@ export function createExtensionDashboardRuntime(options: {
 				enabled,
 			});
 		},
-		applyMcpToggle: (name, enabled) =>
-			applyMcpToggleRuntime({
-				name,
-				enabled,
-				cwd,
-				manager: mcpManager,
-				session: onMcpToolsChanged ? { refreshMCPTools: onMcpToolsChanged } : undefined,
-				discovery: {
-					enableProjectConfig: cfgMcpEnableProjectConfig.get(settings),
-					filterExa: true,
-					filterBrowser: browserMcpFilterEnabled?.() ?? false,
-					allowedServers: cfgMcpAllowedServers.get(settings),
-					settings,
-					authStorage,
-				},
-				onStatus: event => eventBus?.emit(MCP_CONNECTION_STATUS_EVENT_CHANNEL, event),
-			}),
+		applyMcpToggle:
+			toggleResearchMcp ??
+			((name, enabled) =>
+				applyMcpToggleRuntime({
+					name,
+					enabled,
+					cwd,
+					manager: mcpManager,
+					session: onMcpToolsChanged ? { refreshMCPTools: onMcpToolsChanged } : undefined,
+					discovery: {
+						enableProjectConfig: cfgMcpEnableProjectConfig.get(settings),
+						filterExa: true,
+						filterBrowser: browserMcpFilterEnabled?.() ?? false,
+						allowedServers: cfgMcpAllowedServers.get(settings),
+						settings,
+						authStorage,
+					},
+					onStatus: event => eventBus?.emit(MCP_CONNECTION_STATUS_EVENT_CHANNEL, event),
+				})),
 		subscribeMcpChanges(onChange) {
 			const subscriptions: Array<() => void> = [];
 			if (eventBus) subscriptions.push(eventBus.on(MCP_CONNECTION_STATUS_EVENT_CHANNEL, onChange));

@@ -992,6 +992,7 @@ describe("update-cli binary download and patches", () => {
 				verifyInstalledVersion: async version => ({ ok: true, actual: version, path: targetPath }),
 				onProgress,
 			});
+			if (version === undefined) throw new Error("The progress fixture did not install the replacement binary.");
 			return { kind: "installed", version };
 		});
 		let output = "";
@@ -1760,7 +1761,7 @@ describe("update-cli binary replacement", () => {
 			await withPlatform("win32", async () => {
 				const result = updateCli.updateViaBinaryAt(targetPath, build, {
 					fetchImpl: serveDownload(build, "new binary"),
-					cnb: { updatedAt: new Date(0) },
+					cnb: { updatedAt: new Date(0), releaseIdentity: "https://cnb.cool/example/repo/-/releases/tags/omp" },
 				});
 				await expect(result).rejects.toThrow("Update cancelled by Ctrl+C");
 			});

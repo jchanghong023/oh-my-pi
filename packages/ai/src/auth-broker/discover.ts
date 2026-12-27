@@ -646,11 +646,17 @@ async function openCredentialStore(
 		};
 	}
 
+	const { store, dbPath } = await openProfileAuthCredentialStore(agentDir, readConfig);
+	return { store, sourceLabel: options.sourceLabel ?? `local ${dbPath}` };
+}
+
+/** Open local credentials with the active profile's model/login sharing rules. */
+export async function openProfileAuthCredentialStore(
+	agentDir: string = getAgentDir(),
+	readConfig = authSettingsReader({ agentDir }),
+) {
 	const { local, shared, dbPath } = await openProfileStores(agentDir, readConfig);
-	return {
-		store: shared ? profileCredentialStore(local, shared) : local,
-		sourceLabel: options.sourceLabel ?? `local ${dbPath}`,
-	};
+	return { store: shared ? profileCredentialStore(local, shared) : local, dbPath };
 }
 
 async function openProfileStores(agentDir: string, readConfig: ReadAuthSettings) {

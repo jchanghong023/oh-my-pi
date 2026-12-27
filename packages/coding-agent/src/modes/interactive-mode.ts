@@ -945,6 +945,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	#reportedModeKey = JSON.stringify(this.#reportedModeState);
 	/** A `ctx.sessionModes.set()` transition is running: concurrent calls are refused. */
 	#modeSetInFlight = false;
+	/** In-memory /delete retires workers without opening an AgentSession transition. */
+	#deletingInMemorySession = false;
+	get isSessionChanging(): boolean {
+		return this.session.isSessionTransitioning || this.#deletingInMemorySession;
+	}
 	/** Open mode transitions; `mode_changed` waits until the outermost one settles. */
 	#modeChangeHolds = 0;
 	#modeChangeAwaitsSessionTransition = false;
@@ -2948,8 +2953,27 @@ export class InteractiveMode implements InteractiveModeContext {
 						);
 					if (last?.stopReason === "error" && (this.loopNActive || (this.loopModeEnabled && this.loopPrompt))) {
 						this.pauseLoop();
-					} else if (this.onInputCallback) {
-						this.#scheduleLoopAutoSubmit();
+					} else {
+						const origin = this.#loopNOrigin;
+						if (
+							last &&
+							origin &&
+							!this.session.isRunActive &&
+							!this.session.isSessionTransitioning &&
+							!this.#stopLoopNAfterConversationChange()
+						) {
+							// Rewinding behind this reply discards the progress the next item depends on.
+							const reply = this.sessionManager
+								.getBranchView()
+								.findLast(
+									entry =>
+										entry.type === "message" &&
+										entry.message.role === "assistant" &&
+										entry.message.timestamp === last.timestamp,
+								);
+							if (reply) this.#loopNOrigin = { sessionId: origin.sessionId, leafId: reply.id };
+						}
+						if (this.onInputCallback) this.#scheduleLoopAutoSubmit();
 					}
 				}
 				void this.#handleGoalSessionEvent(event);
@@ -3487,6 +3511,13 @@ export class InteractiveMode implements InteractiveModeContext {
 					// drop this tick; the next `agent_end` reschedules.
 					if (this.#isShuttingDown || this.#isAutoSubmitBlocked() || !this.#goalContinuationReady()) return;
 					const fireAutopilot = this.#isAutopilotGoalActive();
+					if (
+						fireAutopilot &&
+						(this.session.isBackgroundCompacting || this.session.compactionSpeculation === "running")
+					) {
+						this.#scheduleGoalContinuation();
+						return;
+					}
 					this.#pendingGoalContinuationTurns++;
 					this.onInputCallback!(
 						this.startPendingSubmission({
@@ -3590,9 +3621,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		const submission = this.startPendingSubmission({
 			text: prompt,
-			...(cycle ? this.#uiHelpers.loopNPromptOptions(cycle) : {}),
+			...(cycle
+				? this.#uiHelpers.loopNPromptOptions(cycle)
+				: { isStillCurrent: () => this.loopModeEnabled && this.loopPrompt === prompt }),
 		});
-		if (cycle) submission.inputSource = "loop";
+		submission.inputSource = "loop";
 		this.onInputCallback(submission);
 	}
 
@@ -3750,18 +3783,20 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/** Pause without exiting: the next submitted prompt becomes the loop prompt and resumes iteration. */
-	pauseLoop(): void {
+	pauseLoop(): boolean {
+		if (!this.loopModeEnabled || this.loopModePaused) return false;
 		// LoopN is a finite sequence: Esc/toggle ends it outright instead of
 		// leaving a paused cycle that a later manual prompt would restart.
 		if (this.loopNActive) {
 			this.disableLoopMode("LoopN stopped.");
-			return;
+			return true;
 		}
 		this.loopPrompt = undefined;
 		this.loopModePaused = true;
 		this.#cancelLoopAutoSubmit();
 		this.#abortLoopCondition();
 		this.#syncLoopModeStatus();
+		return true;
 	}
 
 	async handleLoopCommand(args = ""): Promise<string | undefined> {
@@ -6446,7 +6481,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		input?: ModePromptInput,
 		workModeId?: WorkModeId,
 	): Promise<boolean> {
-		if (this.session.isSessionTransitioning) {
+		if (this.isSessionChanging) {
 			this.showWarning("Wait for the session change to finish before changing work modes.");
 			return false;
 		}
@@ -6627,6 +6662,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					...(!this.session.piMode && { previousTools }),
 					...(workModeId ? { workModeId } : {}),
 				});
+				if (workModeId === "team") await this.sessionManager.ensureOnDisk();
 			}
 			this.showStatus(
 				isDocumentWorkMode(workModeId)
@@ -6652,7 +6688,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	async #exitVibeMode(): Promise<void> {
+	async #exitVibeMode(waitForWorkers = false): Promise<void> {
 		if (!this.vibeModeEnabled) return;
 		const scope = this.#vibeModeOwnerScope;
 		const registry = VibeSessionRegistry.global();
@@ -6672,6 +6708,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (this.session.isStreaming || (this.session.settings.maxContext && this.session.isRetrying))
 				await this.session.abort();
 			killed = await registry.killAll(this.#vibeParentSession(), scope);
+			if (waitForWorkers && scope) await registry.waitForWorkerTeardown(scope);
 			await this.session.deactivateVibeTools(this.#vibeModePreviousTools ?? []);
 			await this.session.setVibeModeState(undefined);
 		});
@@ -8528,36 +8565,47 @@ export class InteractiveMode implements InteractiveModeContext {
 		transition: (beforeReplace: () => Promise<void>) => Promise<void>,
 		deletion?: { file: string | undefined; sessionId: string; confirmed: boolean },
 	): Promise<void> {
-		await this.session.withQueueDrainPaused(async () => {
-			if (this.#vibeModeEntry) await this.#vibeModeEntry.promise;
-			if (
-				deletion?.confirmed &&
-				(this.session.isSessionTransitioning ||
-					this.sessionManager.getSessionId() !== deletion.sessionId ||
-					this.sessionManager.getSessionFile() !== deletion.file)
-			) {
-				this.showWarning("Delete cancelled because the session is changing.");
-				return;
-			}
-			await transition(async () => {
-				await this.prepareSessionSwitch();
-				// The transition can queue behind a concurrent switch after the user confirms.
+		if (this.#deletingInMemorySession) {
+			this.showWarning("Wait for the session change to finish.");
+			return;
+		}
+		const inMemoryDeletion = deletion !== undefined && deletion.file === undefined;
+		using _hold = inMemoryDeletion ? this.#holdModeChanges() : undefined;
+		this.#deletingInMemorySession = inMemoryDeletion;
+		try {
+			await this.session.withQueueDrainPaused(async () => {
+				if (this.#vibeModeEntry) await this.#vibeModeEntry.promise;
 				if (
-					deletion &&
-					(this.sessionManager.getSessionId() !== deletion.sessionId ||
-						this.sessionManager.getSessionFile() !== deletion.file ||
-						(deletion.file && (this.vibeModeEnabled || this.#vibeModeEntry) && !deletion.confirmed))
+					deletion?.confirmed &&
+					(this.session.isSessionTransitioning ||
+						this.sessionManager.getSessionId() !== deletion.sessionId ||
+						this.sessionManager.getSessionFile() !== deletion.file)
 				) {
-					throw new Error("Delete cancelled because the current session or work mode changed.");
+					this.showWarning("Delete cancelled because the session is changing.");
+					return;
 				}
-				const registry = VibeSessionRegistry.global();
-				const scope =
-					this.#vibeModeOwnerScope ??
-					(deletion?.file ? registry.ownerScope(this.#vibeParentSession()) : undefined);
-				await this.#exitVibeMode();
-				if (scope) await registry.waitForWorkerTeardown(scope);
+				await transition(async () => {
+					await this.prepareSessionSwitch();
+					// The transition can queue behind a concurrent switch after the user confirms.
+					if (
+						deletion &&
+						(this.sessionManager.getSessionId() !== deletion.sessionId ||
+							this.sessionManager.getSessionFile() !== deletion.file ||
+							(deletion.file && (this.vibeModeEnabled || this.#vibeModeEntry) && !deletion.confirmed))
+					) {
+						throw new Error("Delete cancelled because the current session or work mode changed.");
+					}
+					const registry = VibeSessionRegistry.global();
+					const scope =
+						this.#vibeModeOwnerScope ??
+						(deletion?.file ? registry.ownerScope(this.#vibeParentSession()) : undefined);
+					await this.#exitVibeMode(inMemoryDeletion);
+					if (scope && !inMemoryDeletion) await registry.waitForWorkerTeardown(scope);
+				});
 			});
-		});
+		} finally {
+			if (inMemoryDeletion) this.#deletingInMemorySession = false;
+		}
 	}
 
 	async handleForkCommand(placement?: "pane" | "window"): Promise<void> {

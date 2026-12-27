@@ -246,23 +246,17 @@ describe("custom session-file registry", () => {
 		}
 	});
 
-	test("registers an offline managed transcript when its bucket is on a different volume", () => {
-		useAgentDir();
+	test("registers an intranet managed transcript for the daemon's same-volume check", () => {
+		const agentDir = useAgentDir();
 		const cwd = makeTempDir("omp-cwd-");
-		const root = getSessionsDir();
-		const file = path.join(root, "mounted", "chat.jsonl");
+		const file = path.join(getSessionsDir(agentDir), "project", "chat.jsonl");
 		writeFile(file, "");
 		const originalOffline = process.env.OMP_OFFLINE;
-		process.env.OMP_OFFLINE = "1";
-		const bucketStat = fs.statSync(path.dirname(file));
-		const mount = vi
-			.spyOn(fs, "statSync")
-			.mockReturnValueOnce(Object.assign(bucketStat, { dev: fs.statSync(root).dev + 1 }));
 		try {
+			process.env.OMP_OFFLINE = "1";
 			expect(writeTerminalBreadcrumb(cwd, file)).toBe(file);
 			expect(readText(markerFor(file))).toBe(file);
 		} finally {
-			mount.mockRestore();
 			if (originalOffline === undefined) delete process.env.OMP_OFFLINE;
 			else process.env.OMP_OFFLINE = originalOffline;
 		}

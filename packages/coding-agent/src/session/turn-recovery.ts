@@ -128,7 +128,7 @@ import { journalJudgmentUsage } from "../judgment";
 import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-stop-classifier";
 import { UsageResetWait } from "./usage-reset-wait";
 import { REQUEST_SIZE_EXCEEDED } from "@oh-my-pi/pi-ai/utils/request-budget";
-import { ContextLimit, kStreamResumeReminder, NO_CONTEXT_ROOM } from "./context-limit";
+import { ContextLimit, kBoundedAnswerReminder, kStreamResumeReminder, NO_CONTEXT_ROOM } from "./context-limit";
 
 import {
 	cfgFeaturesUnexpectedStopDetection,
@@ -771,6 +771,7 @@ export class TurnRecovery {
 
 	/** Resets per-prompt recovery counters and terminal-stop acceptance. */
 	resetForNewPrompt(): void {
+		this.#removeBoundedAnswerReminder();
 		if (this.limit) {
 			this.limit.reset();
 			this.#retryCancelRequested = false;
@@ -849,6 +850,7 @@ export class TurnRecovery {
 			return;
 		}
 		if (message.stopReason !== "error" && message.stopReason !== "aborted") this.limit?.accept();
+		if (message.stopReason === "stop" || message.stopReason === "toolUse") this.#removeBoundedAnswerReminder();
 		// A turn that produced output is forward progress: later history growth is
 		// new, so the next exact full-replay body-read timeout gets its own single
 		// shake-and-retry. Back-to-back timeouts never reach this point, so the
@@ -1074,6 +1076,17 @@ export class TurnRecovery {
 		this.#host.agent.appendMessage(reminder);
 	}
 
+	#hasBoundedAnswerReminder = false;
+
+	#removeBoundedAnswerReminder(): void {
+		if (!this.#hasBoundedAnswerReminder) return;
+		this.#hasBoundedAnswerReminder = false;
+		this.#host.agent.replaceMessages(
+			this.#host.agent.state.messages.filter(message => !(kBoundedAnswerReminder in message)),
+		);
+		this.limit?.removeBoundedAnswerReminder();
+	}
+
 	continueBoundedAnswer(message: AssistantMessage): boolean {
 		if (
 			message.stopReason !== "length" ||
@@ -1088,13 +1101,17 @@ export class TurnRecovery {
 		)
 			return false;
 
+		this.#removeBoundedAnswerReminder();
+		this.#hasBoundedAnswerReminder = true;
 		const buffered = this.#host.textOutput() === "buffered";
-		this.#host.agent.appendMessage({
+		const reminder = {
 			role: "developer",
 			content: [{ type: "text", text: prompt.render(boundedAnswerTemplate, { buffered }) }],
 			attribution: "agent",
 			timestamp: Date.now(),
-		});
+			[kBoundedAnswerReminder]: true,
+		} as const satisfies AgentMessage & { [kBoundedAnswerReminder]: true };
+		this.#host.agent.appendMessage(reminder);
 		this.#host.scheduleAgentContinue({ source: "bounded-answer", generation: this.#host.promptGeneration() });
 		return true;
 	}

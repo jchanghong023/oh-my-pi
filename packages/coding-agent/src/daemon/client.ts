@@ -28,7 +28,14 @@ import { getDotenvProjectDir } from "@oh-my-pi/pi-utils/dotenv-pin";
 import { canSpawnOmpWorkers, resolveCliEntryCmd, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
 import { claimDaemonLaunch, liveHandover, noteLaunchedDaemon, startingDaemon } from "./launch";
-import { canonicalProjectDir, daemonDir, daemonEndpoint, daemonTcpAddress, daemonTokenPath } from "./paths";
+import {
+	canonicalProjectDir,
+	daemonDir,
+	daemonEndpoint,
+	DaemonSocketUnavailableError,
+	daemonTcpAddress,
+	daemonTokenPath,
+} from "./paths";
 import {
 	compareDaemonBuilds,
 	DAEMON_DEFAULT_DIR_ENV,
@@ -798,8 +805,15 @@ class DaemonConnection implements DaemonClient {
 				conn = await dial();
 			} catch (error) {
 				lastError = toError(error);
-				// Starting a daemon cannot make a denied endpoint accessible.
-				if (mode === "probe" || isEacces(lastError) || hasFsCode(lastError, "EPERM")) throw lastError;
+				// Starting a daemon cannot make a missing or denied endpoint available.
+				if (
+					mode === "probe" ||
+					lastError instanceof DaemonSocketUnavailableError ||
+					isEacces(lastError) ||
+					hasFsCode(lastError, "EPERM")
+				) {
+					throw lastError;
+				}
 				if (mode === "start" && (launchCheckedAt === undefined || Date.now() - launchCheckedAt >= RESPAWN_MS)) {
 					// A recent failed start (ours or any other caller's) holds back the next one.
 					const failure = await readStartFailure();

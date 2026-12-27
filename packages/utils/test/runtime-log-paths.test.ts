@@ -194,9 +194,17 @@ describe("runtime log destinations", () => {
 			try {
 				await Bun.write(path.join(sessions,"chat.jsonl"), "{}\\n");
 				for(const service of ["omp","daemon"]) await record(service,"error",service);
-				let warn;
+				let warn, readOnlyOldLog;
 				if(shared !== persistent) {
 					await record("omp","warn","shared");
+					await fs.chmod(shared, 0o500);
+					try {
+						readOnlyOldLog = d.getLogsDir() === persistent && (await d.getRuntimeLogDirs()).includes(shared)
+							? JSON.parse(await Bun.file(path.join(shared, "warn_omp.log")).text()).message
+							: null;
+					} finally {
+						await fs.chmod(shared, 0o700);
+					}
 					await fs.rm(shared,{recursive:true});
 					await Bun.write(shared,"not a directory");
 					await record("omp","warn","fallback");
@@ -209,7 +217,7 @@ describe("runtime log destinations", () => {
 					if((await fs.stat(file)).dev !== dev) throw Error("wrong device");
 					messages.push(JSON.parse(await Bun.file(file).text()).message);
 				}
-				console.log(JSON.stringify({messages,failures,warn,shared:shared!==persistent}));
+				console.log(JSON.stringify({messages,failures,warn,readOnlyOldLog,shared:shared!==persistent}));
 			} finally {
 				const profileRoot = path.dirname(path.dirname(shared));
 				if(shared !== persistent && path.basename(profileRoot)===source.profile) await fs.rm(profileRoot,{recursive:true,force:true});
@@ -217,7 +225,10 @@ describe("runtime log destinations", () => {
 		);
 		expect(actual.messages).toEqual(["omp", "daemon"]);
 		expect(actual.failures).toBe(0);
-		if (actual.shared) expect(actual.warn).toBe("fallback");
+		if (actual.shared) {
+			expect(actual.warn).toBe("fallback");
+			expect(actual.readOnlyOldLog).toBe("shared");
+		}
 	});
 
 	it("reports a late custom-session error after a move without recreating the old project", async () => {

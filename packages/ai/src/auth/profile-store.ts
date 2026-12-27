@@ -37,7 +37,7 @@ function localRows<T extends { id: number }>(rows: T[]): T[] {
 export function profileCredentialStore(
 	local: SqliteAuthCredentialStore,
 	shared: SqliteAuthCredentialStore,
-): AuthCredentialStore {
+): AuthCredentialStore & Pick<SqliteAuthCredentialStore, "mergeAuthCredentials"> {
 	const byId = (id: number) => (id < 0 ? local : shared);
 	const byProvider = (provider: string) => (isProfileLocalCredential(provider) ? local : shared);
 	return {
@@ -84,6 +84,7 @@ export function profileCredentialStore(
 			isProfileLocalCredential(provider)
 				? local.upsertAuthCredential(provider, item).then(localRows)
 				: shared.upsertAuthCredential(provider, item),
+		mergeAuthCredentials: (provider, items) => byProvider(provider).mergeAuthCredentials(provider, items),
 		deleteAuthCredentials: (provider, cause) => byProvider(provider).deleteAuthCredentials(provider, cause),
 		updateAuthCredential: (id, item) => byId(id).updateAuthCredential(Math.abs(id), item),
 		deleteAuthCredential: (id, cause) => byId(id).deleteAuthCredential(Math.abs(id), cause),

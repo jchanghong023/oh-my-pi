@@ -163,11 +163,11 @@ async function loadPipelineOnDevice(
 	dtype: TinyModelDtype,
 ): Promise<WhisperPipeline> {
 	return withSttModelCache(
-		getTinyModelsCacheDir(),
-		dir => isSttModelComplete(spec, sttModelCacheDir(spec, dir), dtype, device),
-		cache_dir =>
+		sttModelCacheDir(spec),
+		dir => isSttModelComplete(spec, dir, dtype, device),
+		dir =>
 			transformers.pipeline(ASR_TASK, spec.repo, {
-				cache_dir,
+				cache_dir: path.resolve(dir, "..", ".."),
 				device,
 				dtype,
 				progress_callback: info => sendProgress(transport, requestId, modelKey, info),

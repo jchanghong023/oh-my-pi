@@ -326,7 +326,11 @@ export function enumeratePythonRuntimes(
 		});
 	}
 
-	for (const systemPath of systemPythonCandidates()) {
+	const systemPaths =
+		fallbackEnv === baseEnv
+			? systemPythonCandidates()
+			: ["python3", "python"].flatMap(command => $whichAll(command, { PATH: fallbackEnv.PATH, cwd }));
+	for (const systemPath of systemPaths) {
 		push({ pythonPath: systemPath, env: { ...fallbackEnv } });
 	}
 
@@ -346,7 +350,17 @@ export function enumerateEvalPythonRuntimes(cwd: string, baseEnv: Record<string,
 
 	// Isolate the automatic managed env, PATH fallbacks, and preset from a stale
 	// venv or PYTHONPATH; the active/project venv keeps its detected environment.
-	const env = { ...baseEnv };
+	const env: Record<string, string | undefined> = { ...baseEnv, PATH: baseEnv.PATH ?? Bun.env.PATH };
+	const venvBin = baseEnv.VIRTUAL_ENV ? path.resolve(cwd, venvBinDir(baseEnv.VIRTUAL_ENV)) : undefined;
+	const condaBin = baseEnv.CONDA_PREFIX ? path.resolve(cwd, baseEnv.CONDA_PREFIX, "bin") : undefined;
+	if (env.PATH !== undefined && (venvBin || condaBin)) {
+		env.PATH = env.PATH.split(path.delimiter)
+			.filter(entry => {
+				const dir = path.resolve(cwd, entry);
+				return dir !== venvBin && dir !== condaBin;
+			})
+			.join(path.delimiter);
+	}
 	delete env.VIRTUAL_ENV;
 	delete env.CONDA_PREFIX;
 	delete env.CONDA_DEFAULT_ENV;
@@ -370,7 +384,7 @@ export function enumerateEvalPythonRuntimes(cwd: string, baseEnv: Record<string,
 		"python3",
 		"python",
 	]) {
-		for (const pythonPath of $whichAll(command, { PATH: baseEnv.PATH })) {
+		for (const pythonPath of $whichAll(command, { PATH: env.PATH, cwd })) {
 			if (seen.has(pythonPath)) continue;
 			seen.add(pythonPath);
 			runtimes.push({ pythonPath, env });

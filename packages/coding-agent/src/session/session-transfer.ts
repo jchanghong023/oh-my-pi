@@ -38,7 +38,7 @@ import { BLOB_HASH_RE, BlobStore } from "./blob-store";
 import type { FileEntry, SessionEntry, SessionHeader } from "./session-entries";
 import { findSessionFiles } from "./session-listing";
 import { loadEntriesFromFile, parseSessionContent, readSessionHeaderId } from "./session-loader";
-import { SessionManager } from "./session-manager";
+import { mintSessionId, SessionManager } from "./session-manager";
 import { FileSessionStorage } from "./session-storage";
 
 /** Archive format version written by {@link packSession} and the only one {@link unpackSession} reads. */
@@ -533,44 +533,52 @@ async function setAside(files: readonly string[]): Promise<AsidePath[]> {
 }
 
 /**
- * Land the journal and every archive artifact before recording arrival. A
- * failure removes what we placed so the caller can restore its backups.
+ * Write attachments before publishing the journal: a short write must not
+ * expose a transcript another process could resume when no daemon is available.
  */
 async function placeSession(
+	sessionFile: string,
+	id: string,
 	open: () => Promise<SessionManager>,
 	arrival: SessionTransferDetails,
 	artifacts: SessionArchiveContents["artifacts"],
 ): Promise<{ sessionFile: string; id: string }> {
-	let placed: string | undefined;
+	// Keep the same lease across close() and cleanup if recording arrival fails.
+	const release = claimSessionOrRefuse(id, sessionFile, "unpack");
+	let published = false;
 	let createdArtifacts: string | undefined;
 	try {
-		const manager = await open();
-		placed = manager.getSessionFile();
-		const id = manager.getSessionId();
-		try {
-			if (!placed) throw new SessionTransferError("Unpacked session has no session file.");
-			if (artifacts.length > 0) {
-				const dir = placed.slice(0, -".jsonl".length);
-				await fs.promises.mkdir(dir);
-				createdArtifacts = dir;
-				for (const [relative, bytes] of artifacts) {
-					const written = await Bun.write(path.join(dir, ...relative.split("/")), bytes);
-					if (written !== bytes.byteLength) {
-						throw new SessionTransferError(
-							`Incomplete artifact ${relative}: wrote ${written} of ${bytes.byteLength} bytes.`,
-						);
-					}
+		if (artifacts.length > 0) {
+			const dir = sessionFile.slice(0, -".jsonl".length);
+			await fs.promises.mkdir(path.dirname(dir), { recursive: true });
+			await fs.promises.mkdir(dir);
+			createdArtifacts = dir;
+			for (const [relative, bytes] of artifacts) {
+				const written = await Bun.write(path.join(dir, ...relative.split("/")), bytes);
+				if (written !== bytes.byteLength) {
+					throw new SessionTransferError(
+						`Incomplete artifact ${relative}: wrote ${written} of ${bytes.byteLength} bytes.`,
+					);
 				}
 			}
+		}
+		const manager = await open();
+		try {
+			if (manager.getSessionFile() !== sessionFile || manager.getSessionId() !== id) {
+				throw new SessionTransferError("Unpacked session could not be published at its destination.");
+			}
+			published = true;
 			await appendTransferNotice(manager, arrival);
 		} finally {
 			await manager.close();
 		}
-		return { sessionFile: placed, id };
+		return { sessionFile, id };
 	} catch (error) {
-		if (placed) await fs.promises.rm(placed, { force: true });
+		if (published) await fs.promises.rm(sessionFile, { force: true });
 		if (createdArtifacts) await fs.promises.rm(createdArtifacts, { recursive: true, force: true });
 		throw error;
+	} finally {
+		release();
 	}
 }
 
@@ -580,7 +588,7 @@ async function placeSession(
  * layout, every blob's sha256) before anything is written. Blobs go into the
  * local blob store. The journal is staged in a temp directory and moved with
  * {@link SessionManager.openRelocated}, which rewrites the header `cwd`.
- * Artifacts are written at the destination before appending an `arrived` marker.
+ * Artifacts are written at the destination before the journal is published.
  *
  * One live copy: local copies of the same session whose entries are a prefix
  * of the incoming ones are replaced (restored if placing fails); if any local
@@ -633,11 +641,18 @@ export async function unpackSession(archivePath: string, options: UnpackSessionO
 		}
 
 		if (diverged) {
+			const forkId = mintSessionId();
+			const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+			const forkFile = path.join(sessionDir, `${timestamp}_${forkId}.jsonl`);
 			const placed = await placeSession(
+				forkFile,
+				forkId,
 				() =>
 					SessionManager.forkFrom(stagedFile, cwd, sessionDir, undefined, {
 						trigger: "transfer",
 						copyArtifacts: false,
+						sessionFile: forkFile,
+						sessionId: forkId,
 					}),
 				arrival,
 				contents.artifacts,
@@ -653,6 +668,8 @@ export async function unpackSession(archivePath: string, options: UnpackSessionO
 			let placed: { sessionFile: string; id: string };
 			try {
 				placed = await placeSession(
+					path.join(sessionDir, path.basename(stagedFile)),
+					id,
 					() => SessionManager.openRelocated(stagedFile, recordedCwd, cwd, sessionDir),
 					arrival,
 					contents.artifacts,

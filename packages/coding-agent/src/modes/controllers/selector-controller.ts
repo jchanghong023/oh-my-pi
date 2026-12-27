@@ -837,6 +837,9 @@ export class SelectorController {
 				extensionRoots: () => this.ctx.session.effectiveExtensionRoots,
 				getSkills: () => this.ctx.session.skills,
 				mcpManager: this.ctx.mcpManager,
+				toggleResearchMcp: this.ctx.session.piMode
+					? (name, enabled) => this.ctx.session.setResearchMcpServerEnabled(name, enabled)
+					: undefined,
 				authStorage: this.ctx.session.modelRegistry.authStorage,
 				eventBus: this.ctx.eventBus,
 				onMcpToolsChanged: tools => this.ctx.session.refreshMCPTools(tools),
@@ -2781,7 +2784,7 @@ export class SelectorController {
 			// API-key entry only stores the key. Discovery separately tells us
 			// whether the service accepted it or could not refresh the roster.
 			const previousDiscovery = registry.getProviderDiscoveryState(credentialProvider);
-			await session.refreshAfterLogin(providerId, identity?.credentialId);
+			const ascendVerification = await session.refreshAfterLogin(providerId, identity?.credentialId);
 			this.ctx.statusLine.refresh();
 			this.ctx.updateEditorBorderColor();
 			if (cancelled) return false;
@@ -2791,13 +2794,11 @@ export class SelectorController {
 			if (identity?.type === "api_key" && (discovery || needsDiscovery)) {
 				const auth = registry.authStorage;
 				if (
-					!discovery ||
-					(needsDiscovery
-						? identity.credentialId === undefined ||
-							discovery.credentialId !== identity.credentialId ||
-							(discovery.source !== "provider" && discovery.error === undefined)
-						: auth.credentials.list(credentialProvider).length !== 1 ||
-							auth.keys.source(credentialProvider)?.kind !== "api_key")
+					needsDiscovery
+						? !ascendVerification || ascendVerification === "unverified"
+						: !discovery ||
+							auth.credentials.list(credentialProvider).length !== 1 ||
+							auth.keys.source(credentialProvider)?.kind !== "api_key"
 				) {
 					this.ctx.present(() =>
 						outcomeLinesView([
@@ -2807,8 +2808,13 @@ export class SelectorController {
 					);
 					return false;
 				}
-				const rejected = discovery.status === "unauthenticated";
-				if (rejected || discovery.status === "unavailable" || discovery.error !== undefined) {
+				const rejected = needsDiscovery
+					? ascendVerification === "rejected"
+					: discovery?.status === "unauthenticated";
+				const unavailable = needsDiscovery
+					? ascendVerification === "unavailable"
+					: discovery?.status === "unavailable" || discovery?.error !== undefined;
+				if (rejected || unavailable) {
 					this.ctx.present(() =>
 						outcomeLinesView([
 							rejected

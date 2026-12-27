@@ -15,6 +15,7 @@
 ### Fixed
 
 - 内网错误日志跟随另行挂载的项目会话目录，移动项目后迟到的日志不再重建旧目录。
+- 共享内存日志目录变为只读时，诊断仍能查看其中的旧日志。工具结果的节省明细保留在个人持久目录，不随共享内存清空。
 - `--` 后的 `--help` 和 `-h` 保留为正文，不会抢先显示帮助或掩盖错误参数。
 - Linux 内网模式自动将本人旧版 0750、0755 缓存目录安全收紧至 0700。
 - Shared model logins honor the default profile's relocated agent directory without moving other profiles' data.

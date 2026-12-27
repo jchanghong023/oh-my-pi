@@ -113,6 +113,39 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 		return new ModelRegistry(authStorage, modelsPath, { fetch });
 	}
 
+	test.skipIf(process.platform !== "win32" || isCompanyOffline())(
+		"Ascend configured discovery refreshes its command-backed key on 401",
+		async () => {
+			await authStorage.oauth.login("ascend", { onAuth: () => {}, onPrompt: async () => "official-test-key" });
+			const tokenFile = file("ascend-token.txt", "stale-test-key");
+			const seen: Array<string | null> = [];
+			const baseUrl = "https://ascend-gateway.example.invalid/v1";
+			const registry = registryWith(
+				{
+					ascend: {
+						api: "openai-completions",
+						baseUrl,
+						apiKey: tokenCommand(tokenFile),
+						discovery: { type: "openai-models-list" },
+					},
+				},
+				async (url, init) => {
+					expect(String(url)).toBe(`${baseUrl}/models`);
+					const key = new Headers(init?.headers).get("authorization");
+					seen.push(key);
+					if (key === "Bearer stale-test-key") {
+						fs.writeFileSync(tokenFile, "fresh-test-key");
+						return new Response(null, { status: 401 });
+					}
+					return Response.json({ data: [{ id: "ascend-gateway-model" }] });
+				},
+			);
+			await registry.refreshProvider("ascend", "online");
+			expect(seen).toEqual(["Bearer stale-test-key", "Bearer fresh-test-key"]);
+			expect(registry.find("ascend", "ascend-gateway-model")).toBeDefined();
+		},
+	);
+
 	/** Registry with a `custom-proxy/custom-model` openai-completions provider, plus `extra` provider fields. */
 	function proxy(extra: object): { registry: ModelRegistry; model: Model } {
 		const registry = registryWith({

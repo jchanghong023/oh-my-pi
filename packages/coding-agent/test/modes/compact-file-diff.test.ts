@@ -31,12 +31,13 @@ function makeDiff(
 	messages: readonly AgentMessage[] = [],
 	updates: readonly ToolExecutionUpdateEvent[] = [],
 	sessionManager = SessionManager.inMemory(process.cwd()),
-	focus?: { node?: UiNode },
+	focus?: { node?: UiNode; agentId?: string },
 	expandKey: () => string = () => "Ctrl+O",
 ): CompactFileDiff {
 	const field = new UiNode("editor", {});
 	const ctx: CompactDiffContext = {
 		displayMode: "compact",
+		focusedAgentId: focus?.agentId,
 		viewSession: {
 			sessionManager,
 			agent: { state: { messages } },
@@ -869,7 +870,32 @@ describe("CompactFileDiff live rendering", () => {
 		expect(text(live)).not.toMatch(/\+\d+\/-\d+/);
 	});
 
-	it("restores a confirmed local URL write as submitted text", () => {
+	it("labels the known line counts when a command changed other files outside the preview", async () => {
+		initTheme();
+		const messages: AgentMessage[] = [{ role: "user", content: "Make changes", timestamp: 1 }];
+		const diff = makeDiff(() => 1, messages);
+		const event = {
+			type: "tool_execution_end" as const,
+			toolCallId: "batch-edit",
+			toolName: "bash",
+			result: {
+				content: [],
+				details: {
+					changes: [await fileChangeDispatch("known.ts", "old\n", "new\n")],
+					changesOmitted: 3,
+				},
+			},
+			isError: false,
+		};
+		deliver(diff, event);
+		const expected = "已预览 1 项 · 文件记录省略 3 项 · 修改 1 +1/-1（部分统计）";
+		expect(text(diff)).toContain(expected);
+		messages.push(resultMessage(event, 2));
+		diff.restore(messages);
+		expect(text(diff)).toContain(expected);
+	});
+
+	it.each(["user", "agent"] as const)("restores a recorded write from a %s prompt as submitted text", attribution => {
 		initTheme();
 		const session = SessionManager.inMemory(process.cwd());
 		const name = "local://notes.md";
@@ -877,8 +903,9 @@ describe("CompactFileDiff live rendering", () => {
 			getSessionId: () => session.getSessionId(),
 			getArtifactsDir: () => session.getArtifactsDir(),
 		});
-		const messages: AgentMessage[] = [{ role: "user", content: "Save notes", timestamp: 1 }];
-		const replay = makeDiff(() => 10, messages, [], session);
+		const messages: AgentMessage[] = [{ role: "user", attribution, content: "Save notes", timestamp: 1 }];
+		const worker = attribution === "agent" ? { agentId: "worker" } : undefined;
+		const replay = makeDiff(() => 10, messages, [], session, worker);
 		const write = {
 			...editEvent("old-write", target),
 			toolName: "write",

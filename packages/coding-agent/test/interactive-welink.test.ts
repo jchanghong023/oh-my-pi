@@ -1106,7 +1106,7 @@ describe("WeLink while main waits on background work", () => {
 			h.mode.yellowChat!.command("on");
 			const sent = () => send.mock.calls.map(call => call[3]);
 			const gate = Promise.withResolvers<string>();
-			jobs.register("bash", "background job", () => gate.promise, { ownerId: "Main" });
+			const job = jobs.register("bash", "background job", () => gate.promise, { ownerId: "Main" });
 			try {
 				await h.session.prompt("Start work");
 				await h.term.waitFor(() => h.mode.eventController.isAwaitingAsyncWork());
@@ -1121,15 +1121,19 @@ describe("WeLink while main waits on background work", () => {
 				expect(sent()).toEqual(["Waiting for the job", "Still waiting"]);
 				if (stop === "Esc") h.term.press("escape");
 				else {
-					const result = await new YellowCommands(["test"]).run(
-						h.mode,
-						{ id: 1, time: 0, text: stop, files: "" },
-						false,
-						() => true,
-					);
-					expect(result).toContain("已停止等待");
+					await h.mode.handleLoopCommand("repeat the task");
+					const commands = new YellowCommands(["test"]);
+					const runStop = () => commands.run(h.mode, { id: 1, time: 0, text: stop, files: "" }, false, () => true);
+					vi.spyOn(h.session, "abort").mockRejectedValueOnce(new Error("test: wait interruption failed"));
+					const failed = await runStop();
+					expect(failed).toContain("未能停止等待");
+					expect(failed).toContain("已暂停循环");
+					expect(h.mode.statusLine.facts().loop?.state).toBe("paused");
+					expect(h.mode.eventController.isAwaitingAsyncWork()).toBe(true);
+					expect(await runStop()).toContain("已停止等待");
 				}
 				await h.term.waitFor(() => !h.session.isRunActive);
+				expect(jobs.getJob(job)?.status).toBe("running");
 				gate.resolve("finished");
 				await jobs.waitForAll();
 				await jobs.drainDeliveries();

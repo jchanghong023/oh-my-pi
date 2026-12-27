@@ -285,6 +285,7 @@ import { PersistentThinking } from "./session/persistent-thinking";
 import {
 	type CustomMessage,
 	convertToLlm,
+	keepPiReplayMessage,
 	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
 	replaceLlmImagesWithText,
 	USER_INTERRUPT_LABEL,
@@ -534,7 +535,7 @@ import {
 	sessionModelPresetThinkingLevel,
 	startupSessionModelPreset,
 } from "./config/model-presets";
-import { cfgEditRecoverInlineEdits } from "./edit/settings";
+import { cfgEditMode, cfgEditRecoverInlineEdits } from "./edit/settings";
 import { cfgGoalEnabled } from "./goals/settings";
 import {
 	cfgImagesEvictionStep,
@@ -1461,12 +1462,13 @@ export async function loadCliExtensionProviders(
  */
 export async function discoverSkills(
 	cwd?: string,
-	_agentDir?: string,
+	agentDir?: string,
 	settings?: SkillsSettings & Pick<LoadSkillsOptions, "disabledExtensions">,
 ): Promise<{ skills: Skill[]; warnings: SkillWarning[] }> {
 	return await loadSkillsInternal({
 		...settings,
 		cwd: cwd ?? getProjectDir(),
+		agentDir,
 	});
 }
 
@@ -3532,6 +3534,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						const manager = new MCPManager(sessionManager.getCwd(), undefined, mcpIdleStopMs);
 						researchMcpManager = manager;
 						manager.setAuthStorage(authStorage);
+						manager.setResearchSettings(settings);
 						research = scopeMCPManager(manager, mcpServers);
 						initialMcpDiscovery = manager
 							.discoverAndConnect({
@@ -5634,13 +5637,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Read both dynamically so a `/model` switch or setting change takes
 		// effect on the next turn.
 		const convertToLlmWithBlockImages = (messages: AgentMessage[], reader: Model | undefined): Message[] => {
-			const replay = options.piMode
-				? messages.filter(
-						message =>
-							message.role !== "custom" ||
-							(message.customType !== "skill-notice" && message.customType !== "skillful-notice"),
-					)
-				: messages;
+			const replay = options.piMode ? messages.filter(keepPiReplayMessage) : messages;
 			const converted = convertToLlm(replay, reader, secrets.obfuscator);
 			if (cfgImagesBlockImages.get(settings)) {
 				return replaceLlmImagesWithText(converted, "Image reading is disabled.");
@@ -6609,13 +6606,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 								tools.push(
 									nativeToolsByName.get("read") ?? new ReadTool(toolSession),
 									nativeToolsByName.get("write") ?? new WriteTool(toolSession),
-									nativeToolsByName.get("edit") ?? new EditTool(toolSession),
 								);
+								if (cfgEditMode.get(settings) !== "none") {
+									tools.push(nativeToolsByName.get("edit") ?? new EditTool(toolSession));
+								}
 							}
 							return tools;
 						}
 					: undefined,
 			builtInToolNames: builtInRegistryToolNames,
+			onToolBuiltInChanged: (name, builtIn) => {
+				if (builtIn) builtInRegistryToolNames.add(name);
+				else builtInRegistryToolNames.delete(name);
+			},
 			hasNativeTool: name => extensionRunner.hasNativeTool(name),
 			mcpManagerToolNames: initialMcpManagerToolNames,
 			transformContext,
@@ -6674,6 +6677,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				await (ownedMcpManager ?? researchMcpManager)?.disconnectAll();
 			},
 			reloadOwnedMcpServers,
+			setResearchMcpServerEnabled: async (name, enabled) => {
+				await researchMcpManager?.setResearchServerEnabled(name, enabled);
+			},
 			ttsrManager,
 			secrets,
 			agentId: resolvedAgentId,
@@ -6841,11 +6847,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (!wrapped) return Promise.resolve();
 			const name = registered.definition.name;
 			const liveTool = new ExtensionToolWrapper(wrapToolWithMetaNotice(wrapped), extensionRunner);
+			const explicitlyRequested = explicitlyRequestedToolNameSet?.has(name) === true;
+			const deactivate =
+				(registered.definition.defaultInactive || registered.definition.hidden) && !explicitlyRequested;
 			// Capture ordinary extension precedence while the listener observes this exact registration.
 			// A later same-name registration may replace the extension map before serialized activation runs.
 			const isEffectiveRegistrant = extensionRunner.getRegisteredTool(name) === registered;
 			const activation = session.runToolRegistryMutation(async () => {
 				activationSignal.throwIfAborted();
+				if (
+					isEffectiveRegistrant &&
+					!session.hasRpcHostTool(name) &&
+					!sdkCustomToolNames.has(name) &&
+					session.setDisplacedDocumentTool(name, liveTool, false, deactivate)
+				) {
+					return;
+				}
 				const existingTool = toolRegistry.get(name);
 				const previousExtensionMcpTool = session.getExtensionMCPTool(name);
 				const wasMcpManagerTool = session.hasMCPManagerTool(name);
@@ -6867,18 +6884,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 				const enabled = session.getEnabledToolNames();
 				const alreadyEnabled = enabled.includes(name);
-				const explicitlyRequested = explicitlyRequestedToolNameSet?.has(name) === true;
 				const mounted = session.getMountedToolCommandNames();
 				const wasBuiltIn = builtInRegistryToolNames.has(name);
 				// Restricted callers own the active list: an admitted late tool joins the
 				// registry but activates only when named or already enabled.
 				const activates = !restrictToolNames || explicitlyRequested || alreadyEnabled;
 				toolRegistry.set(name, liveTool);
-				builtInRegistryToolNames.delete(name);
 				session.setToolBuiltIn(name, false);
 				session.setExtensionMCPTool(name, liveTool);
 				try {
-					if ((registered.definition.defaultInactive || registered.definition.hidden) && !explicitlyRequested) {
+					if (deactivate) {
 						if (!alreadyEnabled) return;
 						await session.setActiveToolPresentation(
 							enabled.filter(enabledName => enabledName !== name),
@@ -6915,7 +6930,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					} else {
 						toolRegistry.delete(name);
 					}
-					if (wasBuiltIn) builtInRegistryToolNames.add(name);
 					session.setToolBuiltIn(name, wasBuiltIn);
 					session.setExtensionMCPTool(name, previousExtensionMcpTool);
 					session.setMCPManagerTool(name, wasMcpManagerTool);
@@ -6941,12 +6955,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			await session.runToolRegistryMutation(async () => {
 				session.setExtensionMCPTool(name, undefined);
 				if (session.hasRpcHostTool(name) || sdkCustomToolNames.has(name) || session.hasMCPManagerTool(name)) return;
+				const native = nativeToolsByName.get(name);
+				const restored = native && new ExtensionToolWrapper(native, extensionRunner);
+				if (session.setDisplacedDocumentTool(name, restored, native !== undefined)) return;
 				const enabledTools = session.getEnabledToolNames();
 				const mounted = session.getMountedToolCommandNames();
-				const native = nativeToolsByName.get(name);
-				if (native) {
-					toolRegistry.set(name, new ExtensionToolWrapper(native, extensionRunner));
-					builtInRegistryToolNames.add(name);
+				if (restored) {
+					toolRegistry.set(name, restored);
 					session.setToolBuiltIn(name, true);
 					await session.setActiveToolPresentation(enabledTools, mounted);
 					return;
@@ -7456,19 +7471,28 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (enableLsp && options.hasUI) {
 			const startupLspServers: LspStartupServerInfo[] = [];
 			lspServers = startupLspServers;
+			let startupLspCwd: string | undefined;
 			let lspWarmupStarted = false;
 			const updateLspStartup = () => {
-				if (lspWarmupStarted || !cfgLspEnabled.get(settings)) return;
+				if (!cfgLspEnabled.get(settings)) return;
+				const lspCwd = sessionManager.getCwd();
+				if (startupLspCwd !== lspCwd) {
+					startupLspCwd = lspCwd;
+					startupLspServers.length = 0;
+					lspWarmupStarted = false;
+				}
+				if (lspWarmupStarted) return;
 				const lspSourcePolicy = cfgOperatorLspSources.get(settings);
 				if (startupLspServers.length === 0) {
-					startupLspServers.push(...discoverStartupLspServers(cwd, lspSourcePolicy, "available"));
+					startupLspServers.push(...discoverStartupLspServers(lspCwd, lspSourcePolicy, "available"));
 				}
 				if (cfgLspLazy.get(settings) || startupLspServers.length === 0) return;
 				lspWarmupStarted = true;
 				for (const server of startupLspServers) server.status = "connecting";
 				void (async () => {
 					try {
-						const result = await logger.time("warmupLspServers", warmupLspServers, cwd, lspSourcePolicy);
+						const result = await logger.time("warmupLspServers", warmupLspServers, lspCwd, lspSourcePolicy);
+						if (sessionManager.getCwd() !== lspCwd) return;
 						const serversByName = new Map(result.servers.map(server => [server.name, server] as const));
 						for (const server of startupLspServers) {
 							const next = serversByName.get(server.name);
@@ -7484,7 +7508,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						if (!cfgStartupQuiet.get(settings)) eventBus.emit(LSP_STARTUP_EVENT_CHANNEL, event);
 					} catch (error) {
 						const errorMessage = error instanceof Error ? error.message : String(error);
-						logger.warn("LSP server warmup failed", { cwd, error: errorMessage });
+						logger.warn("LSP server warmup failed", { cwd: lspCwd, error: errorMessage });
+						if (sessionManager.getCwd() !== lspCwd) return;
 						for (const server of startupLspServers) {
 							server.status = "error";
 							server.error = errorMessage;
@@ -7741,6 +7766,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (owningSession.isDisposed) return;
 				await owningSession.refreshMCPTools(ownedMCPManager.getTools());
 			});
+		} else if (toolSession.researchMCP && !options.mcpManager) {
+			cfgMcpEnableProjectConfig.listen(session, enabled => researchMcpManager?.reconcileProjectConfig(enabled));
 		}
 
 		if (ownedMcpManager && !deferMCPDiscoveryForUI) {

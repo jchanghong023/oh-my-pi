@@ -469,6 +469,7 @@ export async function submitInteractiveInput(
 				optimistic: true,
 				propagateErrors: true,
 				followUps: input.followUps,
+				isStillCurrent: input.isStillCurrent,
 			});
 		} else {
 			let forwarded = false;

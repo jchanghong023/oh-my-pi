@@ -2597,7 +2597,7 @@ export interface BuildDownloadOptions {
 	fetchImpl?: Fetch;
 	applyPatch?: BinaryPatchApplier;
 	onProgress?: UpdateProgressListener;
-	cnb?: { updatedAt: Date; validateVersion?: (version: string) => void };
+	cnb?: { updatedAt: Date; releaseIdentity: string; validateVersion?: (version: string) => void };
 }
 
 function startBinaryUpdateCancellation() {
@@ -2732,6 +2732,29 @@ async function downloadBuild(
 	}
 }
 
+async function stampCnbCandidate(
+	tempPath: string,
+	{ updatedAt, releaseIdentity }: NonNullable<BuildDownloadOptions["cnb"]>,
+	signal: AbortSignal,
+): Promise<void> {
+	if (process.platform === "win32") {
+		// Use the same alternate data stream as install.ps1. It moves with
+		// the verified executable, and does not survive replacing that file.
+		try {
+			await fs.promises.writeFile(`${tempPath}:OmpCnbRelease`, `${releaseIdentity}\n`);
+		} catch {
+			console.log(
+				chalk.yellow(`Could not record the CNB release on ${tempPath}; the installer will verify its contents instead.`),
+			);
+		}
+	}
+	await retryUpdateStep(
+		`Could not set the release timestamp on ${tempPath}`,
+		() => fs.promises.utimes(tempPath, updatedAt, updatedAt),
+		signal,
+	);
+}
+
 /**
  * Install the answered build at `targetPath`, replacing an existing file. The
  * existing file is the patch base when it is the build the patch starts from.
@@ -2742,11 +2765,13 @@ export async function updateViaBinaryAt(
 	options: BuildDownloadOptions & {
 		/** Refuse replacement unless the existing path is a non-script OMP executable. */
 		validateExistingTarget?: boolean;
+		/** A regular update must still be newer when it holds the target lock. */
+		recheckCnbOffer?: Pick<UpdateRequest, "force">;
 		verifyInstalledVersion?: typeof verifyInstalledVersion;
 		/** Overrides the Windows confirmation/termination steps (used by tests). */
 		forceTerminate?: ForceTerminateSteps;
 	} = {},
-): Promise<string> {
+): Promise<string | undefined> {
 	if (options.validateExistingTarget) await validateExistingUpdateTarget(targetPath);
 	// Unique per attempt so two overlapping `omp update` runs never share a temp
 	// or backup path. A fixed temp name (`<binary>.new`) let the second run's
@@ -2772,21 +2797,22 @@ export async function updateViaBinaryAt(
 			options,
 			signal,
 		);
-		options.onProgress?.({ phase: "installing", version });
 		lock = await retryUpdateStep(
 			`Could not lock ${targetPath}`,
 			() => acquireFileLock(targetPath, { signal }),
 			signal,
 		);
-		console.log(chalk.dim("Installing update..."));
-		const updatedAt = options.cnb?.updatedAt;
-		if (updatedAt) {
-			await retryUpdateStep(
-				`Could not set the release timestamp on ${tempPath}`,
-				() => fs.promises.utimes(tempPath, updatedAt, updatedAt),
-				signal,
-			);
+		if (options.cnb && options.recheckCnbOffer && process.platform === "linux") {
+			const comparison = options.cnb.updatedAt.getTime() - (await cnbInstalledTime(targetPath));
+			if (comparison < 0 || (comparison === 0 && !options.recheckCnbOffer.force)) {
+				await unlinkIfExists(tempPath);
+				console.log(chalk.green("Already up to date: another update installed this or a newer attachment."));
+				return undefined;
+			}
 		}
+		options.onProgress?.({ phase: "installing", version });
+		console.log(chalk.dim("Installing update..."));
+		if (options.cnb) await stampCnbCandidate(tempPath, options.cnb, signal);
 		verification = await replaceBinaryForUpdate({
 			targetPath,
 			tempPath,
@@ -2878,14 +2904,7 @@ export async function updateViaShimTakeover(
 		options.onProgress?.({ phase: "installing", version });
 		lock = await retryUpdateStep(`Could not lock ${exePath}`, () => acquireFileLock(exePath, { signal }), signal);
 		console.log(chalk.dim(`Installing ${APP_NAME}.exe beside the script launcher...`));
-		const updatedAt = options.cnb?.updatedAt;
-		if (updatedAt) {
-			await retryUpdateStep(
-				`Could not set the release timestamp on ${tempPath}`,
-				() => fs.promises.utimes(tempPath, updatedAt, updatedAt),
-				signal,
-			);
-		}
+		if (options.cnb) await stampCnbCandidate(tempPath, options.cnb, signal);
 		const verify = options.verifyBinary ?? verifyBinaryAtPath;
 		verification = await replaceBinaryForUpdate({
 			targetPath: exePath,
@@ -3083,16 +3102,18 @@ function announceOffer(version: string, request: UpdateRequest, currentVersion: 
 	return true;
 }
 
-/**
- * Compare the selected asset with the executable's on-disk modification time.
- * CNB timestamps have second precision. Force can reinstall the same build.
- */
+/** Round the executable's modification time to CNB's second precision. */
+async function cnbInstalledTime(targetPath: string): Promise<number> {
+	return Math.floor((await fs.promises.stat(targetPath)).mtimeMs / 1000) * 1000;
+}
+
+/** Compare the asset with the executable's on-disk time; force allows an equal timestamp. */
 async function announceCnbOffer(
 	updatedAt: Date,
 	targetPath: string | undefined,
 	request: UpdateRequest,
 ): Promise<boolean> {
-	const localTime = targetPath ? Math.floor((await fs.promises.stat(targetPath)).mtimeMs / 1000) * 1000 : -Infinity;
+	const localTime = targetPath ? await cnbInstalledTime(targetPath) : -Infinity;
 	const comparison = updatedAt.getTime() - localTime;
 	const published = formatCnbPublishedTime(updatedAt);
 	if (comparison < 0 || (comparison === 0 && !request.force)) {
@@ -3168,7 +3189,11 @@ function standaloneBuildDownload(
 		build,
 		downloadOptions: {
 			fetchImpl,
-			cnb: { updatedAt: candidate.release.updatedAt, validateVersion },
+			cnb: {
+				updatedAt: candidate.release.updatedAt,
+				releaseIdentity: `${candidate.release.releaseUrl}/tags/${encodeURIComponent(candidate.release.tag)}`,
+				validateVersion,
+			},
 		},
 	};
 }
@@ -3179,10 +3204,11 @@ async function installStandaloneBuild(
 	candidate: StandaloneCandidate,
 	options: BuildDownloadOptions & {
 		validateExistingTarget?: boolean;
+		recheckCnbOffer?: Pick<UpdateRequest, "force">;
 		verifyInstalledVersion?: typeof verifyInstalledVersion;
 	},
 	validateVersion?: (version: string) => void,
-): Promise<string> {
+): Promise<string | undefined> {
 	const { build, downloadOptions } = standaloneBuildDownload(candidate, validateVersion);
 	return await updateViaBinaryAt(targetPath, build, { ...options, ...downloadOptions });
 }
@@ -3222,18 +3248,19 @@ async function runBinaryUpdate(
 			? { kind: "available", updatedAt: candidate.release.updatedAt.toISOString() }
 			: { kind: "available", version: candidate.build.version };
 
-	let version: string;
+	let version: string | undefined;
 	try {
 		if (!target) throw targetError;
 		version = await installStandaloneBuild(target.path, candidate, {
 			validateExistingTarget: target.validateExistingTarget,
+			recheckCnbOffer: request,
 			onProgress: request.onProgress,
 		});
 		if (request.persistChannel) persistChannel(request.channel);
 	} catch (err) {
 		throw updateError("Update failed", err);
 	}
-	return { kind: "installed", version };
+	return version === undefined ? { kind: "current" } : { kind: "installed", version };
 }
 
 /**
@@ -3251,7 +3278,7 @@ async function updateToStandaloneBinary(
 	manager: "bun" | "npm",
 	release: ReleaseInfo,
 	request: UpdateRequest,
-): Promise<string> {
+): Promise<string | undefined> {
 	const { channel, onProgress } = request;
 	const target = await resolveUpdateTarget({ allowPackageManagers: false, omp: await resolveEffectiveOmp() });
 	const candidate = await checkStandaloneBuild(
@@ -3284,7 +3311,7 @@ async function updateToStandaloneBinary(
 			},
 			validateVersion,
 		);
-		if (target.replacesSymlink) console.log(chalk.yellow(unmanaged));
+		if (version !== undefined && target.replacesSymlink) console.log(chalk.yellow(unmanaged));
 		return version;
 	}
 	// Without package-manager routing only a Windows script launcher resolves
@@ -3319,7 +3346,7 @@ async function runManagedUpdate(
 	}
 	if (request.check) return { kind: "available", version: release.version };
 
-	let installed = release.version;
+	let installed: string | undefined = release.version;
 	try {
 		if (!target) throw targetError;
 		if (
@@ -3357,7 +3384,7 @@ async function runManagedUpdate(
 	} catch (err) {
 		throw updateError("Update failed", err);
 	}
-	return { kind: "installed", version: installed };
+	return installed === undefined ? { kind: "current" } : { kind: "installed", version: installed };
 }
 
 /**

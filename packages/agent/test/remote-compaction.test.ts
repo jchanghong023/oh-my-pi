@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import type { ServerWebSocket } from "bun";
 import { ThinkingLevel, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import { rejectOversize, type RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
+import { rejectOversize, REQUEST_BODY_LIMIT, type RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import {
 	type CompactionPreparation,
 	compact,
@@ -2090,6 +2090,49 @@ describe("requestCompactionV2Streaming", () => {
 		);
 		expect(result.summary).toContain("Order 417 remains.");
 		expect(attempts).toBe(1);
+	});
+
+	test("a byte-refused text summary folds smaller windows when no compress role is available", async () => {
+		const model = makeModel("openai-responses", { remoteCompaction: { enabled: false } });
+		const messages = [
+			{ role: "user" as const, content: `First proposal: ${" log".repeat(14_000)}`, timestamp: 1 },
+			{ role: "user" as const, content: `Second proposal: ${" data".repeat(12_000)}`, timestamp: 2 },
+			...Array.from({ length: 5 }, (_, index) => ({
+				role: "user" as const,
+				content: `Follow-up ${index + 1}.`,
+				timestamp: index + 3,
+			})),
+		];
+		const original = structuredClone(messages);
+		const accepted: string[] = [];
+		const result = await compact(
+			v2Preparation({
+				messagesToSummarize: messages,
+				settings: { enabled: true, keepRecentTokens: 20000, remoteEnabled: false },
+			}),
+			model,
+			"test-key",
+			undefined,
+			undefined,
+			{
+				requestBudget: { httpOnly: true },
+				completeImpl: async (_model, context, options) => {
+					const body = JSON.stringify(context);
+					const bytes = Buffer.byteLength(body);
+					if (bytes > REQUEST_BODY_LIMIT) return rejectOversize(options!.requestBudget!, bytes, false);
+					accepted.push(body);
+					const text = body.includes("Second proposal:") ? "Both proposals reviewed." : "First proposal reviewed.";
+					return assistantMsg([{ type: "text", text }], { stopReason: "stop" });
+				},
+			},
+		);
+		expect(accepted[0]).toContain("First proposal:");
+		expect(accepted[0]).not.toContain("Second proposal:");
+		expect(accepted[1]).toContain("Second proposal:");
+		expect(accepted[1]).toContain("First proposal reviewed.");
+		expect(accepted[1]).toContain("Follow-up 5.");
+		expect(result.summary).toContain("Both proposals reviewed.");
+		expect(messages).toEqual(original);
 	});
 
 	test("local summarization fallback under isolateCompactionTransport passes cursorRole=fork and preferWebsockets=false", async () => {

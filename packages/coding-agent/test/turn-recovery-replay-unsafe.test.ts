@@ -227,6 +227,23 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		},
 	);
 
+	it("replaces a truncated-answer reminder on truncation and removes it after the answer finishes", async () => {
+		const first = msg([TEXT], { stopReason: "length" });
+		const host = createHost(model, { messages: [first] });
+		const recovery = new TurnRecovery(host);
+		expect(recovery.continueBoundedAnswer(first)).toBe(true);
+
+		const second = msg([TEXT], { stopReason: "length" });
+		host.agent.appendMessage(second);
+		expect(recovery.continueBoundedAnswer(second)).toBe(true);
+		expect(host.agent.state.messages.map(message => message.role)).toEqual(["assistant", "assistant", "developer"]);
+
+		const complete = msg([TEXT], { stopReason: "stop" });
+		host.agent.appendMessage(complete);
+		await recovery.onAssistantSettledSuccessfully(complete);
+		expect(host.agent.state.messages).toEqual([first, second, complete]);
+	});
+
 	describe("fallback application races", () => {
 		function fallbackSetup(blockOn: "reconcile" | "event") {
 			const state = {

@@ -158,8 +158,10 @@ interface RevivingAgent {
 }
 
 interface ReopeningAgent {
-	/** The killed ref being reopened. */
+	/** The exact generation currently being reopened, before or after replacing the tombstone. */
 	ref: AgentRef;
+	/** Scoped shutdown can revoke a reopen while an independent kill drains. */
+	cancelled?: boolean;
 	/** Resolves to the fresh `parked` generation. */
 	promise: Promise<AgentRef>;
 }
@@ -534,7 +536,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * - its transcript cannot be revived (no reviver, no session contract, workspace gone).
 	 */
 	async ensureLive(id: string): Promise<AgentSessionHandle> {
-		let ref = this.#registry.get(id);
+		const ref = this.#registry.get(id);
 		if (!ref) {
 			throw new Error(
 				`Unknown agent "${id}" — it was never registered or has been released. If a transcript exists, read history://${id}.`,
@@ -569,10 +571,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			}
 		}
 
-		if (ref.status === "aborted") {
-			ref = await this.#reopen(id, ref);
-			if (this.#registry.get(id) !== ref) throw new Error(`Agent "${id}" changed while reopening its transcript.`);
-		}
+		if (ref.status === "aborted" || this.#reopens.get(id)?.ref === ref) return this.#reopen(id, ref);
+		return this.#ensureRevived(id, ref);
+	}
+
+	async #ensureRevived(id: string, ref: AgentRef): Promise<AgentSessionHandle> {
 		// A revive attaches its session before it finishes initializing it: join the revive rather
 		// than hand out a session whose extensions have not re-registered their tools yet.
 		const inflight = this.#revivals.get(id);
@@ -594,13 +597,20 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * persisted factory first: a transcript nothing can revive stays killed.
 	 * Concurrent calls for the same killed ref share one reopen.
 	 */
-	async #reopen(id: string, killed: AgentRef): Promise<AgentRef> {
-		const inflight = this.#reopens.get(id);
-		if (inflight?.ref === killed) return inflight.promise;
-		const pending: ReopeningAgent = { ref: killed, promise: this.#reopenKilled(id, killed) };
-		this.#reopens.set(id, pending);
+	async #reopen(id: string, expected: AgentRef): Promise<AgentSessionHandle> {
+		let pending = this.#reopens.get(id);
+		if (pending?.ref !== expected) {
+			pending = { ref: expected, promise: this.#reopenKilled(id, expected) };
+			this.#reopens.set(id, pending);
+		}
 		try {
-			return await pending.promise;
+			const ref = await pending.promise;
+			if (pending.cancelled || this.#registry.get(id) !== ref || this.#releasing.get(ref)?.removals) {
+				throw new Error(`Agent "${id}" changed while reopening its transcript.`);
+			}
+			// Register the revival before releasing the reopen entry, so root shutdown
+			// can find the exact ref throughout the handoff.
+			return this.#ensureRevived(id, ref);
 		} finally {
 			if (this.#reopens.get(id) === pending) this.#reopens.delete(id);
 		}
@@ -638,8 +648,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				`Agent "${id}" was killed and cannot be resumed: ${reviver.refused}. Its transcript remains readable at history://${id}.`,
 			);
 		}
+		const pending = this.#reopens.get(id);
+		if (pending?.ref !== killed || pending.cancelled || this.#releasing.has(killed)) {
+			throw new Error(`Agent "${id}" changed while its transcript was being checked.`);
+		}
 		const reopened = this.#registry.reopen(id, killed);
 		if (!reopened) throw new Error(`Agent "${id}" changed while its transcript was being checked.`);
+		pending.ref = reopened;
 		await removeAgentTombstone(reopened, sessionFile);
 		return reopened;
 	}
@@ -839,7 +854,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		if (!options?.tombstone) this.#registry.unregister(id, ref);
 	}
 
-	/** Release only the adopted, parking, or reviving agents of these conversations. Main-thread owner only. */
+	/** Release only the adopted, parking, reopening, or reviving agents of these conversations. Main-thread owner only. */
 	async releaseRootSessions(rootSessionIds: ReadonlySet<string>): Promise<void> {
 		await this.#releaseForShutdown(Date.now() + AGENT_RELEASE_GRACE_MS, rootSessionIds);
 	}
@@ -863,10 +878,19 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			return rootSessionIds === undefined || (rootId !== undefined && rootSessionIds.has(rootId));
 		};
 		const sources =
-			rootSessionIds === undefined ? [this.#adopted, this.#parks] : [this.#adopted, this.#parks, this.#revivals];
+			rootSessionIds === undefined
+				? [this.#adopted, this.#parks]
+				: [this.#adopted, this.#parks, this.#revivals];
 		for (const source of sources) {
 			for (const { ref } of source.values()) {
 				if (matchesRoot(ref)) refs.add(ref);
+			}
+		}
+		if (rootSessionIds !== undefined) {
+			for (const reopen of this.#reopens.values()) {
+				if (!matchesRoot(reopen.ref)) continue;
+				reopen.cancelled = true;
+				refs.add(reopen.ref);
 			}
 		}
 		// A release already in flight deleted its adoption before awaiting dispose/onRelease;

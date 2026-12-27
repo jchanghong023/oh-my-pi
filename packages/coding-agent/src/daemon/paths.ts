@@ -11,6 +11,12 @@ export function daemonDir(): string {
 	return process.env[DAEMON_DIR_ENV] || process.env[DAEMON_DEFAULT_DIR_ENV] || getDaemonDir();
 }
 
+export class DaemonSocketUnavailableError extends Error {
+	constructor() {
+		super("OMP daemon socket path is too long and private shared memory is unavailable");
+	}
+}
+
 function localEndpoint(name: "daemon" | "touch"): string {
 	const dir = path.resolve(daemonDir());
 	const normal = ipcEndpoint(dir, name);
@@ -23,7 +29,7 @@ function localEndpoint(name: "daemon" | "touch"): string {
 	const shared = resolveCacheRoot(undefined, true);
 	if (!shared) {
 		if (!isCompanyOffline()) return normal;
-		throw new Error("OMP daemon socket path is too long and private shared memory is unavailable");
+		throw new DaemonSocketUnavailableError();
 	}
 	const id = Bun.CryptoHasher.hash("sha256", dir, "hex").slice(0, 32);
 	return ipcEndpoint(shared, `${name}-${id}`);

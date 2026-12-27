@@ -563,7 +563,7 @@ describe("Whisper language detection in live sessions", () => {
 	 * the audio holds German speech. Any separate model forward is counted. The model
 	 * finishes loading once `loaded` settles.
 	 */
-	function fakeWhisper(loaded: Promise<void> = Promise.resolve()) {
+	function fakeWhisper(loaded: Promise<void> = Promise.resolve(), checkCache?: (repo: string, cacheDir: string) => void) {
 		const record = { forwards: 0, decodeLanguages: [] as unknown[], cacheDirs: [] as string[] };
 		const model = Object.assign(
 			async () => {
@@ -609,8 +609,9 @@ describe("Whisper language detection in live sessions", () => {
 		const transformers = {
 			env: {},
 			LogLevel: { ERROR: 0 },
-			pipeline: async (_task: string, _repo: string, { cache_dir }: { cache_dir: string }) => {
+			pipeline: async (_task: string, repo: string, { cache_dir }: { cache_dir: string }) => {
 				record.cacheDirs.push(cache_dir);
+				checkCache?.(repo, cache_dir);
 				await loaded;
 				return pipeline;
 			},
@@ -667,7 +668,9 @@ describe("Whisper language detection in live sessions", () => {
 		const primary = root.join("shared");
 		const fallback = root.join("persistent");
 		spyOn(dirs, "getTinyModelsCacheDir").mockReturnValue(primary);
-		spyOn(dirs, "intranetFallbackPath").mockImplementation(target => (target === primary ? fallback : undefined));
+		spyOn(dirs, "intranetFallbackPath").mockImplementation(target =>
+			target.startsWith(primary + path.sep) ? path.join(fallback, path.relative(primary, target)) : undefined,
+		);
 		for (const file of [
 			"config.json",
 			`onnx/encoder_model${suffix}.onnx`,
@@ -683,6 +686,43 @@ describe("Whisper language detection in live sessions", () => {
 			h.send({ type: "transcribe", id: "whisper-cache", modelKey: whisperKey, audio: chunk(ENGLISH) });
 			expect(await h.waitFor("transcription", "whisper-cache")).toMatchObject({ text: "hello" });
 			expect(whisper.cacheDirs).toEqual([reuse ? fallback : primary]);
+		} finally {
+			restoreEnvValue("PI_TINY_DTYPE", savedDtype);
+		}
+	});
+
+	it("keeps using the shared weights of a different Whisper model after a storage fallback", async () => {
+		await using root = await TempDir.create();
+		const shared = root.join("shared");
+		const persistent = root.join("persistent");
+		const secondKey = `whisper-worker-test-${nextKey}-second` as registry.SttModelKey;
+		const secondSpec = registry.STT_MODELS.find(spec => spec.key === "whisper-small")!;
+		spyOn(registry, "getSttModelSpec").mockImplementation(requested =>
+			requested === whisperKey ? whisperSpec : requested === secondKey ? secondSpec : undefined,
+		);
+		spyOn(dirs, "getTinyModelsCacheDir").mockReturnValue(shared);
+		spyOn(dirs, "intranetFallbackPath").mockImplementation(target =>
+			target === shared || target.startsWith(shared + path.sep)
+				? path.join(persistent, path.relative(shared, target))
+				: undefined,
+		);
+		for (const file of ["config.json", "onnx/encoder_model_quantized.onnx", "onnx/decoder_model_merged_quantized.onnx"]) {
+			await Bun.write(path.join(shared, secondSpec.repo, file), "cached");
+		}
+		const savedDtype = Bun.env.PI_TINY_DTYPE;
+		restoreEnvValue("PI_TINY_DTYPE", undefined);
+		try {
+			const whisper = fakeWhisper(undefined, (repo, cacheDir) => {
+				if (repo === whisperSpec.repo && cacheDir === shared) {
+					throw Object.assign(new Error("cache is full"), { code: "ENOSPC" });
+				}
+			});
+			const h = harness();
+			h.send({ type: "transcribe", id: "first-model", modelKey: whisperKey, audio: chunk(ENGLISH) });
+			expect(await h.waitFor("transcription", "first-model")).toMatchObject({ text: "hello" });
+			h.send({ type: "transcribe", id: "second-model", modelKey: secondKey, audio: chunk(ENGLISH) });
+			expect(await h.waitFor("transcription", "second-model")).toMatchObject({ text: "hello" });
+			expect(whisper.cacheDirs).toEqual([shared, persistent, shared]);
 		} finally {
 			restoreEnvValue("PI_TINY_DTYPE", savedDtype);
 		}

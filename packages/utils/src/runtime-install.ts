@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as Module from "node:module";
 import * as path from "node:path";
-import { withCacheFallback } from "./cache-fallback";
+import { findReadyCachePath, withCacheFallback } from "./cache-fallback";
 import { withFileLock } from "./file-lock";
 import { isEexist, isEnoent } from "./fs-error";
 import * as postmortem from "./postmortem";
@@ -514,40 +514,37 @@ async function runRuntimeInstall(
  * new install so older processes cannot cross the migration boundary.
  */
 export async function ensureRuntimeInstalled(options: EnsureRuntimeInstalledOptions): Promise<string> {
-	return withCacheFallback(options.runtimeDir, runtimeDir => installInDirectory({ ...options, runtimeDir }));
-}
-
-async function installInDirectory(options: EnsureRuntimeInstalledOptions): Promise<string> {
 	const { runtimeDir, install, onPhase, lockAttempts = 240, lockSleepMs = 250, timeoutMs } = options;
-	// A `bun install` that failed partway can leave the first dependency extracted while a later one never
-	// landed, so every probe package's manifest must exist for the install to count as complete (#21731).
+	// A partial install may leave only some of the dependency manifests.
 	const probePackages =
 		options.probePackage === undefined
 			? Object.keys(install.dependencies).slice(0, 1)
 			: [options.probePackage].flat();
 	if (probePackages.length === 0) throw new Error(`Runtime install at ${runtimeDir} declares no dependencies`);
-	const probeManifests = probePackages.map(probePackage =>
-		Bun.file(path.join(runtimeDir, "node_modules", ...probePackage.split("/"), "package.json")),
-	);
-	const allInstalled = async (): Promise<boolean> =>
-		(await Promise.all(probeManifests.map(manifest => manifest.exists()))).every(Boolean);
-	if (await allInstalled()) return runtimeDir;
+	const manifests = probePackages.map(probePackage => path.join("node_modules", probePackage, "package.json"));
+	const allInstalled = async (dir: string): Promise<boolean> =>
+		(await Promise.all(manifests.map(manifest => Bun.file(path.join(dir, manifest)).exists()))).every(Boolean);
 
-	onPhase?.("initiate");
-	// withFileLock does not create parent directories; the runtime cache dir may
-	// not exist yet on the very first install.
-	await fsp.mkdir(path.dirname(runtimeDir), { recursive: true });
-	return withFileLock(
-		`${runtimeDir}.install`,
-		() =>
-			withLegacyInstallLock(runtimeDir, lockSleepMs, async () => {
-				if (await allInstalled()) return runtimeDir;
-				await writeRuntimeManifest(runtimeDir, install);
-				onPhase?.("download");
-				await runRuntimeInstall(runtimeDir, install, timeoutMs);
-				onPhase?.("done");
-				return runtimeDir;
-			}),
-		{ retries: lockAttempts, retryDelayMs: lockSleepMs },
-	);
+	return withCacheFallback(runtimeDir, async target => {
+		const ready = await findReadyCachePath(target, allInstalled);
+		if (ready) return ready;
+
+		onPhase?.("initiate");
+		// withFileLock does not create parent directories; the runtime cache dir may
+		// not exist yet on the very first install.
+		await fsp.mkdir(path.dirname(target), { recursive: true });
+		return withFileLock(
+			`${target}.install`,
+			() =>
+				withLegacyInstallLock(target, lockSleepMs, async () => {
+					if (await allInstalled(target)) return target;
+					await writeRuntimeManifest(target, install);
+					onPhase?.("download");
+					await runRuntimeInstall(target, install, timeoutMs);
+					onPhase?.("done");
+					return target;
+				}),
+			{ retries: lockAttempts, retryDelayMs: lockSleepMs },
+		);
+	});
 }

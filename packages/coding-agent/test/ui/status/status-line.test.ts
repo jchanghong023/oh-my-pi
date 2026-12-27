@@ -87,6 +87,30 @@ test("the terminal footer shows the WeLink receiver independently of hook status
 	});
 });
 
+test("the compact status line fits the goal phase when there is room without an extra line", () => {
+	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "unicode" }));
+	createRoot(dispose => {
+		try {
+			const columns = signal(100);
+			const { preview } = createStatusLine({
+				settings: () => ({}),
+				facts: () => ({ ...corpusStatusFacts(), cwd: "/work", taskGoalStatus: "监督验收中" }),
+				placement: () => ({ bar: "full", gap: false, autocomplete: false }),
+				compactColumns: columns,
+			});
+			const bar = preview(undefined);
+			const rows = () => paintNode(env, bar, columns()).rows.map(row => Bun.stripANSI(row));
+			expect(rows()).toHaveLength(1);
+			expect(rows()[0]).toContain("监督验收中");
+			columns.set(20);
+			expect(rows()).toHaveLength(1);
+			expect(rows()[0]).not.toContain("监督验收中");
+		} finally {
+			dispose();
+		}
+	});
+});
+
 test("a narrow compact bottom bar drops overflowing segments only for the default preset", () => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "unicode" }));
 	const branch = "feature/long-branch-name-for-a-narrow-status-bar";

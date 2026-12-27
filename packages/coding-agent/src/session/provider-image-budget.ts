@@ -1038,7 +1038,9 @@ export async function completeBoundedImageRequest(
 	const excess = remote ? Math.ceil(bytes / 4) : bytes - REQUEST_BODY_LIMIT;
 	if (imageBytes === 0 || excess <= 0) return response;
 	const fitted = await fitBoundedContextImages(context, model, imageBytes - excess);
-	if (fitted === context || boundedImageBytes(fitted, model) >= imageBytes) return response;
+	const fittedImageBytes = boundedImageBytes(fitted, model);
+	// The caller is asking about the image, so the upload error is more useful than a text-only answer.
+	if (fittedImageBytes === 0 || fittedImageBytes >= imageBytes) return response;
 	return request(fitted, { httpOnly: budget.httpOnly });
 }
 

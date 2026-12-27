@@ -4,6 +4,7 @@ import type { AgentTool, StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Context, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { type CursorExecResolvedCarrier, kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AdvisorToolFactory } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { emptyUsage } from "../helpers/retry-fallback-harness";
 import { stubTool, useSessionHarness } from "../helpers/agent-session-8";
@@ -112,6 +113,25 @@ describe("side turns with read tools", () => {
 		expect(write).toMatchObject({ toolCallId: "c2", isError: true });
 		// Nothing of the side rounds lands in main's transcript.
 		expect(session.messages.some(message => message.role === "toolResult")).toBe(false);
+		expect(release).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not dispatch a tool continuation that no longer fits the context window", async () => {
+		const settings = Settings.isolated();
+		settings.maxContext = 2_048;
+		const { factory, release } = sideSlate(async () => ({
+			content: [{ type: "text", text: "Read tool output. ".repeat(1_000) }],
+		}));
+		const { contexts, sideStreamFn } = scripted([
+			{ content: [call("c", "read", { path: "large.log" })], stopReason: "toolUse" },
+		]);
+		const { session } = harness.create({ tools: MAIN_TOOLS, config: { settings, sideStreamFn, sideTools: factory } });
+
+		await expect(
+			session.runEphemeralTurn({ promptText: "Check the log", readTools: { names: ["read"], maxRounds: 1 } }),
+		).rejects.toThrow("--max-context");
+		expect(contexts).toHaveLength(1);
+		expect(session.messages).toEqual([]);
 		expect(release).toHaveBeenCalledTimes(1);
 	});
 

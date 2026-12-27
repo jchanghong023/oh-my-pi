@@ -92,15 +92,18 @@ describe("queued builtins", () => {
 			{ text: "first prompt", mode: "followUp" },
 			{ text, mode: "followUp", literal: true },
 		]);
-		const followed: string[] = [];
+		const delivered: string[] = [];
 		Object.assign(ctx.session, {
 			followUp: async (input: string) => {
-				followed.push(input);
+				delivered.push(`expanded:${input}`);
 				return true;
+			},
+			sendUserMessage: async (input: string) => {
+				delivered.push(input);
 			},
 		});
 		await helpers.flushCompactionQueue({ willRetry });
-		expect(followed).toEqual(willRetry ? ["first prompt", text] : [text]);
+		expect(delivered).toEqual(willRetry ? ["expanded:first prompt", text] : [text]);
 	});
 
 	test("queued /new returns the remaining input instead of sending it in the new session", async () => {

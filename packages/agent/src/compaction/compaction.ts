@@ -993,9 +993,12 @@ export async function generateSummary(
 	const catalogBudget = summaryInputBudgetTokens(model, maxTokens);
 	let inputBudget = catalogBudget;
 	let messageTokens: number[] | undefined;
+	const requestBudget = options?.requestBudget;
+	let windowMessages = llmMessages.length;
 	function nextWindow(budgetTokens: number) {
 		// Most histories fit without a per-message sizing pass.
-		if (start === 0 && inputBudget === catalogBudget) {
+		const maxEnd = Math.min(llmMessages.length, start + windowMessages);
+		if (start === 0 && maxEnd === llmMessages.length && inputBudget === catalogBudget) {
 			const text = serializeConversationForSummary(llmMessages, dialect, dropThinking);
 			const budget = tokenizer.checkTokenBudget(text, budgetTokens);
 			if (budget.fits || llmMessages.length <= 1) return { text, budget, end: llmMessages.length };
@@ -1003,7 +1006,7 @@ export async function generateSummary(
 		messageTokens ??= [];
 		let tokens = 0;
 		let end = start;
-		while (end < llmMessages.length) {
+		while (end < maxEnd) {
 			const count = (messageTokens[end] ??= tokenizer.countTokens(
 				serializeConversationForSummary([llmMessages[end]], dialect, dropThinking),
 				"strict",
@@ -1030,6 +1033,7 @@ export async function generateSummary(
 		const carriedTokens = escapedSummary ? tokenizer.countTokens(escapedSummary, "strict") : 0;
 		const budgetTokens = Math.max(1, inputBudget - carriedTokens);
 		const { text, budget, end } = nextWindow(budgetTokens);
+		if (requestBudget) delete requestBudget.rejected;
 		try {
 			carriedSummary = await summarizeConversationWindow(
 				budget.fits ? text : clampConversationToBudget(text, budgetTokens, budget.tokens),
@@ -1042,6 +1046,12 @@ export async function generateSummary(
 				options,
 			);
 		} catch (error) {
+			if (requestBudget?.rejected) {
+				// Repack at message boundaries, not by truncating the serialized history.
+				if (end <= start + 1 || signal?.aborted) throw error;
+				windowMessages = Math.floor((end - start) / 2);
+				continue;
+			}
 			// The catalog window can overstate what the provider actually accepts:
 			// `claude-sonnet-4-5` advertises 1M but is beta-gated to 200k on OAuth
 			// credentials (see `anthropic.ts` — the 1M beta is never advertised).
@@ -1065,6 +1075,7 @@ export async function generateSummary(
 		}
 		if (!carriedSummary.trim()) throw new Error("Summarization failed: empty summary");
 		start = end;
+		windowMessages = llmMessages.length;
 	} while (start < llmMessages.length);
 	return carriedSummary ?? "";
 }
@@ -2644,8 +2655,8 @@ export async function compact(
 		);
 	};
 	let fallbackSummary: string | undefined;
-	const recoverOversizedSummary = async (error: unknown) => {
-		if (!summaryOptions.requestBudget?.rejected || signal?.aborted) throw error;
+	const recoverOversizedSummary = async (error: unknown, budget = summaryOptions.requestBudget) => {
+		if (!budget?.rejected || signal?.aborted) throw error;
 		fallbackSummary = await compressHistory();
 		if (!fallbackSummary) throw error;
 		return fallbackSummary;
@@ -2682,6 +2693,7 @@ export async function compact(
 		// reason, still reaches both requests.
 		const splitAbort = new AbortController();
 		const summarySignal = signal ? AbortSignal.any([signal, splitAbort.signal]) : splitAbort.signal;
+		const prefixBudget = summaryOptions.requestBudget && { httpOnly: summaryOptions.requestBudget.httpOnly };
 		const requests = [
 			messagesToSummarize.length > 0 || previousSummaryForCompaction
 				? generateSummary(
@@ -2695,15 +2707,24 @@ export async function compact(
 						summaryOptions,
 					)
 				: Promise.resolve("No prior history."),
-			generateTurnPrefixSummary(turnPrefixMessages, model, reserveTokens, apiKey, summarySignal, summaryOptions),
+			generateTurnPrefixSummary(
+				turnPrefixMessages,
+				model,
+				reserveTokens,
+				apiKey,
+				summarySignal,
+				prefixBudget ? { ...summaryOptions, requestBudget: prefixBudget } : summaryOptions,
+			),
 		] as const;
 		summary = await Promise.all(requests).then(
 			([historyResult, turnPrefixResult]) =>
 				`${historyResult}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult}`,
 			async (error: unknown) => {
 				splitAbort.abort(error);
-				await Promise.allSettled(requests);
-				return recoverOversizedSummary(error);
+				const [history] = await Promise.allSettled(requests);
+				const budget =
+					history.status === "rejected" && history.reason === error ? summaryOptions.requestBudget : prefixBudget;
+				return recoverOversizedSummary(error, budget);
 			},
 		);
 	} else if (messagesToSummarize.length > 0) {
@@ -2791,6 +2812,14 @@ async function generateTurnPrefixSummary(
 	options?: SummaryOptions,
 ): Promise<string> {
 	const maxTokens = Math.min(Math.floor(0.5 * reserveTokens), MAX_SUMMARY_TOKENS); // Smaller budget for turn prefix
+	if (options?.requestBudget) {
+		return generateSummary(messages, model, reserveTokens, apiKey, signal, undefined, undefined, {
+			...options,
+			remoteEndpoint: undefined,
+			promptOverride: TURN_PREFIX_SUMMARIZATION_PROMPT,
+			summaryMaxTokens: maxTokens,
+		});
+	}
 
 	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(messages);
 	const conversationText = serializeConversationForSummary(

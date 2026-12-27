@@ -604,61 +604,23 @@ function isFoundByManagedScan(file: string): boolean {
 	}
 }
 
-/** Even a transcript covered by GC may live in a managed bucket mounted on another volume. */
-function needsExactLogDestination(file: string): boolean {
-	if (!isCompanyOffline()) return false;
-	const root = getSessionsDir();
+/** Register the exact path for GC or for the daemon's same-volume log check. */
+function recordCustomSessionFile(cwd: string, sessionFile: string, scope: CustomSessionFileScope | undefined) {
+	// A remote transcript has no local file. Suites with the real agent dir
+	// must not leave temporary paths in the user's registry.
+	if (scope?.remoteStorage || isTestOnRealAgentDir()) return;
+	const file = path.resolve(cwd, sessionFile);
+	// A client and daemon sharing a config root can still have different
+	// agent directories. Don't use the daemon's default disk for this session.
+	if (!isCompanyOffline() && isFoundByManagedScan(file)) return;
 	try {
-		for (let dir = path.dirname(file); dir !== root; dir = path.dirname(dir)) {
-			const entry = fs.statSync(dir, { throwIfNoEntry: false });
-			if (entry) {
-				return (
-					entry.dev !== fs.statSync(root).dev ||
-					(process.platform === "win32" &&
-						path.parse(fs.realpathSync(dir)).root.toLowerCase() !==
-							path.parse(fs.realpathSync(root)).root.toLowerCase())
-				);
-			}
-			if (dir === path.dirname(dir)) return true;
-		}
-		return false;
-	} catch {
-		// Do not let unverifiable storage route errors to the profile's default disk.
-		return true;
-	}
-}
-
-/**
- * Record a session's exact file in the persistent custom-files registry when
- * needed by GC or when the profile's session root does not identify the log volume. Idempotent: the
- * marker is keyed by a hash of the resolved file, and its content is the
- * absolute path. Best-effort — a failure here must never break session
- * creation.
- *
- * `sessionFile` may be relative (e.g. `--session .omp-sessions/work`); it is
- * resolved against the recorded `cwd`, matching how the breadcrumb stores it.
- */
-function recordCustomSessionFile(
-	cwd: string,
-	sessionFile: string,
-	scope: CustomSessionFileScope | undefined,
-): string | undefined {
-	if (scope?.remoteStorage) return;
-	// Suites' temp transcripts would otherwise pile up as dangling markers in the real registry,
-	// which `omp mv` and gc scan in full.
-	if (isTestOnRealAgentDir()) return;
-	let customFile: string | undefined;
-	try {
-		const resolvedSessionFile = path.resolve(cwd, sessionFile);
-		if (isFoundByManagedScan(resolvedSessionFile) && !needsExactLogDestination(resolvedSessionFile)) return;
-		customFile = resolvedSessionFile;
-		writeIfChangedSync(path.join(getCustomSessionFilesDir(), hashPath(resolvedSessionFile)), resolvedSessionFile);
+		writeIfChangedSync(path.join(getCustomSessionFilesDir(), hashPath(file)), file);
 	} catch (err) {
 		if (!isEnoent(err)) logger.debug("Custom session file record failed", { err });
 	}
-	// Keep the required destination even if writing its marker failed. The
-	// daemon will reject an unverifiable registration rather than use the default disk.
-	return customFile;
+	// Send the reference even when its marker couldn't be saved: the daemon
+	// must report unverifiable storage rather than use its default disk.
+	return file;
 }
 
 /**
@@ -687,12 +649,11 @@ export function writeTerminalBreadcrumb(
 	fresh = false,
 	scope?: CustomSessionFileScope,
 ): string | undefined {
-	// Record exact paths needed by GC or by session-volume log routing, even when
-	// this process has no terminal identity.
-	const customFile = recordCustomSessionFile(cwd, sessionFile, scope);
+	// Record exact paths even when this process has no terminal identity.
+	const logSessionFile = recordCustomSessionFile(cwd, sessionFile, scope);
 
 	const terminalId = getTerminalId();
-	if (!terminalId) return customFile;
+	if (!terminalId) return logSessionFile;
 
 	const breadcrumbFile = path.join(getTerminalSessionsDir(), terminalId);
 	const extras: string[] = [];
@@ -712,7 +673,7 @@ export function writeTerminalBreadcrumb(
 	} catch (err) {
 		if (!isEnoent(err)) logger.debug("Terminal breadcrumb write failed", { err });
 	}
-	return customFile;
+	return logSessionFile;
 }
 
 export interface TerminalBreadcrumb {

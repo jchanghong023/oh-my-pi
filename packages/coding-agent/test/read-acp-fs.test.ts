@@ -17,7 +17,7 @@ function textOutput(result: AgentToolResult<ReadToolDetails>): string {
 		.join("\n");
 }
 
-function createSession(cwd: string, bridge?: ClientBridge): ToolSession {
+function createSession(cwd: string, bridge?: ClientBridge, settings = Settings.isolated()): ToolSession {
 	return {
 		cwd,
 		hasUI: false,
@@ -25,7 +25,7 @@ function createSession(cwd: string, bridge?: ClientBridge): ToolSession {
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => path.join(cwd, "artifacts"),
 		allocateOutputArtifact: async () => ({ id: "artifact-1", path: path.join(cwd, "artifact-1.log") }),
-		settings: Settings.isolated(),
+		settings,
 		getClientBridge: bridge ? () => bridge : undefined,
 	};
 }
@@ -79,6 +79,32 @@ describe("read tool ACP fs routing", () => {
 		} finally {
 			bunFileSpy.mockRestore();
 		}
+	});
+
+	it("reports the unsaved editor line count for a structural summary", async () => {
+		const filePath = tmpDir.join("summary.ts");
+		await Bun.write(filePath, "export const disk = true;\n");
+		const bridgeContent = `export function unsaved(): number {
+	const one = 1;
+	const two = 2;
+	return one + two;
+}
+`;
+		const bridge: ClientBridge = {
+			capabilities: { readTextFile: true },
+			readTextFile: async () => bridgeContent,
+		};
+		const settings = Settings.isolated({
+			"read.summarize.minTotalLines": 0,
+			"read.summarize.unfoldUntil": 0,
+			"read.summarize.unfoldLimit": 0,
+		});
+		const tool = new ReadTool(createSession(tmpDir.path(), bridge, settings));
+
+		const result = await tool.execute("call-summary", { path: filePath });
+		expect(textOutput(result)).toContain("export function unsaved()");
+		expect(result.details?.summary?.elidedSpans).toBe(1);
+		expect(result.details?.totalLines).toBe(5);
 	});
 
 	it.each(["", ":1-2,4-5"])("tries the bridge once before reading fallback.txt%s from disk", async selector => {

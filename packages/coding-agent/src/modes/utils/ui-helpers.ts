@@ -11,7 +11,7 @@ import { legacyTextToRichText, richTextFromProviderText, richTextToLlmText, rich
 import { settings } from "../../config/settings";
 import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
-import type { AgentSession } from "../../session/agent-session";
+import { type AgentSession, PromptDroppedError } from "../../session/agent-session";
 import { type AgentViewSession, localObfuscator } from "../../session/agent-session-handle";
 import type { QueueSnapshot } from "../../session/agent-session-types";
 import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
@@ -41,7 +41,6 @@ import {
 } from "../../session/transcript/tool-execution";
 import {
 	assistantHasVisibleContent,
-	assistantUsageIsBilled,
 	normalizeToolArgs,
 	resolveAssistantErrorPresentation,
 	splitAssistantMessageToolTimeline,
@@ -64,8 +63,7 @@ import { previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { parseWorkModeId } from "../../work-modes/definitions";
 import type { IrcExpiryReplay, ParkedAnchors, ParkedIrcExpiry } from "../controllers/event-controller";
 import { decodeStreamedToolArgs, streamingStringKeysForTool } from "../controllers/tool-args-reveal";
-import { presentKeyedRow, presentUsageRow, recapBlock } from "../controllers/event-blocks";
-import { usageMetrics } from "../../ui/overlays/panels/usage-row";
+import { presentKeyedRow, presentUsageRow, recapBlock, transcriptRequestUsage } from "../controllers/event-blocks";
 import { extractVisibleAssistantText } from "../rpc/rpc-live";
 import {
 	cfgComposerRecallClearedDrafts,
@@ -85,7 +83,7 @@ import type {
 	RenderSessionContextOptions,
 } from "../types";
 import { type ShowStatusOptions, statusDelivery } from "../view-model/chrome/status-notice";
-import { type RequestUsage, requestUsage, showsUsage, TurnUsageTally } from "../view-model/overlays/usage-row";
+import { type RequestUsage, showsUsage, TurnUsageTally } from "../view-model/overlays/usage-row";
 import {
 	materializeImageReferenceLinks,
 	materializeImageReferenceLinksSync,
@@ -905,16 +903,7 @@ export class UiHelpers {
 				// The tally starts over after a run's last reply, so the next run counts whole even when nothing
 				// marks its start (an agent-attributed custom message resets nothing below).
 				if (message.stopReason !== "toolUse") runStartUnseen = false;
-				const billed = assistantUsageIsBilled(message.usage);
-				const isToolStep = message.stopReason === "toolUse";
-				// Only replies carry Δ; an unbilled reply has no other request metrics.
-				const requestItems =
-					billed && (!isToolStep || !items.has("request.delta"))
-						? items
-						: new Set([...items].filter(item => (item === "request.delta" ? !isToolStep : billed)));
-				const request = requestUsage(message, turnUsage.startedAt, requestItems);
-				// Selected items with nothing to show (no cache reads, no ttft) draw no empty row.
-				pendingUsage = request && usageMetrics(request).length > 0 ? request : undefined;
+				pendingUsage = transcriptRequestUsage(message, turnUsage.startedAt, items);
 				pendingReadUsageCallIds = pendingUsage ? groupedReadUsageCallIds(message) : undefined;
 			} else if (message.role === "toolResult") {
 				if (options.preservedLiveToolCallIds?.has(message.toolCallId)) continue;
@@ -1739,9 +1728,11 @@ export class UiHelpers {
 			}
 			return true;
 		}
-		if (message.literal) return this.#enqueueCompactionMessage(message, onQueued, canDispatch);
 		const text = message.richText ? richTextToLlmText(message.richText) : message.text;
 		const commandName = parseSlashCommand(text)?.name;
+		if (message.literal || commandName === "goal-queue") {
+			return this.#enqueueCompactionMessage(message, onQueued, canDispatch, true);
+		}
 		const isLoopNBuiltin = commandName === "loopn";
 		const workMode = parseWorkModeId(commandName) !== undefined;
 		if (workMode || isLoopNBuiltin) onEntryOwned(message);
@@ -1817,7 +1808,7 @@ export class UiHelpers {
 				return true;
 			}
 		}
-		if (commandName !== "goal-queue" && this.ctx.isKnownSlashCommand(text)) {
+		if (this.ctx.isKnownSlashCommand(text)) {
 			// No `streamingBehavior`: this prompt never queues (a busy session rejects it).
 			const forwarded = await this.ctx.session.prompt(text, { richText: message.richText, images: message.images });
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
@@ -1830,23 +1821,32 @@ export class UiHelpers {
 		message: CompactionQueuedMessage,
 		onQueued: (queued: readonly AgentMessage[]) => void,
 		canDispatch: () => boolean,
+		literal = false,
 	): Promise<boolean> {
 		const dispose = this.ctx.recordLocalSubmission(message.text, message.images?.length ?? 0, message.richText);
+		const options = {
+			onPromptQueued: onQueued,
+			richText: message.richText,
+			isStillCurrent: canDispatch,
+		};
 		try {
-			const options = {
-				onPromptQueued: onQueued,
-				richText: message.richText,
-				reportAdmission: true as const,
-				isStillCurrent: canDispatch,
-			};
+			if (literal) {
+				await this.ctx.session.sendUserMessage(
+					message.images?.length ? [{ type: "text", text: message.text }, ...message.images] : message.text,
+					{ ...options, deliverAs: message.mode === "followUp" ? "followUp" : "steer" },
+				);
+				return true;
+			}
+			const admission = { ...options, reportAdmission: true as const };
 			const admitted =
 				message.mode === "followUp"
-					? await this.ctx.session.followUp(message.text, message.images, options)
-					: await this.ctx.session.steer(message.text, message.images, options);
+					? await this.ctx.session.followUp(message.text, message.images, admission)
+					: await this.ctx.session.steer(message.text, message.images, admission);
 			if (admitted === false) dispose();
 			return admitted !== false;
 		} catch (error) {
 			dispose();
+			if (literal && error instanceof PromptDroppedError) return false;
 			throw error;
 		}
 	}

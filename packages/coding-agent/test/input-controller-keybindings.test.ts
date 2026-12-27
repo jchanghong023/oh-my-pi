@@ -445,7 +445,7 @@ describe("InputController keybinding setup", () => {
 		return { ...t, handleCompactCommand, queueCompactionMessage };
 	}
 
-	it("only queues the current LoopN cycle's first prompt during compaction", async () => {
+	it("only queues the current LoopN first prompt during compaction and stops the loop when it is dequeued", async () => {
 		let cycle: readonly string[] | undefined;
 		const setLoopPrompt = vi.fn();
 		const { ctx, editor, queueCompactionMessage } = withCompactionQueue({
@@ -460,10 +460,17 @@ describe("InputController keybinding setup", () => {
 				},
 				setLoopPrompt,
 			},
-			session: { isCompacting: true },
+			session: { isCompacting: true, popLastQueuedMessage: () => undefined },
 		});
 		Object.defineProperty(ctx, "loopNCycle", { get: () => cycle });
-		new InputController(ctx).setupEditorSubmitHandler();
+		const controller = new InputController(ctx);
+		Object.assign(ctx, {
+			pauseLoop() {
+				cycle = undefined;
+				ctx.loopPrompt = undefined;
+			},
+		});
+		controller.setupEditorSubmitHandler();
 		const old = submitDraft(editor, "/loopn old prompt");
 		const stop = submitDraft(editor, "/loopn");
 		const current = submitDraft(editor, "/loopn new prompt");
@@ -478,7 +485,40 @@ describe("InputController keybinding setup", () => {
 		expect(ctx.compactionQueuedMessages[0]?.loopNCycle).toBe(cycle);
 		expect(ctx.compactionQueueOrigin).toEqual({ sessionId: "session-1", leafId: "entry-7" });
 		expect(setLoopPrompt.mock.calls).toEqual([["new prompt"]]);
+
+		controller.handleDequeue();
+		expect(editor.text()).toBe("new prompt");
+		expect(ctx.loopNCycle).toBeUndefined();
 	});
+
+	it.each(["enter", "ctrl+enter"] as const)(
+		"returns the /loopn draft with its recording on %s during compaction",
+		async key => {
+			const start = vi.fn();
+			const { ctx, editor } = withCompactionQueue({
+				ctx: { handleLoopNCommand: start },
+				session: { isCompacting: true },
+			});
+			const controller = new InputController(ctx);
+			const audio = { type: "audio" as const, data: base64("draft"), mimeType: "audio/mpeg" as const };
+			editor.setText('/loopn "First prompt"');
+			editor.attachAudio(audio, { link: "draft.mp3" });
+			if (key === "enter") {
+				controller.setupEditorSubmitHandler();
+				const text = editor.expandedText();
+				const richText = editor.richText();
+				editor.setRichText([]);
+				await editor.onSubmit?.(text, richText);
+			} else {
+				await controller.handleFollowUp();
+			}
+			expect(start).not.toHaveBeenCalled();
+			expect(ctx.compactionQueuedMessages).toEqual([]);
+			expect(editor.text()).toStartWith('/loopn "First prompt"');
+			expect(editor.pendingAudios).toEqual([audio]);
+			expect(editor.pendingAudioLinks).toEqual(["draft.mp3"]);
+		},
+	);
 
 	it("queues a follow-up /compact for the next yield instead of interrupting the run", async () => {
 		// Session queues popped like `AgentSession.popLastQueuedMessage`: steering first, then follow-ups.
@@ -674,11 +714,16 @@ describe("InputController keybinding setup", () => {
 		expect(setTaskGoal).toHaveBeenCalledWith(objective, "followUp");
 	});
 
-	it("hands input queued during a compaction back to the editor on a session reset", () => {
+	it("returns input queued during compaction without deleting the newer draft's recording", () => {
 		const { ctx, editor } = withCompactionQueue();
+		const audio = { type: "audio" as const, data: base64("newer draft"), mimeType: "audio/mpeg" as const };
+		editor.attachAudio(audio, { link: "newer.mp3" });
 		ctx.compactionQueuedMessages.push({ text: "typed while compacting", mode: "followUp" });
 		new InputController(ctx).restoreCompactionQueueToEditor();
-		expect(editor.text()).toBe("typed while compacting");
+		expect(editor.text()).toStartWith("typed while compacting\n\n");
+		expect(editor.richText()).toContainEqual(expect.objectContaining({ type: "audio", n: 1 }));
+		expect(editor.pendingAudios).toEqual([audio]);
+		expect(editor.pendingAudioLinks).toEqual(["newer.mp3"]);
 		expect(ctx.compactionQueuedMessages).toEqual([]);
 	});
 

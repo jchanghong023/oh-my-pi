@@ -753,11 +753,20 @@ export class InputController {
 		text: string,
 		commandName: string | undefined,
 		richText: readonly RichTextPart[] | undefined,
-		runtime: Omit<Parameters<typeof executeBuiltinSlashCommand>[1], "ctx">,
+		runtime: Omit<Parameters<typeof executeBuiltinSlashCommand>[1], "ctx" | "input"> & {
+			input: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks" | "audios"> & {
+				audioLinks?: readonly (string | undefined)[];
+			};
+		},
 	): Promise<
 		| { remaining: string; richText?: readonly RichTextPart[]; loopNCycle?: InteractiveModeContext["loopNCycle"] }
 		| undefined
 	> {
+		if (commandName === "loopn" && runtime.input.audios?.length) {
+			this.#restoreEntriesToEditor([{ text, ...runtime.input }]);
+			this.ctx.showWarning("/loopn takes text only; remove the attachments to run it");
+			return undefined;
+		}
 		const execution = executeBuiltinSlashCommand(text, { ...runtime, ctx: this.ctx });
 		// The handler starts the cycle synchronously; its result crosses an await.
 		const startedCycle = commandName === "loopn" ? this.ctx.loopNCycle : undefined;
@@ -2191,7 +2200,13 @@ export class InputController {
 			// Handle built-in slash commands
 			if (text) {
 				this.#recordSlashCommandUsage(text);
-				const input = { richText, images: inputImages, imageLinks: inputImageLinks };
+				const input = {
+					richText,
+					images: inputImages,
+					imageLinks: inputImageLinks,
+					audios: inputAudios,
+					audioLinks: draft.audioLinks,
+				};
 				try {
 					const settled = await this.#runBuiltinSlashCommandForEntry(text, submittedMode, richText, {
 						input,
@@ -3022,6 +3037,7 @@ export class InputController {
 			const last = compaction[compaction.length - 1];
 			this.ctx.compactionQueuedMessages = compaction.slice(0, -1);
 			if (compaction.length === 1) this.ctx.compactionQueueOrigin = undefined;
+			if (last.loopNCycle && last.loopNCycle === this.ctx.loopNCycle) this.ctx.pauseLoop();
 			return {
 				text: last.text,
 				richText: last.richText,
@@ -3351,6 +3367,7 @@ export class InputController {
 				origin,
 				admitted,
 				audios,
+				draft.audioLinks,
 			);
 		} finally {
 			admitted();
@@ -3366,6 +3383,7 @@ export class InputController {
 		origin: TuiSubmissionOrigin,
 		admitted: () => void,
 		audios?: AudioContent[],
+		audioLinks?: readonly (string | undefined)[],
 	): Promise<void> {
 		// Ctrl+Enter detached the draft before the first await, so a side command
 		// has no editor state left to release; a render failure hands it back.
@@ -3422,7 +3440,7 @@ export class InputController {
 		let loopNCycle: InteractiveModeContext["loopNCycle"];
 		if (text) {
 			try {
-				const input = { richText, images, imageLinks };
+				const input = { richText, images, imageLinks, audios, audioLinks };
 				const settled = await this.#runBuiltinSlashCommandForEntry(text, queuedCommand, richText, {
 					input,
 					draftDetached: true,
@@ -3667,7 +3685,12 @@ export class InputController {
 	 * keeps the plain merge. Returns the number of entries restored.
 	 */
 	#restoreEntriesToEditor(
-		entries: readonly (RestoredQueuedMessage & { literal?: boolean })[],
+		entries: readonly (RestoredQueuedMessage & {
+			literal?: boolean;
+			imageLinks?: readonly (string | undefined)[];
+			audios?: AudioContent[];
+			audioLinks?: readonly (string | undefined)[];
+		})[],
 		options?: { currentText?: string; queued?: boolean; keepQueuePrefix?: boolean },
 	): number {
 		if (entries.length === 0) {
@@ -3675,16 +3698,28 @@ export class InputController {
 			return 0;
 		}
 		const composer = this.ctx.composer;
-		const images = [...composer.pendingImages];
-		const links = [...composer.pendingImageLinks];
+		const imageCount = composer.pendingImages.length;
 		const restored: RichText[] = [];
 		for (const entry of entries) {
-			const rich = entry.richText ?? legacyTextToRichText(entry.text);
-			restored.push(shiftImageAtoms(rich, images.length, entry.images?.length ?? 0));
+			let rich = shiftImageAtoms(
+				entry.richText ?? legacyTextToRichText(entry.text),
+				composer.pendingImages.length,
+				entry.images?.length ?? 0,
+			);
 			if (entry.images) {
-				images.push(...entry.images);
-				links.push(...entry.images.map(() => undefined));
+				for (const [index, image] of entry.images.entries()) {
+					composer.pendingImages.push(image);
+					composer.pendingImageLinks.push(entry.imageLinks?.[index]);
+				}
 			}
+			if (entry.audios?.length) {
+				rich = shiftAudioAtoms(rich, composer.pendingAudios.length);
+				for (const [index, audio] of entry.audios.entries()) {
+					composer.pendingAudios.push(audio);
+					composer.pendingAudioLinks.push(entry.audioLinks?.[index]);
+				}
+			}
+			restored.push(rich);
 		}
 		const current = options?.currentText;
 		const draft =
@@ -3713,7 +3748,8 @@ export class InputController {
 						...restored.flatMap((rich, index) => (index ? ["\n\n", rich] : [rich])),
 						...(draftParts.length ? ["\n\n", draftParts] : []),
 					];
-		composer.setRichText(combined, images, links);
+		composer.setRichText(combined);
+		if (composer.pendingImages.length > imageCount) composer.relinkImages();
 		this.ctx.updatePendingMessagesDisplay();
 		return entries.length;
 	}

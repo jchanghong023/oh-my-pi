@@ -182,7 +182,8 @@ describe("ModelRegistry", () => {
 				__resetProxyCache();
 				let ids = ["qwen4-35b-a3b"];
 				let serviceUnavailable = false;
-				let revokeOldKey = false;
+				let rejectedKey: string | undefined;
+				let nextReply: (() => Promise<Response>) | undefined;
 				const requests: RequestInit[] = [];
 				const options: RegistryOptions = {
 					cacheDbPath: cacheDb,
@@ -190,10 +191,12 @@ describe("ModelRegistry", () => {
 						if (String(input) !== "https://models.ascend.huawei.com/v1/models")
 							return new Response(null, { status: 404 });
 						requests.push(init ?? {});
-						if (
-							revokeOldKey &&
-							new Headers(init?.headers).get("authorization") === "Bearer synthetic-credential"
-						) {
+						if (nextReply) {
+							const reply = nextReply;
+							nextReply = undefined;
+							return reply();
+						}
+						if (rejectedKey && new Headers(init?.headers).get("authorization") === `Bearer ${rejectedKey}`) {
 							return new Response(null, { status: 401 });
 						}
 						return serviceUnavailable ? new Response(null, { status: 503 }) : Response.json(listing(...ids));
@@ -223,7 +226,6 @@ describe("ModelRegistry", () => {
 				});
 				await registry.refreshProvider("ascend", "online", { loginCredentialId: login?.credentialId });
 				expect(registry.getAvailableForProviders(new Set(["ascend"]))).toEqual([]);
-				revokeOldKey = true;
 				serviceUnavailable = false;
 				ids = ["new-account-model"];
 				await registry.refreshProvider("ascend", "online");
@@ -234,6 +236,29 @@ describe("ModelRegistry", () => {
 				expect(providerModels(reopened, "ascend").map(model => model.id)).toEqual(ids);
 				await reopened.refreshProvider("ascend", "online");
 				expect(new Headers(requests.at(-1)?.headers).get("authorization")).toBe("Bearer new-credential");
+
+				const fetching = Promise.withResolvers<void>();
+				const lateFailure = Promise.withResolvers<Response>();
+				nextReply = () => {
+					fetching.resolve();
+					return lateFailure.promise;
+				};
+				const loginOptions = { loginCredentialId: login!.credentialId! };
+				const olderRefresh = reopened.refreshProvider("ascend", "online", loginOptions);
+				await fetching.promise;
+				rejectedKey = "new-credential";
+				try {
+					expect(await reopened.refreshProvider("ascend", "online", loginOptions)).toBe("rejected");
+					expect(providerModels(reopened, "ascend")).toEqual([]);
+				} finally {
+					lateFailure.resolve(new Response(null, { status: 503 }));
+				}
+				expect(await olderRefresh).toBe("unavailable");
+				expect(providerModels(reopened, "ascend")).toEqual([]);
+
+				const afterRejection = create(undefined, options);
+				await afterRejection.refreshProvider("ascend", "offline");
+				expect(providerModels(afterRejection, "ascend").map(model => model.id)).toEqual(["next-model"]);
 			} finally {
 				__resetProxyCache();
 				restore();
@@ -241,19 +266,51 @@ describe("ModelRegistry", () => {
 		},
 	);
 
-	test.skipIf(process.platform !== "win32")("Ascend uses an overridden endpoint for discovery and chat", async () => {
-		const restore = clearEnv(["OMP_OFFLINE"]);
-		try {
-			const baseUrl = "https://ascend-gateway.example.com/v1";
-			const { fetch } = routes({ [`${baseUrl}/models`]: listing("gateway-model") });
-			authStorage.keys.setRuntime("ascend", "synthetic-credential");
-			const registry = create({ ascend: { baseUrl } }, { cacheDbPath: cacheDb, fetch });
-			await registry.refreshProvider("ascend", "online");
-			expect(registry.find("ascend", "gateway-model")?.baseUrl).toBe(baseUrl);
-		} finally {
-			restore();
-		}
-	});
+	test.skipIf(process.platform !== "win32").each(["built-in", "configured", "pi-native"] as const)(
+		"Ascend %s gateway discovery does not use its saved official key",
+		async mode => {
+			const restore = clearEnv(["OMP_OFFLINE"]);
+			try {
+				const origin = "https://ascend-gateway.example.com";
+				const baseUrl = mode === "pi-native" ? origin : `${origin}/v1`;
+				const provider = {
+					baseUrl,
+					...(mode === "configured" && {
+						api: "openai-completions",
+						discovery: { type: "openai-models-list" },
+					}),
+					...(mode === "pi-native" && { transport: "pi-native" }),
+				};
+				const { fetch, requests } = routes({
+					[`${origin}/v1/models`]: listing("gateway-model"),
+					[`${origin}/v1/pi/models`]: {
+						models: [toPiNativeModelSpec(row("ascend", "gateway-model", "openai-completions", baseUrl))],
+					},
+				});
+				const registry = create({ ascend: provider }, { cacheDbPath: cacheDb, fetch });
+				if (mode !== "configured") expect(registry.getDiscoveryProviderId("ascend")).toBeUndefined();
+				await authStorage.oauth.login("ascend", {
+					onAuth: () => {},
+					onPrompt: async () => "official-test-key",
+				});
+				await registry.refreshProvider("ascend", "online");
+				expect(requests.every(request => !request.headers.has("authorization"))).toBe(true);
+				requests.length = 0;
+
+				authStorage.keys.setRuntime("ascend", "");
+				await registry.refreshProvider("ascend", "online");
+				expect(requests.every(request => !request.headers.has("authorization"))).toBe(true);
+				requests.length = 0;
+
+				authStorage.keys.setRuntime("ascend", "gateway-test-key");
+				await registry.refreshProvider("ascend", "online");
+				expect(requests.map(request => request.headers.get("authorization"))).toEqual(["Bearer gateway-test-key"]);
+				expect(registry.find("ascend", "gateway-model")?.baseUrl).toBe(baseUrl);
+			} finally {
+				restore();
+			}
+		},
+	);
 
 	test("keeps an explicitly configured provider named Ascend usable outside the built-in lane", async () => {
 		const restore = clearEnv(["OMP_OFFLINE"]);

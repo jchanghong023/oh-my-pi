@@ -54,7 +54,7 @@ async function loadArchiveImage(content: Uint8Array, ext: string, filename: stri
 }
 
 async function loadArchivePdf(
-	content: Buffer,
+	content: Uint8Array,
 	filename: string,
 	texts: string[],
 	images: ImageContent[],
@@ -71,7 +71,7 @@ async function loadArchivePdf(
 		return;
 	}
 
-	if (pdf.markdown) texts.push(pdf.markdown);
+	const firstImage = images.length;
 	let failed = false;
 	for (const page of pdf.pagesNeedingOcr) {
 		signal.throwIfAborted();
@@ -80,11 +80,20 @@ async function loadArchivePdf(
 			images.push({ type: "image", mimeType: "image/png", data: png.toBase64() });
 		} catch (error) {
 			const code = weLinkErrorCode(error);
-			if (code !== "ERR_PDF_LOAD" && code !== "ERR_PDF_RENDER" && code !== "ERR_PDF_PAGE_RANGE") throw error;
+			// The native renderer also uses ERR_PDF_LOAD when it cannot read the extracted file.
+			if (code === "ERR_PDF_LOAD" && error instanceof Error && error.message.startsWith("Cannot read ")) {
+				images.length = firstImage;
+				throw Object.assign(new Error("Cannot read extracted WeLink PDF", { cause: error }), { code: "EIO" });
+			}
+			if (code !== "ERR_PDF_LOAD" && code !== "ERR_PDF_RENDER" && code !== "ERR_PDF_PAGE_RANGE") {
+				images.length = firstImage;
+				throw error;
+			}
 			logger.warn("WeLink inbox skipped PDF page", { stage: "pdf", code, page });
 			failed = true;
 		}
 	}
+	if (pdf.markdown) texts.push(pdf.markdown);
 	if (failed) warn("WeLink 已跳过无法转换为图片的 PDF 页面");
 }
 
@@ -108,7 +117,7 @@ async function unpack(bytes: Uint8Array, host: WeLinkHost, signal: AbortSignal) 
 		if (!mimeType && !transcode && ![".txt", ".md", ".markdown", ".pdf"].includes(ext)) continue;
 		total += entry.size;
 		if (total > 256 * 1024 * 1024) throw new ArchiveError("WeLink expanded size exceeds 256 MiB");
-		const content = Buffer.from((await archive.readFile(entry.path)).bytes);
+		const { bytes: content } = await archive.readFile(entry.path);
 		const name = String(index++) + ext;
 		// Retry only this member on disk. Already converted members stay in memory.
 		const writeEntry = async (root: string) => {
@@ -124,7 +133,7 @@ async function unpack(bytes: Uint8Array, host: WeLinkHost, signal: AbortSignal) 
 		};
 		const converted = cache ? await withCacheFallback(cache, writeEntry) : await writeEntry("");
 		signal.throwIfAborted();
-		if (mimeType) images.push({ type: "image", mimeType, data: content.toString("base64") });
+		if (mimeType) images.push({ type: "image", mimeType, data: content.toBase64() });
 		else if (transcode) {
 			if (converted) images.push({ type: "image", mimeType: converted.mimeType, data: converted.data });
 			else {

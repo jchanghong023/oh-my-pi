@@ -608,6 +608,26 @@ export interface ModelRegistryRefreshOptions {
 
 const ASCEND_PROVIDER_ID = "ascend";
 
+export type AscendLoginVerification = "verified" | "unverified" | "rejected" | "unavailable";
+
+/** Only a new discovery result for the exact saved login can verify it. */
+function classifyAscendLogin(
+	discovery: ProviderDiscoveryState | undefined,
+	credentialId: number | undefined,
+): AscendLoginVerification {
+	if (
+		!discovery ||
+		credentialId === undefined ||
+		discovery.credentialId !== credentialId ||
+		(discovery.source !== "provider" && discovery.error === undefined)
+	) {
+		return "unverified";
+	}
+	if (discovery.status === "unauthenticated") return "rejected";
+	if (discovery.status === "unavailable" || discovery.error !== undefined) return "unavailable";
+	return "verified";
+}
+
 /** Authentication material returned to legacy extensions for one model request. */
 export type ResolvedRequestAuth =
 	| {
@@ -1554,12 +1574,12 @@ export class ModelRegistry {
 		}
 		if (pending.size > 0) {
 			const authPoll = this.#pollStartupCacheCredentials();
-			const refresh = () =>
-				authPoll.then(() =>
-					this.#refreshRuntimeDiscoveries("offline", pending, {
-						startup: launch && { launch, revision: this.#startupCacheRevision(), hits: [] },
-					}),
-				);
+			const refresh = async (): Promise<void> => {
+				await authPoll;
+				await this.#refreshRuntimeDiscoveries("offline", pending, {
+					startup: launch && { launch, revision: this.#startupCacheRevision(), hits: [] },
+				});
+			};
 			const hydration = (launch ? logger.time("hydrateCredentialScopedModelCaches", refresh) : refresh())
 				.catch(error => {
 					logger.debug("credential-scoped model cache hydration failed", {
@@ -1803,12 +1823,25 @@ export class ModelRegistry {
 		for (const settle of this.#initialRefreshWaiters) settle();
 	}
 
+	refreshProvider(
+		providerId: "ascend",
+		strategy: ModelRefreshStrategy,
+		options: ModelRegistryRefreshOptions & { loginCredentialId: number },
+	): Promise<AscendLoginVerification | void>;
+	refreshProvider(
+		providerId: string,
+		strategy?: ModelRefreshStrategy,
+		options?: ModelRegistryRefreshOptions,
+	): Promise<void>;
 	async refreshProvider(
 		providerId: string,
 		strategy: ModelRefreshStrategy = "online",
 		options?: ModelRegistryRefreshOptions,
-	): Promise<void> {
-		if (this.#owner) return this.#owner.refreshProvider(providerId, strategy, options);
+	): Promise<AscendLoginVerification | void> {
+		if (this.#owner) {
+			await this.#owner.refreshProvider(providerId, strategy, options);
+			return;
+		}
 		// Hover / auto-refresh uses `"online"` for a live catalog. Only F5 (and
 		// other explicit callers) pass refreshCommandCredentials to re-mint
 		// `!command` keys and headers for this provider.
@@ -1826,7 +1859,7 @@ export class ModelRegistry {
 			explicit && !this.#staticCatalogOnly && strategy !== "offline"
 				? this.#probeEndpointTypes(true, providerId)
 				: undefined;
-		await this.#refreshRuntimeDiscoveries(strategy, new Set([providerId]), undefined, explicit);
+		const discovery = await this.#refreshRuntimeDiscoveries(strategy, new Set([providerId]), undefined, explicit);
 		if (probes && (await probes)) this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
 		// #reloadStaticModels above may have rebuilt #models from static sources,
 		// dropping models previously discovered by OTHER runtime providers (their
@@ -1839,6 +1872,9 @@ export class ModelRegistry {
 		);
 		if (otherRuntimeProviderIds.size > 0) {
 			await this.#refreshRuntimeDiscoveries("online-if-uncached", otherRuntimeProviderIds);
+		}
+		if (providerId === ASCEND_PROVIDER_ID && options?.loginCredentialId !== undefined) {
+			return classifyAscendLogin(discovery, options.loginCredentialId);
 		}
 	}
 
@@ -3551,10 +3587,10 @@ export class ModelRegistry {
 		providerFilter?: ReadonlySet<string>,
 		credentialScoped?: CredentialScopedCacheDiscovery,
 		forceLocalProbe = false,
-	): Promise<void> {
+	): Promise<ProviderDiscoveryState | undefined> {
 		if (this.#staticCatalogOnly) return;
 		try {
-			await this.#runRuntimeDiscoveries(strategy, providerFilter, credentialScoped, forceLocalProbe);
+			return await this.#runRuntimeDiscoveries(strategy, providerFilter, credentialScoped, forceLocalProbe);
 		} finally {
 			// Mirrors follow every discovery-layer change the pass made, including failure states.
 			this.#scheduleMirrorFlush();
@@ -3649,7 +3685,7 @@ export class ModelRegistry {
 		providerFilter: ReadonlySet<string> | undefined,
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
 		forceLocalProbe: boolean,
-	): Promise<void> {
+	): Promise<ProviderDiscoveryState | undefined> {
 		// Credential-scoped hydration composes a separate runtime layer. It may
 		// precede getAll(), but cannot replace a synchronous standard-cache input.
 		if (!providerFilter || this.#startupCatalog?.providers.some(provider => providerFilter.has(provider))) {
@@ -3721,6 +3757,7 @@ export class ModelRegistry {
 			{ rows: allBuiltIn.models, replace: providerFilter === undefined },
 			startup,
 		);
+		return allBuiltIn.ascendLoginDiscovery;
 	}
 
 	/** Prepares and lands discovery results, after every landing already under way. */
@@ -4133,8 +4170,18 @@ export class ModelRegistry {
 			cached ? Date.now() - cached.updatedAt : Number.POSITIVE_INFINITY,
 		);
 		const requiresAuth = !this.#keylessProviders.has(providerConfig.provider);
+		const customAscend =
+			providerConfig.provider === ASCEND_PROVIDER_ID &&
+			providerConfig.baseUrl?.replace(/\/+$/, "") !== providerBaseUrl(ASCEND_PROVIDER_ID);
+		const scopedCommandKey =
+			customAscend && this.authStorage.keys.source(providerConfig.provider)?.kind !== "runtime"
+				? this.#customProviderApiKeys.get(providerConfig.provider)
+				: undefined;
+		let scopedKey: Promise<string | undefined> | undefined;
 		if (requiresAuth && willFetch) {
-			const apiKey = await this.#peekApiKeyForProvider(providerConfig.provider);
+			const apiKey = customAscend
+				? await (scopedKey = this.#configuredAscendDiscoveryKey())
+				: await this.#peekApiKeyForProvider(providerConfig.provider);
 			if (!isAuthenticated(apiKey)) {
 				this.#providerDiscoveryStates.set(providerConfig.provider, {
 					provider: providerConfig.provider,
@@ -4199,7 +4246,26 @@ export class ModelRegistry {
 				const requestConfig = { ...providerConfig, headers: resolvedHeaders };
 				const models = this.#applyProviderModelOverrides(
 					providerId,
-					await discoverModelsByProviderType(requestConfig, this.#discoveryContext(providerId)),
+					await discoverModelsByProviderType(
+						requestConfig,
+						customAscend
+							? {
+									fetch: this.#discoveryFetch(providerId),
+									getBearerApiKeyResolver: async () => {
+										const apiKey = await (scopedKey ??= this.#configuredAscendDiscoveryKey());
+										if (!isDiscoveryBearerApiKey(apiKey)) return undefined;
+										if (!isCommandConfigValue(scopedCommandKey)) return apiKey;
+										return async ({ error, lastChance }) => {
+											if (error === undefined) return apiKey;
+											if (lastChance) return undefined;
+											invalidateCommandConfig(scopedCommandKey);
+											const key = await resolveConfigValue(scopedCommandKey);
+											return isDiscoveryBearerApiKey(key) ? key : undefined;
+										};
+									},
+								}
+							: this.#discoveryContext(providerId),
+					),
 				);
 				this.#lastDiscoveryWarnings.delete(providerId);
 				return models.map(toModelSpec);
@@ -4391,7 +4457,9 @@ export class ModelRegistry {
 		}
 		const authoritativeProviders = new Set<string>();
 		const models: Model<Api>[] = [];
+		let ascendLoginDiscovery: ProviderDiscoveryState | undefined;
 		for (const discovery of discoveries) {
+			ascendLoginDiscovery ??= discovery.ascendLoginDiscovery;
 			models.push(...discovery.models);
 			for (const provider of discovery.authoritativeProviders) {
 				authoritativeProviders.add(provider);
@@ -4400,7 +4468,7 @@ export class ModelRegistry {
 				replaceRuntimeProviders.add(provider);
 			}
 		}
-		return { models, authoritativeProviders, replaceRuntimeProviders };
+		return { models, authoritativeProviders, replaceRuntimeProviders, ascendLoginDiscovery };
 	}
 
 	/** Discovers every source concurrently, handing each provider's result to `partial` as it settles. */
@@ -4550,21 +4618,40 @@ export class ModelRegistry {
 	#createDescriptorModelManagerOptions(
 		descriptor: ProviderDescriptor,
 		apiKey: string | undefined,
+		scopedBaseUrl?: string,
 	): ModelManagerOptions<Api> {
 		const discoveryConfig = {
 			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
-			baseUrl: this.#descriptorBaseUrl(descriptor.providerId),
+			baseUrl: scopedBaseUrl ?? this.#descriptorBaseUrl(descriptor.providerId),
 			fetch: this.#discoveryFetch(descriptor.providerId),
 			// The models.dev catalog is shared across providers: one provider's proxy must not carry it.
 			catalogFetch: this.#fetch,
 		};
 		const preparedConfig =
 			getProviderDefinition(descriptor.providerId)?.prepareModelDiscovery?.(discoveryConfig) ?? discoveryConfig;
-		const managerOptions = this.#withRuntimeDiscovery(descriptor.createModelManagerOptions(preparedConfig), apiKey);
+		const managerOptions = this.#withRuntimeDiscovery(
+			descriptor.createModelManagerOptions(preparedConfig),
+			apiKey,
+			scopedBaseUrl,
+		);
 		const modelsDev = managerOptions.modelsDev
 			? { ...managerOptions.modelsDev, additiveOnly: true }
 			: modelsDevCatalogFallback(descriptor.providerId, this.#fetch);
 		return modelsDev ? { ...managerOptions, modelsDev } : managerOptions;
+	}
+
+	/** The official login is not a fallback for a configured gateway. */
+	async #configuredAscendDiscoveryKey(): Promise<string | undefined> {
+		const provider = ASCEND_PROVIDER_ID;
+		if (this.authStorage.keys.source(provider)?.kind === "runtime") {
+			const resolved = await this.authStorage.keys.getWithCredential(provider, undefined, { recordAffinity: false });
+			// An empty runtime override can fall through to a saved login.
+			return resolved?.credentialId === undefined && resolved?.oauthAccess === undefined
+				? resolved?.apiKey
+				: undefined;
+		}
+		const key = this.#customProviderApiKeys.get(provider);
+		return key === undefined ? undefined : resolveConfigValue(key);
 	}
 
 	async #ascendManagerOptions(
@@ -4572,11 +4659,14 @@ export class ModelRegistry {
 		strategy: ModelRefreshStrategy,
 	): Promise<ModelManagerOptions<Api> | undefined> {
 		const provider = ASCEND_PROVIDER_ID;
-		const peek = await this.#resolveBuiltInDiscoveryApiKey(provider, strategy, undefined, true);
 		const officialUrl = providerBaseUrl(provider);
 		const baseUrl = this.#descriptorBaseUrl(provider) ?? officialUrl;
+		const official = baseUrl?.replace(/\/+$/, "") === officialUrl;
+		const peek = official
+			? await this.#resolveBuiltInDiscoveryApiKey(provider, strategy, undefined, true)
+			: await this.#configuredAscendDiscoveryKey();
 		const logins =
-			baseUrl === officialUrl && this.authStorage.keys.source(provider)?.kind === "api_key"
+			official && this.authStorage.keys.source(provider)?.kind === "api_key"
 				? this.authStorage.credentials.list(provider)
 				: [];
 		let preferred = logins.find(entry => entry.id === this.#ascendLoginCredentialId);
@@ -4601,10 +4691,10 @@ export class ModelRegistry {
 			);
 			let latest = Number.NEGATIVE_INFINITY;
 			for (const { entry, namespace } of candidates) {
-				const fetchedAt = caches.get(namespace)?.updatedAt;
-				if (fetchedAt === undefined || fetchedAt < latest) continue;
+				const cache = caches.get(namespace);
+				if (!cache?.models.length || cache.updatedAt < latest) continue;
 				preferred = entry;
-				latest = fetchedAt;
+				latest = cache.updatedAt;
 			}
 		}
 		const apiKey = preferred?.credential.type === "api_key" ? preferred.credential.key : peek;
@@ -4612,7 +4702,7 @@ export class ModelRegistry {
 			preferred?.id ??
 			logins.find(entry => entry.credential.type === "api_key" && entry.credential.key === apiKey)?.id;
 		const options = isAuthenticated(apiKey)
-			? this.#createDescriptorModelManagerOptions(descriptor, apiKey)
+			? this.#createDescriptorModelManagerOptions(descriptor, apiKey, baseUrl)
 			: undefined;
 		const cacheProviderId = options?.cacheProviderId;
 		if (
@@ -4755,7 +4845,10 @@ export class ModelRegistry {
 					providerId === STENCIL_PROVIDER ? undefined : resolvePiNativeModelCacheProviderId(providerId, gateway);
 				// Stencil's gateway roster includes workspace entitlements. Resolve the
 				// bearer before naming its cache, just like direct pass discovery.
-				const apiKey = await this.#resolveBuiltInDiscoveryApiKey(providerId, strategy, configuredScope, true);
+				const apiKey =
+					providerId === ASCEND_PROVIDER_ID
+						? await this.#configuredAscendDiscoveryKey()
+						: await this.#resolveBuiltInDiscoveryApiKey(providerId, strategy, configuredScope, true);
 				return piNativeModelManagerOptions({
 					providerId,
 					baseUrl: gateway.baseUrl,
@@ -4807,7 +4900,11 @@ export class ModelRegistry {
 	 * A built-in provider's discovery with an extension's `discoverModels` in place of its
 	 * roster fetch; caching, merging, and authority stay the built-in manager's.
 	 */
-	#withRuntimeDiscovery(options: ModelManagerOptions<Api>, apiKey: string | undefined): ModelManagerOptions<Api> {
+	#withRuntimeDiscovery(
+		options: ModelManagerOptions<Api>,
+		apiKey: string | undefined,
+		scopedBaseUrl?: string,
+	): ModelManagerOptions<Api> {
 		const discover = this.#runtimeDiscoveries.get(options.providerId);
 		if (!discover) return options;
 		const providerId = options.providerId;
@@ -4820,7 +4917,7 @@ export class ModelRegistry {
 				if (!accounts) return null;
 				const models = await discover({
 					accounts,
-					baseUrl: this.#descriptorBaseUrl(providerId),
+					baseUrl: scopedBaseUrl ?? this.#descriptorBaseUrl(providerId),
 					fetch: this.#discoveryFetch(providerId),
 				});
 				return models && [...models];
@@ -4917,7 +5014,12 @@ export class ModelRegistry {
 					fresh: startupModelCacheFresh(state, options),
 				});
 			}
-			return { models, authoritativeProviders, replaceRuntimeProviders };
+			return {
+				models,
+				authoritativeProviders,
+				replaceRuntimeProviders,
+				ascendLoginDiscovery: ascendScope ? state : undefined,
+			};
 		} catch (error) {
 			failure = error instanceof Error ? error.message : String(error);
 			if (isSuperseded()) return empty();
@@ -4926,7 +5028,7 @@ export class ModelRegistry {
 			// 401/403 with nothing to serve is a credential problem, not an
 			// outage (issue #12281).
 			const authRejected = (previous?.models.length ?? 0) === 0 && isDiscoveryAuthRejection(error);
-			this.#providerDiscoveryStates.set(options.providerId, {
+			const state: ProviderDiscoveryState = {
 				provider: options.providerId,
 				status: authRejected ? "unauthenticated" : "unavailable",
 				optional: previous?.optional ?? false,
@@ -4936,9 +5038,13 @@ export class ModelRegistry {
 				...(ascendScope?.credentialId !== undefined ? { credentialId: ascendScope.credentialId } : {}),
 				models: previous?.models ?? [],
 				error: failure,
-			});
+			};
+			this.#providerDiscoveryStates.set(options.providerId, state);
 			const result = empty();
-			if (ascendScope && !previous) result.replaceRuntimeProviders.add(options.providerId);
+			if (ascendScope) {
+				result.ascendLoginDiscovery = state;
+				if (!previous) result.replaceRuntimeProviders.add(options.providerId);
+			}
 			return result;
 		} finally {
 			if (failure !== undefined) {
@@ -5973,7 +6079,7 @@ export class ModelRegistry {
 			.map(provider => provider.provider);
 	}
 
-	/** Canonical id of a configured or extension-backed discovery provider. */
+	/** Canonical id for provider discovery during model selection or restore. */
 	getDiscoveryProviderId(requestedId: string): string | undefined {
 		const normalized = requestedId.toLowerCase();
 		for (const { provider } of this.#discoverableProviders) {
@@ -5982,7 +6088,14 @@ export class ModelRegistry {
 		for (const provider of this.#runtimeModelManagers.keys()) {
 			if (provider.toLowerCase() === normalized) return provider;
 		}
-		return undefined;
+		if (normalized !== ASCEND_PROVIDER_ID || !this.#includesAscend()) return undefined;
+		const url = this.#descriptorBaseUrl(ASCEND_PROVIDER_ID)?.replace(/\/+$/, "");
+		const transport =
+			this.#runtimeProviderOverrides.get(ASCEND_PROVIDER_ID)?.transport ??
+			this.#providerOverrides.get(ASCEND_PROVIDER_ID)?.transport;
+		return transport === undefined && (url === undefined || url === providerBaseUrl(ASCEND_PROVIDER_ID))
+			? ASCEND_PROVIDER_ID
+			: undefined;
 	}
 
 	/**

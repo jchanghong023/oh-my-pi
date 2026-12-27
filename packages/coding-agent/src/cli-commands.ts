@@ -11,7 +11,6 @@
 import type { CommandEntry } from "@oh-my-pi/pi-utils/cli";
 import * as commandHelp from "./cli/command-help";
 import {
-	EXTENSION_SHADOWABLE_STRING_FLAGS,
 	flagConsumesValue,
 	OPTIONAL_VALUE_FLAGS,
 	PROFILE_BOOTSTRAP_BOUNDARY_ARG,
@@ -21,7 +20,7 @@ import {
 import type * as LaunchHelp from "./commands/launch-help";
 import type * as YellowWeLink from "./commands/yellow-welink";
 
-function loadLaunchHelp(): typeof LaunchHelp.launchHelp {
+export function loadLaunchHelp(): typeof LaunchHelp.launchHelp {
 	const module: typeof LaunchHelp = require("./commands/launch-help");
 	return module.launchHelp;
 }
@@ -444,7 +443,7 @@ export function reservedTopLevelWordMessage(argv: readonly string[]): string | u
 
 export type ResolvedCliArgv = { argv: string[] } | { error: string };
 
-export function isHelpOrVersion(arg: string | undefined): boolean {
+function isHelpOrVersion(arg: string | undefined): boolean {
 	return arg === "--help" || arg === "-h" || arg === "--version" || arg === "-v" || arg === "help";
 }
 
@@ -475,32 +474,16 @@ export function leadingSubcommandIndex(argv: readonly string[]): number {
 	return -1;
 }
 
-/**
- * Top-level command the runner will dispatch for `argv`, decided by the same
- * scan as {@link resolveCliArgv}: a subcommand hidden behind leading global
- * option flags (`omp --cwd <dir> update`) resolves to that subcommand, and
- * everything the resolver would forward as a prompt resolves to `launch`.
- *
- * Startup policy (the relaxed runtime TLS default) must key off this, not
- * `argv[0]`, or a leading flag would make `update` look like an ordinary
- * launch before argv is hoisted.
- */
-export function resolveTopLevelCommand(argv: readonly string[]): string {
-	const index = leadingSubcommandIndex(argv);
-	return index >= 0 ? argv[index] : "launch";
-}
-
-/** Whether `arg` names a flag from the launch surface (bare or `--flag=value`). */
-function isLaunchGlobalFlag(arg: string): boolean {
-	if (arg === PROFILE_BOOTSTRAP_BOUNDARY_ARG) return true;
-	const eq = arg.indexOf("=");
-	const name = arg.startsWith("--") && eq !== -1 ? arg.slice(0, eq) : arg;
-	return (
-		STRING_VALUE_FLAGS.has(name) ||
-		OPTIONAL_VALUE_FLAGS.has(name) ||
-		VALUELESS_FLAGS.has(name) ||
-		EXTENSION_SHADOWABLE_STRING_FLAGS.has(name)
-	);
+/** Whether the routed argv can be answered with root or launch help metadata, or the version. */
+export function isStaticCliRequest(argv: readonly string[]): boolean {
+	if (isHelpOrVersion(argv[0])) return true;
+	if (argv[0] !== "launch") return false;
+	for (let index = 1; index < argv.length; index++) {
+		const arg = argv[index];
+		if (arg === "--") break;
+		if (arg === "--help" || arg === "-h") return true;
+	}
+	return false;
 }
 
 /** Non-launch subcommands that accept `--config` overlays, so a leading `--config` is forwarded (#17092). */
@@ -512,25 +495,33 @@ const CONFIG_OVERLAY_COMMANDS: ReadonlySet<string> = new Set(["config", "models"
  * belong to the launch surface and mean nothing to a subcommand like `update`,
  * whose strict parser would otherwise reject them with a cryptic
  * `node:util.parseArgs` error (#8891). Tokens the launch tables don't recognize
- * are kept, so a subcommand's own leading flags still reach it.
+ * are kept, so a subcommand's own leading flags still reach it. Explicit
+ * session limits and modes must not be silently discarded.
  */
-function stripLaunchGlobalFlags(sub: string, leading: readonly string[]): string[] {
+function hoistManagementCommand(argv: readonly string[], subIndex: number): ResolvedCliArgv {
+	const sub = argv[subIndex];
 	const keepsConfig = CONFIG_OVERLAY_COMMANDS.has(sub);
-	const kept: string[] = [];
-	for (let index = 0; index < leading.length; index += 1) {
-		const arg = leading[index];
-		if (keepsConfig && (arg === "--config" || arg.startsWith("--config="))) {
-			kept.push(arg);
-			if (arg === "--config" && index + 1 < leading.length) kept.push(leading[++index]);
-			continue;
+	const forwarded = [sub];
+	for (let index = 0; index < subIndex; index += 1) {
+		const arg = argv[index];
+		if (arg === PROFILE_BOOTSTRAP_BOUNDARY_ARG) continue;
+		const eq = arg.startsWith("--") ? arg.indexOf("=") : -1;
+		const name = eq === -1 ? arg : arg.slice(0, eq);
+		if (name === "--max-context" || name === "--pi" || name === "--welink" || name === "--yellow-welink") {
+			return { error: `${name} is a session launch option and cannot be used with '${sub}'.` };
 		}
-		if (isLaunchGlobalFlag(arg)) {
-			if (flagConsumesValue(arg, leading[index + 1])) index += 1;
-			continue;
+		const takesValue = flagConsumesValue(arg, index + 1 < subIndex ? argv[index + 1] : undefined);
+		if (
+			(keepsConfig && name === "--config") ||
+			(!STRING_VALUE_FLAGS.has(name) && !OPTIONAL_VALUE_FLAGS.has(name) && !VALUELESS_FLAGS.has(name))
+		) {
+			forwarded.push(arg);
+			if (takesValue) forwarded.push(argv[index + 1]);
 		}
-		kept.push(arg);
+		if (takesValue) index += 1;
 	}
-	return kept;
+	for (let index = subIndex + 1; index < argv.length; index++) forwarded.push(argv[index]);
+	return { argv: forwarded };
 }
 
 /**
@@ -557,10 +548,8 @@ export function resolveCliArgv(argv: string[]): ResolvedCliArgv {
 	if (subIndex === 0) return { argv };
 	if (subIndex >= 0) {
 		const sub = argv[subIndex];
-		const leading = argv.slice(0, subIndex);
-		const trailing = argv.slice(subIndex + 1);
-		const forwardedLeading = LAUNCH_FLAG_COMMANDS[sub] === true ? leading : stripLaunchGlobalFlags(sub, leading);
-		return { argv: [sub, ...forwardedLeading, ...trailing] };
+		if (LAUNCH_FLAG_COMMANDS[sub] !== true) return hoistManagementCommand(argv, subIndex);
+		return { argv: [sub, ...argv.slice(0, subIndex), ...argv.slice(subIndex + 1)] };
 	}
 	return { argv: ["launch", ...argv] };
 }

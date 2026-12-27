@@ -327,7 +327,7 @@ export function renderRootHelp(config: CliConfig<CommandMetadata>): void {
  * `multiple` args get a trailing ellipsis (`MODELS...`) so a required
  * variadic reads as `MODELS...`, not the misleading optional `[MODELS]`.
  */
-function formatUsageArgs(Cmd: CommandCtor): string {
+function formatUsageArgs(Cmd: CommandMetadata): string {
 	const entries = Object.entries(Cmd.args ?? {});
 	if (entries.length === 0) return "";
 	const parts = entries.map(([name, desc]) => {
@@ -338,13 +338,13 @@ function formatUsageArgs(Cmd: CommandCtor): string {
 }
 
 /** Build the single USAGE line for a command (without the leading label). */
-export function commandUsageLine(bin: string, id: string, Cmd: CommandCtor): string {
+export function commandUsageLine(bin: string, id: string, Cmd: CommandMetadata): string {
 	const hasFlags = Object.keys(Cmd.flags ?? {}).length > 0;
 	return `$ ${bin} ${id}${formatUsageArgs(Cmd)}${hasFlags ? " [FLAGS]" : ""}`;
 }
 
 /** Render help for a single command. */
-export function renderCommandHelp(bin: string, id: string, Cmd: CommandCtor): void {
+export function renderCommandHelp(bin: string, id: string, Cmd: CommandMetadata): void {
 	const lines: string[] = [];
 	if (Cmd.description) lines.push(`${Cmd.description}\n`);
 	lines.push("USAGE");

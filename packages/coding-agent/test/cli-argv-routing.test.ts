@@ -50,6 +50,19 @@ describe("resolveCliArgv", () => {
 		expect(resolveCliArgv([...input])).toEqual({ argv: [...argv] });
 	});
 
+	test.each([
+		[["--max-context", "bad", "update", "--check"], "--max-context", "update"],
+		[["--max-context=30k", "update", "--check"], "--max-context", "update"],
+		[["--pi=false", "update", "--check"], "--pi", "update"],
+		[["--welink=false", "yellow-welink", "start"], "--welink", "yellow-welink"],
+		[["--yellow-welink", "yellow-welink", "start"], "--yellow-welink", "yellow-welink"],
+		[["--yellow-welink=false", "yellow-welink", "start"], "--yellow-welink", "yellow-welink"],
+	] as const)("rejects a session startup flag before a management command: %j", (argv, flag, command) => {
+		expect(resolveCliArgv([...argv])).toEqual({
+			error: `${flag} is a session launch option and cannot be used with '${command}'.`,
+		});
+	});
+
 	test("extension-shadowable `--plan` before another flag does not hide a trailing subcommand", () => {
 		expect(resolveCliArgv(["--plan", "--cwd", "/tmp", "update"])).toEqual({ argv: ["update"] });
 		const acpResolved = resolveCliArgv(["--plan", "--model", "opus", "acp"]);

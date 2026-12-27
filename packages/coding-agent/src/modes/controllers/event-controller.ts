@@ -51,7 +51,6 @@ import { textContent } from "../../session/transcript/transcript-entry";
 import {
 	assistantHasVisibleContent,
 	assistantShowsError,
-	assistantUsageIsBilled,
 	normalizeToolArgs,
 	splitAssistantMessageToolTimeline,
 } from "../../session/transcript/transcript-render-helpers";
@@ -87,11 +86,10 @@ import {
 import type { AssistantView, InteractiveModeContext, PendingTool } from "../types";
 import { feedback, noticeFeedback } from "../view-model/chrome/status-notice";
 import { closeOpenWait, displaceableBy, joinNotify, settleOpenWait } from "../utils/displaceable";
-import { requestUsage, TurnUsageTally } from "../view-model/overlays/usage-row";
+import { TurnUsageTally } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
 import { ComposerPredictionController } from "./composer-prediction-controller";
-import { presentKeyedRow, presentUsageRow, recapBlock } from "./event-blocks";
-import { usageMetrics } from "../../ui/overlays/panels/usage-row";
+import { presentKeyedRow, presentUsageRow, recapBlock, transcriptRequestUsage } from "./event-blocks";
 import type { WaitRun } from "../../ui/tools/wait";
 import { StreamingRevealController } from "./streaming-reveal";
 import { streamingStringKeysForTool, ToolArgsRevealController } from "./tool-args-reveal";
@@ -2895,17 +2893,8 @@ export class EventController {
 			this.#lastAssistantComponent = lastAssistant;
 			const turnUsage = this.#turnUsage.add(event.message);
 			lastAssistant.turnUsage.set(turnUsage);
-			const items = usageItems(settings);
-			const billed = assistantUsageIsBilled(event.message.usage);
-			const isToolStep = event.message.stopReason === "toolUse";
-			// Only replies carry Δ; an unbilled reply has no other request metrics.
-			const requestItems =
-				billed && (!isToolStep || !items.has("request.delta"))
-					? items
-					: new Set([...items].filter(item => (item === "request.delta" ? !isToolStep : billed)));
-			const request = requestUsage(event.message, this.#turnUsage.startedAt, requestItems);
-			// Selected items with nothing to show (no cache reads, no ttft) draw no empty row.
-			if (request && usageMetrics(request).length > 0) {
+			const request = transcriptRequestUsage(event.message, this.#turnUsage.startedAt, usageItems(settings));
+			if (request) {
 				const readCallIds = groupedReadUsageCallIds(event.message);
 				const usageAttached =
 					readCallIds !== undefined && (this.#lastReadGroup?.group?.attachUsage(readCallIds, request) ?? false);
@@ -3497,18 +3486,20 @@ export class EventController {
 	 * results then land in context for the next prompt and the jobs keep running.
 	 * That `agent_end` is torn down as user-interrupted and says what still runs.
 	 */
-	async stopAwaitingAsyncWork(): Promise<void> {
-		if (!this.isAwaitingAsyncWork()) return;
+	async stopAwaitingAsyncWork(): Promise<boolean> {
+		if (!this.isAwaitingAsyncWork()) return false;
 		this.#stoppedWaiting = true;
 		this.#mainStoppedWaiting = true;
 		try {
 			await this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
+			return true;
 		} catch (error) {
 			this.#stoppedWaiting = false;
 			this.#mainStoppedWaiting = false;
 			logger.warn("Ending the background-work wait failed", {
 				error: String(error),
 			});
+			return false;
 		}
 	}
 

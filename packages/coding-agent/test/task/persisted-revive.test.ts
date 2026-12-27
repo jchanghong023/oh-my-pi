@@ -592,6 +592,21 @@ export default () => ({ name: "revive-probe", description: "Revive fixture", exe
 		} else expect(prompt).toContain("old skill catalog");
 	});
 
+	it("keeps the configured exec grant when an old worker revives in PI mode", async () => {
+		const { revive } = await realReviver(
+			makeTempDir(),
+			{ agent: "exec-worker", tools: ["read", "bash", "eval", "write"], mcpServers: [] },
+			{
+				piMode: true,
+				settings: Settings.isolated({ "eval.js": true, "eval.py": false }),
+				sessionAgents: [
+					{ source: "user", name: "exec-worker", description: "Exec worker", systemPrompt: "", tools: ["exec"] },
+				],
+			},
+		);
+		expect((await revive()).getActiveToolNames().toSorted()).toEqual(["bash", "eval"]);
+	});
+
 	it.each([
 		{ policy: "requirements scout", allowReadOnlyMCP: true, piMode: false },
 		{ policy: "legacy restricted session", allowReadOnlyMCP: undefined, piMode: false },

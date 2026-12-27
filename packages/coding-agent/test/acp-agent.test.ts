@@ -21,6 +21,7 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
+import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import * as oauthFlowModule from "@oh-my-pi/pi-coding-agent/mcp/oauth-flow";
 import * as statsDashboard from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/stats-dashboard";
 import {
@@ -52,7 +53,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
-import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { getConfigRootDir, getMCPConfigPath, setAgentDir } from "@oh-my-pi/pi-utils";
 import type {
 	AgentSideConnection,
 	ClientCapabilities,
@@ -199,6 +200,7 @@ class FakeAgentSession {
 	retryCalls = 0;
 	/** Backs `modelRegistry.authStorage` for `/mcp reauth` credential round-trips. */
 	authStorage?: AuthStorage;
+	piMode = false;
 	#models: Model[];
 	/** Models `modelRegistry.awaitBackgroundRefresh()` discovers, like a cold-start background refresh. */
 	undiscoveredModels: Model[] = [];
@@ -504,6 +506,7 @@ type SetToolUIContextSpy = (uiContext: ExtensionUIContext, hasUI: boolean) => vo
 interface HarnessOptions {
 	elicitationHandler?: (req: CreateElicitationRequest) => Promise<CreateElicitationResponse>;
 	clientCapabilities?: ClientCapabilities;
+	piMode?: boolean;
 	/** Runs before a notification is recorded, so a test can delay one delivery. */
 	sessionUpdateHook?: (notification: SessionNotification) => Promise<void> | void;
 	permissionHandler?: (request: RequestPermissionRequest) => void;
@@ -624,6 +627,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 	sessions.push(initialSession);
 	const factory = async (cwd: string, factoryOptions?: { interactivePrompts?: boolean }) => {
 		const session = new FakeAgentSession(cwd);
+		session.piMode = options.piMode === true;
 		if (options.undiscoveredModels) session.undiscoveredModels = [...options.undiscoveredModels];
 		if (options.authStorage) session.authStorage = options.authStorage;
 		if (options.extensionRunners) {
@@ -4095,9 +4099,17 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 			},
 		});
 		const harness = await createHarness();
-		cfgMcpAcpServers.set(Settings.instance, ["knowledge-fixture"]);
+		cfgMcpAcpServers.set(Settings.instance, ["knowledge-fixture", "shadowed"]);
 		cfgMcpStartupTimeoutMs.set(Settings.instance, 2_000);
 		const url = new URL("mcp", server.url).href;
+		await Bun.write(
+			path.join(path.dirname(getMCPConfigPath("project", harness.cwdA)), ".mcp.json"),
+			JSON.stringify({ mcpServers: { shadowed: { type: "http", url, enabled: false } } }),
+		);
+		await Bun.write(
+			getMCPConfigPath("user", harness.cwdA),
+			JSON.stringify({ mcpServers: { shadowed: { type: "http", url } } }),
+		);
 		await Bun.write(
 			path.join(harness.cwdA, ".mcp.json"),
 			JSON.stringify({
@@ -4109,15 +4121,21 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 			mcpServers: [{ name: "denied", type: "http", url: new URL("denied", server.url).href, headers: [] }],
 		});
 		await pollUntil(() => harness.updates.some(update => chunkText(update).includes('MCP server "denied" failed')));
-		const command = async (args: string) => {
+		const command = async (args: string, id = sessionId) => {
 			const before = harness.updates.length;
-			await promptText(harness, sessionId, `/mcp ${args}`);
-			return harness.updates.slice(before).map(chunkText).filter(Boolean).join("\n");
+			await promptText(harness, id, `/mcp ${args}`);
+			return harness.updates
+				.slice(before)
+				.filter(update => update.sessionId === id)
+				.map(chunkText)
+				.filter(Boolean)
+				.join("\n");
 		};
 		expect(await command("list"), harness.updates.map(chunkText).filter(Boolean).join("\n")).toContain(
 			"knowledge-fixture | http | connected",
 		);
 		expect(await command("test knowledge-fixture")).toContain("lookup");
+		expect(await command("list")).toContain("shadowed | http | disabled [project]");
 		for (const [noun, item] of [
 			["resources", "fixture://guide"],
 			["prompts", "review"],
@@ -4128,11 +4146,34 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 			expect(text).toContain("denied: HTTP 401");
 		}
 		expect(await command("disable knowledge-fixture")).toContain('Server "knowledge-fixture" disabled');
-		expect(await command("list")).not.toContain("knowledge-fixture");
+		expect(await command("list")).toContain("knowledge-fixture | http | disabled");
 		expect(await command("enable knowledge-fixture")).toContain('Server "knowledge-fixture" enabled');
-		expect(await command("disable denied")).toContain('Server "denied" disabled');
+		expect(await command("disable denied")).toContain('Server "denied" disabled in this session');
 		expect(await command("reload")).toContain("Reloaded MCP runtime.");
-		expect(await command("list")).toBe("knowledge-fixture | http | connected");
+		expect(await command("list")).toContain("denied | http | disabled [editor]");
+		expect(await command("test denied")).toContain('Server "denied" not found');
+
+		const other = await harness.agent.newSession({
+			cwd: harness.cwdB,
+			mcpServers: [{ name: "denied", type: "http", url, headers: [] }],
+		});
+		expect(await command("test denied", other.sessionId)).toContain("lookup");
+
+		expect(await command(`add saved --url ${url}`)).toContain('Added MCP server "saved"');
+		expect(await command("list")).toContain("saved | http | not loaded");
+
+		for (const [scope, config] of [
+			["project", "{broken config"],
+			["user", JSON.stringify({ mcpServers: { invalid: null, savedUser: { type: "http", url } } })],
+		] as const) {
+			await Bun.write(getMCPConfigPath(scope, harness.cwdA), config);
+			const list = await command("list");
+			expect(list).toContain(`Could not read all of the ${scope} MCP config.`);
+			if (scope === "user") expect(list).toContain("savedUser | http | not loaded");
+			expect(list).toContain("knowledge-fixture | http | connected");
+			expect(list).toContain("denied | http | disabled [editor]");
+			expect(list).toContain("shadowed | http | disabled [project]");
+		}
 	}, 15_000);
 
 	it("binds a slow server's tools before session/new returns when mcp.startupTimeoutMs covers it (#19253)", async () => {
@@ -4162,6 +4203,54 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 			expect(hostManagerSpy.mock.calls.at(-1)?.[0]).toBeUndefined();
 		} finally {
 			hostManagerSpy.mockRestore();
+		}
+	}, 15_000);
+
+	it("does not replace the ACP MCP connection after the session closes during reconfiguration", async () => {
+		const harness = await createHarness();
+		const hostManagerSpy = spyOn(FakeAgentSession.prototype, "setHostMcpManager");
+		try {
+			const { sessionId } = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [delayedServer] });
+			const manager = hostManagerSpy.mock.calls.at(-1)?.[0] as MCPManager;
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const disconnect = manager.disconnectAll.bind(manager);
+			const disconnectSpy = spyOn(manager, "disconnectAll").mockImplementation(async () => {
+				started.resolve();
+				await release.promise;
+				await disconnect();
+			});
+			try {
+				const resumption = rejection(
+					harness.agent.resumeSession({ sessionId, cwd: harness.cwdA, mcpServers: [delayedServer] }),
+				);
+				await started.promise;
+				const closing = harness.agent.closeSession({ sessionId });
+				release.resolve();
+				await closing;
+				expect(await resumption).toBeInstanceOf(RequestError);
+				expect(hostManagerSpy.mock.calls.at(-1)?.[0]).toBeUndefined();
+			} finally {
+				release.resolve();
+				disconnectSpy.mockRestore();
+			}
+		} finally {
+			hostManagerSpy.mockRestore();
+		}
+	}, 15_000);
+
+	it("allows user MCP queries in PI mode without exposing editor tools to the model", async () => {
+		const harness = await createHarness({ piMode: true });
+		cfgMcpStartupTimeoutMs.set(Settings.instance, 2_000);
+		const refreshSpy = spyOn(FakeAgentSession.prototype, "refreshMCPTools");
+		try {
+			const { sessionId } = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [delayedServer] });
+			await promptText(harness, sessionId, "/mcp reload");
+			await promptText(harness, sessionId, "/mcp test delayed");
+			expect(chunkTexts(harness, sessionId).join("\n")).toContain(`- ${DELAYED_MCP_TOOL_NAME}`);
+			expect(refreshSpy.mock.calls.flatMap(([tools]) => namesOf(tools))).toEqual([]);
+		} finally {
+			refreshSpy.mockRestore();
 		}
 	}, 15_000);
 

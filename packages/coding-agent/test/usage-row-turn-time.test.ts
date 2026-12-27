@@ -359,6 +359,28 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		expect(elapsedRows(transcriptText(ctx))).toEqual(["Δ 10.0s", TURN_ELAPSED_LABEL]);
 	});
 
+	it("shows Δ for the reply, not a failed unbilled attempt, live and on replay", async () => {
+		cfgDisplayUsageItems.set(settings, ["request.delta"]);
+		const { ctx, controller, helpers } = createFixture();
+		const prompt = userMessage();
+		const failed = assistantMessage({
+			usage: createAssistantMessage("").usage,
+			content: [],
+			stopReason: "error",
+			errorMessage: "Provider timed out",
+			completedAt: PROMPT_AT + 5_000,
+		});
+		const reply = assistantMessage();
+		await driveAssistantTurn(controller, prompt, failed, false);
+		expect(elapsedRows(transcriptText(ctx))).toEqual([]);
+		await driveAssistantTurn(controller, undefined, reply);
+		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
+
+		ctx.shell.transcript.clear();
+		helpers.renderSessionContext({ messages: [prompt, failed, reply] } as SessionContext);
+		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
+	});
+
 	it("shows only the elapsed time on a live unbilled reply when token metrics are also selected", async () => {
 		cfgDisplayUsageItems.set(settings, ["request.delta", "request.input", "request.output"]);
 		const { ctx, controller } = createFixture();

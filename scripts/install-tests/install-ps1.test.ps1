@@ -222,7 +222,7 @@ function Test-LateOccupancyRestoresOriginal {
         return @{
             tag_name = 'stable'; assets = @(@{
                 name = $BinaryName; hash_algo = 'sha256'; hash_value = $candidateHash
-                updated_at = $publishedAt
+                updated_at = $publishedAt; size = $assetSize
             })
         }
     }
@@ -245,6 +245,7 @@ function Test-LateOccupancyRestoresOriginal {
     $fixture = Join-Path $InstallDir 'fixture'
     [IO.File]::WriteAllText($fixture, 'new release')
     $candidateHash = Get-InstallFileSha256 $fixture
+    $assetSize = (Get-Item -LiteralPath $fixture).Length
     $output = & {
         try { Install-Binary } catch { Write-Host $_.Exception.Message }
     } 6>&1
@@ -266,6 +267,18 @@ function Test-LateOccupancyRestoresOriginal {
         Assert-True (Test-InstalledBinaryCurrent $candidate.FullName $identity ('0' * 64) $publishedAt.AddDays(-1)) 'older metadata from the same recorded release does not revert the installed file'
     }
     Assert-True (-not (Test-InstalledBinaryCurrent $candidate.FullName "$identity/other" ('0' * 64) $publishedAt)) 'an equal timestamp from another release cannot suppress installation'
+
+    foreach ($invalidSize in @($null, 1)) {
+        $assetSize = $invalidSize
+        $script:Checks = 0
+        $output = & {
+            try { Install-Binary } catch { Write-Host $_.Exception.Message }
+        } 6>&1 | Out-String
+        $message = if ($null -eq $invalidSize) { 'does not provide a valid size' } else { 'candidate_size' }
+        Assert-True ($output.Contains($message)) 'an absent or incorrect declared size rejects the release even with a valid SHA-256'
+        Assert-Equal 'old release' ([IO.File]::ReadAllText($old)) 'a size failure keeps the original executable'
+        Assert-Equal 0 $script:Checks 'a size failure stops before checking or closing running processes'
+    }
 }
 
 function Test-PathFailureReportsCauseAndWorkaround {

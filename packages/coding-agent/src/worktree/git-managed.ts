@@ -40,8 +40,26 @@ async function readSessionWorktreeMarker(gitDir: string): Promise<string | undef
 	}
 }
 
+type WorktreeIdentity = { dev: bigint; ino: bigint; birthtimeNs: bigint };
+
+async function assertSameWorktree(root: string, scanned: WorktreeIdentity): Promise<void> {
+	const current = await fs.stat(root, { bigint: true }).catch(error => {
+		if (!isEnoent(error) && !isEnotdir(error)) throw error;
+		return undefined;
+	});
+	if (
+		!current ||
+		current.dev !== scanned.dev ||
+		current.ino !== scanned.ino ||
+		current.birthtimeNs !== scanned.birthtimeNs
+	) {
+		throw new Error(`Worktree ${root} changed since it was listed; refusing to remove it`);
+	}
+}
+
 interface DiskEntry {
 	path: string;
+	identity: WorktreeIdentity;
 	/** Classification of what we found on disk. */
 	kind: WorktreeKind;
 	/** Admin directory from a linked checkout's .git file, even if its repo is gone. */
@@ -108,7 +126,7 @@ export async function managedGitWorktrees(cwd?: string, warn?: (message: string)
 	const entries: ManagedWorktree[] = [];
 	for (const entry of await scanWorktrees()) {
 		if (incomplete.size > 0 && incomplete.has(resolveEquivalentPath(entry.path))) continue;
-		const { gitDir, ...details } = entry;
+		const { gitDir, identity: _identity, ...details } = entry;
 		if (gitDir) {
 			// Unlike adjacent worktrees, ordinary checkouts in the base need no marker.
 			const removable = await readSessionWorktreeMarker(gitDir).then(
@@ -135,6 +153,8 @@ export async function managedGitWorktrees(cwd?: string, warn?: (message: string)
 				path.relative(adminRoot, path.dirname(resolveEquivalentPath(info.gitDir))) === ""
 			);
 		};
+		const identity = await fs.stat(root, { bigint: true }).catch(() => null);
+		if (!identity?.isDirectory()) continue;
 		const checkout = vcs.git(root);
 		if (!checkout || !belongsToRepo(checkout)) continue;
 		const gitDir = checkout.info().gitDir;
@@ -149,6 +169,7 @@ export async function managedGitWorktrees(cwd?: string, warn?: (message: string)
 			branch,
 			remove: async () => {
 				await withSessionWorktreeLock(commonDir, async () => {
+					await assertSameWorktree(root, identity);
 					const current = vcs.git(root);
 					if (
 						!current ||
@@ -174,6 +195,7 @@ async function removeEntry(entry: DiskEntry): Promise<void> {
 	const checkout = info && resolveEquivalentPath(info.repoRoot) === resolveEquivalentPath(entry.path) ? info : null;
 	const gitDir = checkout?.gitDir ?? entry.gitDir;
 	const remove = async () => {
+		await assertSameWorktree(entry.path, entry.identity);
 		// Reuse can mark a checkout shared after the scan; check under the same lock as `/wt`.
 		if (gitDir && (await readSessionWorktreeMarker(gitDir)) === "shared") {
 			throw new Error(`Worktree ${entry.path} is shared; refusing to remove it`);
@@ -206,10 +228,10 @@ async function scanWorktrees(): Promise<DiskEntry[]> {
 	for (const name of topLevel) {
 		if (name === OVNFS_RECORD_DIR) continue;
 		const dir = path.join(root, name);
-		const stat = await fs.stat(dir).catch(() => null);
+		const stat = await fs.stat(dir, { bigint: true }).catch(() => null);
 		if (!stat?.isDirectory()) continue;
 
-		const direct = await classifyDir(dir);
+		const direct = await classifyDir(dir, stat);
 		if (direct) {
 			entries.push(direct);
 			continue;
@@ -225,9 +247,9 @@ async function scanWorktrees(): Promise<DiskEntry[]> {
 		let nested = 0;
 		for (const child of children) {
 			const childDir = path.join(dir, child);
-			const childStat = await fs.stat(childDir).catch(() => null);
+			const childStat = await fs.stat(childDir, { bigint: true }).catch(() => null);
 			if (!childStat?.isDirectory()) continue;
-			const childClassified = await classifyDir(childDir);
+			const childClassified = await classifyDir(childDir, childStat);
 			if (childClassified) {
 				entries.push(childClassified);
 				nested += 1;
@@ -236,6 +258,7 @@ async function scanWorktrees(): Promise<DiskEntry[]> {
 		if (nested === 0) {
 			entries.push({
 				path: dir,
+				identity: stat,
 				kind: children.length === 0 ? "empty" : "stray",
 				orphanReason: children.length === 0 ? "empty directory" : "no recognizable worktree contents",
 			});
@@ -244,11 +267,11 @@ async function scanWorktrees(): Promise<DiskEntry[]> {
 	return entries;
 }
 
-async function classifyDir(dir: string): Promise<DiskEntry | null> {
+async function classifyDir(dir: string, identity: WorktreeIdentity): Promise<DiskEntry | null> {
 	const gitEntry = path.join(dir, ".git");
 	const gitStat = await fs.stat(gitEntry).catch(() => null);
 	if (gitStat?.isFile()) {
-		return classifyPrCheckout(dir, gitEntry);
+		return { ...(await classifyPrCheckout(dir, gitEntry)), identity };
 	}
 	// A task-isolation sandbox is identified by its ownership marker — written
 	// before the backend materialises the mount — or by the `m`/`merged` mount
@@ -269,6 +292,7 @@ async function classifyDir(dir: string): Promise<DiskEntry | null> {
 	const live = await hasLiveIsolationOwner(dir);
 	return {
 		path: dir,
+		identity,
 		kind: "task-isolation",
 		// Only after confirming no live owner is the "no live task" claim true.
 		// A running subagent's sandbox stays live so `clear` won't delete it.
@@ -276,7 +300,7 @@ async function classifyDir(dir: string): Promise<DiskEntry | null> {
 	};
 }
 
-async function classifyPrCheckout(dir: string, gitEntry: string): Promise<DiskEntry> {
+async function classifyPrCheckout(dir: string, gitEntry: string): Promise<Omit<DiskEntry, "identity">> {
 	let contents: string;
 	try {
 		contents = await fs.readFile(gitEntry, "utf8");

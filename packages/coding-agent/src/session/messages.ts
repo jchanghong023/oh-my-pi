@@ -20,6 +20,7 @@ import {
 	isUserTurnInitiator,
 	type SkillPromptDetails,
 	BTW_INJECT_MESSAGE_TYPE,
+	SKILL_PROMPT_MESSAGE_TYPE,
 } from "./transcript/messages";
 import { modelSupportsVideoRead } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { sendsVideoInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
@@ -1785,6 +1786,16 @@ function convertOneCached(
 /** A turn the user wrote: a user message, or a user-initiated custom prompt (`/skill:`, collab). */
 export function isUserAuthoredMessage(message: AgentMessage): boolean {
 	return message.role === "user" || (message.role === "custom" && isUserTurnInitiator(message));
+}
+
+/** PI replays user-invoked skills, never historical automatic skill guidance. */
+export function keepPiReplayMessage(message: AgentMessage): boolean {
+	return (
+		message.role !== "custom" ||
+		(message.customType !== "skill-notice" &&
+			message.customType !== "skillful-notice" &&
+			(message.customType !== SKILL_PROMPT_MESSAGE_TYPE || isUserInvokedSkillPrompt(message)))
+	);
 }
 
 /**

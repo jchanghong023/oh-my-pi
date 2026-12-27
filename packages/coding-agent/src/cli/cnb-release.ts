@@ -11,6 +11,7 @@
 import {
 	getInstalledWindowsProxyForUrl,
 	hasExplicitRequestRoute,
+	hasProxyEnvValue,
 	matchesForkSystemProxyBypass,
 	shouldBypassProxy,
 } from "@oh-my-pi/pi-ai/utils/proxy";
@@ -44,11 +45,11 @@ async function windowsCnbProxy(url: URL, signal?: AbortSignal): Promise<string |
 	const env = Bun.env;
 	if (
 		process.platform !== "win32" ||
-		env.PI_PROXY?.trim() ||
-		env.HTTPS_PROXY ||
-		env.https_proxy ||
-		env.ALL_PROXY ||
-		env.all_proxy ||
+		hasProxyEnvValue(env.PI_PROXY?.trim()) ||
+		hasProxyEnvValue(env.HTTPS_PROXY) ||
+		hasProxyEnvValue(env.https_proxy) ||
+		hasProxyEnvValue(env.ALL_PROXY) ||
+		hasProxyEnvValue(env.all_proxy) ||
 		shouldBypassProxy(url) ||
 		matchesForkSystemProxyBypass(url.hostname) ||
 		getInstalledWindowsProxyForUrl(url)

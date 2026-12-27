@@ -4,7 +4,7 @@ import type { Context } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { streamBoundedRequest } from "@oh-my-pi/pi-coding-agent/session/bounded-request";
 import * as compressor from "@oh-my-pi/pi-coding-agent/session/compress-role";
-import { ContextLimit } from "@oh-my-pi/pi-coding-agent/session/context-limit";
+import { ContextLimit, kBoundedAnswerReminder } from "@oh-my-pi/pi-coding-agent/session/context-limit";
 import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import {
 	captureFetch,
@@ -45,6 +45,31 @@ describe("bounded conversation transport", () => {
 		const rewritten = [...prompt("Cancel deployment").messages, ...followUp];
 		expect(fit(rewritten)).toEqual(rewritten);
 		expect(fit(source)).toEqual(source);
+	});
+
+	test("expires the continuation reminder in the loop's own copy without losing the accepted reduction", () => {
+		const limit = new ContextLimit(8_000);
+		const tokenizer = new Tokenizer(model);
+		const source = prompt("Deploy to staging").messages;
+		const digest = prompt("Staging summary").messages;
+		const reminder = {
+			role: "developer" as const,
+			content: "Continue the interrupted answer.",
+			timestamp: 2,
+			[kBoundedAnswerReminder]: true,
+		};
+		limit.stageRequest(source, digest);
+		limit.accept();
+		const fit = (messages: Context["messages"]) => limit.fit(model, { messages }, {}, tokenizer, "main").messages;
+		expect(fit([...source, reminder])).toEqual([...digest, reminder]);
+
+		const finished = createAssistantMessage("Deployment complete.");
+		const followUp = prompt("What time is it?").messages;
+		const loopCopy = [...source, reminder, finished, ...followUp];
+		expect(fit([...source, reminder, finished])).toEqual([...digest, finished]);
+		expect(fit([...source, reminder, ...followUp])).toEqual([...digest, ...followUp]);
+		expect(fit(loopCopy)).toEqual([...digest, finished, ...followUp]);
+		expect(loopCopy).toContain(reminder);
 	});
 
 	test("keeps complete tool exchanges but drops mismatched results and oversized logs during recovery", () => {
@@ -274,16 +299,17 @@ describe("bounded conversation transport", () => {
 		expect(JSON.stringify(fetch.requests[1]!.body)).toContain("The record is missing.");
 	});
 
-	test("clips an oversized handoff reply without losing a short decision's question", async () => {
+	test.each(["handoff", "main"] as const)("retains a short decision's question after a byte refusal (%s)", async mode => {
 		await using kit = new LeanSessionKit();
 		const settings = Settings.isolated();
 		settings.maxContext = 100_000;
 		const session = await kit.start({ settings });
 		const limit = new ContextLimit(settings.maxContext);
 		const send = createSettingsAwareStreamFn(settings);
-		using socket = wsSession("handoff-budget");
+		using socket = wsSession("decision-budget");
 		const { apiKey, sessionId, providerSessionState } = socket;
 		const fetch = captureFetch();
+		limit.httpOnly = true;
 		const goal = "Inventory public routes.";
 		const question = "Keep route A or B?";
 		const focus = "Summarize this for handoff, focusing on health routes.";
@@ -294,16 +320,16 @@ describe("bounded conversation transport", () => {
 				createAssistantMessage(log),
 				createAssistantMessage(question),
 				{ role: "user", content: "选 A", timestamp: 2 },
-				{ role: "user", content: focus, timestamp: 3 },
+				...(mode === "handoff" ? prompt(focus).messages : []),
 			],
 		};
 		const gateway = { ...model, baseUrl: "https://handoff-gateway.invalid/v1" };
-		const fitted = limit.fit(gateway, context, {}, session.agent.tokenizer, "handoff");
+		const fitted = limit.fit(gateway, context, {}, session.agent.tokenizer, mode);
 		const result = await streamBoundedRequest(
 			session,
 			limit,
 			gateway,
-			undefined,
+			mode === "main" ? context.messages : undefined,
 			fitted,
 			{ apiKey, sessionId, providerSessionState, fetch },
 			send,
@@ -313,7 +339,8 @@ describe("bounded conversation transport", () => {
 		expect(fetch.requests).toHaveLength(1);
 		const body = JSON.stringify(fetch.requests[0]!.body);
 		expect(Buffer.byteLength(body)).toBeLessThanOrEqual(100_000);
-		for (const text of [goal, question, "选 A", focus]) expect(body).toContain(text);
+		for (const text of [goal, question, "选 A"]) expect(body).toContain(text);
+		if (mode === "handoff") expect(body).toContain(focus);
 		expect(body).not.toContain(log);
 		expect(context.messages[1]).toMatchObject({ content: [{ type: "text", text: log }] });
 	});

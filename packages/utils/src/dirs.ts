@@ -619,14 +619,17 @@ class DirResolver {
 	}
 
 	/** A shared daemon may serve clients whose intranet setting differs from its own. */
-	logDirectory(offline: boolean): string {
+	logDirectory(offline: boolean, access: "write" | "read-only" = "write"): string {
 		if (!offline || process.platform !== "linux") return this.rootSubdir("logs", "state");
 		const persistent = this.rootSubdir("logs");
-		const shared = offline === isCompanyOffline() ? this.cacheRoot : resolveCacheRoot(this.#profile, offline);
+		const shared =
+			access === "write" && offline === isCompanyOffline()
+				? this.cacheRoot
+				: resolveCacheRoot(this.#profile, offline, access);
 		if (!shared || shared === this.configRoot) return persistent;
 		// Separate daemons for different configuration roots must not append to the same file.
 		const id = Bun.CryptoHasher.hash("sha256", this.configRoot, "hex").slice(0, 32);
-		return resolveRuntimeCachePath(shared, path.join("logs", id), persistent);
+		return resolveRuntimeCachePath(shared, path.join("logs", id), persistent, access);
 	}
 
 	/** Check existing runtime components once on selection. Writers still handle later storage failures. */
@@ -1192,8 +1195,10 @@ export async function runtimeLogPaths(
 
 /** Reading diagnostics must not create directories, including when the session disk is offline. */
 export async function getRuntimeLogDirs(): Promise<string[]> {
-	const primary = getLogsDir();
-	if (!isCompanyOffline() || isBunTestRuntime()) return [primary];
+	if (isBunTestRuntime()) return [getLogsDir()];
+	const offline = isCompanyOffline();
+	const primary = dirs.logDirectory(offline, "read-only");
+	if (!offline) return [primary];
 	return [...new Set([primary, dirs.rootSubdir("logs"), path.join(getSessionsDir(), "logs")])];
 }
 
@@ -1495,29 +1500,30 @@ function snapcompactSavingsScopeDir(): string {
 }
 
 export function getSnapcompactSavingsJournalPath(): string {
-	return dirs.cacheRoot
-		? path.join(dirs.rootSubdir(snapcompactSavingsScopeDir(), "cache"), SNAPCOMPACT_SAVINGS_JOURNAL)
+	// This journal cannot be rebuilt from the transcripts. Keep new savings on disk.
+	return process.platform === "linux" && isCompanyOffline()
+		? dirs.rootSubdir(path.join(snapcompactSavingsScopeDir(), SNAPCOMPACT_SAVINGS_JOURNAL))
 		: dirs.rootSubdir(SNAPCOMPACT_SAVINGS_JOURNAL, "data");
 }
 
 export function getSnapcompactSavingsJournalReadPaths(): { journals: readonly string[]; legacyShared?: string } {
 	const primary = getSnapcompactSavingsJournalPath();
-	const cacheRoot = dirs.cacheRoot;
-	if (cacheRoot) {
-		const legacyPersistent = dirs.rootSubdir(SNAPCOMPACT_SAVINGS_JOURNAL);
-		const fallback = intranetFallbackPath(primary);
-		return {
-			journals: fallback ? [primary, fallback, legacyPersistent] : [primary, legacyPersistent],
-			legacyShared: cacheRoot === dirs.configRoot ? undefined : path.join(cacheRoot, SNAPCOMPACT_SAVINGS_JOURNAL),
-		};
-	}
-	if (process.platform === "linux" && dirs.rootDirs.data === dirs.configRoot) {
-		// The same persistent root may also contain writes made during intranet fallback.
-		return {
-			journals: [primary, path.join(dirs.configRoot, snapcompactSavingsScopeDir(), SNAPCOMPACT_SAVINGS_JOURNAL)],
-		};
-	}
-	return { journals: [primary] };
+	if (process.platform !== "linux") return { journals: [primary] };
+
+	const scope = snapcompactSavingsScopeDir();
+	const journals = new Set([
+		primary,
+		dirs.rootSubdir(path.join(scope, SNAPCOMPACT_SAVINGS_JOURNAL)),
+		dirs.rootSubdir(SNAPCOMPACT_SAVINGS_JOURNAL),
+		dirs.rootSubdir(SNAPCOMPACT_SAVINGS_JOURNAL, "data"),
+	]);
+	// Older intranet runs wrote to shared memory. Read what still survives there
+	// even after switching to normal mode, without using it for new writes.
+	const shared = resolveCacheRoot(activeProfile, true, "read-only");
+	if (!shared) return { journals: [...journals] };
+	const scopedShared = resolveRuntimeCachePath(shared, scope, "", "read-only");
+	if (scopedShared) journals.add(path.join(scopedShared, SNAPCOMPACT_SAVINGS_JOURNAL));
+	return { journals: [...journals], legacyShared: path.join(shared, SNAPCOMPACT_SAVINGS_JOURNAL) };
 }
 
 /** Get the autoresearch state directory (~/.omp/autoresearch). */

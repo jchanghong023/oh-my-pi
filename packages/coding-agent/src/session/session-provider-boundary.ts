@@ -20,7 +20,7 @@ import { normalizeModelContextImages } from "../utils/image-loading";
 import type { ImageDescriptions } from "../utils/image-vision-fallback";
 import { imageAttachmentSource } from "../utils/image-source";
 import { blobExtensionForImageMimeType } from "../utils/image-format";
-import { convertToLlm } from "./messages";
+import { convertToLlm, keepPiReplayMessage } from "./messages";
 import { cfgCompactionV2RetainedMessageBudget } from "./context-settings";
 import {
 	getReadableCompactionEntry,
@@ -45,6 +45,7 @@ export interface SessionProviderBoundaryHost {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
+	piMode?: boolean;
 	model(): Model | undefined;
 	localProtocolOptions(): LocalProtocolOptions;
 	/** Input-image descriptions for models that cannot see images; side requests carrying history as text use them. */
@@ -208,7 +209,8 @@ export class SessionProviderBoundary {
 		options?: { withImageDescriptions: boolean },
 	): Message[] {
 		const obfuscator = this.#host.obfuscator();
-		let converted = convertToLlm(messages, reader, obfuscator);
+		const replay = this.#host.piMode ? messages.filter(keepPiReplayMessage) : messages;
+		let converted = convertToLlm(replay, reader, obfuscator);
 		const descriptions = this.#host.imageDescriptions;
 		if (options?.withImageDescriptions && descriptions) {
 			converted = converted.map(message => descriptions.withDescriptions(message));
@@ -227,7 +229,8 @@ export class SessionProviderBoundary {
 
 	/** Describe the images of `messages` for `model`, a model that cannot see them. */
 	async prepareImageDescriptions(messages: AgentMessage[], model: Model, signal?: AbortSignal): Promise<void> {
-		await this.#host.imageDescriptions?.prepare(convertToLlm(messages), model, signal);
+		const replay = this.#host.piMode ? messages.filter(keepPiReplayMessage) : messages;
+		await this.#host.imageDescriptions?.prepare(convertToLlm(replay), model, signal);
 	}
 
 	/** Converts session messages using the configured pre-LLM pipeline. */

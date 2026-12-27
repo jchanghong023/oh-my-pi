@@ -1302,19 +1302,25 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(session.getAllToolNames()).not.toContain("todo");
 	});
 
-	it("reports and warms language servers after LSP is enabled in an active UI session", async () => {
+	it("reports and warms the current project's language servers when LSP is enabled after a move", async () => {
 		const cwd = makeTempDir();
+		const target = makeTempDir();
 		const settings = Settings.isolated();
 		const server = { name: "test-lsp", fileTypes: [".ts"] };
-		vi.spyOn(lspServers, "discoverStartupLspServers").mockReturnValue([{ ...server, status: "available" }]);
-		vi.spyOn(lspServers, "warmupLspServers").mockResolvedValue({ servers: [{ ...server, status: "ready" }] });
+		const targetServer = { name: "other-lsp", fileTypes: [".py"] };
+		vi.spyOn(lspServers, "discoverStartupLspServers").mockImplementation(root => [
+			{ ...(root === target ? targetServer : server), status: "available" },
+		]);
+		const warmup = vi
+			.spyOn(lspServers, "warmupLspServers")
+			.mockResolvedValue({ servers: [{ ...targetServer, status: "ready" }] });
 		const { session, lspServers: status } = await createAgentSession({
 			...bareSessionOptions(),
 			cwd,
 			agentDir: cwd,
 			modelRegistry,
 			settings,
-			sessionManager: SessionManager.inMemory(),
+			sessionManager: SessionManager.inMemory(cwd),
 			model: getBundledModel("openai", "gpt-4o-mini"),
 			hasUI: true,
 			enableLsp: true,
@@ -1328,9 +1334,17 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		await settleSettingListeners(session);
 		expect(status).toEqual([{ ...server, status: "available" }]);
 
+		cfgLspEnabled.set(settings, false);
+		await settleSettingListeners(session);
+		await session.moveSession(target, target);
+		cfgLspEnabled.set(settings, true);
+		await settleSettingListeners(session);
+		expect(status).toEqual([{ ...targetServer, status: "available" }]);
+
 		cfgLspLazy.set(settings, false);
 		await settleSettingListeners(session);
-		expect(status).toEqual([{ ...server, status: "ready", error: undefined }]);
+		expect(warmup.mock.calls.map(([root]) => root)).toEqual([target]);
+		expect(status).toEqual([{ ...targetServer, status: "ready", error: undefined }]);
 	});
 
 	it("keeps restricted host tool lists isolated from configured custom capabilities", async () => {

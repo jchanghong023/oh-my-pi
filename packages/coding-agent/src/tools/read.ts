@@ -127,9 +127,7 @@ import {
 	appendReadBoundsNotice,
 	appendReadNotice,
 	BRACKET_CONTEXT_ELLIPSIS,
-	buildInMemoryMultiRangeResult,
 	buildInMemorySelectorResult,
-	buildInMemoryTextResult,
 	contiguousLineNumbers,
 	countTextLines,
 	formatLineEntriesWithMode,
@@ -3355,7 +3353,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					}
 					details = {
 						displayContent: { text: renderedSummary.displayText, startLine: 1 },
-						totalLines: buffered?.addressableLines.length,
+						totalLines: summary.totalLines,
 						rowPrefixes: renderedSummary.rowPrefixes,
 						summary: {
 							lines: countTextLines(renderedSummary.text),
@@ -3376,14 +3374,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					try {
 						const bridgeText = await routeReadThroughBridge(this.session, absolutePath);
 						if (bridgeText !== undefined) {
-							const bridgeSelector =
-								parsed.kind === "tail"
-									? resolveTailSelector(
-											parsed,
-											Math.max(1, countTextLines(bridgeText) - Number(bridgeText.endsWith("\n"))),
-										)
-									: parsed;
-							const bridgeOptions = {
+							const bridgeResult = await buildInMemorySelectorResult(this.session, bridgeText, parsed, {
 								details: markMarkdownContentType(
 									this.session,
 									{ resolvedPath: absolutePath, suffixResolution, fileSize: Buffer.byteLength(bridgeText) },
@@ -3391,18 +3382,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 								),
 								sourcePath: absolutePath,
 								entityLabel: "file",
-								raw: isRawSelector(bridgeSelector),
-							};
-							const { offset, limit } = selToOffsetLimit(bridgeSelector);
-							const bridgeResult =
-								bridgeSelector.kind === "lines" && bridgeSelector.ranges.length > 1
-									? await buildInMemoryMultiRangeResult(
-											this.session,
-											bridgeText,
-											bridgeSelector.ranges,
-											bridgeOptions,
-										)
-									: await buildInMemoryTextResult(this.session, bridgeText, offset, limit, bridgeOptions);
+							});
 							noteSuffixResolution(bridgeResult.content, suffixResolution);
 							return bridgeResult;
 						}

@@ -867,7 +867,10 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 				// the checked path. File-URI encoding preserves the literal name through native expansion.
 				targets = new Map();
 				for (const path of authoredPaths) {
-					const { path: target } = await enforceDocumentWrite(this.session, documentScope, path);
+					const { path: target, existing } = await enforceDocumentWrite(this.session, documentScope, path);
+					if (existing && !existing.isFile()) {
+						throw new ToolError("Document mode: the edit target must be a regular file.", { path: target });
+					}
 					targets.set(path, `file://${encodeURI(target)}`);
 				}
 			}

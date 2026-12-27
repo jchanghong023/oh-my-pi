@@ -281,7 +281,7 @@ export function createStatusLine(props: StatusLineProps): {
 			width,
 		);
 		return items.filter(({ key }) => {
-			if (key === "token_rate" || key === "cache_hit" || key === "task_goal") return false;
+			if (key === "token_rate" || key === "cache_hit") return false;
 			if (key === "path" || key === "time_spent") return width >= 80;
 			if (key === "git" || key === "subagents" || key === "mode") return width >= 60;
 			return true;

@@ -206,6 +206,26 @@ impl Tracked {
 	}
 }
 
+/// Session-volume logs can live inside any checkout, including one used by
+/// another OMP process. Match the reserved tree, not ordinary project logs.
+fn runtime_log_path(path: &Path) -> bool {
+	let mut grandparent: &[u8] = b"";
+	let mut parent: &[u8] = b"";
+	for component in path.components() {
+		let name = component.as_os_str().as_encoded_bytes();
+		if grandparent.eq_ignore_ascii_case(b".omp-logs")
+			&& parent.len() == 32
+			&& parent.iter().all(u8::is_ascii_hexdigit)
+			&& (name.eq_ignore_ascii_case(b"logs") || name.eq_ignore_ascii_case(b"logs-legacy"))
+		{
+			return true;
+		}
+		grandparent = parent;
+		parent = name;
+	}
+	false
+}
+
 #[derive(Default)]
 struct Policy {
 	privacy: Privacy,
@@ -216,12 +236,15 @@ struct Policy {
 
 impl Policy {
 	fn resolve(&self, path: &Path) -> Option<PathBuf> {
+		if runtime_log_path(path) {
+			return None;
+		}
 		// change_path resolves the nearest existing parent. A `..` still
 		// present in its missing suffix does not identify a real directory.
-		self
-			.privacy
-			.resolve(path)
-			.filter(|p| !p.components().any(|c| c == std::path::Component::ParentDir))
+		self.privacy.resolve(path).filter(|p| {
+			!p.components().any(|c| c == std::path::Component::ParentDir)
+				&& (p.as_path() == path || !runtime_log_path(p))
+		})
 	}
 
 	fn skip_touch_parent(&self, parent: &Path) -> bool {
@@ -845,6 +868,10 @@ mod tests {
 			"equal/no",
 			"private",
 			"dist/ok",
+			"logs/ordinary.log",
+			".omp-logs/unscoped/logs/ordinary.log",
+			".omp-logs/0123456789abcdef0123456789abcdef/logs/error_omp.log",
+			".omp-logs/0123456789abcdef0123456789abcdef/logs-legacy/omp.2026-01-01.log",
 			".cache/managed/wt/repo/.git/HEAD",
 			".cache/managed/wt/repo/file",
 			".cache/managed/wt/repo/.cache/inner",
@@ -878,6 +905,8 @@ mod tests {
 			".env.example",
 			".gitignore",
 			"dist/ok",
+			"logs/ordinary.log",
+			".omp-logs/unscoped/logs/ordinary.log",
 			"state-other/ok",
 			"state/work/file",
 			".cache/managed/wt/repo/file",

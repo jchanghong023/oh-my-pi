@@ -13,6 +13,7 @@ import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
@@ -27,6 +28,8 @@ const workspace = useMockWorkspace("omp-restore-revive-", MOCK_API_SOURCE, { job
 const SPAWN_MODEL = "mock-model";
 const BACKGROUND_RESULT = "background job finished";
 const OPERATOR_PROMPT = "operator asks for a status";
+const AUTO_SKILL = "Automatically loaded skill body";
+const MANUAL_SKILL = "Operator selected skill body";
 const HANDOFF_MODEL = "mock-handoff";
 
 /** The mock carries no effort ladder; without one every configured effort clamps away. */
@@ -102,6 +105,19 @@ async function restoreInterruptedChild(
 				}
 			: {}),
 	});
+	if (options.piMode) {
+		child.appendCustomMessageEntry(SKILL_PROMPT_MESSAGE_TYPE, AUTO_SKILL, false, {
+			name: "automatic",
+			path: "auto.md",
+		});
+		child.appendCustomMessageEntry(
+			SKILL_PROMPT_MESSAGE_TYPE,
+			MANUAL_SKILL,
+			true,
+			{ name: "manual", path: "manual.md" },
+			"user",
+		);
+	}
 	child.appendMessage({ role: "user", content: "report what notes.txt says", timestamp: Date.now() });
 	if (options.transcript) {
 		child.appendModelChange(`mock/${HANDOFF_MODEL}`, "prewalk");
@@ -136,6 +152,7 @@ async function restoreInterruptedChild(
 	const modelRegistry = new ModelRegistry(authStorage);
 	const readResults: Record<string, string[]> = { [SPAWN_MODEL]: [], [HANDOFF_MODEL]: [] };
 	const resumedPrompts: string[] = [];
+	const resumedMessages: string[] = [];
 	const resumedTools: string[][] = [];
 	const readEfforts: Record<string, (string | undefined)[]> = { [SPAWN_MODEL]: [], [HANDOFF_MODEL]: [] };
 	const mocks = [SPAWN_MODEL, HANDOFF_MODEL].map(id =>
@@ -171,6 +188,7 @@ async function restoreInterruptedChild(
 					}
 					if (last?.role !== "toolResult" || last.toolName !== "read") return { content: ["label"] };
 					resumedPrompts.push(context.systemPrompt?.join("\n") ?? "");
+					if (options.piMode) resumedMessages.push(JSON.stringify(context.messages));
 					resumedTools.push(context.tools?.map(tool => tool.name) ?? []);
 					readResults[id]!.push(JSON.stringify(last.content));
 					readEfforts[id]!.push(streamOptions?.reasoning);
@@ -244,7 +262,7 @@ async function restoreInterruptedChild(
 		background.resolve(BACKGROUND_RESULT);
 		await workspace.manager.waitForAll();
 		await workspace.manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID }, timeoutMs: 5_000 });
-		return { delivered: text, deliveredIds, readResults, readEfforts, resumedPrompts, resumedTools };
+		return { delivered: text, deliveredIds, readResults, readEfforts, resumedPrompts, resumedMessages, resumedTools };
 	} finally {
 		await active.close();
 		authStorage.close();
@@ -263,11 +281,13 @@ it("revives a subagent a crash cut off mid tool call, runs the call again, and d
 	expect(resumedPrompts[0]).not.toContain("report_issue");
 }, 20_000);
 
-it("resumes the interrupted worker under PI without its old skill catalog or extra tools", async () => {
-	const { delivered, resumedPrompts, resumedTools } = await restoreInterruptedChild({ piMode: true });
+it("resumes the interrupted worker under PI with only manually selected skill content", async () => {
+	const { delivered, resumedPrompts, resumedMessages, resumedTools } = await restoreInterruptedChild({ piMode: true });
 	expect(delivered).toContain(`restored: 42 (${SPAWN_MODEL})`);
 	expect(resumedPrompts[0]).toContain("You are a coding assistant in OMP.");
 	expect(resumedPrompts[0]).not.toContain("Saved skill catalog");
+	expect(resumedMessages[0]).not.toContain(AUTO_SKILL);
+	expect(resumedMessages[0]).toContain(MANUAL_SKILL);
 	expect(resumedTools).toEqual([["read"]]);
 }, 20_000);
 

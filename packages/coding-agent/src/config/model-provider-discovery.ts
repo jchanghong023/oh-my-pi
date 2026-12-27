@@ -76,6 +76,8 @@ export async function withModelDiscoveryTimeout<T>(
 export interface BuiltInDiscoveryResult {
 	models: Model<Api>[];
 	authoritativeProviders: Set<string>;
+	/** Ascend discovery from this pass, not the registry's shared status. */
+	ascendLoginDiscovery?: ProviderDiscoveryState;
 	/** Providers whose successful endpoint refresh replaces their prior dynamic discovery slice. */
 	replaceRuntimeProviders: Set<string>;
 }

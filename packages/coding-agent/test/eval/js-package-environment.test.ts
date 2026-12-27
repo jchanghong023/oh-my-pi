@@ -100,6 +100,21 @@ describe("persistent JavaScript package environments", () => {
 		}
 	});
 
+	it("reuses previously installed persistent packages without running the package manager", async () => {
+		using workspace = TempDir.createSync("omp-js-package-reopen-");
+		const shared = workspace.join("shared");
+		const persistent = workspace.join("persistent");
+		await Bun.write(path.join(persistent, "node_modules", "local-fixture", "index.js"), "export default 42;");
+		using cache = spyOn(dirs, "getAgentCacheDir").mockReturnValue(shared);
+		using fallback = spyOn(dirs, "intranetFallbackPath").mockImplementation(target =>
+			target.startsWith(shared + path.sep) ? persistent : undefined,
+		);
+		const result = await installJsPackages({ cwd: workspace.path(), packages: [], autoProvision: false });
+		expect(Bun.resolveSync("local-fixture", result.environment.root)).toBe(
+			path.join(persistent, "node_modules", "local-fixture", "index.js"),
+		);
+	});
+
 	it("reaches the project package manager once when the shared cache is unavailable", async () => {
 		using workspace = TempDir.createSync("omp-js-project-lock-");
 		const blocked = workspace.join("blocked-shm");
