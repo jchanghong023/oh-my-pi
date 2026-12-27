@@ -86,9 +86,8 @@ export function getStreamFirstEventTimeoutMs(
 	idleTimeoutFloorsFirstEvent?: boolean,
 ): number | undefined {
 	const base = fallbackMs ?? defaultFirstEventTimeoutMs(attempt);
-	const idleFloor = idleTimeoutMs ?? (attempt === undefined ? base : 0);
 	const fallback = firstEventUsesIdleFloor(attempt, fallbackMs, idleTimeoutFloorsFirstEvent)
-		? Math.max(base, idleFloor)
+		? Math.max(base, idleTimeoutMs ?? (attempt === undefined ? base : 0))
 		: base;
 	return normalizeIdleTimeoutMs($env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS, fallback);
 }

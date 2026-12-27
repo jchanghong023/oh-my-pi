@@ -13,10 +13,10 @@ const runtimeBenchPrompts = "packages/coding-agent/src/prompts/bench/";
 const version = (await Bun.file(path.join(root, "packages/coding-agent/package.json")).json()) as { version: string };
 const natives = (await Bun.file(path.join(root, "packages/natives/package.json")).json()) as { version: string };
 
-async function git(cwd: string, ...args: string[]): Promise<string> {
-	const child = Bun.spawn(["git", ...args], { cwd, stdout: "pipe", stderr: "inherit" });
+async function git(...args: string[]): Promise<string> {
+	const child = Bun.spawn(["git", ...args], { cwd: root, stdout: "pipe", stderr: "inherit" });
 	const result = await child.stdout.text();
-	if ((await child.exited) !== 0) throw new Error(`git ${args[0]} failed in ${cwd}`);
+	if ((await child.exited) !== 0) throw new Error(`git ${args[0]} failed in ${root}`);
 	return result;
 }
 
@@ -64,7 +64,6 @@ async function pack(out: string): Promise<void> {
 	// Use tracked source paths, not git history, ignored caches, personal settings, or installed dependencies.
 	const paths = (
 		await git(
-			root,
 			"ls-files",
 			"--cached",
 			"-z",
@@ -113,7 +112,7 @@ async function pack(out: string): Promise<void> {
 		const manifest = {
 			format: 1,
 			version: version.version,
-			commit: (await git(root, "rev-parse", "HEAD")).trim(),
+			commit: (await git("rev-parse", "HEAD")).trim(),
 			bun: Bun.version,
 			platform,
 			arch,

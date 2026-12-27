@@ -52,7 +52,6 @@ import {
 } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { isCompanyOffline } from "@oh-my-pi/pi-utils";
 import { $env, isBunTestRuntime, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
 import { getAgentDir, getHistoryDbPath, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -2231,7 +2230,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// Ready the company lane and its non-persistent role defaults before anything
 	// composes the model registry or resolves a selector. OMP_OFFLINE alone
 	// decides the company lane; `--offline` stays a one-shot model setting.
-	await logger.time("initializeModelLane", () => initializeModelLane(settings, isCompanyOffline()));
+	await logger.time("initializeModelLane", () => initializeModelLane(settings));
 	const unbindSessionEffects = bindsProcessState ? bindEffects(settings) : undefined;
 	// Until the session is handed back (its dispose wrapper then owns the process-state holds
 	// and the credential listener), any startup failure below releases them.

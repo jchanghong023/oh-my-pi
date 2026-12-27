@@ -1630,21 +1630,18 @@ mod tests {
 		assert!(err.contains("could not be run"), "got: {err:?}");
 	}
 
-	// A nonzero child status must reach xargs as exit code 255; `sh` provides
-	// it on POSIX and `cmd` on Windows, where `sh` is not on the default PATH.
-	#[cfg(unix)]
+	#[cfg(any(unix, windows))]
 	#[tokio::test]
 	async fn exit_255_child_yields_124() {
-		let (code, _, err) = run_simple(&["sh", "-c", "exit 255", "_"], "x\n").await;
+		#[cfg(unix)]
+		let args = ["sh", "-c", "exit 255", "_"];
+		#[cfg(windows)]
+		let args = ["-I", "{}", "cmd.exe", "/d", "/s", "/c", "exit 255 & rem {}"];
+		let (code, _, err) = run_simple(&args, "x\n").await;
 		assert_eq!(code, 124);
+		#[cfg(unix)]
 		assert_eq!(err, "xargs: sh: exited with status 255; aborting\n");
-	}
-
-	#[cfg(windows)]
-	#[tokio::test]
-	async fn exit_255_child_yields_124() {
-		let (code, _, err) = run_simple(&["-I", "{}", "cmd.exe", "/d", "/s", "/c", "exit 255 & rem {}"], "x\n").await;
-		assert_eq!(code, 124);
+		#[cfg(windows)]
 		assert!(err.contains("255"), "got: {err:?}");
 	}
 

@@ -15,9 +15,14 @@ export interface CompactToolLine {
 	readonly startedAt?: number;
 }
 
+const ROW_TAGS = ["think", "omp", "wait", "bg", "done", "failed", "cancel", "tool"] as const;
+
+/** Widest tag, pinned so rows never re-align between frames. */
+export const COMPACT_TAG_WIDTH = Math.max(...ROW_TAGS.map(tag => visibleWidth(tag)));
+
 /** One line of the compact activity block. */
 export interface CompactRow {
-	readonly tag: string;
+	readonly tag: (typeof ROW_TAGS)[number];
 	readonly text: string;
 	/** Theme token for the tag. */
 	readonly tone: string;
@@ -31,9 +36,6 @@ export interface CompactRow {
 	/** The row runs: draw the theme spinner frame instead of a static glyph. */
 	readonly iconRunning?: boolean;
 }
-
-/** Widest content tag (`cancel`/`failed`), pinned so rows never re-align between frames. */
-const COMPACT_TAG_WIDTH = 6;
 
 /** The status glyph keys a compact row can draw, plus the running spinner's frames. */
 const COMPACT_ICON_KEYS = ["status.success", "status.error", "status.pending", "tool.delete", "tool.move"] as const;
@@ -82,18 +84,15 @@ export function mountCompactDock(
 									if (rows.length === 0) return undefined;
 									const headText = head() ?? "";
 									const theme = currentTheme();
-									const tagWidth = Math.max(COMPACT_TAG_WIDTH, ...rows.map(row => visibleWidth(row.tag)));
 									const iconWidth = compactIconWidth(theme.symbols);
 									const pad = width > 1 ? " " : "";
 									return rows.map((row, index) => {
-										const tag = row.tag
-											? `${row.tag}${" ".repeat(Math.max(0, tagWidth - visibleWidth(row.tag)))}  `
-											: " ".repeat(tagWidth + 2);
+										const tag = row.tag.padEnd(COMPACT_TAG_WIDTH + 2);
 										const detail: TspSpan[] = row.text ? [{ t: row.text, s: row.detailTone }] : [];
 										const term = {
 											tag: row.tag,
 											text: row.text,
-											tagWidth,
+											tagWidth: COMPACT_TAG_WIDTH,
 											iconWidth,
 											pad: pad !== "",
 											tone: row.tone,

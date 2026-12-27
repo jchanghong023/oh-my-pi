@@ -11,7 +11,6 @@ import {
 	CNB_RELEASE_PLATFORMS,
 	type CnbAssetName,
 } from "../packages/coding-agent/src/cli/cnb-release-contract";
-import type { Source } from "./cnb-build";
 
 const root = path.resolve(import.meta.dir, "..");
 const distro = "Ubuntu-26.04";
@@ -37,12 +36,8 @@ async function safeGit(wsl: string | undefined, host: Host, args: string[]): Pro
 		host === "Linux"
 			? wslCommand(wsl!, "env", "-u", "CNB_TOKEN", "GIT_TERMINAL_PROMPT=0", ...git, "-C", wslSource, ...args)
 			: [...git, ...args];
-	const proc = Bun.spawn(command, { cwd: root, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-	const [out, , code] = await Promise.all([
-		new Response(proc.stdout).text(),
-		new Response(proc.stderr).text(),
-		proc.exited,
-	]);
+	const proc = Bun.spawn(command, { cwd: root, env, stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+	const [out, code] = await Promise.all([proc.stdout.text(), proc.exited]);
 	if (code !== 0)
 		throw new Error(
 			`${host} git ${args[0]} failed (${code}); check branch, upstream, credentials and fast-forward status. Diagnostic output withheld.`,
@@ -50,7 +45,7 @@ async function safeGit(wsl: string | undefined, host: Host, args: string[]): Pro
 	return out.trim();
 }
 
-async function pullHost(wsl: string | undefined, host: Host): Promise<Source> {
+async function pullHost(wsl: string | undefined, host: Host): Promise<string> {
 	const git = (...args: string[]) => safeGit(wsl, host, args);
 	const status = () => git("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none");
 	if (await status()) throw new Error(`${host} working tree is dirty; preserve local changes before publishing.`);
@@ -59,7 +54,7 @@ async function pullHost(wsl: string | undefined, host: Host): Promise<Source> {
 	const commit = await git("rev-parse", "HEAD");
 	if (!commit) throw new Error(`${host} Git source identity is incomplete.`);
 	console.log(`${host} git pull --ff-only completed.`);
-	return { commit };
+	return commit;
 }
 
 async function linuxBun(wsl: string): Promise<BunIdentity> {
@@ -153,10 +148,9 @@ export function cnbResponse(command: string, code: number, out: string): unknown
 		throw new Error(`CNB ${command} returned an unrecognized response (withheld).`);
 	}
 	if (response && typeof response === "object" && "status" in response && "data" in response) {
-		const wrapped = response as { status: unknown; data: unknown };
-		if (typeof wrapped.status === "number" && (wrapped.status < 200 || wrapped.status >= 300))
+		if (typeof response.status === "number" && (response.status < 200 || response.status >= 300))
 			throw new Error("CNB API returned an error status.");
-		return wrapped.data;
+		return response.data;
 	}
 	return response;
 }
@@ -176,14 +170,10 @@ async function cnb(args: string[]): Promise<unknown> {
 	}
 	const bootstrap =
 		"const fs=require('fs');const a=JSON.parse(fs.readFileSync(0,'utf8'));process.argv=[process.execPath,a.entry,...a.args];require(a.entry)";
-	const proc = Bun.spawn([node, "-e", bootstrap], { cwd: root, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+	const proc = Bun.spawn([node, "-e", bootstrap], { cwd: root, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
 	proc.stdin.write(JSON.stringify({ entry, args }));
 	proc.stdin.end();
-	const [out, , code] = await Promise.all([
-		new Response(proc.stdout).text(),
-		new Response(proc.stderr).text(),
-		proc.exited,
-	]);
+	const [out, code] = await Promise.all([proc.stdout.text(), proc.exited]);
 	return cnbResponse(args[1] ?? "command", code, out);
 }
 
@@ -250,16 +240,12 @@ async function upload(repo: string, release: Release, file: string, name: CnbAss
 	const escape = (value: string) => `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
 	const curl = Bun.which("curl.exe");
 	if (!curl) throw new Error("curl.exe is required.");
-	const proc = Bun.spawn([curl, "--config", "-"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+	const proc = Bun.spawn([curl, "--config", "-"], { stdin: "pipe", stdout: "ignore", stderr: "ignore" });
 	proc.stdin.write(
 		`silent\nshow-error\nfail\nproto = "=https"\nurl = ${escape(url.href)}\nupload-file = ${escape(file)}\n`,
 	);
 	proc.stdin.end();
-	const [, , code] = await Promise.all([
-		new Response(proc.stdout).arrayBuffer(),
-		new Response(proc.stderr).arrayBuffer(),
-		proc.exited,
-	]);
+	const code = await proc.exited;
 	if (code !== 0) throw new Error(`curl upload failed for ${name} (${code}); response withheld.`);
 	await cnb([
 		"releases",
@@ -346,10 +332,10 @@ async function main(): Promise<void> {
 		);
 		if (windows.status === "rejected") throw windows.reason;
 		if (linux.status === "rejected") throw linux.reason;
-		const source = (windows.value ?? linux.value)!;
+		const commit = (windows.value ?? linux.value)!;
 		const remoteBun = windows.value && wsl ? await linuxBun(wsl) : undefined;
 		if (windows.value && linux.value) {
-			if (windows.value.commit !== linux.value.commit)
+			if (windows.value !== linux.value)
 				throw new Error("Windows and WSL Git identities differ; synchronize them through Git before publishing.");
 			if (Bun.version !== remoteBun!.version || Bun.revision !== remoteBun!.revision)
 				throw new Error("Windows and WSL Bun version and revision must match before building both hosts.");
@@ -361,15 +347,7 @@ async function main(): Promise<void> {
 		if (windows.value) {
 			builds.push(
 				run(
-					[
-						process.execPath,
-						"scripts/cnb-build.ts",
-						stage,
-						source.commit,
-						Bun.version,
-						Bun.revision,
-						...windowsAssets,
-					],
+					[process.execPath, "scripts/cnb-build.ts", stage, commit, Bun.version, Bun.revision, ...windowsAssets],
 					root,
 					withoutToken(),
 				),
@@ -384,7 +362,7 @@ async function main(): Promise<void> {
 						"-l",
 						`${wslSource}/scripts/cnb-wsl.sh`,
 						stage,
-						source.commit,
+						commit,
 						remoteBun?.version ?? "-",
 						remoteBun?.revision ?? "-",
 						...linuxAssets,
@@ -405,7 +383,7 @@ async function main(): Promise<void> {
 				return { file, name, size: stat.size };
 			}),
 		);
-		console.log(`Publishing ${repo} tag ${tag}, source commit ${source.commit}; overwriting selected attachments.`);
+		console.log(`Publishing ${repo} tag ${tag}, source commit ${commit}; overwriting selected attachments.`);
 		const uploads = await Promise.allSettled(
 			artifacts.map(({ file, name, size }) => upload(repo, release, file, name, size)),
 		);

@@ -17,14 +17,8 @@ import {
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { isTimeoutError, withTimeoutSignal } from "../utils/fetch-timeout";
 import { windowsSystemProgram } from "../utils/windows-system-program";
-import { type BuildAnswer, type BuildHost, type Fetch, currentBuildHost, withReleaseTls } from "./build-service";
-import {
-	CNB_DEFAULT_RELEASE,
-	CNB_RELEASE_ARCH,
-	CNB_RELEASE_PLATFORMS,
-	CNB_WEB_ORIGIN,
-	cnbReleasePath,
-} from "./cnb-release-contract";
+import { type BuildAnswer, type Fetch, currentBuildHost, withReleaseTls } from "./build-service";
+import { CNB_DEFAULT_RELEASE, CNB_RELEASE_ARCH, CNB_RELEASE_PLATFORMS, CNB_WEB_ORIGIN } from "./cnb-release-contract";
 
 const CNB_MEDIA_TYPE = "application/vnd.cnb.api+json";
 const METADATA_TIMEOUT_MS = 30_000;
@@ -91,21 +85,14 @@ async function fetchCnb(input: string | URL | Request, init?: RequestInit): Prom
 }
 
 /** A release's single asset for the requested host. */
-export interface CnbReleaseAsset {
+interface CnbReleaseAsset {
 	updatedAt: Date;
 	size: number;
 	sha256: string;
 }
 
-/** A public release source: repository and tag on CNB. */
-export interface CnbReleaseSource {
-	repo: string;
-	tag: string;
-}
-
 /** Checked CNB release metadata; its download URL is resolved only when installing. */
 export interface CnbReleaseInfo extends CnbReleaseAsset {
-	repo: string;
 	tag: string;
 	binaryName: string;
 	/** Public release page URL, safe to print (the signed asset URL is not). */
@@ -113,7 +100,7 @@ export interface CnbReleaseInfo extends CnbReleaseAsset {
 }
 
 /** Validate the release and require its single asset for this platform. */
-export function parseCnbRelease(body: unknown, tag: string, binaryName: string): CnbReleaseAsset {
+function parseCnbRelease(body: unknown, tag: string, binaryName: string): CnbReleaseAsset {
 	if (!isRecord(body) || body.tag_name !== tag || body.draft === true || body.prerelease === true) {
 		throw new Error("CNB returned a mismatched, draft, or prerelease release.");
 	}
@@ -144,14 +131,13 @@ export function parseCnbRelease(body: unknown, tag: string, binaryName: string):
 }
 
 /** Parse `PI_UPDATE_REPOSITORY` (`owner/repository[@tag]`) or use the default release. */
-export function cnbReleaseSource(raw: string | undefined = process.env.PI_UPDATE_REPOSITORY): CnbReleaseSource {
-	const value = (raw ?? "").trim() || CNB_DEFAULT_RELEASE.repo;
+function cnbReleaseSource(): { repo: string; tag: string } {
+	const value = process.env.PI_UPDATE_REPOSITORY?.trim() || CNB_DEFAULT_RELEASE.repo;
 	const [repo = CNB_DEFAULT_RELEASE.repo, tag = CNB_DEFAULT_RELEASE.tag, extra] = value.split("@");
 	if (
 		extra !== undefined ||
 		!/^[A-Za-z0-9_][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]*)+$/.test(repo) ||
 		repo.endsWith(".git") ||
-		repo.split("/").some(part => part === "." || part === "..") ||
 		!/^[A-Za-z0-9][A-Za-z0-9._+/-]*$/.test(tag) ||
 		tag.includes("..") ||
 		tag.includes("//") ||
@@ -163,18 +149,18 @@ export function cnbReleaseSource(raw: string | undefined = process.env.PI_UPDATE
 }
 
 /** The CNB asset name for this host, or undefined when CNB publishes no build for it. */
-export async function cnbBinaryNameForHost(host?: BuildHost): Promise<string | undefined> {
+export async function cnbBinaryNameForHost(): Promise<string | undefined> {
 	if (process.arch !== CNB_RELEASE_ARCH) return undefined;
 	if (process.platform === "win32") return CNB_RELEASE_PLATFORMS.win32.binary;
 	if (process.platform === "linux") {
-		const current = host ?? (await currentBuildHost());
+		const current = await currentBuildHost();
 		if (current.asset === CNB_RELEASE_PLATFORMS.linux.target) return CNB_RELEASE_PLATFORMS.linux.binary;
 	}
 	return undefined;
 }
 
-function fetchCnbEndpoint(url: string, fetchImpl: Fetch = fetchCnb): Promise<Response> {
-	return fetchImpl(
+function fetchCnbEndpoint(url: string): Promise<Response> {
+	return fetchCnb(
 		url,
 		withReleaseTls(
 			{
@@ -188,13 +174,13 @@ function fetchCnbEndpoint(url: string, fetchImpl: Fetch = fetchCnb): Promise<Res
 }
 
 /** Read and check the rolling release metadata; no download URL is requested. */
-export async function fetchCnbReleaseInfo(binaryName: string, fetchImpl?: Fetch): Promise<CnbReleaseInfo> {
+export async function fetchCnbReleaseInfo(binaryName: string): Promise<CnbReleaseInfo> {
 	const { repo, tag } = cnbReleaseSource();
-	const releaseUrl = `${CNB_WEB_ORIGIN}${cnbReleasePath(repo)}`;
-	const response = await fetchCnbEndpoint(`${releaseUrl}/tags/${encodeURIComponent(tag)}`, fetchImpl);
+	const releaseUrl = `${CNB_WEB_ORIGIN}/${repo}/-/releases`;
+	const response = await fetchCnbEndpoint(`${releaseUrl}/tags/${encodeURIComponent(tag)}`);
 	if (!response.ok) throw new Error(`CNB release metadata request failed (HTTP ${response.status}).`);
 	const asset = parseCnbRelease(await response.json(), tag, binaryName);
-	return { ...asset, repo, tag, binaryName, releaseUrl };
+	return { ...asset, tag, binaryName, releaseUrl };
 }
 
 /** Resolve the verified asset's short-lived HTTPS download URL. */
@@ -206,8 +192,8 @@ async function resolveCnbDownloadUrl(info: CnbReleaseInfo): Promise<string> {
 		throw new Error(`CNB asset request did not return a download redirect (HTTP ${response.status}).`);
 	}
 	const location = response.headers.get("location");
-	if (!location || !URL.canParse(location)) throw new Error("CNB did not return a valid download URL.");
-	const url = new URL(location);
+	const url = location ? URL.parse(location) : null;
+	if (!url) throw new Error("CNB did not return a valid download URL.");
 	if (url.protocol !== "https:" || url.username || url.password) {
 		throw new Error("CNB returned an unsafe download URL.");
 	}
@@ -250,9 +236,7 @@ const intranetDownloadFetch: Fetch = async (input, init) => {
 };
 
 /** Change only the payload transport; size and SHA-256 always come from CNB. */
-export async function resolveCnbBuild(
-	info: CnbReleaseInfo,
-): Promise<{ build: BuildAnswer; fetchImpl: Fetch; intranet: boolean }> {
+export async function resolveCnbBuild(info: CnbReleaseInfo): Promise<{ build: BuildAnswer; fetchImpl: Fetch }> {
 	const intranet = process.platform === "win32" && process.env.JCHTOOLS_UPDATE_SOURCE !== "CNB";
 	return {
 		build: {
@@ -262,6 +246,5 @@ export async function resolveCnbBuild(
 			download: intranet ? INTRANET_BINARY_URL : info.releaseUrl,
 		},
 		fetchImpl: intranet ? intranetDownloadFetch : cnbDownloadFetch(await resolveCnbDownloadUrl(info)),
-		intranet,
 	};
 }

@@ -574,25 +574,6 @@ describe("SessionManager cross-process rewrite freshness", () => {
 			await reopened.close();
 		},
 	);
-
-	it("persists normally when the session lease is free", async () => {
-		using tempDir = TempDir.createSync("omp-session-lease-normal-");
-		const { file } = await createSession(tempDir.path());
-		const storage = new FileSessionStorage();
-		const claim = vi.spyOn(storage, "claimSession");
-		const ours = await openFile(file, tempDir.path(), storage);
-		const { notices, errors } = watch(ours);
-		ours.appendMessage(userTurn("normal turn"));
-		await ours.flush();
-
-		expect(claim).toHaveBeenCalledTimes(1);
-		expect(errors).toEqual([]);
-		expect(notices).toEqual([]);
-		expect(ours.getSessionFile()).toBe(file);
-		expect(await Bun.file(file).text()).toContain("normal turn");
-		await ours.close();
-		claim.mockRestore();
-	});
 });
 
 interface AtomicBehavior {

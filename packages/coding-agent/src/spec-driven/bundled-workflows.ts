@@ -78,18 +78,13 @@ async function resolveSourceRoot(agentDir: string | undefined): Promise<string> 
 	return resolveArchiveRoot(archive.path, archive.digest, agentDir);
 }
 
-const sourceArchives = new Map<string, Promise<{ path: string; digest: string } | undefined>>();
+let sourceArchive: Promise<{ path: string; digest: string } | undefined> | undefined;
 
 function findSourceArchive(): Promise<{ path: string; digest: string } | undefined> {
-	let found = sourceArchives.get(SOURCE_PACKAGE_DIR);
-	if (!found) {
-		found = readSourceArchive().catch(error => {
-			sourceArchives.delete(SOURCE_PACKAGE_DIR);
-			throw error;
-		});
-		sourceArchives.set(SOURCE_PACKAGE_DIR, found);
-	}
-	return found;
+	return (sourceArchive ??= readSourceArchive().catch(error => {
+		sourceArchive = undefined;
+		throw error;
+	}));
 }
 
 async function readSourceArchive(): Promise<{ path: string; digest: string } | undefined> {

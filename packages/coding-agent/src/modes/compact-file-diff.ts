@@ -211,10 +211,7 @@ export class CompactFileDiff {
 	/** Assign results to the original call, not to the batch that happens to be visible. */
 	observe(event: AgentSessionEvent): void {
 		if (event.type === "message_start" && isAuthoredPrompt(event.message)) {
-			if (!this.#matchTurn(this.#turnOwner(event.message))) {
-				this.#resetPreview();
-				this.onChange();
-			}
+			this.#enterTurn(this.#turnOwner(event.message));
 			return;
 		}
 		if ((event.type === "message_update" || event.type === "message_end") && event.message.role === "assistant") {

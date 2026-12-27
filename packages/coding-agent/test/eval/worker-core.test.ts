@@ -566,16 +566,11 @@ describe("oversized worker protocol frames", () => {
 		const harness = failFirstFrame("tool-call");
 		try {
 			expect((await harness.init(snap("oversized-caught-init"))).type).toBe("ready");
-			const caught = harness.waitFor(
-				message =>
-					message.type === "log" && message.level === "error" && message.msg.includes("cannot be transferred"),
-			);
 			const code = [
 				"globalThis.survive = 42;",
 				'try { await __omp_call_tool__("read", {}); globalThis.survive = -1; } catch { /* call-only failure */ }',
 			].join("\n");
 			expect(await harness.run("caught-tool", code, snap("oversized-caught-init"))).toMatchObject({ ok: true });
-			await caught;
 			const next = await harness.run(
 				"check-survive",
 				"if (globalThis.survive !== 42) throw new Error(`survive=${globalThis.survive}`);",

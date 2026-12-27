@@ -8321,7 +8321,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#taskGoalEnabled &&
 			this.#taskGoalFinalReply !== undefined &&
 			this.#taskGoalFinalReply !== false &&
-			this.#isPrimaryIdle(this.#taskGoalOwnAdmissions, Math.max(0, this.#taskGoalOwnAdmissions))
+			this.#isPrimaryIdle(this.#taskGoalOwnAdmissions, this.#taskGoalOwnAdmissions)
 		);
 	}
 

@@ -1,6 +1,7 @@
 import type { Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
+import chalk from "@oh-my-pi/pi-utils/chalk";
 import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import {
 	COMPANY_PROVIDER_ID,
@@ -50,12 +51,11 @@ const restoreCompanyRoleDefaults = new WeakMap<Settings, () => void>();
  */
 export async function initializeModelLane(
 	settings: Settings,
-	offline: boolean = isCompanyOffline(),
-	onWarning?: (message: string) => void,
+	{ offline = isCompanyOffline(), warn = false }: { offline?: boolean; warn?: boolean } = {},
 ): Promise<boolean> {
 	await setCompanyOfflineEnabled(offline);
 	const companyError = offline ? getCompanyConfigError() : undefined;
-	if (companyError) onWarning?.(companyError);
+	if (warn && companyError) process.stderr.write(`${chalk.yellow(companyError)}\n`);
 
 	const restore = restoreCompanyRoleDefaults.get(settings);
 	if (!offline || companyError || !canUseCompanyModels(settings)) {

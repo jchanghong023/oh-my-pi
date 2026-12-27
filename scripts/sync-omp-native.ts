@@ -47,11 +47,10 @@ async function findAddon(dirs: string[]): Promise<Buffer | undefined> {
 }
 
 async function installedAddon(): Promise<Buffer | undefined> {
-	const installed = await pathExists(omp);
 	// Fork releases can share a version. Let the active executable extract its own
 	// build, without inheriting or pruning any other build's embedded-* cache.
-	await using temp = await TempDir.create("omp-native-");
-	if (installed) {
+	await using temp = (await pathExists(omp)) ? await TempDir.create("omp-native-") : undefined;
+	if (temp) {
 		console.log(`使用安装版：${omp}`);
 		const result = Bun.spawnSync([omp, "grep", "pi-natives", path.join(nativeDir, "..", "package.json")], {
 			env: { ...process.env, PI_NATIVES_DIR: temp.absolute() },
@@ -61,7 +60,7 @@ async function installedAddon(): Promise<Buffer | undefined> {
 		});
 		if (!result.success) throw new Error(`安装版无法加载原生插件：${omp}\n${result.stderr.toString()}`);
 	}
-	const root = installed ? temp.join(packageVersion) : versionedDir;
+	const root = temp ? temp.join(packageVersion) : versionedDir;
 	if (await pathExists(root)) {
 		const entries = await fs.readdir(root, { withFileTypes: true });
 		const dirs = entries
@@ -77,8 +76,8 @@ async function installedAddon(): Promise<Buffer | undefined> {
 		}
 	}
 	// Unbundled installations can ship the addon next to the executable.
-	const loose = await findAddon(installed ? [installDir] : [installDir, root]);
-	if (!loose && installed)
+	const loose = await findAddon(temp ? [installDir] : [installDir, root]);
+	if (!loose && temp)
 		throw new Error(`${omp} 未释放匹配的 ${addonFilename}，请检查安装版版本（需要 ${packageVersion}）和架构。`);
 	return loose;
 }

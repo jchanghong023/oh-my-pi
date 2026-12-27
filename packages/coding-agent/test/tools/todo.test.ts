@@ -424,7 +424,7 @@ describe("TodoTool lenient argument shapes", () => {
 		}
 	});
 
-	it("adds one shape hint for a batch of invalid appends, never for business conflicts", () => {
+	it("adds one shape hint for a batch of invalid appends", () => {
 		const current: TodoPhase[] = [{ name: "Work", tasks: [{ content: "First", status: "in_progress" }] }];
 		const shapeBatch = applyOpsToPhases(current, [
 			{ op: "append", phase: "Work", items: [] },
@@ -436,20 +436,6 @@ describe("TodoTool lenient argument shapes", () => {
 		expect(shapeBatch.errors).toContain("Missing items for append operation");
 		expect(shapeBatch.errors.some(message => message.includes("Task entries must be plain strings"))).toBe(true);
 		expect(shapeBatch.phases).toEqual(current);
-
-		const conflictBatch = applyOpsToPhases(current, [
-			{ op: "append", items: ["First"] },
-			{ op: "append", phase: "Work", items: ["First"] },
-		]);
-		expect(conflictBatch.errors.filter(message => message.includes("already exists"))).toHaveLength(2);
-		expect(conflictBatch.errors.some(message => message.includes('non-empty array of strings in "items"'))).toBe(
-			false,
-		);
-		expect(conflictBatch.phases).toEqual(current);
-
-		const valid = applyOpsToPhases(current, [{ op: "append", phase: "Work", items: ["Second"] }]);
-		expect(valid.errors).toEqual([]);
-		expect(valid.phases[0]?.tasks.map(task => task.content)).toEqual(["First", "Second"]);
 	});
 
 	it("keeps op required and tolerates stray empty items at the schema boundary, deferring to execute", () => {

@@ -18,7 +18,12 @@ import {
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
-import { resolveConfiguredModelPatterns, resolveModelRoleValue, resolveRoleChain } from "../config/model-resolver";
+import {
+	resolveConfiguredModelPatterns,
+	resolveModelRoleValue,
+	resolveRoleChain,
+	type RoleChainCandidate,
+} from "../config/model-resolver";
 import { formatModelRoleAlias, providerRoleCandidatePool, roleCandidatePool } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import type { CostGateApi } from "./cost-gate";
@@ -89,23 +94,18 @@ function localBoundaryCandidates(
 	role: string,
 	settings: Settings,
 	modelRegistry: ModelRegistry,
-	chain: ReturnType<typeof resolveRoleChain>,
-): ReturnType<typeof resolveRoleChain> {
-	if (chain[0]?.model.api === "local-inference") return chain.slice(0, 1);
+	chain: RoleChainCandidate[],
+): RoleChainCandidate[] {
 	const primary = settings.getModelRole(role)?.trim() || formatModelRoleAlias(role);
+	const resolved = resolveModelRoleValue(primary, modelRegistry.getAvailable("all"), { settings });
+	if (resolved.model?.api === "local-inference") return [];
 	const patterns = resolveConfiguredModelPatterns(primary, settings);
-	const available = modelRegistry.getAvailable("all");
-	const resolved = resolveModelRoleValue(primary, available, { settings });
-	const catalog = typeof modelRegistry.getAll === "function" ? modelRegistry.getAll("all") : undefined;
-	const isLocalModel = (selector: string): boolean =>
-		resolveModelRoleValue(selector, catalog ?? available, { settings }).model?.api === "local-inference";
-	if (resolved.model) {
-		if (resolved.model.api === "local-inference") return [];
-		const skipped = patterns.slice(0, resolved.matchedPatternIndex ?? 0);
-		if (skipped.some(isLocalModel)) return [];
-		return chain;
+	const skipped = resolved.model ? (resolved.matchedPatternIndex ?? 0) : patterns.length;
+	if (skipped === 0) return chain;
+	const catalog = modelRegistry.getAll("all");
+	for (let index = 0; index < skipped; index++) {
+		if (resolveModelRoleValue(patterns[index], catalog, { settings }).model?.api === "local-inference") return [];
 	}
-	if (patterns.some(isLocalModel)) return [];
 	return chain;
 }
 
@@ -153,14 +153,11 @@ export async function completeSideRequest(
 		const provider = options.getSessionProvider?.();
 		if (provider) pool = providerRoleCandidatePool(request.role, settings, modelRegistry, provider);
 	}
-	const chain = resolveRoleChain(request.role, settings, pool);
-	const candidates = !request.localBoundary
-		? chain
-		: offline
-			? chain[0]?.model.api === "local-inference"
-				? chain.slice(0, 1)
-				: chain
-			: localBoundaryCandidates(request.role, settings, modelRegistry, chain);
+	let candidates = resolveRoleChain(request.role, settings, pool);
+	if (request.localBoundary) {
+		if (candidates[0]?.model.api === "local-inference") candidates = candidates.slice(0, 1);
+		else if (!offline) candidates = localBoundaryCandidates(request.role, settings, modelRegistry, candidates);
+	}
 	const capped = request.avoidCappedProviders ? cfgProvidersMaxInFlightRequests.get(settings) : undefined;
 	const maxAttempts = request.maxAttempts;
 	let attempts = 0;

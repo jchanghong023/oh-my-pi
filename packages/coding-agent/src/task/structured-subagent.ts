@@ -691,17 +691,13 @@ async function applySpawnHook(
 	return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note };
 }
 
-function outputManagerFor(session: ToolSession): AgentOutputManager {
+/** Allocate and reserve a new id in the registry used by the executor. */
+export function allocateStructuredSubagentLaunch(session: ToolSession, name: string | undefined): Promise<AgentLaunch> {
 	session.agentOutputManager ??= new AgentOutputManager(session.getArtifactsDir ?? (() => null), {
 		sessionStorage: session.sessionManager?.getStorage?.(),
 		settings: session.settings,
 	});
-	return session.agentOutputManager;
-}
-
-/** Allocate and reserve a new id in the registry used by the executor. */
-export function allocateStructuredSubagentLaunch(session: ToolSession, name: string | undefined): Promise<AgentLaunch> {
-	return allocateLaunch(outputManagerFor(session), name);
+	return allocateLaunch(session.agentOutputManager, name);
 }
 
 interface ArtifactLease {

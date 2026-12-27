@@ -143,15 +143,6 @@ async function installNetworkBootstrap(runtimeTls: boolean): Promise<void> {
 	installGlobalProxyFetch();
 }
 
-/**
- * Use runtime TLS defaults except when running `omp update`. Resolve the
- * command using the same scan as argv rewriting, so `omp --cwd <dir> update`
- * is excluded too. `omp install` installs plugins, not application releases.
- */
-function allowsRuntimeTls(argv: readonly string[]): boolean {
-	return resolveTopLevelCommand(argv) !== "update";
-}
-
 // Worker-host entry declaration (Worker threads and worker subprocesses
 // re-enter `Bun.main` with a hidden argv selector instead of loading separate
 // worker entrypoints) happens inside `runCli` after profile bootstrap:
@@ -627,7 +618,7 @@ export async function runCli(argv: string[]): Promise<void> {
 		cliPostmortem?.setStartupPhase("network and process initialization");
 		await Promise.all([
 			setFullProcessName(),
-			helpOrVersion ? Promise.resolve() : installNetworkBootstrap(allowsRuntimeTls(resolvedArgv)),
+			helpOrVersion ? Promise.resolve() : installNetworkBootstrap(resolveTopLevelCommand(resolvedArgv) !== "update"),
 		]);
 
 		if (resolvedArgv[0] === "--smoke-test") {

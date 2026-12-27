@@ -28,7 +28,7 @@ export function spotlightKeepScorer(opts: { log: (line: string) => void }): Keep
 	// The bench host can run in company intranet mode, where the public endpoint is forbidden; an explicitly configured
 	// gateway stays usable, matching `spotlightDenialReason` in the agent.
 	const url = effectiveSpotlightUrl(process.env.STENCIL_SPOTLIGHT_URL);
-	if (isCompanyOffline() && URL.canParse(url) && new URL(url).origin === SPOTLIGHT_CLOUD_ORIGIN) {
+	if (isCompanyOffline() && URL.parse(url)?.origin === SPOTLIGHT_CLOUD_ORIGIN) {
 		throw new Error("spotlight ranking is disabled in company offline mode (OMP_OFFLINE)");
 	}
 	return async (candidates, context) => {

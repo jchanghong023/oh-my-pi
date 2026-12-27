@@ -1980,9 +1980,7 @@ export async function runRootCommand(
 		// The company lane must exist before this registry composes its provider
 		// rows synchronously; SDK-side sessions use the same helper, so the
 		// non-persistent role defaults are installed once per settings instance.
-		await initializeModelLane(settingsInstance, companyOffline, warning =>
-			process.stderr.write(`${chalk.yellow(warning)}\n`),
-		);
+		await initializeModelLane(settingsInstance, { offline: companyOffline, warn: true });
 
 		const modelRegistry = logger.time(
 			"modelRegistry:init",

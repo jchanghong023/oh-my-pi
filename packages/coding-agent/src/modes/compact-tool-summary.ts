@@ -1,6 +1,6 @@
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { replaceTabs, truncate as truncateToWidth } from "@oh-my-pi/pi-tui/text/width";
-import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
+import { asRecord, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import { splitMagicSections } from "../edit/magic-sections";
 import {
 	getEditInputSourcePaths,
@@ -30,10 +30,6 @@ export interface CompactToolSummary {
 }
 
 type Fields = Record<string, unknown>;
-
-function fieldsOf(value: unknown): Fields {
-	return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Fields) : {};
-}
 
 function text(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim() ? value : undefined;
@@ -65,7 +61,8 @@ function stringList(value: unknown, kind: string): string | undefined {
 }
 
 function taskItem(value: unknown): string | undefined {
-	const item = fieldsOf(value);
+	const item = asRecord(value);
+	if (!item) return undefined;
 	return join(short(text(item.agent)), short(text(item.name)), short(text(item.task))) || undefined;
 }
 
@@ -86,7 +83,7 @@ function astEditTarget(fields: Fields): string {
 	let ops: string | undefined;
 	if (Array.isArray(fields.ops) && fields.ops.length) {
 		for (const item of fields.ops) {
-			const pattern = short(text(fieldsOf(item).pat));
+			const pattern = short(text(asRecord(item)?.pat));
 			if (pattern) {
 				ops = `${pattern} (${fields.ops.length} ops)`;
 				break;
@@ -134,7 +131,8 @@ function fallback(name: string, fields: Fields): string {
 		case "read":
 		case "edit":
 		case "apply_patch":
-			return firstText(fields.path, fields.file_path, fields.target) ?? "";
+			// Any available target was already handled by fileTargets or freeformEdit.
+			return "";
 		case "task":
 			return taskTarget(fields) ?? "";
 		case "todo":
@@ -243,7 +241,7 @@ export function compactBashWork(cwd: string, details: Fields): string | undefine
 
 /** Project only request-side intent, commands and known operation/target fields. */
 export function summarizeCompactTool(name: string, args: unknown, intent?: unknown): CompactToolSummary {
-	const fields = fieldsOf(args);
+	const fields = asRecord(args) ?? {};
 	const description = firstText(intent, fields.i, fields.intent, fields.title);
 	const edit = freeformEdit(name, fields);
 	const paths = edit?.paths.length ? edit.paths : fileTargets(name, fields);

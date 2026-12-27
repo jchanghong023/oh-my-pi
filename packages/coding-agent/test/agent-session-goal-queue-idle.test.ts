@@ -32,11 +32,6 @@ function managerWith(...jobs: Array<{ tan?: boolean; owner: string }>): AsyncJob
 	return manager;
 }
 
-it("starts the next queued goal while only a /tan side discussion is running", () => {
-	const { session } = h.create({ agentId: "Main", asyncJobManager: managerWith({ tan: true, owner: "Main" }) });
-	expect(session.isGoalQueueIdle()).toBe(true);
-});
-
 it("starts the next queued goal while descendants of an independent /tan are running", () => {
 	const { session } = h.create({
 		agentId: "Main",

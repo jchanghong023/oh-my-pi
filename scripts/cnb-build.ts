@@ -7,14 +7,6 @@ import {
 	type CnbAssetName,
 } from "../packages/coding-agent/src/cli/cnb-release-contract";
 
-export type Source = { commit: string };
-
-type Build = {
-	stage: string;
-	source: Source;
-	assets: readonly CnbAssetName[];
-};
-
 const root = path.resolve(import.meta.dir, "..");
 const linux = process.platform === "linux";
 const host = linux ? "Linux" : "Windows";
@@ -48,18 +40,18 @@ async function runBun(env: NodeJS.ProcessEnv, ...args: string[]): Promise<void> 
 	if (code !== 0) throw new Error(`${host} ${args[0]} failed (${code}).`);
 }
 
-async function verifySource(env: NodeJS.ProcessEnv, source: Source): Promise<void> {
+async function verifySource(env: NodeJS.ProcessEnv, expectedCommit: string): Promise<void> {
 	const commit = await capture(["git", "rev-parse", "HEAD"], env);
 	const status = await capture(
 		["git", "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"],
 		env,
 	);
-	if (commit !== source.commit || status) {
+	if (commit !== expectedCommit || status) {
 		throw new Error(`${host} worktree changed during the build; refusing to publish.`);
 	}
 }
 
-async function buildCnbHost({ stage, source, assets }: Build): Promise<void> {
+async function buildCnbHost(stage: string, commit: string, assets: readonly CnbAssetName[]): Promise<void> {
 	const platform = linux ? "linux" : "win32";
 	const { binary, sdk } = CNB_RELEASE_PLATFORMS[platform];
 	if (!assets.length || assets.some(name => name !== binary && name !== sdk)) {
@@ -77,7 +69,7 @@ async function buildCnbHost({ stage, source, assets }: Build): Promise<void> {
 		await fs.copyFile(path.join(root, "packages/coding-agent/binaries", binary), path.join(stage, binary));
 	}
 	if (assets.includes(sdk)) await runBun(env, "scripts/pack-sdk.ts", path.join(stage, sdk));
-	await verifySource(env, source);
+	await verifySource(env, commit);
 	console.log(
 		`${host} CNB build complete: ${assets.join(", ")} (${((performance.now() - started) / 1000).toFixed(1)}s)`,
 	);
@@ -96,5 +88,5 @@ if (import.meta.main) {
 	}
 	if (bun !== "-" && (Bun.version !== bun || Bun.revision !== revision))
 		throw new Error(`${host} Bun changed after preflight.`);
-	await buildCnbHost({ stage, source: { commit }, assets: names });
+	await buildCnbHost(stage, commit, names);
 }

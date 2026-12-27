@@ -1028,7 +1028,7 @@ export const TOOL_ACTIVITY_MODES = ["detailed", "concise", "clean", "compact"] a
 export type DisplayMode = (typeof TOOL_ACTIVITY_MODES)[number];
 
 export function isDisplayMode(value: unknown): value is DisplayMode {
-	return value === "detailed" || value === "concise" || value === "clean" || value === "compact";
+	return TOOL_ACTIVITY_MODES.some(mode => mode === value);
 }
 
 /** Persisted by older builds in place of `clean`; accepted on load, never offered or cycled. */
@@ -1084,8 +1084,8 @@ export function isCleanTranscript(mode: DisplayMode): mode is "clean" | "compact
 /** The upstream transcript's tool-card presentation. */
 export type ToolActivityMode = "detailed" | "concise" | "hidden";
 
-export function transcriptToolActivity(mode: DisplayMode | typeof LEGACY_HIDDEN_MODE): ToolActivityMode {
-	return mode === LEGACY_HIDDEN_MODE || isCleanTranscript(mode) ? "hidden" : mode;
+export function transcriptToolActivity(mode: DisplayMode): ToolActivityMode {
+	return isCleanTranscript(mode) ? "hidden" : mode;
 }
 
 export const cfgDisplayUsageEnabled = register({

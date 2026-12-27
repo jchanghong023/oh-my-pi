@@ -52,8 +52,7 @@ async function inspectLinuxAbi(addon: string, env: NodeJS.ProcessEnv): Promise<v
 	console.log("Native ABI: GLIBC <= 2.17; no dynamic C++ runtime dependency");
 }
 
-/** Effective environment shared with CNB's native toolchain fingerprint. */
-export function releaseNativeEnvironment(): NodeJS.ProcessEnv {
+function releaseNativeEnvironment(): NodeJS.ProcessEnv {
 	ensureWindowsBuildTools();
 	const linux = process.platform === "linux";
 	const targetDir = path.resolve(process.env.CARGO_TARGET_DIR?.trim() || path.join(repoRoot, "target"));
@@ -101,7 +100,7 @@ export function releaseNativeEnvironment(): NodeJS.ProcessEnv {
 	return env;
 }
 
-export async function buildReleaseNative(): Promise<string> {
+async function buildReleaseNative(): Promise<void> {
 	if (process.arch !== "x64" || (process.platform !== "linux" && process.platform !== "win32")) {
 		throw new Error("Release native build supports only linux-x64 and win32-x64 hosts");
 	}
@@ -156,7 +155,6 @@ export async function buildReleaseNative(): Promise<string> {
 		throw error;
 	}
 	console.log(`Native release complete: ${destination} (${((performance.now() - start) / 1000).toFixed(1)}s)`);
-	return destination;
 }
 
 if (import.meta.main) {

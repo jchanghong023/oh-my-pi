@@ -619,30 +619,14 @@ fn is_within(path: &Path, root: &Path) -> bool {
 /// ASCII-case-insensitively; Unix stays exact. A symlink or junction
 /// substitution still changes a component and is refused.
 fn same_physical_path(physical: &Path, root: &Path) -> bool {
+	if !cfg!(windows) {
+		return physical == root;
+	}
 	// `physical_path` strips the Windows verbatim prefix; a caller-supplied
 	// root may still carry it, and that spelling names the same directory.
 	let root = strip_windows_verbatim_path(root.to_path_buf());
-	let root = root.as_path();
-	if physical == root {
-		return true;
-	}
-	if !cfg!(windows) {
-		return false;
-	}
-	let mut physical = physical.components();
-	let mut root = root.components();
-	loop {
-		match (physical.next(), root.next()) {
-			(None, None) => return true,
-			(Some(a), Some(b)) => {
-				let (a, b) = (a.as_os_str().as_encoded_bytes(), b.as_os_str().as_encoded_bytes());
-				if !a.eq_ignore_ascii_case(b) {
-					return false;
-				}
-			},
-			_ => return false,
-		}
-	}
+	physical == root
+		|| strip_physical_prefix(physical, &root).is_some_and(|tail| tail.as_os_str().is_empty())
 }
 
 /// Strip `root` from `path` like [`Path::strip_prefix`], except that components
@@ -650,9 +634,9 @@ fn same_physical_path(physical: &Path, root: &Path) -> bool {
 /// accepts the same spellings. [`physical_path`] keeps the caller's spelling
 /// for missing tail components, so a document root below a present parent can
 /// differ in case from the target it must match.
-fn strip_physical_prefix(path: &Path, root: &Path) -> Option<PathBuf> {
+fn strip_physical_prefix<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
 	if !cfg!(windows) {
-		return path.strip_prefix(root).ok().map(Path::to_path_buf);
+		return path.strip_prefix(root).ok();
 	}
 	let mut remaining = path.components();
 	for expected in root.components() {
@@ -665,7 +649,7 @@ fn strip_physical_prefix(path: &Path, root: &Path) -> Option<PathBuf> {
 			return None;
 		}
 	}
-	Some(remaining.as_path().to_path_buf())
+	Some(remaining.as_path())
 }
 
 /// Fixed document filename check. Windows filesystems are case-insensitive

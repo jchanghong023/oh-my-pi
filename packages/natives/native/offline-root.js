@@ -40,61 +40,31 @@ function normalizePersistentRoot(root) {
 		: normalized;
 }
 
-/**
- * Normalize and validate a profile name. The default profile is `undefined`;
- * invalid and Windows-reserved names throw so a stray export cannot escape the
- * config root.
- */
-function normalizeProfileName(profile) {
-	const normalized = profile?.trim();
-	if (!normalized || normalized === "default") return undefined;
+/** Ignore default, invalid, and Windows-reserved profiles in the bootstrap loader. */
+function safeProfile(profile) {
+	if (typeof profile !== "string") return undefined;
+	const normalized = profile.trim();
 	if (
-		normalized === "." ||
-		normalized === ".." ||
-		normalized.endsWith(".") ||
+		normalized === "default" ||
 		!PROFILE_NAME_RE.test(normalized) ||
+		normalized.endsWith(".") ||
 		WINDOWS_RESERVED_BASENAME_RE.test(normalized)
 	) {
-		throw new Error(
-			`Invalid OMP profile "${profile}". Profile names must match ${PROFILE_NAME_RE.source}, ` +
-				`cannot be "." or "..", cannot end with ".", and cannot be a Windows reserved device name ` +
-				`(CON, PRN, AUX, NUL, COM0-9, LPT0-9, or any of those with an extension).`,
-		);
+		return undefined;
 	}
 	return normalized;
 }
 
-function safeProfile(profile) {
-	try {
-		return normalizeProfileName(profile);
-	} catch {
-		return undefined;
-	}
-}
-
-/** Expand `~`; keep any absolute value (including a Windows current-drive root). */
-function resolveAbsoluteDir(value) {
-	const dir = expandDirectory(value);
-	return dir && path.isAbsolute(dir) ? path.normalize(dir) : undefined;
-}
-
-/** `PI_NATIVES_DIR`, preserving the historical acceptance of a current-drive root. */
+/** `PI_NATIVES_DIR` accepts `~` and absolute paths, including Windows current-drive roots. */
 function resolveNativesDirOverride() {
-	return resolveAbsoluteDir(process.env.PI_NATIVES_DIR);
+	const dir = expandDirectory(process.env.PI_NATIVES_DIR);
+	return dir && path.isAbsolute(dir) ? path.normalize(dir) : undefined;
 }
 
 /** Explicit `OMP_CONFIG_ROOT`; relative paths and Windows current-drive roots are ignored. */
 export function resolveConfigRootOverride() {
 	const dir = expandDirectory(process.env.OMP_CONFIG_ROOT);
 	return dir && isFullyQualifiedDir(dir) ? normalizePersistentRoot(dir) : undefined;
-}
-
-/** Persistent data root: `OMP_CONFIG_ROOT` or `~/<PI_CONFIG_DIR|.omp>`. */
-function resolvePersistentRoot() {
-	return (
-		resolveConfigRootOverride() ??
-		normalizePersistentRoot(path.join(os.homedir(), process.env.PI_CONFIG_DIR || DEFAULT_CONFIG_DIR_NAME))
-	);
 }
 
 /** Company intranet mode, enabled only by `OMP_OFFLINE` (never the one-shot `--offline`). */
@@ -245,7 +215,10 @@ function isSharedMemoryPath(directory) {
  * executable addon off the shared-memory mount.
  */
 function resolvePersistentNativeDirs(profile) {
-	const baseRoot = resolvePersistentRoot();
+	const configOverride = resolveConfigRootOverride();
+	const baseRoot =
+		configOverride ??
+		normalizePersistentRoot(path.join(os.homedir(), process.env.PI_CONFIG_DIR || DEFAULT_CONFIG_DIR_NAME));
 	const configRoot = profile ? path.join(baseRoot, "profiles", profile) : baseRoot;
 	const defaultAgentDir = path.join(configRoot, "agent");
 	// A profile owns its derived agent dir; PI_CODING_AGENT_DIR applies only to
@@ -259,19 +232,18 @@ function resolvePersistentNativeDirs(profile) {
 		!agentOverride || agentOverride === derivedAgent || path.resolve(agentOverride) === defaultAgentDir;
 	const xdgCache =
 		(process.platform === "linux" || process.platform === "darwin") &&
-		!resolveConfigRootOverride() &&
+		!configOverride &&
 		isDefaultAgent
 			? resolveXdgRoot(process.env.XDG_CACHE_HOME, profile)
 			: undefined;
 
-	const nativesDir = path.join(xdgCache ?? configRoot, "natives");
+	const persistentNatives = path.join(configRoot, "natives");
+	const nativesDir = xdgCache ? path.join(xdgCache, "natives") : persistentNatives;
 	// `dlopen` reads the addon from this directory, so an XDG cache root on the
 	// shared-memory mount (which may be `noexec`) cannot hold it.
-	const addonCacheDir =
-		xdgCache && !isSharedMemoryPath(nativesDir) ? nativesDir : path.join(configRoot, "natives");
 	return {
-		nativesDir: process.platform === "linux" && offlineFromEnv() ? path.join(configRoot, "natives") : nativesDir,
-		addonCacheDir,
+		nativesDir: process.platform === "linux" && offlineFromEnv() ? persistentNatives : nativesDir,
+		addonCacheDir: xdgCache && isSharedMemoryPath(nativesDir) ? persistentNatives : nativesDir,
 	};
 }
 
@@ -282,17 +254,16 @@ function resolvePersistentNativeDirs(profile) {
  */
 export function resolveNativeDirs() {
 	const override = resolveNativesDirOverride();
-	const profile = activeProfile();
-	const persistent = resolvePersistentNativeDirs(profile);
-	if (override) {
-		const addonCacheDir = isSharedMemoryPath(override) ? persistent.addonCacheDir : override;
-		return { nativesDir: override, addonCacheDir };
+	if (override && !isSharedMemoryPath(override)) {
+		return { nativesDir: override, addonCacheDir: override };
 	}
 
+	const profile = activeProfile();
+	const persistent = resolvePersistentNativeDirs(profile);
+	if (override) return { nativesDir: override, addonCacheDir: persistent.addonCacheDir };
+
 	const cacheRoot = resolveCacheRoot(profile);
-	const grammarsDir = cacheRoot
-		? resolveRuntimeCachePath(cacheRoot, path.join("natives", "grammars"), path.join(persistent.nativesDir, "grammars"))
-		: undefined;
+	const grammarsDir = cacheRoot && resolveRuntimeCachePath(cacheRoot, path.join("natives", "grammars"), "");
 	return {
 		nativesDir: grammarsDir ? path.dirname(grammarsDir) : persistent.nativesDir,
 		addonCacheDir: persistent.addonCacheDir,

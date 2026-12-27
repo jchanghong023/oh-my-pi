@@ -3,7 +3,6 @@ import * as path from "node:path";
 import type { VcsNumstatEntry } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { getCommitCacheDbPath } from "@oh-my-pi/pi-utils";
-import chalk from "@oh-my-pi/pi-utils/chalk";
 import { initializeModelLane } from "../../config/company-models";
 import { ModelRegistry } from "../../config/model-registry";
 import { Settings } from "../../config/settings";
@@ -93,7 +92,7 @@ async function createOmpInference(
 	config: ConventionalGenerationConfig,
 ): Promise<OmpCommitInference> {
 	options.signal?.throwIfAborted();
-	await initializeModelLane(settings, undefined, warning => process.stderr.write(`${chalk.yellow(warning)}\n`));
+	await initializeModelLane(settings, { warn: true });
 	const authStorage = await discoverAuthStorage(undefined, { settings });
 	try {
 		const registry = new ModelRegistry(authStorage);

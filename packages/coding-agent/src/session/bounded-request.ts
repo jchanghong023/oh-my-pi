@@ -14,6 +14,7 @@ import type { AgentSession } from "./agent-session";
 import { compressMessages } from "./compress-role";
 import { clipUserText, type ContextLimit } from "./context-limit";
 import { boundedImageBytes, fitBoundedContextImages } from "./provider-image-budget";
+import { textContent } from "./transcript/transcript-entry";
 
 /** Only the suffix after the last assistant response is safe to edit on an append. */
 async function reduceRequest(
@@ -68,10 +69,7 @@ async function reduceRequest(
 		for (const [index, message] of messages.entries()) {
 			if (message.role !== role || (preserveLastUser && index === lastUser)) continue;
 			if (message.role === "assistant" && message.content.some(block => block.type !== "text")) continue;
-			const text =
-				typeof message.content === "string"
-					? message.content
-					: message.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+			const text = textContent(message.content, "\n");
 			const size = Buffer.byteLength(text);
 			if (size < (message.role === "assistant" ? 1024 : 256)) continue;
 			let replacement: string | undefined;

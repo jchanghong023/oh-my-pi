@@ -515,9 +515,6 @@ interface EmbeddingAttemptBudget {
 	remaining: number;
 }
 
-/** Sentinel: the shared query budget is spent; not a provider failure. */
-const EMBEDDING_BUDGET_EXHAUSTED = new Error("embedding attempt budget exhausted");
-
 /** Keep completed query batches usable without spending more requests on a failing provider. */
 function partialQueryEmbeddings(
 	role: EmbeddingRole,
@@ -618,7 +615,6 @@ async function embedApiBatch(
 	}
 	if (budget !== undefined && budget.remaining <= 0) return null;
 	const configuredMaxAttempts = active?.requestMaxAttempts ?? 3;
-	let attempts = 0;
 
 	const body = JSON.stringify({
 		model: defaultModel(),
@@ -631,10 +627,12 @@ async function embedApiBatch(
 		// the attempt via fetchWithRetry. An empty static key attempts without
 		// an Authorization header (local/proxy setups).
 		const response = await withAuth(apiKey, async key => {
-			const left = budget === undefined ? Number.POSITIVE_INFINITY : budget.remaining - attempts;
-			if (left <= 0) throw EMBEDDING_BUDGET_EXHAUSTED;
-			const attemptCap = budget === undefined ? configuredMaxAttempts : Math.min(configuredMaxAttempts, left);
-			attempts += 1;
+			let attemptCap = configuredMaxAttempts;
+			if (budget) {
+				if (budget.remaining <= 0) return null;
+				attemptCap = Math.min(attemptCap, budget.remaining);
+				budget.remaining--;
+			}
 			const headers: Record<string, string> = {
 				"Content-Type": "application/json",
 				...getOpenRouterHeaders(),
@@ -648,9 +646,11 @@ async function embedApiBatch(
 				body,
 				signal: AbortSignal.timeout(REQUEST_TIMEOUT_BASE_MS + chars * REQUEST_TIMEOUT_MS_PER_CHAR),
 				maxAttempts: attemptCap,
-				onRetry: () => {
-					attempts += 1;
-				},
+				onRetry: budget
+					? () => {
+							budget.remaining--;
+						}
+					: undefined,
 				defaultDelayMs: attempt => 2 ** attempt * 1000,
 				shouldRetryResponse: (_response, detail) => !OVERSIZE_INPUT_PATTERN.test(detail),
 				fetch: (input, init) => {
@@ -672,6 +672,7 @@ async function embedApiBatch(
 			}
 			return res;
 		});
+		if (response === null) return null;
 		if (!response.ok) {
 			const detail = await response.text().catch(() => "");
 			logEmbeddingRejection(response.status, detail);
@@ -694,7 +695,6 @@ async function embedApiBatch(
 			return rows.map(row => new Float32Array(row.embedding));
 		});
 	} catch (error) {
-		if (error === EMBEDDING_BUDGET_EXHAUSTED) return null;
 		const status = extractHttpStatusFromError(error);
 		const message = error instanceof Error ? error.message : String(error);
 		if (status === undefined) {
@@ -705,8 +705,6 @@ async function embedApiBatch(
 		// Offline mode can revoke remote access mid-request; that abort is not a provider failure.
 		if (allowRemote?.(baseUrl) !== false) reportRequestFailure(baseUrl, status, message);
 		return null;
-	} finally {
-		if (budget !== undefined) budget.remaining = Math.max(0, budget.remaining - attempts);
 	}
 }
 
@@ -819,11 +817,10 @@ export async function embedQueries(texts: readonly string[]): Promise<EmbeddingR
 	const embedded = await embed(inputs, "query");
 	if (embedded === null) return vectors;
 	for (let position = 0; position < slots.length; position++) {
-		const vector = embedded[position] ?? null;
-		const slot = slots[position];
-		if (vector === null || slot === undefined) continue;
-		vectors[slot] = vector;
-		queryCache.set(queryCacheKey(inputs[position] ?? ""), vector);
+		const vector = embedded[position];
+		if (vector == null) continue;
+		vectors[slots[position]!] = vector;
+		queryCache.set(queryCacheKey(inputs[position]!), vector);
 	}
 	return vectors;
 }

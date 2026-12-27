@@ -300,11 +300,7 @@ export async function runModelsCommand({ action, pattern, flags }: ModelsCommand
 
 	const cwd = getProjectDir();
 	const settings = await Settings.init({ cwd, configFiles: flags.config });
-	// Canonical company-lane init: OMP_OFFLINE only, before the registry composes
-	// provider rows. Runtime role defaults are non-persistent.
-	const intranetMode = await initializeModelLane(settings, undefined, warning =>
-		process.stderr.write(`${chalk.yellow(warning)}\n`),
-	);
+	const intranetMode = await initializeModelLane(settings, { warn: true });
 	const authStorage = await discoverAuthStorage(undefined, { settings });
 	const refresh = action === "refresh";
 	// Listing is metadata-only: never run `!command` API keys or headers. Only an

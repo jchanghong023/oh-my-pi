@@ -303,11 +303,11 @@ async function syncSessions(opts?: SyncOptions): Promise<{ processed: number; fi
 	return result;
 }
 
-/** Retry only idempotent derived writes, never the request which produced the data. */
-export async function writeDerivedStats(write: () => void | Promise<void>): Promise<void> {
+/** Rebuild rollups on the persistent cache if the active shared database becomes unwritable. */
+export async function refreshRollups(options?: RefreshOptions): Promise<void> {
 	const database = currentDb();
 	try {
-		await write();
+		await refreshActiveRollups(options);
 	} catch (error) {
 		if (
 			!database ||
@@ -323,12 +323,8 @@ export async function writeDerivedStats(write: () => void | Promise<void>): Prom
 			if (currentDb() === database) fallbackStatsDb(database.filename, error);
 			await syncSessions();
 		});
-		await write();
+		await refreshActiveRollups(options);
 	}
-}
-
-export function refreshRollups(options?: RefreshOptions): Promise<void> {
-	return writeDerivedStats(() => refreshActiveRollups(options));
 }
 
 /** Recency tiers for {@link orderForIngest}, newest first. */

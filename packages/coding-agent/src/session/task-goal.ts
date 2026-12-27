@@ -230,13 +230,6 @@ export class TaskGoalSupervisor {
 			this.#deferredAcceptance = true;
 			return;
 		}
-		this.#startCheck();
-	}
-
-	#startCheck(): void {
-		const state = this.#state;
-		if (!state) return;
-		if (this.#request || this.#primaryActive || !this.#isIdle() || this.#suspended) return;
 		this.#deferredAcceptance = false;
 		const token = ++this.#generation;
 		const controller = new AbortController();

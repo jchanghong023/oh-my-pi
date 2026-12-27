@@ -133,15 +133,12 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser semantic selectors and queries", (
 		["a display-hidden aria-labelledby target is read whole", "button", "Archive item"],
 	])("matches role/ exact names to the name observe() shows when %s", async (_, role, elementName) => {
 		const accepted = OBSERVED_NAME_ALIASES[elementName] ?? [elementName];
-		const value = browserValue<[string, number] | null>(
+		const value = browserValue<number>(
 			await names.run(`const accepted = ${JSON.stringify(accepted)};
 			const observed = (await tab.observe()).elements.find(entry => entry.role === ${JSON.stringify(role)} && accepted.includes(entry.name.trim()));
-			return observed ? [observed.name, await tab.count(\`role/${role}[name="\${observed.name}" exact]\`)] : null;`),
+			return observed && await tab.count(\`role/${role}[name="\${observed.name}" exact]\`);`),
 		);
-		const observedName = value?.[0]?.trim();
-		if (observedName === undefined) throw new Error("no observed element matched the computed role/name");
-		expect(accepted).toContain(observedName);
-		expect(value?.[1]).toBe(1);
+		expect(value).toBe(1);
 	});
 
 	it("matches role/ exact names to every name the Tern page kit's observe() shows", async () => {

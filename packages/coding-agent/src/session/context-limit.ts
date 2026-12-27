@@ -7,6 +7,7 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import type { Context, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import reminder from "../prompts/system/context-limit.md" with { type: "text" };
+import { textContent } from "./transcript/transcript-entry";
 
 export const NO_CONTEXT_ROOM = "--max-context: not enough room for instructions, tools and a reply";
 
@@ -155,10 +156,7 @@ function project(
 		let fitted = message;
 		if (cost(message) > room) {
 			if (n !== 0 && n !== users.length - 1) continue;
-			const text =
-				typeof message.content === "string"
-					? message.content
-					: message.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("\n");
+			const text = textContent(message.content, "\n");
 			let length = Math.min(text.length, room * 3);
 			do {
 				fitted = {

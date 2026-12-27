@@ -13,12 +13,8 @@ const OPENROUTER_EMBEDDING_ORIGIN = new URL(DEFAULT_EMBEDDING_API_URL).origin;
 
 /** Only this origin is eligible for the host's managed OpenRouter credential. */
 export function isOfficialOpenRouterEmbeddingUrl(value: string): boolean {
-	try {
-		const url = new URL(value);
-		return url.origin === OPENROUTER_EMBEDDING_ORIGIN && !url.username && !url.password;
-	} catch {
-		return false;
-	}
+	const url = URL.parse(value);
+	return url?.origin === OPENROUTER_EMBEDDING_ORIGIN && !url.username && !url.password;
 }
 
 /** Whether an embedding model uses HTTP instead of the local model runtime. */

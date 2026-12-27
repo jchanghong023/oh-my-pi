@@ -25,7 +25,7 @@ import { signedManifestRoutes, TEST_RELEASE_KEY } from "./build-manifest-fixture
 const npmjs = fixedNpmRegistry();
 const NOT_FOUND = () => new Response(null, { status: 404, statusText: "Not Found" });
 /** The CNB asset this host would use, resolved once: forcing another platform must not change it. */
-const cnbHostBinary = await cnbBinaryNameForHost(await currentBuildHost());
+const cnbHostBinary = await cnbBinaryNameForHost();
 
 type FetchInit = RequestInit | BunFetchRequestInit;
 

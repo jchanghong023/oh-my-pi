@@ -1,10 +1,6 @@
 export const CNB_WEB_ORIGIN = "https://cnb.cool";
 export const CNB_DEFAULT_RELEASE = { repo: "jchanghong/bin", tag: "omp" } as const;
 
-export function cnbReleasePath(repo: string): string {
-	return `/${repo}/-/releases`;
-}
-
 export const CNB_RELEASE_ARCH = "x64";
 
 /** The binary and SDK assets this fork publishes and installs per platform. */
@@ -22,6 +18,5 @@ export const CNB_RELEASE_PLATFORMS = {
 } as const;
 
 const { win32, linux } = CNB_RELEASE_PLATFORMS;
-export const CNB_BINARY_NAMES = [win32.binary, linux.binary] as const;
-export const CNB_ASSET_NAMES = [...CNB_BINARY_NAMES, win32.sdk, linux.sdk] as const;
+export const CNB_ASSET_NAMES = [win32.binary, linux.binary, win32.sdk, linux.sdk] as const;
 export type CnbAssetName = (typeof CNB_ASSET_NAMES)[number];

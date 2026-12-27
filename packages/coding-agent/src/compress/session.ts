@@ -6,7 +6,6 @@
  * so nothing outside the source text can influence the output.
  */
 import { getProjectDir } from "@oh-my-pi/pi-utils";
-import chalk from "@oh-my-pi/pi-utils/chalk";
 import { initializeModelLane } from "../config/company-models";
 import { ModelRegistry } from "../config/model-registry";
 import { formatModelString, resolveCliModel } from "../config/model-resolver";
@@ -32,7 +31,7 @@ export async function createCompressSession(options: {
 }): Promise<CompressSession> {
 	const cwd = options.cwd ?? getProjectDir();
 	const settings = await Settings.init({ cwd });
-	await initializeModelLane(settings, undefined, warning => process.stderr.write(`${chalk.yellow(warning)}\n`));
+	await initializeModelLane(settings, { warn: true });
 	const authStorage = await discoverAuthStorage(undefined, { settings });
 	const modelRegistry = new ModelRegistry(authStorage);
 	await modelRegistry.refresh();

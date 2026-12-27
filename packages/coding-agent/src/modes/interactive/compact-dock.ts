@@ -34,11 +34,9 @@ import { decodeStreamedToolArgs } from "../controllers/tool-args-reveal";
 import type { InteractiveModeContext } from "../types";
 import { toolCallSummary } from "../view-model/overlays/agent-activity";
 import { turnElapsedMs } from "../view-model/overlays/usage-row";
-import { type CompactRow, compactIconWidth, mountCompactDock } from "./compact-dock-view";
+import { COMPACT_TAG_WIDTH, type CompactRow, compactIconWidth, mountCompactDock } from "./compact-dock-view";
 import type { SessionStatusLine } from "./status-line";
 import { canRetryInterruptedTail } from "./working";
-
-export { compactIconWidth };
 
 type ModelStage = "waiting" | "thinking" | "replying" | "tool-arguments";
 
@@ -59,15 +57,9 @@ const ACTION_WORDS: Record<ToolCategory, string> = {
 	prepare: "准备调用",
 };
 
-/** Job and status tags align; tool rows have their own concise layout. */
-const ROW_TAGS = ["think", "omp", "wait", "bg", "done", "failed", "cancel"] as const;
-
-/** The tag cell the block painter reserves (`COMPACT_TAG_WIDTH` in its view pins the same width). */
-const TAG_WIDTH = Math.max(...ROW_TAGS.map(tag => visibleWidth(tag)));
-
 /** Cells the block painter draws before a row's text: pad, icon cell, icon gap, tag cell, tag gap. */
 function rowLead(width: number): number {
-	return (width > 1 ? 1 : 0) + compactIconWidth(currentTheme().symbols) + 1 + TAG_WIDTH + 2;
+	return (width > 1 ? 1 : 0) + compactIconWidth(currentTheme().symbols) + 1 + COMPACT_TAG_WIDTH + 2;
 }
 
 /** Cut a row's text to the budget the painter leaves, so its own truncate never eats content. */
@@ -1628,12 +1620,16 @@ export class CompactDock {
 		// A backgrounded call's job keeps its own `bg` content row: it is not the
 		// work the OMP row announces.
 		let prepared = this.#generating ? this.#calls.get(this.#generating.id) : undefined;
+		let firstRunning: TrackedCall | undefined;
 		let running = 0;
 		for (const call of this.#calls.values()) {
-			if (call.started && !call.background) running++;
-			else if (!call.started) prepared ??= call;
+			if (!call.started) prepared ??= call;
+			else if (!call.background) {
+				firstRunning ??= call;
+				running++;
+			}
 		}
-		for (const call of this.#calls.values()) if (call.started && !call.background) return { call, running };
-		return prepared ? { call: prepared, running } : undefined;
+		const call = firstRunning ?? prepared;
+		return call ? { call, running } : undefined;
 	}
 }

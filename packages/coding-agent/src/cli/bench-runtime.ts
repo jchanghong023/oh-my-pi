@@ -214,9 +214,7 @@ export interface BenchTarget {
 export async function createDefaultBenchRuntime(configFiles?: string[]) {
 	const cwd = getProjectDir();
 	const settings = await Settings.init({ cwd, configFiles });
-	// Canonical company-lane init: OMP_OFFLINE only, before the registry composes
-	// provider rows. Non-persistent role defaults let company role aliases resolve.
-	await initializeModelLane(settings, undefined, warning => process.stderr.write(`${chalk.yellow(warning)}\n`));
+	await initializeModelLane(settings, { warn: true });
 	const authStorage = await discoverAuthStorage(undefined, { settings });
 	try {
 		const modelRegistry = new ModelRegistry(authStorage);

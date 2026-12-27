@@ -388,7 +388,7 @@ async function readWindowsSystemProxyAsync(): Promise<WindowsSystemProxy | undef
 }
 
 /** Bare host:port and HTTP(S) proxies are usable by Bun HTTP fetch, SOCKS is not. */
-function isHttpProxy(value: string | undefined): value is string {
+function isHttpProxy(value: string | undefined): boolean {
 	return !!value && value !== '""' && value !== "''" && !/^(?!https?:\/\/)[a-z][a-z\d+.-]*:\/\//i.test(value);
 }
 
@@ -448,10 +448,11 @@ function systemProxyForUrl(
 	const https = url.protocol === "https:" || url.protocol === "wss:";
 	const { http_proxy, HTTP_PROXY, https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY } = Bun.env;
 	const protocolProxy = https ? https_proxy || HTTPS_PROXY : http_proxy || HTTP_PROXY;
+	const usableProtocolProxy = isHttpProxy(protocolProxy);
 	const unsupportedProtocolProxy =
-		!!protocolProxy && protocolProxy !== '""' && protocolProxy !== "''" && !isHttpProxy(protocolProxy);
+		!usableProtocolProxy && !!protocolProxy && protocolProxy !== '""' && protocolProxy !== "''";
 	const allProxy = all_proxy || ALL_PROXY;
-	const envProxy = isHttpProxy(protocolProxy) ? protocolProxy : isHttpProxy(allProxy) ? allProxy : undefined;
+	const envProxy = usableProtocolProxy ? protocolProxy : isHttpProxy(allProxy) ? allProxy : undefined;
 	// Yield to Bun's native env routing (including its NO_PROXY syntax). An
 	// unusable scheme-specific value must be replaced explicitly to reach ALL_PROXY.
 	if (envProxy && !includeEnvProxy && !unsupportedProtocolProxy) return undefined;
@@ -513,9 +514,7 @@ type BodyRecorder = {
 	drop: () => void;
 };
 
-function wrapRequestBodyForReplay(request: Request): BodyRecorder | undefined {
-	const original = request.body;
-	if (!original) return undefined;
+function wrapRequestBodyForReplay(original: ReadableStream<Uint8Array>): BodyRecorder {
 	const reader = original.getReader();
 	let chunks: Uint8Array[] | undefined = [];
 	let size = 0;
@@ -576,16 +575,13 @@ async function fetchWithSystemProxyRedirects(
 	// GET/HEAD, string and URL inputs keep the original input and options.
 	let recorder: BodyRecorder | undefined;
 	let firstHopInput: string | URL | Request = input;
-	if (request && body === undefined && request.body) {
+	if (request?.body && body === undefined) {
 		try {
-			const wrapped = wrapRequestBodyForReplay(request);
-			if (wrapped) {
-				firstHopInput = new Request(request, { body: wrapped.stream, duplex: "half" } as RequestInit);
-				recorder = wrapped;
-			}
+			const wrapped = wrapRequestBodyForReplay(request.body);
+			firstHopInput = new Request(request, { body: wrapped.stream, duplex: "half" } as RequestInit);
+			recorder = wrapped;
 		} catch {
-			recorder = undefined;
-			firstHopInput = input;
+			// Keep the original first hop when the body cannot be wrapped.
 		}
 	}
 	// Redirect hops are re-issued against a bare URL, so carry the semantics a
@@ -609,7 +605,6 @@ async function fetchWithSystemProxyRedirects(
 			const response = await fetchImpl(hop === 0 ? firstHopInput : url, hopOptions);
 			const location = REDIRECT_STATUSES.has(response.status) ? response.headers.get("location") : null;
 			if (!location) {
-				recorder?.drop();
 				if (hop > 0) Object.defineProperty(response, "redirected", { value: true, configurable: true });
 				return response;
 			}
