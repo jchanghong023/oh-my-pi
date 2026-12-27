@@ -563,7 +563,10 @@ describe("Whisper language detection in live sessions", () => {
 	 * the audio holds German speech. Any separate model forward is counted. The model
 	 * finishes loading once `loaded` settles.
 	 */
-	function fakeWhisper(loaded: Promise<void> = Promise.resolve(), checkCache?: (repo: string, cacheDir: string) => void) {
+	function fakeWhisper(
+		loaded: Promise<void> = Promise.resolve(),
+		checkCache?: (repo: string, cacheDir: string) => void,
+	) {
 		const record = { forwards: 0, decodeLanguages: [] as unknown[], cacheDirs: [] as string[] };
 		const model = Object.assign(
 			async () => {
@@ -706,7 +709,11 @@ describe("Whisper language detection in live sessions", () => {
 				? path.join(persistent, path.relative(shared, target))
 				: undefined,
 		);
-		for (const file of ["config.json", "onnx/encoder_model_quantized.onnx", "onnx/decoder_model_merged_quantized.onnx"]) {
+		for (const file of [
+			"config.json",
+			"onnx/encoder_model_quantized.onnx",
+			"onnx/decoder_model_merged_quantized.onnx",
+		]) {
 			await Bun.write(path.join(shared, secondSpec.repo, file), "cached");
 		}
 		const savedDtype = Bun.env.PI_TINY_DTYPE;

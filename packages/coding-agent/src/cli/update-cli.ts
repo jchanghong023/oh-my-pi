@@ -2744,7 +2744,9 @@ async function stampCnbCandidate(
 			await fs.promises.writeFile(`${tempPath}:OmpCnbRelease`, `${releaseIdentity}\n`);
 		} catch {
 			console.log(
-				chalk.yellow(`Could not record the CNB release on ${tempPath}; the installer will verify its contents instead.`),
+				chalk.yellow(
+					`Could not record the CNB release on ${tempPath}; the installer will verify its contents instead.`,
+				),
 			);
 		}
 	}

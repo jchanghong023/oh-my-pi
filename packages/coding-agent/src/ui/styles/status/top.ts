@@ -289,6 +289,7 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 		separatorWidth: visibleWidth(sep.left),
 		groups: chip ? "right" : "both",
 		shrinkAcrossGroups: look.compactDefaults,
+		yieldsBeforeShrink: seg => seg.key() === "task_goal",
 		groupExtra: {
 			left: (caps ? visibleWidth(caps.right) : 0) + visibleWidth(bandCap),
 			right: caps ? visibleWidth(caps.left) : 0,

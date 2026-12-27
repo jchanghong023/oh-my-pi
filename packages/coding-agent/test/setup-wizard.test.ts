@@ -90,55 +90,48 @@ it.skipIf(process.platform !== "win32").each([
 	["rejected", "Ascend rejected authentication"],
 	["unavailable", "Could not refresh models for Ascend"],
 	["verified", "Signed in to Ascend"],
-] as const)(
-	"setup can continue after saving Ascend with %s discovery",
-	async (status, feedback) => {
-		await withEnv({ OMP_OFFLINE: undefined, OMP_AUTH_BROKER_URL: undefined }, async () => {
-			const authStorage = await AuthStorage.create(":memory:");
-			const started = Promise.withResolvers<void>();
-			const discovery = Promise.withResolvers<void>();
-			const prompt = vi.spyOn(LoginDialogState.prototype, "showPrompt").mockResolvedValue("synthetic-ascend-key");
-			const host = createSetupHost({
-				settings: Settings.isolated(),
-				session: {
-					modelRegistry: { authStorage },
-					refreshAfterLogin: async () => {
-						started.resolve();
-						await discovery.promise;
-						if (status !== "pending") return status;
-					},
+] as const)("setup can continue after saving Ascend with %s discovery", async (status, feedback) => {
+	await withEnv({ OMP_OFFLINE: undefined, OMP_AUTH_BROKER_URL: undefined }, async () => {
+		const authStorage = await AuthStorage.create(":memory:");
+		const started = Promise.withResolvers<void>();
+		const discovery = Promise.withResolvers<void>();
+		const prompt = vi.spyOn(LoginDialogState.prototype, "showPrompt").mockResolvedValue("synthetic-ascend-key");
+		const host = createSetupHost({
+			settings: Settings.isolated(),
+			session: {
+				modelRegistry: { authStorage },
+				refreshAfterLogin: async () => {
+					started.resolve();
+					await discovery.promise;
+					if (status !== "pending") return status;
 				},
-			} as unknown as InteractiveModeContext);
-			try {
-				await withScene(
-					"providers",
-					host,
-					async (term, finished) => {
-						term.handleInput("Ascend");
-						term.press("enter");
-						await started.promise;
-						if (status !== "pending") {
-							discovery.resolve();
-							await setImmediate();
-						}
-						expect(term.text()).toContain("Credentials saved to");
-						expect(term.text()).toContain(feedback);
-						if (status !== "verified") expect(term.text()).not.toContain("Signed in to Ascend");
-						const picker = firstOfKind(term.term.surface.layer()[0]!, "picker");
-						expect(picker).not.toBeNull();
-						term.term.focus(picker);
-						term.press("escape");
-						expect(await finished).toBe("done");
-					},
-				);
-			} finally {
-				discovery.resolve();
-				prompt.mockRestore();
-				authStorage.close();
-			}
-		});
-	},
-);
+			},
+		} as unknown as InteractiveModeContext);
+		try {
+			await withScene("providers", host, async (term, finished) => {
+				term.handleInput("Ascend");
+				term.press("enter");
+				await started.promise;
+				if (status !== "pending") {
+					discovery.resolve();
+					await setImmediate();
+				}
+				expect(term.text()).toContain("Credentials saved to");
+				expect(term.text()).toContain(feedback);
+				if (status !== "verified") expect(term.text()).not.toContain("Signed in to Ascend");
+				const picker = firstOfKind(term.term.surface.layer()[0]!, "picker");
+				expect(picker).not.toBeNull();
+				term.term.focus(picker);
+				term.press("escape");
+				expect(await finished).toBe("done");
+			});
+		} finally {
+			discovery.resolve();
+			prompt.mockRestore();
+			authStorage.close();
+		}
+	});
+});
 
 describe("setup wizard scene selection", () => {
 	afterEach(() => {

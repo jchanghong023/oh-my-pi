@@ -96,54 +96,51 @@ it("allows only the configured company origin without URL credentials or redirec
 	});
 });
 
-it.each(["openai-completions", "openai-responses"] as const)(
-	"reports the size of a rejected %s upload",
-	async api => {
-		vi.useFakeTimers();
-		const observer = Promise.withResolvers<void>();
-		try {
-			const model = modelFixture({ id: "chat", api, provider: "test-size", baseUrl: "https://size.invalid/v1" });
-			const onResponse = mock(async () => {
-				vi.advanceTimersByTime(80);
-				await observer.promise;
-				throw new Error("observer failure");
-			});
-			let sentBytes = 0;
-			const message = await streamSimple(
-				model,
-				{ messages: [{ role: "user", content: "你好", timestamp: 1 }] },
-				{
-					apiKey: "test-key",
-					requestBudget: { httpOnly: true },
-					streamFirstEventTimeoutMs: 50,
-					fetch: async (_input, init) => {
-						sentBytes = Buffer.byteLength(String(init?.body));
-						return new Response('{"error":{"message":"Too large"}}', {
-							status: 413,
-							headers: { "x-request-id": "rejected-upload" },
-						});
-					},
-					onResponse,
+it.each(["openai-completions", "openai-responses"] as const)("reports the size of a rejected %s upload", async api => {
+	vi.useFakeTimers();
+	const observer = Promise.withResolvers<void>();
+	try {
+		const model = modelFixture({ id: "chat", api, provider: "test-size", baseUrl: "https://size.invalid/v1" });
+		const onResponse = mock(async () => {
+			vi.advanceTimersByTime(80);
+			await observer.promise;
+			throw new Error("observer failure");
+		});
+		let sentBytes = 0;
+		const message = await streamSimple(
+			model,
+			{ messages: [{ role: "user", content: "你好", timestamp: 1 }] },
+			{
+				apiKey: "test-key",
+				requestBudget: { httpOnly: true },
+				streamFirstEventTimeoutMs: 50,
+				fetch: async (_input, init) => {
+					sentBytes = Buffer.byteLength(String(init?.body));
+					return new Response('{"error":{"message":"Too large"}}', {
+						status: 413,
+						headers: { "x-request-id": "rejected-upload" },
+					});
 				},
-			).result();
-			expect(message.stopReason).toBe("error");
-			expect(message.errorMessage).toContain("413 Too large");
-			expect(sentBytes).toBeGreaterThan(0);
-			expect(onResponse).toHaveBeenCalledTimes(1);
-			expect(onResponse).toHaveBeenCalledWith(
-				expect.objectContaining({
-					status: 413,
-					requestId: "rejected-upload",
-					requestBody: { uploadBytes: sentBytes, originalBytes: sentBytes },
-				}),
-				model,
-			);
-		} finally {
-			observer.resolve();
-			vi.useRealTimers();
-		}
-	},
-);
+				onResponse,
+			},
+		).result();
+		expect(message.stopReason).toBe("error");
+		expect(message.errorMessage).toContain("413 Too large");
+		expect(sentBytes).toBeGreaterThan(0);
+		expect(onResponse).toHaveBeenCalledTimes(1);
+		expect(onResponse).toHaveBeenCalledWith(
+			expect.objectContaining({
+				status: 413,
+				requestId: "rejected-upload",
+				requestBody: { uploadBytes: sentBytes, originalBytes: sentBytes },
+			}),
+			model,
+		);
+	} finally {
+		observer.resolve();
+		vi.useRealTimers();
+	}
+});
 
 it("Ascend chat preserves the caller's proxy like other OpenAI-compatible requests", async () => {
 	const model = modelFixture({

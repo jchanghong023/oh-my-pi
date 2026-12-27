@@ -182,7 +182,7 @@ describe("ModelRegistry", () => {
 				__resetProxyCache();
 				let ids = ["qwen4-35b-a3b"];
 				let serviceUnavailable = false;
-				let rejectedKey: string | undefined;
+				let rejectedKey = "";
 				let nextReply: (() => Promise<Response>) | undefined;
 				const requests: RequestInit[] = [];
 				const options: RegistryOptions = {

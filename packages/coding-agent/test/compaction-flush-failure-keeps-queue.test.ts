@@ -187,15 +187,13 @@ describe("flushCompactionQueue failure", () => {
 		ctx.isKnownSlashCommand = text => text.startsWith("/goal-queue");
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		beforeSteer(live, async () => {
+		// A literal replay queues straight onto the session queue (no slash-command replay),
+		// so gate the delivery there to switch sessions mid-flush.
+		const sendUserMessage = live.sendUserMessage.bind(live);
+		vi.spyOn(live, "sendUserMessage").mockImplementation(async (content, options) => {
 			entered.resolve();
 			await release.promise;
-		});
-		const prompt = live.prompt.bind(live);
-		vi.spyOn(live, "prompt").mockImplementation(async (text, options) => {
-			entered.resolve();
-			await release.promise;
-			return prompt(text, options);
+			return sendUserMessage(content, options);
 		});
 		const flushing = new UiHelpers(ctx).flushCompactionQueue({ willRetry: true });
 		await entered.promise;

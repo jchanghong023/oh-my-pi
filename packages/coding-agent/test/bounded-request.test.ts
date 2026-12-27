@@ -299,51 +299,54 @@ describe("bounded conversation transport", () => {
 		expect(JSON.stringify(fetch.requests[1]!.body)).toContain("The record is missing.");
 	});
 
-	test.each(["handoff", "main"] as const)("retains a short decision's question after a byte refusal (%s)", async mode => {
-		await using kit = new LeanSessionKit();
-		const settings = Settings.isolated();
-		settings.maxContext = 100_000;
-		const session = await kit.start({ settings });
-		const limit = new ContextLimit(settings.maxContext);
-		const send = createSettingsAwareStreamFn(settings);
-		using socket = wsSession("decision-budget");
-		const { apiKey, sessionId, providerSessionState } = socket;
-		const fetch = captureFetch();
-		limit.httpOnly = true;
-		const goal = "Inventory public routes.";
-		const question = "Keep route A or B?";
-		const focus = "Summarize this for handoff, focusing on health routes.";
-		const log = " observed network evidence".repeat(5_000);
-		const context: Context = {
-			messages: [
-				{ role: "user", content: goal, timestamp: 1 },
-				createAssistantMessage(log),
-				createAssistantMessage(question),
-				{ role: "user", content: "选 A", timestamp: 2 },
-				...(mode === "handoff" ? prompt(focus).messages : []),
-			],
-		};
-		const gateway = { ...model, baseUrl: "https://handoff-gateway.invalid/v1" };
-		const fitted = limit.fit(gateway, context, {}, session.agent.tokenizer, mode);
-		const result = await streamBoundedRequest(
-			session,
-			limit,
-			gateway,
-			mode === "main" ? context.messages : undefined,
-			fitted,
-			{ apiKey, sessionId, providerSessionState, fetch },
-			send,
-		).result();
+	test.each(["handoff", "main"] as const)(
+		"retains a short decision's question after a byte refusal (%s)",
+		async mode => {
+			await using kit = new LeanSessionKit();
+			const settings = Settings.isolated();
+			settings.maxContext = 100_000;
+			const session = await kit.start({ settings });
+			const limit = new ContextLimit(settings.maxContext);
+			const send = createSettingsAwareStreamFn(settings);
+			using socket = wsSession("decision-budget");
+			const { apiKey, sessionId, providerSessionState } = socket;
+			const fetch = captureFetch();
+			limit.httpOnly = true;
+			const goal = "Inventory public routes.";
+			const question = "Keep route A or B?";
+			const focus = "Summarize this for handoff, focusing on health routes.";
+			const log = " observed network evidence".repeat(5_000);
+			const context: Context = {
+				messages: [
+					{ role: "user", content: goal, timestamp: 1 },
+					createAssistantMessage(log),
+					createAssistantMessage(question),
+					{ role: "user", content: "选 A", timestamp: 2 },
+					...(mode === "handoff" ? prompt(focus).messages : []),
+				],
+			};
+			const gateway = { ...model, baseUrl: "https://handoff-gateway.invalid/v1" };
+			const fitted = limit.fit(gateway, context, {}, session.agent.tokenizer, mode);
+			const result = await streamBoundedRequest(
+				session,
+				limit,
+				gateway,
+				mode === "main" ? context.messages : undefined,
+				fitted,
+				{ apiKey, sessionId, providerSessionState, fetch },
+				send,
+			).result();
 
-		expect(result.stopReason).toBe("stop");
-		expect(fetch.requests).toHaveLength(1);
-		const body = JSON.stringify(fetch.requests[0]!.body);
-		expect(Buffer.byteLength(body)).toBeLessThanOrEqual(100_000);
-		for (const text of [goal, question, "选 A"]) expect(body).toContain(text);
-		if (mode === "handoff") expect(body).toContain(focus);
-		expect(body).not.toContain(log);
-		expect(context.messages[1]).toMatchObject({ content: [{ type: "text", text: log }] });
-	});
+			expect(result.stopReason).toBe("stop");
+			expect(fetch.requests).toHaveLength(1);
+			const body = JSON.stringify(fetch.requests[0]!.body);
+			expect(Buffer.byteLength(body)).toBeLessThanOrEqual(100_000);
+			for (const text of [goal, question, "选 A"]) expect(body).toContain(text);
+			if (mode === "handoff") expect(body).toContain(focus);
+			expect(body).not.toContain(log);
+			expect(context.messages[1]).toMatchObject({ content: [{ type: "text", text: log }] });
+		},
+	);
 
 	test("oversized full stays on HTTP after a branch rewrite; compaction reallows WebSocket", async () => {
 		await using kit = new LeanSessionKit();

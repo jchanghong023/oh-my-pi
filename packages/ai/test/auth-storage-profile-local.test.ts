@@ -346,23 +346,26 @@ test("a running named profile probes only the current shared logins for live usa
 		email: "quota@example.com",
 	};
 	try {
-		await withEnv({ ANTHROPIC_API_KEY: undefined, ANTHROPIC_OAUTH_TOKEN: undefined, OMP_OFFLINE: undefined }, async () => {
-			await auth.credentials.reload();
-			const options = { provider, background: true };
-			await writer.upsertAuthCredential(provider, login);
-			await auth.usage.reports(options);
-			expect(seen).toEqual([login.access]);
+		await withEnv(
+			{ ANTHROPIC_API_KEY: undefined, ANTHROPIC_OAUTH_TOKEN: undefined, OMP_OFFLINE: undefined },
+			async () => {
+				await auth.credentials.reload();
+				const options = { provider, background: true };
+				await writer.upsertAuthCredential(provider, login);
+				await auth.usage.reports(options);
+				expect(seen).toEqual([login.access]);
 
-			await writer.upsertAuthCredential(provider, { ...login, access: "updated-usage-access" });
-			await auth.usage.invalidate(provider);
-			await auth.usage.reports(options);
-			expect(seen).toEqual([login.access, "updated-usage-access"]);
+				await writer.upsertAuthCredential(provider, { ...login, access: "updated-usage-access" });
+				await auth.usage.invalidate(provider);
+				await auth.usage.reports(options);
+				expect(seen).toEqual([login.access, "updated-usage-access"]);
 
-			await writer.deleteAuthCredentials(provider, "signed out");
-			await auth.usage.invalidate(provider);
-			expect(await auth.usage.reports(options)).toEqual([]);
-			expect(seen).toEqual([login.access, "updated-usage-access"]);
-		});
+				await writer.deleteAuthCredentials(provider, "signed out");
+				await auth.usage.invalidate(provider);
+				expect(await auth.usage.reports(options)).toEqual([]);
+				expect(seen).toEqual([login.access, "updated-usage-access"]);
+			},
+		);
 	} finally {
 		auth.close();
 		writer.close();

@@ -231,6 +231,7 @@ function paintBar(node: UiNode, cx: PaintContext): Block {
 	const fit = fitStatus(cx, fitted, {
 		separatorWidth: Math.max(visibleWidth(sep.left), visibleWidth(sep.right)),
 		shrinkAcrossGroups: props.term?.compactDefaults,
+		yieldsBeforeShrink: seg => seg.key() === "task_goal",
 	});
 	const { row, hits } = statusRow(cx, fitted, { separator, fit });
 	const overflow = props.term?.compact ? [] : statusOverflow(cx, fitted, fit, sep);

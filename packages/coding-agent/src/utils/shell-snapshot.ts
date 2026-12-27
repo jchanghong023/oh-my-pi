@@ -347,7 +347,10 @@ async function createSnapshot(
 		// Keep ordinary snapshots per-uid in the temp directory: the file may
 		// contain captured environment values (#3470).
 		const uid = process.getuid?.();
-		const snapshotDir = path.join(os.tmpdir(), uid === undefined ? "omp-shell-snapshots" : `omp-shell-snapshots-${uid}`);
+		const snapshotDir = path.join(
+			os.tmpdir(),
+			uid === undefined ? "omp-shell-snapshots" : `omp-shell-snapshots-${uid}`,
+		);
 		snapshotPath = path.join(snapshotDir, name);
 		try {
 			fs.mkdirSync(snapshotDir, { recursive: true, mode: 0o700 });

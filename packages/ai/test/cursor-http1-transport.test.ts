@@ -80,29 +80,37 @@ it.each(["http1", "http2"] as const)(
 	},
 );
 
-it.each([true, false])("reports Cursor initial append HTTP 413 diagnostics (bounded: %s)", async bounded => {
-	const runSse = startCursorRunSse({
-		onAppend: () =>
-			Response.json(
-				{ code: "resource_exhausted", message: "Too large", details: [{ type: "fixture.Limit", debug: { limit: 1000 } }] },
-				{ status: 413 },
-			),
-	});
-	try {
-		const requestBudget: RequestBudget | undefined = bounded ? { httpOnly: false } : undefined;
-		const result = await runSse.turn({ transport: "http1", requestBudget }).result();
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("fixture.Limit");
-		if (bounded) {
-			expect(result.errorMessage).toContain("HTTP 413");
-			expect(requestBudget?.rejected).toEqual({ bytes: expect.any(Number), incremental: false, remote: true });
-		} else {
-			expect(result.errorMessage).toStartWith("Connect error resource_exhausted: Too large");
+it.each([true, false])(
+	"reports Cursor initial append HTTP 413 diagnostics (bounded: %s)",
+	async bounded => {
+		const runSse = startCursorRunSse({
+			onAppend: () =>
+				Response.json(
+					{
+						code: "resource_exhausted",
+						message: "Too large",
+						details: [{ type: "fixture.Limit", debug: { limit: 1000 } }],
+					},
+					{ status: 413 },
+				),
+		});
+		try {
+			const requestBudget: RequestBudget | undefined = bounded ? { httpOnly: false } : undefined;
+			const result = await runSse.turn({ transport: "http1", requestBudget }).result();
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain("fixture.Limit");
+			if (bounded) {
+				expect(result.errorMessage).toContain("HTTP 413");
+				expect(requestBudget?.rejected).toEqual({ bytes: expect.any(Number), incremental: false, remote: true });
+			} else {
+				expect(result.errorMessage).toStartWith("Connect error resource_exhausted: Too large");
+			}
+		} finally {
+			runSse.stop();
 		}
-	} finally {
-		runSse.stop();
-	}
-}, 2_000);
+	},
+	2_000,
+);
 
 it("does not upload an oversized Cursor tool reply after starting generation", async () => {
 	const appends: bigint[] = [];

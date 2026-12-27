@@ -158,7 +158,9 @@ it("refuses a different machine master key from a named profile without replacin
 		writeKey.mockRestore();
 		readKey.mockRestore();
 		restore();
-		process.exitCode = exitCode;
+		// Bun ignores assigning `undefined` to process.exitCode (it keeps the old value),
+		// so a clean test process must restore an explicit 0.
+		process.exitCode = exitCode ?? 0;
 		if (root === undefined) delete process.env.OMP_CONFIG_ROOT;
 		else process.env.OMP_CONFIG_ROOT = root;
 	}

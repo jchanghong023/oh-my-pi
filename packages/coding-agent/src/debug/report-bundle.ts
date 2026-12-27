@@ -509,7 +509,11 @@ function liveSessionIds(sessionId: string, registry: AgentRegistryApi): Set<stri
 	return ids;
 }
 
-function diagnosticSessionIds(sessionFile: string | undefined, sessionId: string | undefined, registry: AgentRegistryApi) {
+function diagnosticSessionIds(
+	sessionFile: string | undefined,
+	sessionId: string | undefined,
+	registry: AgentRegistryApi,
+) {
 	return !sessionFile && sessionId !== undefined
 		? liveSessionIds(sessionId, registry)
 		: collectSessionIds(sessionFile, sessionId);

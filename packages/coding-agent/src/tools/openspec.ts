@@ -258,7 +258,9 @@ export class OpenSpecTool implements AgentTool<typeof openSpecSchema, unknown> {
 				current.length !== approvedTargets.paths.length ||
 				current.some((target, i) => target !== approvedTargets.paths[i])
 			) {
-				throw new ToolError("OpenSpec targets changed during approval. Retry the call against the current project.");
+				throw new ToolError(
+					"OpenSpec targets changed during approval. Retry the call against the current project.",
+				);
 			}
 		});
 		return {

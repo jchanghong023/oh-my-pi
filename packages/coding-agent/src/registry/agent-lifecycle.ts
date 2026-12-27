@@ -878,9 +878,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			return rootSessionIds === undefined || (rootId !== undefined && rootSessionIds.has(rootId));
 		};
 		const sources =
-			rootSessionIds === undefined
-				? [this.#adopted, this.#parks]
-				: [this.#adopted, this.#parks, this.#revivals];
+			rootSessionIds === undefined ? [this.#adopted, this.#parks] : [this.#adopted, this.#parks, this.#revivals];
 		for (const source of sources) {
 			for (const { ref } of source.values()) {
 				if (matchesRoot(ref)) refs.add(ref);

@@ -498,8 +498,7 @@ export async function runCli(argv: string[]): Promise<void> {
 		const extracted = extractProfileFlags(resolvedArgv);
 		resolvedArgv = extracted.argv;
 		resolved = resolveCliArgv(resolvedArgv);
-		staticRequest =
-			resolvedArgv[0] !== "--smoke-test" && "argv" in resolved && isStaticCliRequest(resolved.argv);
+		staticRequest = resolvedArgv[0] !== "--smoke-test" && "argv" in resolved && isStaticCliRequest(resolved.argv);
 		// A session file under a named profile's root resumes in that profile: its models and
 		// credentials live there (#22120). An ID prefix names no file and picks nothing.
 		const owner =

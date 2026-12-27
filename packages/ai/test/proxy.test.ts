@@ -347,15 +347,12 @@ describe("installGlobalProxyFetch", () => {
 		expect(reads).toBe(0);
 	});
 
-	it.each([undefined, '""', "''"])(
-		"sends global fetch direct with PI_PROXY=%s and no system proxy",
-		async proxy => {
-			if (proxy !== undefined) Bun.env.PI_PROXY = proxy;
-			installGlobalProxyFetch();
-			await fetch("https://api.anthropic.com/v1/oauth/token");
-			expect(calls[0].proxy).toBeUndefined();
-		},
-	);
+	it.each([undefined, '""', "''"])("sends global fetch direct with PI_PROXY=%s and no system proxy", async proxy => {
+		if (proxy !== undefined) Bun.env.PI_PROXY = proxy;
+		installGlobalProxyFetch();
+		await fetch("https://api.anthropic.com/v1/oauth/token");
+		expect(calls[0].proxy).toBeUndefined();
+	});
 
 	it.skipIf(process.platform !== "win32")("queries the Windows static proxy from the OS system directory", () => {
 		__resetWindowsSystemProxy();

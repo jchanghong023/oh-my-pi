@@ -337,10 +337,13 @@ describe("AgentLifecycleManager", () => {
 			const rebuild = vi.fn(async () => makeSessionStub().session);
 			const ref = sub("Reopening-Root-Agent", { status: "aborted", history: { rootSessionId: "a" } });
 			using _rm = phase === "transcript check" ? undefined : vi.spyOn(fsp, "rm").mockImplementationOnce(block);
-			manager.setPersistedSubagentReviverFactory(async () => {
-				if (phase === "transcript check") await block();
-				return rebuild;
-			}, () => 0);
+			manager.setPersistedSubagentReviverFactory(
+				async () => {
+					if (phase === "transcript check") await block();
+					return rebuild;
+				},
+				() => 0,
+			);
 			try {
 				const reopening = manager.ensureLive(ref.id);
 				const rejected = expect(reopening).rejects.toThrow(/changed while/);
@@ -371,10 +374,13 @@ describe("AgentLifecycleManager", () => {
 		const ref = sub("Reopening-Then-Killed", { status: "aborted", history: { rootSessionId: "a" } });
 		using _write = vi.spyOn(fsp, "writeFile").mockReturnValueOnce(persisted.promise);
 		using _rm = vi.spyOn(fsp, "rm").mockResolvedValueOnce(undefined);
-		manager.setPersistedSubagentReviverFactory(async () => {
-			await check.promise;
-			return rebuild;
-		}, () => 0);
+		manager.setPersistedSubagentReviverFactory(
+			async () => {
+				await check.promise;
+				return rebuild;
+			},
+			() => 0,
+		);
 		try {
 			const reopening = manager.ensureLive(ref.id);
 			const killing = manager.release(ref.id, ref, { tombstone: true });

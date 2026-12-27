@@ -30,7 +30,11 @@ function batches(listing: Buffer, present?: Set<string>) {
 					const value = fact.slice(separator + 1);
 					if (!/^[0-9]+$/.test(value)) continue entries;
 					const number = Number(value);
-					if (!Number.isSafeInteger(number) || number > MAX_DOWNLOAD_BYTES || (size !== undefined && size !== number))
+					if (
+						!Number.isSafeInteger(number) ||
+						number > MAX_DOWNLOAD_BYTES ||
+						(size !== undefined && size !== number)
+					)
 						continue entries;
 					size = number;
 					break;

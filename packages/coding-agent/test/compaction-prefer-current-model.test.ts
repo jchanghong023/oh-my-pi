@@ -648,7 +648,10 @@ describe("automatic soft-compaction summary recovery", () => {
 		);
 		const automatic = `Automatically loaded skill ${"long instructions ".repeat(100)}`;
 		const manual = `Operator-invoked skill ${"chosen instructions ".repeat(100)}`;
-		for (const [content, attribution] of [[automatic, "agent"], [manual, "user"]] as const) {
+		for (const [content, attribution] of [
+			[automatic, "agent"],
+			[manual, "user"],
+		] as const) {
 			await active.sendCustomMessage(
 				{ customType: SKILL_PROMPT_MESSAGE_TYPE, content, display: false, attribution },
 				{ triggerTurn: false },

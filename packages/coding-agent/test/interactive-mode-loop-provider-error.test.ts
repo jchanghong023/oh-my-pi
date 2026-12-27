@@ -50,9 +50,9 @@ it.each([
 
 			if (command.startsWith("/loopn ")) {
 				// Keep the original loop's starting branch and first completed item but remove its latest reply.
-				const replies = session.sessionManager.getBranch().filter(
-					entry => entry.type === "message" && entry.message.role === "assistant",
-				);
+				const replies = session.sessionManager
+					.getBranch()
+					.filter(entry => entry.type === "message" && entry.message.role === "assistant");
 				expect(replies).toHaveLength(2);
 				expect(await session.navigateTree(replies[0]!.id, { requireIdle: true, exactLeaf: true })).toMatchObject({
 					cancelled: false,

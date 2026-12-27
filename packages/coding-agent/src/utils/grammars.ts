@@ -125,8 +125,7 @@ async function installLocked(info: WasmGrammarInfo, dir: string, dest: string): 
 				async () => {
 					// Another process may have finished the install while we waited.
 					if (await Bun.file(file).exists()) return;
-					const source =
-						target === dir ? (intranetFallbackPath(dir) ?? readableStartupGrammarDir(target)) : dir;
+					const source = target === dir ? (intranetFallbackPath(dir) ?? readableStartupGrammarDir(target)) : dir;
 					if (source && (await reuseInstalledGrammar(info, source, file))) return;
 					await withDownload(
 						`${info.language} grammar`,
