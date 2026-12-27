@@ -672,23 +672,21 @@ Windows 完整 checkout 上的 omp-ast 基线测试 MUST NOT 因 walker 可见�
 
 ### Requirement: Windows 测试清理在删除临时 home 前关闭共享模型缓存
 
-上游 collab 与 idle recap fixture MUST NOT 在 Windows 删除临时 home 时仍持有共享 `models.db` 连接；上游修复前，该类失败按 fixture 清理假设记录，不得通过增加重试或改 TEMP 路径掩盖。
+计划评审与空闲回顾测试在 Windows 删除临时 home 前 MUST 释放测试持有的共享 `models.db` 连接，不得通过增加重试或改 TEMP 路径掩盖清理失败。
 
 #### Scenario: 临时 home 删除撞上共享模型缓存连接
 
-- **WHEN** collab plan-review 与 idle recap journal 用例的 `afterEach` 删除各自临时 home
-- **THEN** `fs.rmSync` 抛 `EBUSY`（errno -4082），残留目录含 `.omp/agent/models.db`；collab 相邻用例另出现 `RangeError`，后者仅为推断的级联，未证实生产递归。
+- **WHEN** 计划评审或空闲回顾用例结束并删除临时 home
+- **THEN** 不因 `.omp/agent/models.db` 仍被占用而报 `EBUSY`。
 
 ##### 缺陷记录
 
 - 基线：`ef465a626f142ab7c31f812dae4a510193e31a6c`（v19.4.10）。
-- 症状：共 14 条失败。collab：UI/TUI chunk 15/59 的 `interactive-mode-plan-review.test.ts:394` 三处 `EBUSY`（`.tmp/test-ts.log:381,402,423`）与相邻三处 `RangeError`（`:393,414,435`），日志 `:369–436`；recap：8 个 `the idle recap journal of a session with an agent dir of its own` 用例在 `test/helpers/session-dirs-3.ts:35` 的 `removeSyncWithRetries` 报 `EBUSY`（`:3602–3682`）。这些失败保留为先前全量结果；2026-12-10 已针对两类 fixture 加入本地清理修复并复测，见下。
-- 根因：collab `beforeAll` 的 `new ModelRegistry(authStorage)`（`interactive-mode-plan-review.test.ts:197`）未传 `cacheDbPath`，重定向 homedir 后默认 DB 落入 relay home；recap 的 `scopedSession()`（`src/config/model-registry.ts:1035–1036`）同样解析到 `<temp-agent-dir>/models.db`。`model-cache.ts:410–425` 明确要求 Windows 删除 agent 目录前调用 `closeModelCache()`，两类 fixture 均未调用；`runDeferred()` 只等 `host.stop()`。持有者由代码与残留文件推断，未做进程句柄快照。
-- 独立 A/B：临时 `models.db` 保持打开时直接 `rm` 触发 EBUSY（1.6ms）；关闭 auth 并调用 `closeModelCache()` 后，项目 `TempDir.remove` 为 0.8ms。仅说明共享句柄生命周期，不声称这两套套件已全绿。
-- 本地修复（测试 fixture）：collab 在 `interactive-mode-plan-review.test.ts:394` 的 `afterEach` 中 `await runDeferred()` 之后、卸载 relay 之前新增 `closeModelCache()`；recap 在 `test/session/recap-journal-storage.test.ts:51` 的 `afterEach` 中 `HistoryStorage.close()` 之后、`sqliteClient.end()` 之前新增 `closeModelCache()`。两者只关闭 fixture 自身持有的 scoped shared model cache，未改 `model-registry.ts`、生产 reclaim 路径、重试次数、TEMP 或测试断言。上游处置方向（未提交）仍为在删除临时 home 前关闭共享缓存或指定稳定 `cacheDbPath`。
-- 本地修复结果（advisor fixture 为历史证据）：fork 侧仅调整 advisor 测试夹具（非 model-registry，也非上述 collab/recap），修正先前 Windows hook 超时与状态断言；fork 的 120×50ms（6s）对比 pin 的 40×50ms（2s）只放大既有句柄保留耗时，不是成因。代表性用例从 6.320552s 降至 0.124224s，临时目录被删除；官方 `bun run ci:test:coding-agent:singleton --full` 在一个进程中运行 160 files，1859 pass / 13 skip / 0 fail、445.01s，未改超时或分组；`bun run fmt:ts` 与 `bun run check`（默认含 TS/Rust）通过。该 445.01s 仅为 advisor-only 的旧全量证据，不能证明 collab/recap 已通过；此前全量非绿当时未被重跑，现已由 2026-12-10 全量复核替代。
-- 验证：2026-12-10 Windows 实际环境聚焦 `bun test packages/coding-agent/test/interactive-mode-plan-review.test.ts` → 82 pass / 0 fail、12.06s、exit 0；`bun test packages/coding-agent/test/session/recap-journal-storage.test.ts` → 12 pass / 0 fail、2.25s、exit 0；`bun test packages/coding-agent/test/advisor-toggle.test.ts` → 42 pass / 0 fail、2.85s、exit 0。同日 `bun run test:ts` 256 chunks 全通过 / 0 失败，`OMP_FORCE_RUST_TASKS=1 bun run check` exit 0。原 14 条失败与文件行号保留为历史观察；先前只读源码/blob/残留目录结论仍成立（`in-memory-relay.ts`、`session-dirs-3.ts` blob `de41a64…` 在 fork/pin 中相同；重试次数差异只延迟失败，不是致因），本轮未做进程句柄快照，但两类 fixture 已在真实 Windows 环境通过。历史 runner 副本为证据目录 `pre-existing-test-ts.log`，当前 `.tmp/test-ts.log` 为通过后的运行日志。
-- 上游状态：未提交；精确 pin 中两类 fixture 均未关闭共享缓存。
+- 症状：Windows 上 `interactive-mode-plan-review.test.ts` 出现 3 次 `EBUSY` 和相邻 3 次 `RangeError`，后者未证实为级联故障；`recap-journal-storage.test.ts` 有 8 次 `EBUSY`。残留目录含 `.omp/agent/models.db`。
+- 根因：测试使用临时目录中的共享模型缓存，清理目录时未按 `model-cache.ts` 要求先释放连接。独立实验中数据库打开时删除失败，关闭后成功；未做进程句柄快照。
+- 本地修复：两组测试在删除临时目录前关闭共享模型缓存。仅调整测试资源的释放顺序，不改生产行为、断言或重试次数。
+- 验证：2026-12-10 Windows 实测，计划评审 82 项、空闲回顾 12 项通过；同日 `bun run test:ts` 256 批无失败，`OMP_FORCE_RUST_TASKS=1 bun run check` 通过。
+- 上游状态：未提交；上述基线中两组测试均未关闭共享缓存。
 - v19.4.10 复核：perf 清理另立记录（其 DB 在 `finally` 显式关闭），不与本条合并。
 - 移除条件：上游在两类套件删除临时 home 前关闭共享模型缓存（或指定稳定 cacheDbPath），且 Windows 全量运行中这 14 条失败不再出现。
 

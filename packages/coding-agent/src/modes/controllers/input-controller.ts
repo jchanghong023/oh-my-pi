@@ -170,7 +170,7 @@ export function shouldSkipHistory(slashText: string): boolean {
 	// /login <anything> — parseCallbackInput() accepts redirect URLs, query
 	// strings (?code=...), and raw auth codes, all of which carry secrets.
 	if (name === "login" && hasArgs) return true;
-	// /join <link> carries a credential that doesn't belong in history.
+	// /join <link> — the link carries the 32-byte room key and write token.
 	if (name === "join" && hasArgs) return true;
 	if (name === "secrets" && hasArgs) return true;
 	if (name === "mcp") {

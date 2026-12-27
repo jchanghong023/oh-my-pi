@@ -129,17 +129,17 @@ describe("focused subagent view slash commands", () => {
 	it("restores a focused Ctrl+Enter slash draft beside newer typing when the command throws", async () => {
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		const handleExportCommand = vi.fn(async () => {
+		const handleChangelogCommand = vi.fn(async () => {
 			started.resolve();
 			await release.promise;
-			throw new Error("export failed");
+			throw new Error("changelog failed");
 		});
-		const t = createFocused({}, { handleExportCommand });
+		const t = createFocused({}, { handleChangelogCommand });
 		const image = pngImage("b3JpZ2luYWw=");
 		const link = "local://original.png";
 		t.editor.pendingImages.push(image);
 		t.editor.pendingImageLinks.push(link);
-		t.editor.setRichText(draftParts(t.editor, "/export [Image #1]"));
+		t.editor.setRichText(draftParts(t.editor, "/changelog [Image #1]"));
 		const pending = t.controller.handleFollowUp();
 		await started.promise;
 		expect(t.editor.text()).toBe("");
@@ -147,8 +147,8 @@ describe("focused subagent view slash commands", () => {
 		release.resolve();
 		await pending;
 		expect(t.ctx.showError).toHaveBeenCalledTimes(1);
-		expect(t.ctx.showError).toHaveBeenCalledWith("export failed");
-		expect(t.editor.expandedText()).toContain("/export");
+		expect(t.ctx.showError).toHaveBeenCalledWith("changelog failed");
+		expect(t.editor.expandedText()).toContain("/changelog");
 		expect(t.editor.expandedText()).toContain("newer draft");
 		expect(t.editor.pendingImages).toEqual([image]);
 		expect(t.editor.pendingImageLinks).toEqual([link]);

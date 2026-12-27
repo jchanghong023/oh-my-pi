@@ -104,7 +104,7 @@
 - OMP now treats you as the product user and decision-maker rather than assuming you wrote the code or documentation, including with `--pi` and custom prompts.
 - In `omp --pi`, subagents that do not declare tools get `read`, `bash`, `edit`, and `write` by default and use the shorter base prompt.
 - Bundled OpenSpec skills no longer appear in the system prompt by default; invoke them with `/skill:openspec` or a command such as `/skill:openspec-propose`.
-- Hide Secrets defaults to off, so pasted credentials can enter the draft and be sent as plain text. Set `secrets.enabled` to `auto` to restore paste and `@s:` protection. Session sharing still redacts recognized secrets by default.
+- Hide Secrets defaults to off, so pasted credentials can enter the draft and be sent as plain text. Set `secrets.enabled` to `auto` to restore paste and `@s:` protection.
 - In compact terminal mode, file diffs appear above the todo list and yield space to todos, activity, and the composer in short windows.
 - Compact mode previews only the latest consecutive batch of edits, moving on as soon as the next batch reports a real change, including partial writes or managed edits that finish out of order.
 - `vibe_wait` defaults to ten minutes when given worker IDs and no timeout. Workers continue running if the wait times out or is interrupted.
@@ -146,7 +146,6 @@
 - `/maxconcurrency` 统一限制当前会话的派工入口；提高上限后，等待中的独立任务可立即补位。
 - 确认退出 Team 后不再启动排队工作。目标接力失败时可查看原因，取回普通排队输入不会误执行目标命令。
 - WeLink 按最新群名连接，断线切换会话后不补发旧回复；红区可接收扫描版 PDF，单包删除被拒不阻塞后续收件。
-- CNB 独立版本地导出包含对话查看器，默认分享同时应用本次会话先前使用和当前配置的遮盖规则。
 - `--cwd` 与相对 `--resume` 组合时按目标位置选择工作环境；历史列表不再把其他项目同名目录误作当前项目。
 - 撤销回退后重开仍显示完整分支，显式快捷键优先。解包附件写入失败时保留旧会话和附件。
 - `/wt` 不再占用另一个工作目录正在二分排查的分支；`omp commit --dry-run --push` 在没有改动时也不会推送。
@@ -303,7 +302,7 @@
 - Company intranet mode blocks plugin update checks, upgrades, and marketplace refreshes. Online `omp install` and `omp plugin install` also cannot replace an installed plugin, even with `--force`; first installs and local installs still work.
 - Compact mode shows numbered writes alongside edits, uses the available height, and reflects batch formatting. Restored writes also recognize home-relative paths and label submitted or truncated previews.
 - `--tools`, `--no-tools`, and `--plan-yolo` cannot override the fixed `--pi` tool set.
-- An `ask` request that times out unanswered is marked in compact mode and shows its result text in HTML exports.
+- An `ask` request that times out unanswered is marked in compact mode.
 - `edit` no longer falsely rejects a file when the Windows document root's casing differs from the path.
 - Pressing Esc before the first reply now pauses `/task-goal` or a goal with waiting objectives instead of rewinding the conversation and losing the queue.
 - `/task-goal` resumes acceptance when you return from a worker to the idle main session.

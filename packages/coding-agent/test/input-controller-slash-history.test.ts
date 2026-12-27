@@ -181,17 +181,6 @@ describe("input controller — slash command history (#3148)", () => {
 		expect(t.editor.pendingImageLinks).toEqual([]);
 	});
 
-	it("lets a read-only collab guest change their local display without submitting a prompt", async () => {
-		const t = makeCtx();
-		const sendPrompt = vi.fn();
-		Object.assign(t.ctx, { collabGuest: { readOnly: true, sendPrompt }, setToolActivity: vi.fn() });
-
-		await t.submit("/display detailed");
-
-		expect(t.ctx.setToolActivity).toHaveBeenCalledWith("detailed");
-		expect(sendPrompt).not.toHaveBeenCalled();
-	});
-
 	// #13925: queue shorthand must not write to a guest's local session/history.
 	it.each([
 		{ input: "-> /new", readOnly: false, compacting: false },

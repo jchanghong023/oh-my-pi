@@ -54,13 +54,12 @@ for (const [platform, target, binary, native] of [
 	["linux", "bun-linux-x64-baseline", "omp-linux-x64", "linux-x64:baseline"],
 	["win32", "bun-windows-x64", "omp-windows-x64.exe", "win32-x64:modern"],
 ] as const) {
-	it(`plans the CNB ${platform} binary with its release addon ISA and embedded viewer`, async () => {
+	it(`plans the CNB ${platform} binary with its release addon ISA`, async () => {
 		const result = await dryRun(cnbBinaryBuildArgs(platform), "linux-arm64,win32-arm64");
 		expect(result).toMatchObject({
 			exitCode: 0,
 			plans: [[target, `packages/coding-agent/binaries/${binary}`, native]],
 		});
-		expect(result.stdout).toContain("export-viewer=embedded");
 	});
 }
 

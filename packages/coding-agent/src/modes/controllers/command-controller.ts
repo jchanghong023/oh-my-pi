@@ -29,7 +29,7 @@ import { unsavedModelPresetWarning } from "../../config/model-presets";
 import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
 import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
 import { parseExportArgs } from "../../export/html/args";
-import { shareConfiguredSession } from "../../export/share";
+import { shareSession } from "../../export/share";
 import type { CompactOptions } from "../../extensibility/extensions/types";
 import {
 	diffMentalModelContent,
@@ -127,6 +127,7 @@ import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import type { UnavailableUsageAccount } from "../view-model/overlays/usage-dashboard";
 
 import { cfgTerminalShowImages } from "../settings";
+import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../../commands/settings";
 import { flagConsumesValue, restartArgv } from "../../cli/flag-tables";
 import {
 	createDefaultTerminalLaunchRequest,
@@ -632,15 +633,19 @@ export class CommandController {
 		// Default: encrypted snapshot to a secret gist (preferred) or the share
 		// server; the key rides in the link fragment and never leaves the client.
 		try {
-			const result = await shareConfiguredSession(session.sessionManager, session.settings, {
+			const result = await shareSession(session.sessionManager, {
+				serverUrl: cfgShareServerUrl.get(session.settings),
+				store: cfgShareStore.get(session.settings),
 				state: session.state,
-				obfuscator: session.obfuscator,
-				signal: loader.signal,
+				obfuscator: cfgShareRedactSecrets.get(session.settings) ? session.obfuscator : undefined,
 			});
 			if (loader.signal.aborted) return;
 			restoreEditor();
 
-			this.ctx.showStatus(result.status);
+			const lines = [`Share URL: ${result.url}`];
+			if (result.gistUrl) lines.push(`Gist: ${result.gistUrl}`);
+			if (result.truncated) lines.push("Note: large content was trimmed to fit the share size limit.");
+			this.ctx.showStatus(lines.join("\n"));
 			this.openInBrowser(result.url);
 		} catch (error: unknown) {
 			if (!loader.signal.aborted) {
