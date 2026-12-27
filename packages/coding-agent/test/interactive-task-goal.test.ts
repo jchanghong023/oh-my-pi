@@ -273,7 +273,7 @@ describe("InteractiveMode /task-goal", () => {
 
 	describe("/goal-queue with supervised goals", () => {
 		const first = "Ship the importer.";
-		const next = "Document the importer.\nAcceptance:\n- Include a migration example.";
+		const next = "  Document the importer.\nAcceptance:\n- Include a migration example.  \n\n";
 		const last = "clear stale release notes";
 		const empty = "Goal queue is empty.";
 
@@ -767,6 +767,12 @@ describe("InteractiveMode /task-goal", () => {
 		expect(entries.filter(entry => entry.type === "custom" && entry.customType === "task-goal")).toEqual([]);
 		expect(entries.filter(entry => entry.type === "model_usage" && entry.purpose === "task-goal-review")).toEqual([]);
 		expect(persistedUserTexts(entries)).toEqual([expectedContinuation]);
+		const history = h.mode.historyStorage;
+		if (!history) throw new Error("Expected prompt history to be available");
+		await history.flush();
+		expect(history.getRecent(100, { sessionId: h.session.sessionId }).map(entry => entry.prompt)).not.toContain(
+			"/task-goal set\n" + objective,
+		);
 	});
 
 	it.each(VARIANTS)(

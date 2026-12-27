@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { createSessionCommands } from "@oh-my-pi/pi-coding-agent";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
+import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { __saveDirsForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../src/commands/settings";
 import * as open from "../src/utils/open";
@@ -90,9 +90,19 @@ describe("/share redaction in terminal and headless command entry points", () =>
 				await term.waitFor(rows => rows.some(row => /Share URL:|Failed to share session:/i.test(row)));
 				receipt = term.text();
 			} else {
-				const commands = await createSessionCommands(session);
-				const result = await commands.submit("/share");
-				receipt = result.output.join("\n");
+				const output: string[] = [];
+				await executeAcpBuiltinSlashCommand("/share", {
+					session,
+					sessionManager: session.sessionManager,
+					settings: session.settings,
+					cwd: session.sessionManager.getCwd(),
+					output: text => {
+						output.push(text);
+					},
+					refreshCommands: () => {},
+					reloadPlugins: restart => session.reloadSources(restart),
+				});
+				receipt = output.join("\n");
 			}
 
 			const link = receipt.match(/Share URL:\s*(\S+)/i)?.[1];

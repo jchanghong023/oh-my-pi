@@ -51,7 +51,6 @@
 - Added terminal `/goal-queue <objective>` to line up goals one at a time behind the current `/goal`, `/goal-autopilot`, or `/task-goal`. The next goal starts in the same mode after the current one completes and the session is idle. Use `/goal-queue` to list waiting goals, `clear` to discard them, or `retry` to retry a failed start. Waiting goals are not saved when you leave the session.
 - Added `omp --pi` for a shorter base prompt and a fixed tool set: `read`, `bash`, `edit`, `write`, `task`, `wait`, and `eval`. Project context, rules, and `APPEND_SYSTEM.md` still load, and custom prompt overrides still apply.
 - Added `allowReadOnlyMCP` for SDK hosts to accept explicitly supplied read-only MCP proxies in a restricted session.
-- Added `createSessionCommands()` for SDK hosts to complete and run session commands, invoke skills, and toggle `/team` with host-managed exit confirmation.
 - Added an opt-in `fast` OpenSpec workflow for small changes that need only a spec delta and task list. The default workflow is unchanged.
 - Added the manual `/skill:jch-run-csh-serial` skill for running intranet C Shell scripts step by step in `/team`, with normal C Shell startup, business-log verification, and retries from the affected step.
 - Company intranet mode discovers a built-in `knowledge` MCP server at `http://10.239.93.104:9333/mcp`.
@@ -219,7 +218,6 @@
 - An incomplete Git worktree registration no longer blocks listing or cleaning other checkouts.
 - Disabling a company provider no longer looks like expired credentials or leaves temporary company model defaults in place. Advisors apply fallback to their own model and do not replay a CodeAgent request after explicit rejection.
 - `--pi` rejects inline values such as `--pi=false`. Profile selection now takes effect before loading that profile’s environment, including when using `--max-context`.
-- SDK sessions reload their own MCP servers and no longer queue skills whose submission expired while attachments were being prepared.
 - Requirements and solution mode use the session directory when there is no Git repository, and leaving those modes respects the current external thinking setting.
 - `render-system` shows the user-role instructions sent to the model. Linux deployment guidance stays on Linux, and welcome tips reflect your actual shortcuts.
 - Restricted document modes accept ordinary paths to authorized files, and compact previews show the final contents of successful writes even when a later write fails.
@@ -257,7 +255,6 @@
 - Scheduled prompts and skills queued before a manual pause no longer resume `/task-goal` supervision.
 - Clearing or replacing a queued task goal and cancelling a queued schedule also withdraw their input during request preparation.
 - `/loopn` continues in the same conversation when `/loop` is configured to reset.
-- Independent in-memory SDK Teams with the same session ID no longer stop one another's workers.
 - Linux intranet Python Eval leaves time to try other interpreters if the preferred Python hangs.
 - Company intranet mode blocks plugin update checks, upgrades, and marketplace refreshes. Online `omp install` and `omp plugin install` also cannot replace an installed plugin, even with `--force`; first installs and local installs still work.
 - Compact mode shows numbered writes alongside edits, uses the available height, and reflects batch formatting. Restored writes also recognize home-relative paths and label submitted or truncated previews.
@@ -266,11 +263,9 @@
 - `edit` no longer falsely rejects a file when the Windows document root's casing differs from the path.
 - Pressing Esc before the first reply now pauses `/task-goal` or a goal with waiting objectives instead of rewinding the conversation and losing the queue.
 - `/task-goal` resumes acceptance when you return from a worker to the idle main session.
-- An unavailable SDK `/team` command now reports why it did not run instead of silently discarding the task.
 - Reads and searches in the same tool batch now wait for earlier OpenSpec changes to finish writing.
 - `omp spot` now distinguishes a disabled Spotlight setting from a gateway blocked by company intranet mode.
 - Taking a queued scheduled prompt back (including via RPC) now cancels its schedule, so the text is not sent again automatically.
-- Forking an SDK session while Team mode is active now suspends and restores Team like new/branch, instead of being blocked.
 - The Linux standalone installer no longer force-closes running OMP sessions; it warns and continues, and running sessions keep the old executable until restart.
 - Closing a numbered collab room now delivers already-queued frames to guests before they return to their local session.
 

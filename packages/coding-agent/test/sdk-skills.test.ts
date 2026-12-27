@@ -3,11 +3,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { createSessionCommands, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent";
+import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent";
 import { cfgSkillsCustomDirectories } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { getActiveSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import { getActiveSkills, getSkillSlashCommandName } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import { buildSkillCommandPrompt } from "@oh-my-pi/pi-coding-agent/modes/skill-command";
 import { type CreateAgentSessionOptions, createAgentSession, type Skill } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -103,11 +104,13 @@ describe("createAgentSession skills option", () => {
 			skillPaths: [first, last],
 			bindProcessState: false,
 		});
-		const commands = await createSessionCommands(session);
-		const command = `/skill:${name}`;
 		async function expectSelected(args: string) {
-			expect((await commands.complete(command)).map(item => item.value)).toEqual([`${command} `]);
-			expect((await commands.submit(`${command} ${args}`)).agentInvoked).toBe(true);
+			const matches = session.skills.filter(skill => skill.name === name);
+			expect(matches).toHaveLength(1);
+			const skillCommands = new Map(matches.map(skill => [getSkillSlashCommandName(skill), skill]));
+			const built = await buildSkillCommandPrompt({ session, skillCommands }, `/skill:${name} ${args}`, "steer");
+			if (!built) throw new Error("Expected the selected skill to resolve");
+			expect(await session.promptCustomMessage(built.message, built.options)).toBe(true);
 			const invocation = session.agent.state.messages.findLast(
 				message => message.role === "custom" && message.customType === SKILL_PROMPT_MESSAGE_TYPE,
 			);

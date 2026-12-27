@@ -3447,18 +3447,6 @@ async function driveSessionToResult(
 								report = finalizeReportTurn(text);
 								exitCode = report.exitCode;
 								error = report.stderr || undefined;
-								// A plain-text report turn that answered with no text is an explicit
-								// failure, never an exitCode-0 empty report.
-								if (!structured && !text.trim()) {
-									report = {
-										...report,
-										rawOutput: SUBAGENT_WARNING_EMPTY_MESSAGE,
-										exitCode: 1,
-										stderr: SUBAGENT_WARNING_EMPTY_MESSAGE,
-									};
-									exitCode = 1;
-									error = SUBAGENT_WARNING_EMPTY_MESSAGE;
-								}
 							}
 						}
 					} catch (err) {
@@ -4617,16 +4605,6 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 							outputSchemaMode: options.outputSchemaMode,
 							outputSchemaSource: options.outputSchemaSource,
 						});
-						// A plain-text wrap-up that answered with no text is an explicit
-						// failure, never an exitCode-0 empty report.
-						if (!structured && !text.trim()) {
-							budgetReport = {
-								...budgetReport,
-								rawOutput: SUBAGENT_WARNING_EMPTY_MESSAGE,
-								exitCode: 1,
-								stderr: SUBAGENT_WARNING_EMPTY_MESSAGE,
-							};
-						}
 					}
 				} catch (error) {
 					logger.warn("IRC wake-turn budget wrap-up failed", {

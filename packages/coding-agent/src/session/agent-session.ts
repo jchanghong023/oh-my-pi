@@ -1324,12 +1324,6 @@ export function cutsTurnOff(reason: postmortem.Reason | undefined): boolean {
 	}
 }
 
-interface SdkTeamLifecycle {
-	beforeSwitch(): Promise<void>;
-	afterSwitch(): Promise<void>;
-	dispose(): Promise<void>;
-}
-
 /** A staged UI teardown from {@link AgentSession.onBeforeSessionSwitchHooks}: settled once, by `commit` or `rollback`. */
 export interface SessionUiTeardown {
 	commit(): void;
@@ -4635,36 +4629,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#sessionSwitchReconciler = reconciler ?? undefined;
 	}
 
-	#sdkTeamLifecycle: SdkTeamLifecycle | undefined;
-
-	get supportsSdkTeam(): boolean {
-		return (
-			!this.#isDisposed && this.#agentKind === "main" && !this.restrictToolNames && !this.#sessionSwitchReconciler
-		);
-	}
-
-	/** Only the explicit SDK commands adapter installs this; terminal and remote modes keep their own lifecycle. */
-	setSdkTeamLifecycle(lifecycle: SdkTeamLifecycle | undefined): void {
-		this.#sdkTeamLifecycle = lifecycle;
-	}
-
-	async runSdkTeamTransition<T>(operation: () => Promise<T>): Promise<T | undefined> {
-		let entered = false;
-		const run = async (): Promise<T | undefined> => {
-			const queued = this.#enterSessionTransition(run);
-			if (queued) return queued;
-			if (this.#isDisposed) return;
-			entered = true;
-			return operation();
-		};
-		try {
-			return await run();
-		} catch (error) {
-			if (!entered && this.#isDisposed) return;
-			throw error;
-		}
-	}
-
+	/** Session dependencies for reviving persisted workers in SDK hosts. */
 	getSdkTeamWorkerReviveContext(): PersistedSubagentReviveContext {
 		const tools = this.#evalToolSession;
 		return {
@@ -4690,7 +4655,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async #reconcileModeAfterTransition(resumed?: true): Promise<void> {
 		try {
-			await (this.#sessionSwitchReconciler ?? this.#sdkTeamLifecycle?.afterSwitch)?.(resumed);
+			await this.#sessionSwitchReconciler?.(resumed);
 		} catch (error) {
 			logger.warn("Failed to reconcile session mode after session transition", {
 				sessionFile: this.sessionFile,
@@ -7132,7 +7097,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				!ttsrAbortPendingAtAgentEnd &&
 				generation === this.#promptGeneration &&
 				!this.#costGate.check() &&
-				this.#recovery.continueBoundedAnswer(msg, settledMessages)
+				this.#recovery.continueBoundedAnswer(msg)
 			) {
 				maintenanceRoute("bounded-answer-continue");
 				endLoop({ continuing: true });
@@ -10051,7 +10016,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		releaseShellSessions(this.sessionManager.getSessionId());
 		const results = await Promise.allSettled([
 			this.#disposeOwnedAsyncJobs(),
-			this.#sdkTeamLifecycle?.dispose(),
 			this.#eval.disposeKernels(),
 			this.#releaseOwnedBrowserTabs(this.#eval.getKernelOwnerId()),
 			this.#releaseOwnedComputerSessions(this.#eval.getKernelOwnerId()),
@@ -11128,11 +11092,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const next = this.#projectScopeRefresh.catch(() => {}).then(refresh);
 		this.#projectScopeRefresh = next;
 		return next;
-	}
-
-	/** Whether this session, rather than another owner, can reload its MCP runtime. */
-	get canReloadMCPServers(): boolean {
-		return this.#reloadOwnedMcpServers !== undefined && !this.#isDisposed;
 	}
 
 	/**
@@ -16953,7 +16912,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#extensionRunner.emit({ type: "session_switch", reason: "resume", previousSessionFile });
 		}
 		try {
-			await (this.#sessionSwitchReconciler ?? this.#sdkTeamLifecycle?.afterSwitch)?.();
+			await this.#sessionSwitchReconciler?.();
 		} catch (error) {
 			logger.warn("Failed to reconcile session mode after in-memory restore", { error: String(error) });
 		}
@@ -17065,8 +17024,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.newSession(options, beforeReplace));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition({ preserveTaskGoal: true });
-		const sdkTeam = this.#sessionSwitchReconciler ? undefined : this.#sdkTeamLifecycle;
-		if (!sdkTeam && !beforeReplace) this.#assertVibeSessionTransitionAllowed("start a new session");
+		if (!beforeReplace) this.#assertVibeSessionTransitionAllowed("start a new session");
 		if (options?.sessionId !== undefined) {
 			await this.sessionManager.assertSessionIdAvailable(options.sessionId, options.sessionDir);
 		}
@@ -17087,7 +17045,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const disconnectGeneration = this.#disconnectFromAgent();
 		let advisorRecordersDetached = false;
 		let sessionTransitioned = false;
-		let sdkTeamSuspended = false;
 		try {
 			await this.abort();
 			await this.#bash.flushPending();
@@ -17100,11 +17057,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const droppingSource = options?.drop === true && previousSessionFile !== undefined;
 				if (!droppingSource) await this.sessionManager.flush();
 				await beforeReplace?.();
-				if (beforeReplace && !sdkTeam) this.#assertVibeSessionTransitionAllowed("start a new session");
-				if (sdkTeam) {
-					sdkTeamSuspended = true;
-					await sdkTeam.beforeSwitch();
-				}
+				if (beforeReplace) this.#assertVibeSessionTransitionAllowed("start a new session");
 				this.#cancelOwnAsyncJobs();
 				this.#maintenance.cancelSpeculation();
 				this.#maintenance.resetColdCompactionState();
@@ -17240,7 +17193,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// pre-commit step needs the same reconnect so its rejection does not strand the agent.
 				this.#reconnectToAgent(disconnectGeneration);
 			}
-			if (sdkTeamSuspended && !sessionTransitioned) await this.#reconcileModeAfterTransition();
 		}
 	}
 
@@ -17278,8 +17230,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.fork(entryId, options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
-		const sdkTeam = this.#sessionSwitchReconciler ? undefined : this.#sdkTeamLifecycle;
-		if (!sdkTeam) this.#assertVibeSessionTransitionAllowed("fork the session");
+		this.#assertVibeSessionTransitionAllowed("fork the session");
 		const requireIdleFor = entryId !== undefined || options?.requireIdle ? "fork the session" : undefined;
 		if (entryId !== undefined) {
 			const target = this.sessionManager.getEntry(entryId);
@@ -17315,11 +17266,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Work admitted during the hook or flush awaits would be copied mid-flight.
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 		let advisorRecordersDetached = false;
-		let reconciled = false;
 		// Bash spill claims wait until the spills are copied: one landing first would shadow a copied id.
 		const resumeSpillClaims = this.#bash.pauseSpillClaims();
 		try {
-			if (!this.#sessionSwitchReconciler) await this.#sdkTeamLifecycle?.beforeSwitch();
 			advisorRecordersDetached = true;
 			// Fork keeps the conversation, but still needs a quiet artifact boundary:
 			// stop and settle in-flight advisors before muting their feeds.
@@ -17371,7 +17320,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			advisorRecordersDetached = false;
 			await this.#memory.resetContextForNewTranscript();
 			await this.#reconcileModeAfterTransition();
-			reconciled = true;
 
 			this.#recordActivation();
 			// Emit session_switch event with reason "fork" to hooks
@@ -17387,9 +17335,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} finally {
 			resumeSpillClaims();
 			if (advisorRecordersDetached) this.#advisors.reattachRecorderFeeds();
-			if (!this.#sessionSwitchReconciler && this.#sdkTeamLifecycle && !reconciled) {
-				await this.#reconcileModeAfterTransition();
-			}
 		}
 	}
 
@@ -19535,6 +19480,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model?: Model;
 			/** Keep the current model without restoring the target's (collab replicas mirror the host's model). */
 			keepModel?: boolean;
+			/** Observe the settled outgoing session after pending writes flush, before the target is loaded. */
+			onOutgoingSession?: (snapshot: SessionManagerStateSnapshot) => void;
 			/**
 			 * Receives the model fallback warning before committing, instead of a
 			 * `notice` event; for hosts that re-render the transcript after switching.
@@ -19659,6 +19606,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let freshDefaults = false;
 		let undoModelSettings: (() => Promise<void>) | undefined;
 		try {
+			options?.onOutgoingSession?.(previousSessionState);
 			if (switchingToDifferentSession) {
 				// Stop and settle in-flight advisors while the old-session feeds can
 				// still observe message_end, then mute before swapping files.
@@ -19925,7 +19873,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#advisors.reattachRecorderFeeds();
 			this.#reconnectToAgent();
 			// The terminal must reconcile with the restored state before it becomes ready.
-			// SDK Team was never suspended, so its afterSwitch would disrupt the original workers.
 			try {
 				await this.#sessionSwitchReconciler?.();
 			} catch (reconcileError) {
@@ -20143,9 +20090,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let sessionTransitioned = false;
 		let advisorRecordersDetached = false;
 		try {
-			// The SDK team veto must land before any irreversible teardown; the outer
-			// finally re-anchors mode state when the switch does not commit.
-			if (!this.#sessionSwitchReconciler) await this.#sdkTeamLifecycle?.beforeSwitch();
 			const bashTransition = this.#bash.beginSessionTransition();
 			this.#cancelOwnAsyncJobs();
 			this.#maintenance.cancelSpeculation();
@@ -20241,9 +20185,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (sessionTransitioned) this.#advisors.resetSessionState();
 				else this.#advisors.reattachRecorderFeeds();
 			}
-			if (!this.#sessionSwitchReconciler && this.#sdkTeamLifecycle && !sessionTransitioned) {
-				await this.#reconcileModeAfterTransition();
-			}
 		}
 	}
 
@@ -20306,17 +20247,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#usagePreflightReadyForNextModelCall = false;
 		await this.#bash.flushPending();
 		await this.sessionManager.flush();
+		const bashTransition = this.#bash.beginSessionTransition();
+		this.#cancelOwnAsyncJobs();
+		this.#maintenance.cancelSpeculation();
+		this.#abortAutolearnCapture();
+		await this.#drainAutolearnCapture();
+
 		let sessionTransitioned = false;
 		let advisorRecordersDetached = false;
 		try {
-			// Same veto ordering as branch/fork: refuse before Bash detachment or job
-			// cancellation; the outer finally reconciles mode on a failed promotion.
-			if (!this.#sessionSwitchReconciler) await this.#sdkTeamLifecycle?.beforeSwitch();
-			const bashTransition = this.#bash.beginSessionTransition();
-			this.#cancelOwnAsyncJobs();
-			this.#maintenance.cancelSpeculation();
-			this.#abortAutolearnCapture();
-			await this.#drainAutolearnCapture();
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
 			try {
@@ -20380,9 +20319,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (advisorRecordersDetached) {
 				if (sessionTransitioned) this.#advisors.resetSessionState();
 				else this.#advisors.reattachRecorderFeeds();
-			}
-			if (!this.#sessionSwitchReconciler && this.#sdkTeamLifecycle && !sessionTransitioned) {
-				await this.#reconcileModeAfterTransition();
 			}
 		}
 	}
@@ -20646,7 +20582,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptGeneration++;
 		this.#maintenance.cancelSpeculation();
 		this.#maintenance.resetColdCompactionState();
-		const reconcileMode = this.#sessionSwitchReconciler !== undefined || this.#sdkTeamLifecycle !== undefined;
+		const reconcileMode = this.#sessionSwitchReconciler !== undefined;
 		const previousMode = reconcileMode
 			? this.sessionManager.getBranchView().findLast(entry => entry.type === "mode_change")
 			: undefined;

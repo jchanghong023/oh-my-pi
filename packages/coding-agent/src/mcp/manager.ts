@@ -582,10 +582,6 @@ export class MCPManager implements MCPManagerApi {
 		private hostAccess?: McpHostAccess,
 	) {}
 
-	getCwd(): string {
-		return this.cwd;
-	}
-
 	/**
 	 * Re-point project config discovery and the advertised roots at `cwd` after
 	 * the owning session moved. Every link gets the new roots at once; a stdio
@@ -2025,15 +2021,6 @@ export class MCPManager implements MCPManagerApi {
 	async #discardConnection(name: string, connection: MCPServerConnection): Promise<void> {
 		this.#detachConnection(name, connection);
 		await disconnectServer(connection);
-	}
-
-	/** Apply a saved disable after discovery and config reconciliation that may have read the old config. */
-	async disconnectDisabledServer(name: string, cwd: string): Promise<boolean> {
-		await this.#browserFilterMutationTail;
-		await this.#discoveryInFlight;
-		if (this.cwd !== cwd) return false;
-		await this.disconnectServer(name);
-		return true;
 	}
 
 	/**

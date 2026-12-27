@@ -342,14 +342,11 @@ export class CollabGuestLink {
 		if (this.#ctx.collabGuest || this.#left) throw new Error("Already in a collab session (/leave first)");
 		this.#roomId = parsed.roomId;
 		this.#writeToken = parsed.writeToken ? Buffer.from(parsed.writeToken).toString("base64url") : undefined;
-		this.#returnSessionFile = this.#ctx.sessionManager.getSessionFile() ?? null;
 		// Claim the process before any async setup or replica session transition.
 		this.#ctx.setCollabGuest(this);
 		let key: CryptoKey;
 		try {
 			key = await importRoomKey(parsed.key);
-			if (this.#left) throw new Error("Collab join cancelled");
-			this.#captureReturnSession();
 			if (this.#left) throw new Error("Collab join cancelled");
 		} catch (err) {
 			await this.#restoreLocalSession();
@@ -588,7 +585,13 @@ export class CollabGuestLink {
 
 		// Resume through AgentSession without adopting the host's cwd. The replica
 		// keeps its model: #applyHostState mirrors the host's, which runs inference.
-		const switched = await this.#ctx.session.switchSession(replicaPath, { preserveLocalCwd: true, keepModel: true });
+		const switched = await this.#ctx.session.switchSession(replicaPath, {
+			preserveLocalCwd: true,
+			keepModel: true,
+			// A local reply can finish during the handshake. Use the switch's
+			// settled snapshot on first adoption, never a snapshot of a replica.
+			onOutgoingSession: this.#replicaActivated ? undefined : snapshot => this.#captureReturnSession(snapshot),
+		});
 		if (switched === false) {
 			throw new Error("Collab replica activation was cancelled");
 		}
@@ -1029,18 +1032,14 @@ export class CollabGuestLink {
 	 * a temporary conversation (none allocated or not yet written) keeps its
 	 * transcript and identity in memory instead.
 	 */
-	#captureReturnSession(): void {
-		const manager = this.#ctx.sessionManager;
-		const sessionFile = manager.getSessionFile();
-		if (sessionFile && manager.isSessionOnDisk()) {
-			this.#returnSessionFile = sessionFile;
+	#captureReturnSession(snapshot: SessionManagerStateSnapshot): void {
+		if (snapshot.sessionFile && this.#ctx.sessionManager.isSessionOnDisk()) {
+			this.#returnSessionFile = snapshot.sessionFile;
 			return;
 		}
 		// An empty conversation loses nothing when `/leave` starts a fresh one.
-		if (manager.getEntriesView().length === 0) return;
-		// The replica replaces the entry array; keep the local entry objects so
-		// extension data that cannot be structured-cloned still survives /leave.
-		this.#returnSnapshot = manager.captureState();
+		if (snapshot.entries.length === 0) return;
+		this.#returnSnapshot = snapshot;
 		this.#returnModel = this.#ctx.session.model;
 		this.#returnThinking = this.#ctx.session.configuredThinkingLevel();
 	}

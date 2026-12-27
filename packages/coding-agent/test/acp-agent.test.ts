@@ -914,7 +914,7 @@ describe("ACP agent", () => {
 		expect(fs.existsSync(sessionFile)).toBe(true);
 	});
 
-	it("keeps persisted SDK Team mode after ACP loads, resumes, or switches into the session", async () => {
+	it("keeps a saved mode-only session after ACP loads, resumes, or switches into it", async () => {
 		const harness = await createHarness();
 		const stored = await storeSession(harness, []);
 		const teamMode = { workModeId: "team", previousTools: ["read"] };

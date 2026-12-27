@@ -229,7 +229,7 @@ import {
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleStateEnabled,
 } from "../utils/title-generator";
-import { installVibeModeTools, readPersistedToolNames, uninstallVibeMode, vibeParentSession } from "../vibe/mode";
+import { vibeParentSession } from "../vibe/mode";
 import {
 	aggregateVibeWorkerTokensPerSecond,
 	type VibeOwnerScope,
@@ -733,6 +733,12 @@ function formatContextTokenCount(value: number): string {
 
 function hasAssistantToolCall(message: AgentMessage): boolean {
 	return message.role === "assistant" && message.content.some(block => block.type === "toolCall");
+}
+
+/** Tool-name snapshot from a persisted (user-editable) `mode_change` payload; anything but a string array is absent. */
+function readPersistedToolNames(value: unknown): string[] | undefined {
+	if (!Array.isArray(value) || !value.every(name => typeof name === "string")) return undefined;
+	return value;
 }
 
 export function shouldEnterPlanModeOnStartup(
@@ -6538,7 +6544,10 @@ export class InteractiveMode implements InteractiveModeContext {
 					await this.#retireUnsupportedVibeMode(vibeSession, ownerScope);
 				}
 			}
-			await installVibeModeTools(this.session, ownerScope, workModeId);
+			const baseTools = ["read"];
+			if (this.session.hasBuiltInTool("todo")) baseTools.push("todo");
+			vibeRegistry.activateScope(ownerScope);
+			await this.session.activateVibeTools(baseTools, workModeId);
 			this.#vibeModePreviousTools = previousTools;
 			this.#vibeModeOwnerScope = ownerScope;
 			this.vibeModeEnabled = true;
@@ -6586,12 +6595,15 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (inFlight) await inFlight.promise;
 		const workModeId = this.session.getVibeModeState()?.workModeId;
 		const modeLabel = workModeId !== undefined ? `/${workModeId}` : "Vibe";
-		const killed = await uninstallVibeMode(
-			this.session,
-			vibeParentSession(this.session),
-			this.#vibeModeOwnerScope,
-			this.#vibeModePreviousTools ?? [],
-		);
+		// Drain paused: a queued message must not restart on the still-live vibe tools (#8326).
+		let killed = 0;
+		await this.session.withQueueDrainPaused(async () => {
+			if (this.session.isStreaming || (this.session.settings.maxContext && this.session.isRetrying))
+				await this.session.abort();
+			killed = await VibeSessionRegistry.global().killAll(vibeParentSession(this.session), this.#vibeModeOwnerScope);
+			await this.session.deactivateVibeTools(this.#vibeModePreviousTools ?? []);
+			await this.session.setVibeModeState(undefined);
+		});
 		this.vibeModeEnabled = false;
 		this.#syncTaskGoalAttachment();
 		this.#vibeModePreviousTools = undefined;

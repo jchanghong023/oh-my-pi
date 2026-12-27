@@ -220,7 +220,6 @@ import { isEvalNamespaceTool, MCPEvalNamespaceCatalog } from "./mcp/eval-namespa
 import { namespacedMCPToolNames } from "./mcp/namespaces";
 import { mapPromptArguments, missingRequiredPromptArguments } from "./mcp/prompt-args";
 import { scopeMCPManager } from "./mcp/server-scope";
-import { ownedSessionMcpManagers } from "./mcp/session-ownership";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
 import { resolveMCPToolAlias } from "./mcp/tool-bridge";
 import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memory-backend";
@@ -7731,7 +7730,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			session.setPendingMCPDiscovery(options.deferInteractiveStartupWork ? startDiscovery : startDiscovery());
 		}
 
-		if (ownedMcpManager) ownedSessionMcpManagers.set(session, ownedMcpManager);
 		startupCleanup.move();
 		return {
 			session,

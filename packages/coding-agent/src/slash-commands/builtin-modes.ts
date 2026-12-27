@@ -622,7 +622,12 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handleTui: (command, runtime) => {
 			if (refuseImages(command, runtime)) return;
 			clearSubmittedText(runtime);
-			runtime.ctx.handleGoalQueueCommand(command.args);
+			const { session } = runtime.ctx;
+			const objective =
+				session.allowsTaskGoal && session.taskGoalState
+					? command.text.slice(command.name.length + 1).replace(/^(?:\r\n|[\s:])/, "")
+					: command.args;
+			runtime.ctx.handleGoalQueueCommand(objective);
 		},
 	},
 	TASK_GOAL_SLASH_COMMAND,
@@ -1137,7 +1142,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "effort",
 		inline: true,
-		inlineArgumentCompleter: runtime => buildEffortArgumentCompletions(() => runtime.ctx.viewSession),
+		inlineArgumentCompleter: buildEffortArgumentCompletions,
 		icon: "gauge",
 		get description() {
 			return `Set reasoning effort (thinking level, intelligence) for this session; ${formatKeyHint("alt+e")} cycles levels`;

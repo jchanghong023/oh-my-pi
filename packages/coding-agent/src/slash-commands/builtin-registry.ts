@@ -141,10 +141,10 @@ function materializeTuiBuiltinSlashCommand(
 	// `/mcp`, `/effort`, and `/compact` narrow their declarative lists to live
 	// session state so the dropdown never offers a value the session cannot use.
 	if (subcommands && runtime && cmd.name === "mcp") {
-		materialized.getArgumentCompletions = buildMcpArgumentCompletions(subcommands, runtime.ctx);
+		materialized.getArgumentCompletions = buildMcpArgumentCompletions(subcommands, runtime);
 		materialized.getInlineHint = buildSubcommandInlineHint(subcommands);
 	} else if (subcommands && runtime && cmd.name === "effort") {
-		materialized.getArgumentCompletions = buildEffortArgumentCompletions(() => runtime.ctx.viewSession);
+		materialized.getArgumentCompletions = buildEffortArgumentCompletions(runtime);
 		materialized.getInlineHint = buildEffortInlineHint(runtime);
 	} else if (subcommands && runtime && cmd.name === "compact") {
 		materialized.getArgumentCompletions = buildCompactArgumentCompletions(subcommands, runtime);
@@ -165,7 +165,7 @@ function materializeTuiBuiltinSlashCommand(
 					: runtime && cmd.name === "dose"
 						? buildDoseArgumentCompletions(runtime)
 						: runtime && cmd.modelArgument
-							? buildModelRoleCompletions(runtime.ctx.settings)
+							? buildModelRoleCompletions(runtime)
 							: undefined;
 		if (complete) materialized.getArgumentCompletions = complete;
 		if (inlineHint) materialized.getInlineHint = buildStaticInlineHint(inlineHint);

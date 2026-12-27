@@ -162,8 +162,10 @@ export function shouldSkipHistory(slashText: string): boolean {
 	const sep = firstWs === -1 ? firstColon : firstColon === -1 ? firstWs : Math.min(firstWs, firstColon);
 	const name = sep === -1 ? body : body.slice(0, sep);
 	const hasArgs = sep !== -1;
-	// Terminal goal-queue submissions also stay out of history.
-	if (name === "goal-queue") return true;
+	// Goals and their acceptance criteria are session-only, including rejected set attempts.
+	if (name === "goal-queue" || (name === "task-goal" && /^[:\t ]*set(?:\s|$)/i.test(body.slice(sep + 1)))) {
+		return true;
+	}
 	// /login <anything> — parseCallbackInput() accepts redirect URLs, query
 	// strings (?code=...), and raw auth codes, all of which carry secrets.
 	if (name === "login" && hasArgs) return true;
@@ -257,10 +259,11 @@ function isDocumentModeCommand(text: string): boolean {
 	return name === "requirements" || name === "solution";
 }
 
-/** Task goals keep their submitted body, including trailing whitespace. */
+/** Supervised goal submissions keep their body, including trailing whitespace. */
 function normalizeSubmissionText(text: string): string {
 	const leadingTrimmed = text.trimStart();
-	return parseSlashCommand(leadingTrimmed)?.name === "task-goal" ? leadingTrimmed : leadingTrimmed.trimEnd();
+	const name = parseSlashCommand(leadingTrimmed)?.name;
+	return name === "task-goal" || name === "goal-queue" ? leadingTrimmed : leadingTrimmed.trimEnd();
 }
 
 function looksLikePastedShellPrompt(code: string): boolean {

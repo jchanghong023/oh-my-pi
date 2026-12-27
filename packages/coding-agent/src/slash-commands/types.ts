@@ -5,7 +5,7 @@ import type { SlashCommandIconName } from "../modes/view-model/theme/symbols";
 import type { InteractiveModeContext, SubmittedUserInput } from "../modes/types";
 import type { ShowStatusOptions } from "../modes/view-model/chrome/status-notice";
 import type { ConversationPosition } from "../modes/utils/conversation-position";
-import type { MCPLoadResult, MCPManager } from "../mcp/manager";
+import type { MCPManager } from "../mcp/manager";
 import type { MCPServerConfig } from "../mcp/types";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
@@ -78,10 +78,6 @@ export interface SlashCommandRuntime {
 	report?: (title: string, text: string) => void;
 	/** Re-advertise the available command list (no-op outside ACP). */
 	refreshCommands: () => Promise<void> | void;
-	/** SDK-owned MCP reload; `null` means unsupported, `undefined` keeps the host's existing dispatch. */
-	reloadMcpServers?: (() => Promise<MCPLoadResult | undefined>) | null;
-	/** The manager owned by this SDK session; `null` means only persisted configuration is manageable. */
-	sdkMcpManager?: MCPManager | null;
 	/** Refresh plugin state. `/reload` also restarts extension instances; marketplace changes leave them running. */
 	reloadPlugins: (restartExtensions?: boolean) => Promise<ExtensionReloadResult | null | void>;
 	/**

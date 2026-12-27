@@ -834,8 +834,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	/** True when the running-job count has reached the configured cap. */
 	get atCapacity(): boolean {
-		if (this.#disposed) return true;
-		return this.#runningJobCount() >= this.#maxRunningJobs;
+		return this.availableSlots === 0;
 	}
 
 	get latestGeneration(): number {

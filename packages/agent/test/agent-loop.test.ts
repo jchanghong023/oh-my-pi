@@ -40,6 +40,7 @@ import {
 	type MockResponse,
 	type MockResponseSource,
 } from "@oh-my-pi/pi-ai/providers/mock";
+import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { kCursorExecResolved, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
@@ -48,6 +49,7 @@ import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
+import { type BedrockCapture, bedrockTestModel, capturingBedrockFetch } from "../../ai/test/helpers/bedrock-stream";
 import {
 	createAssistantMessage,
 	createHarmonyMitigationModel,
@@ -468,6 +470,64 @@ describe("report-only prompts", () => {
 			messages: expect.arrayContaining([expect.objectContaining({ role: "tool", content: "File exists" })]),
 		});
 		expect(textOf(agent.state.messages.at(-1))).toBe(report);
+	});
+
+	it("sends Bedrock a tool-free report request with the historical evidence intact", async () => {
+		const model = bedrockTestModel();
+		const captured: BedrockCapture = {};
+		const agent = new Agent({
+			streamFn: (_model, context, options) =>
+				streamBedrock(model, context, {
+					...options,
+					bearerToken: "test-token",
+					fetch: capturingBedrockFetch(captured),
+				}),
+		});
+		const echo = echoTool();
+		const oldCall = call("echo", { value: "evidence" }, "historical-echo");
+		const oldResult: ToolResultMessage = {
+			role: "toolResult",
+			toolName: oldCall.name,
+			toolCallId: oldCall.id,
+			content: [{ type: "text", text: "File exists" }],
+			isError: false,
+			timestamp: 0,
+		};
+		agent.setModel(model);
+		agent.setTools([echo]);
+		agent.appendMessage(createUserMessage("Find the file"));
+		agent.appendMessage(createAssistantMessage([oldCall], "toolUse"));
+		agent.appendMessage(oldResult);
+
+		await agent.prompt("Report now", { reportOnly: true });
+
+		expect(captured.body).not.toHaveProperty("toolConfig");
+		expect(captured.body).toMatchObject({
+			messages: expect.arrayContaining([
+				expect.objectContaining({
+					role: "assistant",
+					content: [{ text: expect.stringContaining("evidence") }],
+				}),
+				expect.objectContaining({
+					role: "user",
+					content: [{ text: expect.stringContaining("File exists") }],
+				}),
+			]),
+		});
+		expect(textOf(agent.state.messages.at(-1))).toBe("hi");
+		expect(toolResults(agent.state.messages)).toEqual([oldResult]);
+
+		await agent.prompt("Continue normally");
+
+		expect(captured.body).toMatchObject({
+			toolConfig: { tools: [expect.objectContaining({ toolSpec: expect.objectContaining({ name: "echo" }) })] },
+			messages: expect.arrayContaining([
+				expect.objectContaining({
+					role: "assistant",
+					content: [{ toolUse: expect.objectContaining({ name: "echo" }) }],
+				}),
+			]),
+		});
 	});
 
 	it("does not continue a paused, tool-only report for requirements or queued messages", async () => {

@@ -175,7 +175,6 @@ import { cfgAsyncPrintWake, cfgLaunchPersist, cfgToolsApprovalMode } from "./too
 import {
 	cfgAutocompleteMaxVisible,
 	cfgAutoResume,
-	cfgColorBlindMode,
 	cfgComposerShape,
 	cfgImagesNoAutoResize,
 	cfgMarketplaceAutoUpdate,
@@ -186,8 +185,6 @@ import {
 	cfgStartupQuiet,
 	cfgStartupSetupWizard,
 	cfgStartupShowSplash,
-	cfgThemeDark,
-	cfgThemeLight,
 	cfgTuiImeSafeCursor,
 	cfgTuiResizeScrollback,
 	cfgTuiScreen,
@@ -2038,10 +2035,7 @@ export async function runRootCommand(
 		if (parsedArgs.onlyMcp !== undefined) cfgMcpAllowedServers.override(settingsInstance, parsedArgs.onlyMcp);
 		if (parsedArgs.motion !== undefined) cfgTuiMotion.override(settingsInstance, parsedArgs.motion);
 
-		const { symbolPreset } = themePreferences(settingsInstance);
-		const colorBlindMode = cfgColorBlindMode.get(settingsInstance);
-		const darkTheme = cfgThemeDark.get(settingsInstance);
-		const lightTheme = cfgThemeLight.get(settingsInstance);
+		const { symbolPreset, colorBlindMode, dark: darkTheme, light: lightTheme } = themePreferences(settingsInstance);
 		logger.time("initTheme:final", initTheme, {
 			watch: isInteractive,
 			appearance: getTerminalAppearance(),

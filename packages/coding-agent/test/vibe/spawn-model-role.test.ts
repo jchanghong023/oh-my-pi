@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -216,8 +217,8 @@ describe("vibe worker spawn options", () => {
 		}
 	});
 
-	it("resumes an SDK Team worker restored without a parent session key", async () => {
-		using temp = TempDir.createSync("@omp-vibe-sdk-team-");
+	it("resumes a disk-restored Vibe worker only for the parent instance that claimed it", async () => {
+		using temp = TempDir.createSync("@omp-vibe-restored-worker-");
 		const jobs = new AsyncJobManager({ onJobComplete: () => {} });
 		const manager = SessionManager.create(temp.path(), temp.path());
 		try {
@@ -225,7 +226,7 @@ describe("vibe worker spawn options", () => {
 			const parentFile = manager.getSessionFile()!;
 			const artifacts = parentFile.slice(0, -6);
 			await fs.mkdir(artifacts, { recursive: true });
-			const id = "TeamWorker";
+			const id = "RestoredWorker";
 			const childSessionFile = `${id}.jsonl`;
 			await writeWorkerTranscript(parentFile, temp.path(), id, "task");
 			const base = { version: 1, ownerId: MAIN_AGENT_ID, parentSessionId: manager.getSessionId() };
@@ -257,13 +258,17 @@ describe("vibe worker spawn options", () => {
 					getSessionId: () => manager.getSessionId(),
 					getSessionFile: () => parentFile,
 				}),
-				parentSessionKey: "restarted-sdk-team:1",
+				parentSessionKey: "restarted-parent:1",
 			};
 
-			expect(await VibeSessionRegistry.global().rehydrate(restartedParent)).toBe(1);
-			// The disk-restored ref is rebound to this SDK Team parent session so a
-			// later send resolves it instead of reporting an id collision.
-			expect(AgentRegistry.global().get(id)?.parentSessionKey).toBe("restarted-sdk-team:1");
+			expect(
+				await VibeSessionRegistry.global().rehydrate(restartedParent, async () => ({
+					refused: "the host workspace is unavailable",
+				})),
+			).toBe(1);
+			await expect(AgentLifecycleManager.global().ensureLive(id)).rejects.toThrow(
+				"cannot be resumed: the host workspace is unavailable",
+			);
 
 			vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async options =>
 				finishedVibeRun({
@@ -280,7 +285,7 @@ describe("vibe worker spawn options", () => {
 			// Only a ref without runtime identity is rebound; one already bound to
 			// another parent session still collides.
 			VibeSessionRegistry.resetGlobalForTests();
-			const otherParent = { ...restartedParent, parentSessionKey: "other-sdk-team:1" };
+			const otherParent = { ...restartedParent, parentSessionKey: "other-parent:1" };
 			await VibeSessionRegistry.global().rehydrate(otherParent);
 			await expect(
 				VibeSessionRegistry.global().send(otherParent, { session: id, message: "continue" }),

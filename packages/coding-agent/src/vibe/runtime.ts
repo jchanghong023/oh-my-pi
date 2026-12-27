@@ -302,31 +302,27 @@ export class VibeSessionRegistry {
 	/**
 	 * Insert a bare worker record without the spawn machinery. Test-only —
 	 * lets focused runtime tests attach an optional synthetic in-flight job.
-	 * Defaults to the `test-parent-session` scope used by focused runtime tests.
+	 * Keyed like a real spawn in the `test-parent-session` scope (null file), so
+	 * id lookups (`vibe_wait` with named sessions, `vibe_kill`) resolve.
 	 */
-	registerRecordForTests(
-		record: {
-			id: string;
-			cli?: VibeCli;
-			ownerId: string;
-			state?: VibeSessionState;
-			killed?: boolean;
-			jobId?: string;
-		},
-		scope: VibeOwnerScope = {
+	registerRecordForTests(record: {
+		id: string;
+		cli?: VibeCli;
+		ownerId: string;
+		state?: VibeSessionState;
+		killed?: boolean;
+		jobId?: string;
+	}): void {
+		const now = Date.now();
+		const scope: VibeOwnerScope = {
 			ownerId: record.ownerId,
 			parentSessionId: "test-parent-session",
 			parentSessionFile: null,
-		},
-	): void {
-		const now = Date.now();
+		};
 		this.#records.set(scopeKey(scope, record.id), {
 			id: record.id,
 			cli: record.cli ?? "fast",
-			ownerId: scope.ownerId,
-			parentSessionId: scope.parentSessionId,
-			parentSessionFile: scope.parentSessionFile,
-			parentSessionKey: scope.parentSessionKey,
+			...scope,
 			agent: getBundledAgent("sonic")!,
 			state: record.state ?? "running",
 			createdAt: now,
@@ -837,6 +833,7 @@ export class VibeSessionRegistry {
 		}
 
 		let restored = 0;
+		const registry = AgentRegistry.global();
 		for (const candidate of candidates.values()) {
 			const { spawn } = candidate;
 			if (candidate.tombstoneReason || terminalIntents.has(spawn.id) || candidate.turnCount < 1) continue;
@@ -844,7 +841,7 @@ export class VibeSessionRegistry {
 			if (!childSessionFile) continue;
 			const key = scopeKey(scope, spawn.id);
 			if (this.#records.has(key)) continue;
-			const existing = AgentRegistry.global().get(spawn.id);
+			const existing = registry.get(spawn.id);
 			// A ref rebuilt from the transcript on disk carries no runtime spawner
 			// identity. This parent's lifecycle event and the child transcript above
 			// already prove the worker is ours, so it is resumable; the rebind below
@@ -860,36 +857,9 @@ export class VibeSessionRegistry {
 				(existing.status === "idle" || existing.status === "parked");
 			const blockedByCollision = Boolean(existing && !existingIsResumable);
 			const { agent, modelOverride, modelRole } = this.#resolveWorker(session, spawn.cli);
-			// Re-register the detached ref so its restored record carries this
-			// session's runtime key.
-			const rebound =
-				existingIsResumable &&
-				existing &&
-				existing.session === null &&
-				existing.parentSessionKey === undefined &&
-				session.parentSessionKey !== undefined
-					? AgentRegistry.global().register({
-							id: existing.id,
-							displayName: existing.displayName,
-							kind: existing.kind,
-							parentId: existing.parentId,
-							parentSessionKey: session.parentSessionKey,
-							session: null,
-							sessionFile: existing.sessionFile,
-							sessionStorage,
-							status: existing.status,
-							history: existing.history,
-							activity: existing.activity,
-							createdAt: existing.createdAt,
-							lastActivity: existing.lastActivity,
-							lifecycle: existing.lifecycle,
-							runsElsewhere: existing.runsElsewhere,
-						})
-					: undefined;
-			const ref =
-				rebound ??
-				existing ??
-				AgentRegistry.global().register({
+			let ref: AgentRef;
+			if (!existing) {
+				ref = registry.register({
 					id: spawn.id,
 					displayName: spawn.id,
 					kind: "sub",
@@ -900,6 +870,16 @@ export class VibeSessionRegistry {
 					sessionStorage,
 					status: "parked",
 				});
+			} else if (
+				existingIsResumable &&
+				existing.session === null &&
+				existing.parentSessionKey === undefined &&
+				session.parentSessionKey !== undefined
+			) {
+				ref = registry.register({ ...existing, sessionStorage, parentSessionKey: session.parentSessionKey });
+			} else {
+				ref = existing;
+			}
 			if (revive && !blockedByCollision && ref.status === "parked") {
 				const lifecycle = AgentLifecycleManager.global();
 				if (!lifecycle.has(ref.id, ref)) {
@@ -925,12 +905,7 @@ export class VibeSessionRegistry {
 				ownerId: scope.ownerId,
 				parentSessionId: scope.parentSessionId,
 				parentSessionFile: scope.parentSessionFile,
-				parentSessionKey:
-					session.parentSessionKey === undefined
-						? undefined
-						: existingIsResumable
-							? ref.parentSessionKey
-							: session.parentSessionKey,
+				parentSessionKey: session.parentSessionKey,
 				childSessionFile,
 				sessionStorage,
 				agent,

@@ -8,9 +8,10 @@ import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { closeExtensionParseCacheForTests } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
+import { getSkillSlashCommandName } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
 import { loadAllExtensions } from "@oh-my-pi/pi-coding-agent/modes/components/extensions/state-manager";
-import { createSessionCommands } from "@oh-my-pi/pi-coding-agent/sdk-commands";
+import { submitCliPrompt } from "@oh-my-pi/pi-coding-agent/modes/skill-command";
 import { loadSessionExtensions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -187,8 +188,7 @@ export default api => api.registerCommand("package-probe", { handler: async () =
 				preloadedExtensions,
 				bindProcessState: false,
 			});
-			const commands = await createSessionCommands(session);
-			expect(await commands.complete("/skill:package")).toMatchObject([{ value: "/skill:package-probe " }]);
+			expect(session.skills.map(getSkillSlashCommandName)).toContain("skill:package-probe");
 			const names = session.slashCommands.map(command => command.name);
 			expect(names).toContain("native-file-probe");
 			expect(names.includes("package-file-probe")).toBe(!pi);
@@ -216,15 +216,16 @@ export default api => api.registerCommand("package-probe", { handler: async () =
 				handler: { content: ["Done"] },
 			});
 			session.agent.streamFn = mock.stream;
-			await commands.submit("Inspect this project.");
+			await session.prompt("Inspect this project.");
 			expect(mock.calls[1]?.context.messages.some(message => message.role === "toolResult")).toBe(true);
 
 			await session.refreshProjectScope();
 			await session.reloadSources(true);
 			expect(session.slashCommands.map(command => command.name)).not.toContain("package-file-probe");
-			expect(await commands.complete("/skill:package")).toMatchObject([{ value: "/skill:package-probe " }]);
+			const skillCommands = new Map(session.skills.map(skill => [getSkillSlashCommandName(skill), skill]));
+			expect(skillCommands.has("skill:package-probe")).toBe(true);
 			expect(await Bun.file(packageLoaded).exists()).toBe(false);
-			await commands.submit("Continue inspecting the project.");
+			await session.prompt("Continue inspecting the project.");
 			for (const { context } of mock.calls) {
 				const request = JSON.stringify(context);
 				for (const text of [skillDescription, skillBody, explicitDescription, explicitBody]) {
@@ -232,7 +233,7 @@ export default api => api.registerCommand("package-probe", { handler: async () =
 				}
 			}
 
-			expect((await commands.submit("/skill:package-probe")).agentInvoked).toBe(true);
+			await submitCliPrompt({ session, skillCommands }, "/skill:package-probe");
 			const manual = mock.calls.at(-1)!.context;
 			expect(JSON.stringify(manual.messages)).toContain(skillBody);
 			expect(JSON.stringify(manual)).not.toContain(explicitBody);

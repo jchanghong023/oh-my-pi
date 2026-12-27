@@ -1071,32 +1071,19 @@ export class TurnRecovery {
 		});
 	}
 
-	continueBoundedAnswer(message: AssistantMessage, turn: readonly AgentMessage[]): boolean {
+	continueBoundedAnswer(message: AssistantMessage): boolean {
 		if (
-			(message.stopReason !== "length" && message.stopReason !== "stop") ||
+			message.stopReason !== "length" ||
 			this.#host.abortInProgress() ||
 			this.#host.isDisposed() ||
 			this.#host.hasQueuedMessages?.() ||
 			this.#retryCancelRequested ||
 			message.content.some(
 				block => block.type === "toolCall" || block.type === "image" || block.type === "anthropicServerTool",
-			)
+			) ||
+			!message.content.some(block => block.type === "text" && hasNonWhitespace(block.text))
 		)
 			return false;
-
-		// Some providers report a normal stop after producing only a report outline.
-		// Require tool work in this run, not a short reply or a standalone title.
-		if (message.stopReason === "stop") {
-			if (!turn.some(item => item.role === "toolResult")) return false;
-			const text = message.content
-				.filter(block => block.type === "text")
-				.map(block => block.text)
-				.join("\n");
-			const lines = text.trim().split(/\r?\n/).filter(hasNonWhitespace);
-			if (lines.length < 2 || !lines.every(line => /^#{1,6}[ \t]+\S/.test(line))) return false;
-		} else if (!message.content.some(block => block.type === "text" && hasNonWhitespace(block.text))) {
-			return false;
-		}
 
 		const buffered = this.#host.textOutput() === "buffered";
 		this.#host.agent.appendMessage({

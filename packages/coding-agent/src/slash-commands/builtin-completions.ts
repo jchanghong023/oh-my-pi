@@ -5,11 +5,8 @@ import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import { getMCPConfigPath, getProjectDir, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import { formatModelRoleAlias, getKnownRoleIds } from "../config/model-roles";
 import { cfgCycleOrder } from "../config/model-settings";
-import type { Settings } from "../config/settings";
 import { readMCPConfigFile } from "../mcp/config-writer";
 import { collectMcpServerNames } from "../modes/controllers/mcp-command-controller";
-import type { InteractiveModeContext } from "../modes/types";
-import type { AgentViewSession } from "../session/agent-session-handle";
 import { InternalUrlRouter } from "../internal-urls";
 import { dosePresets } from "./helpers/dose";
 import { reloadTargetHoldsChange } from "./helpers/reload-state";
@@ -61,12 +58,12 @@ export function buildArgumentCompletions(
  * (the static `subcommands` list is the full ACP vocabulary), so a completion is never rejected.
  */
 export function buildEffortArgumentCompletions(
-	getSession: () => Pick<AgentViewSession, "configuredThinkingLevel" | "getAvailableEffortSelectors">,
+	runtime: TuiSlashCommandRuntime,
 ): (argumentPrefix: string) => AutocompleteItem[] | null {
 	return (argumentPrefix: string) => {
 		if (argumentPrefix.includes(" ")) return null;
 		const lower = argumentPrefix.toLowerCase();
-		const session = getSession();
+		const session = runtime.ctx.viewSession;
 		const current = session.configuredThinkingLevel();
 		const matches = session
 			.getAvailableEffortSelectors()
@@ -170,9 +167,7 @@ const MCP_SERVER_NAME_SUBCOMMANDS: Readonly<Record<string, { disabledOnly: boole
  */
 export function buildMcpArgumentCompletions(
 	subcommands: SubcommandDef[],
-	context: Pick<InteractiveModeContext, "mcpManager">,
-	getCwd: () => string = getProjectDir,
-	getServerNames?: (subcommand: string) => Promise<string[]> | undefined,
+	runtime: TuiSlashCommandRuntime,
 ): (argumentPrefix: string) => Promise<AutocompleteItem[] | null> {
 	const genericCompletions = buildArgumentCompletions(subcommands);
 	return async (argumentPrefix: string) => {
@@ -181,22 +176,14 @@ export function buildMcpArgumentCompletions(
 
 		const rawSubcommand = argumentPrefix.slice(0, spaceIndex);
 		const lowerSubcommand = rawSubcommand.toLowerCase();
-		if (
-			!Object.hasOwn(MCP_SERVER_NAME_SUBCOMMANDS, lowerSubcommand) ||
-			!subcommands.some(subcommand => subcommand.name === lowerSubcommand)
-		) {
-			return null;
-		}
+		if (!Object.hasOwn(MCP_SERVER_NAME_SUBCOMMANDS, lowerSubcommand)) return null;
 		const { disabledOnly, disabledConfig } = MCP_SERVER_NAME_SUBCOMMANDS[lowerSubcommand]!;
 		const namePrefix = argumentPrefix.slice(spaceIndex + 1).toLowerCase();
-		if (lowerSubcommand === "remove") return await buildMcpRemoveCompletions(rawSubcommand, namePrefix, getCwd());
+		if (lowerSubcommand === "remove") return await buildMcpRemoveCompletions(rawSubcommand, namePrefix);
 
 		let serverNames: string[];
 		try {
-			const customNames = getServerNames?.(lowerSubcommand);
-			serverNames = customNames
-				? (await customNames).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }))
-				: await collectMcpServerNames(context, undefined, disabledOnly, disabledConfig, getCwd());
+			serverNames = await collectMcpServerNames(runtime.ctx, undefined, disabledOnly, disabledConfig);
 		} catch (error) {
 			logger.warn("MCP server-name autocomplete failed to read config", { error });
 			return null;
@@ -216,8 +203,8 @@ export function buildMcpArgumentCompletions(
 async function buildMcpRemoveCompletions(
 	rawSubcommand: string,
 	namePrefix: string,
-	cwd: string,
 ): Promise<AutocompleteItem[] | null> {
+	const cwd = getProjectDir();
 	let projectNames: string[];
 	let userNames: string[];
 	try {
@@ -288,12 +275,15 @@ export function buildStaticInlineHint(hint: string): (argumentText: string) => s
  * Other arguments are completed by the model mention palette; listing roles here also keeps `@smol`
  * from falling through to `@`-file mention completion.
  */
-export function buildModelRoleCompletions(settings: Settings): (argumentPrefix: string) => AutocompleteItem[] | null {
+export function buildModelRoleCompletions(
+	runtime: TuiSlashCommandRuntime,
+): (argumentPrefix: string) => AutocompleteItem[] | null {
 	return (argumentPrefix: string) => {
 		if (!argumentPrefix.startsWith("@") || argumentPrefix.includes(" ")) return null;
 		const suffixIndex = argumentPrefix.indexOf(":");
 		const suffix = suffixIndex === -1 ? "" : argumentPrefix.slice(suffixIndex);
 		const lower = (suffixIndex === -1 ? argumentPrefix : argumentPrefix.slice(0, suffixIndex)).toLowerCase();
+		const { settings } = runtime.ctx;
 		const matches: AutocompleteItem[] = [];
 		for (const role of new Set([...cfgCycleOrder.get(settings), ...getKnownRoleIds(settings)])) {
 			const configured = settings.getModelRole(role);

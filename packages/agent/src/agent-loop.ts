@@ -63,6 +63,7 @@ import {
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { hasVisibleAssistantContent } from "@oh-my-pi/pi-ai/utils/empty-completion-retry";
 import { editPayloadTools, inbandSystemPrompt, restoreReplyText } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
+import { requiresToolFreeHistoryForToolOptOut } from "@oh-my-pi/pi-catalog/compat/tools";
 import { cloneJsonTree, Laps, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { isExcludedFromContext } from "./message-context";
@@ -2429,6 +2430,21 @@ async function prepareProviderCall(
 			if (llmContext.tools?.length !== 0 || llmContext.inactiveTools !== undefined) {
 				llmContext = { ...llmContext, tools: [], inactiveTools: undefined };
 			}
+		}
+		// Some transports need a tool definition to replay native tool history. Give the
+		// report the same evidence as text instead, leaving the saved history untouched.
+		if (
+			requiresToolFreeHistoryForToolOptOut(model) &&
+			llmContext.messages.some(
+				message =>
+					message.role === "toolResult" ||
+					(message.role === "assistant" && message.content.some(block => block.type === "toolCall")),
+			)
+		) {
+			llmContext = {
+				...llmContext,
+				messages: encodeInbandToolHistory(llmContext.messages, historyDialect ?? "xml", [], model),
+			};
 		}
 		return { model, context: llmContext, promptToolWireTools: undefined, ownedDialect };
 	}
