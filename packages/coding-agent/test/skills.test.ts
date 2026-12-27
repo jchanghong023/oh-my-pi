@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
 import { getWslWindowsHomeCandidate, runHostProbe } from "@oh-my-pi/pi-coding-agent/discovery/agents";
+import { getBundledJchResourceRoot, loadBundledJchSkills } from "@oh-my-pi/pi-coding-agent/discovery/bundled-jch";
 import {
 	type LoadSkillsOptions,
 	loadSkills,
@@ -325,6 +326,71 @@ describe("manual skill visibility", () => {
 		const text = prompt.systemPrompt.join("\n");
 		expect(text).toContain("First calendar skill.");
 		expect(text).not.toContain("Second calendar skill.");
+	});
+});
+
+describe("bundled JCH skill discovery", () => {
+	it("advertises design and web API skills but keeps the interview and C Shell skills manual", async () => {
+		await using project = await TempDir.create(path.join(isolatedHome, "jch-discovery-"));
+		restoreBundledSkills?.();
+		try {
+			const { skills } = await loadCustom([], { cwd: project.path() });
+			const bundled = skills.filter(skill => skill._source?.provider === "bundled-jch");
+			expect(names(bundled)).toEqual(["jch-codebase-design", "jch-grill-me", "jch-run-csh-serial", "jch-web-api"]);
+			const { systemPrompt } = await buildSystemPrompt({
+				cwd: project.path(),
+				contextFiles: [],
+				rules: [],
+				toolNames: ["read"],
+				skills: bundled,
+			});
+			const prompt = systemPrompt.join("\n");
+			expect(prompt).toContain("jch-codebase-design");
+			expect(prompt).toContain("jch-web-api");
+			expect(prompt).not.toContain("jch-grill-me");
+			expect(prompt).not.toContain("jch-run-csh-serial");
+		} finally {
+			restoreBundledSkills = stubBundledSkills();
+		}
+	});
+
+	it("repairs a completed JCH resource cache missing a linked document", async () => {
+		await using temp = await TempDir.create("jch-cache-repair-");
+		const context = { cwd: temp.path(), home: temp.path(), repoRoot: null };
+		const original = temp.join("original-agent");
+		const next = temp.join("next-agent");
+		await loadBundledJchSkills({ ...context, agentDir: original });
+		const nextRoot = getBundledJchResourceRoot(next);
+		// Files left by an earlier run, including its completion record; `next` has not been loaded in this process.
+		await fs.cp(getBundledJchResourceRoot(original), nextRoot, { recursive: true });
+		const linkedDocument = path.join(nextRoot, "jch-codebase-design", "DEEPENING.md");
+		await fs.unlink(linkedDocument);
+
+		const { items } = await loadBundledJchSkills({ ...context, agentDir: next });
+		expect(items.find(skill => skill.name === "jch-codebase-design")?.path).toBe(
+			path.join(nextRoot, "jch-codebase-design", "SKILL.md"),
+		);
+		await expect(fs.readFile(linkedDocument, "utf8")).resolves.toContain("## Dependency categories");
+	});
+
+	it("retries JCH resource cache preparation after an unusable directory is fixed", async () => {
+		await using temp = await TempDir.create("jch-cache-retry-");
+		const agentDir = temp.join("agent");
+		const blockedPath = path.join(agentDir, "cache");
+		await Bun.write(blockedPath, "Not a directory");
+		const context = { cwd: temp.path(), home: temp.path(), repoRoot: null, agentDir };
+
+		const unavailable = await loadBundledJchSkills(context);
+		expect(unavailable.items).toEqual([]);
+		expect(unavailable.warnings?.[0]).toContain(
+			`Failed to prepare bundled JCH skills at ${getBundledJchResourceRoot(agentDir)}`,
+		);
+
+		await fs.unlink(blockedPath);
+		const recovered = await loadBundledJchSkills(context);
+		const grillMe = recovered.items.find(skill => skill.name === "jch-grill-me");
+		expect(grillMe?.path).toBe(path.join(getBundledJchResourceRoot(agentDir), "jch-grill-me", "SKILL.md"));
+		expect(await Bun.file(grillMe!.path).exists()).toBe(true);
 	});
 });
 

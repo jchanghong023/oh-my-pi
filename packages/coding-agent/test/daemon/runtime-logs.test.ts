@@ -327,29 +327,45 @@ test("negotiates only on the shared connection, batches by level and discards pe
 	});
 });
 
-test("sends a scoped error using the registered transcript reference, not a filesystem path", async () => {
+test("sends a scoped error with its own transcript reference during overlapping session work", async () => {
 	await captureBatches(async state => {
 		const previous = process.env.OMP_OFFLINE;
 		process.env.OMP_OFFLINE = "1";
-		const file = path.resolve("private", "custom.jsonl");
-		logger.setRuntimeLogSessionFile(() => file);
+		const foreground = path.resolve("private", "foreground.jsonl");
+		const background = path.resolve("private", "background.jsonl");
+		logger.setRuntimeLogSessionFile(() => foreground);
 		try {
 			const client = await daemonClient();
 			logger.startRuntimeLogging();
-			logger.error("custom session error");
+			const resume = Promise.withResolvers<void>();
+			const pending = logger.withRuntimeLogSessionFile(
+				() => background,
+				async () => {
+					await resume.promise;
+					logger.error("background session error");
+				},
+			);
+			logger.error("foreground session error");
+			resume.resolve();
+			await pending;
 			logger.setRuntimeLogSessionFile(undefined);
 			logger.error("default profile error");
 			await client.request({ op: "ping" });
 			const frames = state.links[0].frames;
-			expect(frames).toHaveLength(2);
-			expect(frames[0]).not.toContain(file);
-			const scoped = JSON.parse(frames[0].slice(DAEMON_RUNTIME_LOGS_PREFIX.length));
-			expect(scoped.session).toEqual({
-				key: hashPath(file),
-				digest: Bun.CryptoHasher.hash("sha256", file, "hex"),
-			});
-			expect(JSON.parse(scoped.records[0].line).message).toBe("custom session error");
-			const [profile] = JSON.parse(frames[1].slice(DAEMON_RUNTIME_LOGS_PREFIX.length));
+			expect(frames).toHaveLength(3);
+			for (const [index, file, message] of [
+				[0, foreground, "foreground session error"],
+				[1, background, "background session error"],
+			] as const) {
+				expect(frames[index]).not.toContain(file);
+				const scoped = JSON.parse(frames[index].slice(DAEMON_RUNTIME_LOGS_PREFIX.length));
+				expect(scoped.session).toEqual({
+					key: hashPath(file),
+					digest: Bun.CryptoHasher.hash("sha256", file, "hex"),
+				});
+				expect(JSON.parse(scoped.records[0].line).message).toBe(message);
+			}
+			const [profile] = JSON.parse(frames[2].slice(DAEMON_RUNTIME_LOGS_PREFIX.length));
 			expect(JSON.parse(profile.line).message).toBe("default profile error");
 		} finally {
 			logger.setRuntimeLogSessionFile(undefined);

@@ -125,13 +125,19 @@ test("creates schema metadata and counts custom tracked artifacts in the selecte
 	});
 });
 
-test("fast cannot start implementation with only a task list", async () => {
+test("fast requires the spec delta before planning tasks or starting implementation", async () => {
 	await withFixture(async project => {
 		await runOpenSpec(project, { action: "init" });
 		const change = "adjust-default";
 		const changeDir = path.join(project, "openspec", "changes", change);
 		expect(await runOpenSpec(project, { action: "new_change", change, schema: "fast" })).toMatchObject({
 			change: { schema: "fast" },
+		});
+		expect(await runOpenSpec(project, { action: "status", change })).toMatchObject({
+			artifacts: [
+				{ id: "specs", status: "ready" },
+				{ id: "tasks", status: "blocked" },
+			],
 		});
 		const apply = () => runOpenSpec(project, { action: "instructions", change, artifact: "apply" });
 		expect(await apply()).toMatchObject({ state: "blocked", missingArtifacts: ["specs", "tasks"] });

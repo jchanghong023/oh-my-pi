@@ -591,6 +591,22 @@ describe("session worktree helpers (real git)", () => {
 		expect(branchSha(repo, branch)).toBe(tip);
 	});
 
+	it("keeps an exit-planned worktree after another session reuses it", async () => {
+		const settings = Settings.isolated(NO_OVNFS);
+		const wt = await createSessionWorktree(repo, settings, branch, { session: "closing-session" });
+		const exitPlan = await plan([wt], "force");
+		expect(exitPlan).toHaveLength(1);
+
+		const reused = await createSessionWorktree(repo, settings, branch, { session: "other-session" });
+		expect(reused).toMatchObject({ path: wt.path, created: false });
+		const draft = path.join(wt.path, "draft.txt");
+		await Bun.write(draft, "work from the other session\n");
+
+		expect(await removeExitWorktrees(exitPlan)).toEqual([expect.stringContaining("another session reused it")]);
+		expect(await Bun.file(draft).text()).toBe("work from the other session\n");
+		expect(branchSha(repo, branch)).toBe(wt.baseCommit);
+	});
+
 	it("force-removes a dirty worktree without prompting, even after late edits, and keeps a moved branch", async () => {
 		const wt = await create();
 		const tip = await commitFile(wt.path, "work.txt");

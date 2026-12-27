@@ -4,6 +4,8 @@ import * as path from "node:path";
 import { createWorkerSubprocess, type SpawnedSubprocess } from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
 import {
 	encodeWorkerStdoutFrame,
+	WORKER_STDOUT_BINARY_FRAME_PREFIX,
+	WORKER_STDOUT_FRAME_PREFIX,
 	WorkerStdoutFrameTooLargeError,
 	WorkerStdoutLineScanner,
 } from "@oh-my-pi/pi-coding-agent/subprocess/stdout-frame";
@@ -221,6 +223,18 @@ describe("worker stdout frame dispatch", () => {
 		expect(received).toEqual(["one", "two"]);
 	});
 
+	it("skips broken control and binary frames and delivers the final result even without a trailing newline", async () => {
+		const { sub, controller } = stdoutWorker();
+		const received: unknown[] = [];
+		sub.inbound.add(message => received.push(message));
+		const result = { type: "result", id: "last", value: new Map([[1, new Uint8Array([0, 255])]]) };
+		const broken = `${WORKER_STDOUT_FRAME_PREFIX}{\n${WORKER_STDOUT_BINARY_FRAME_PREFIX}AA==\n`;
+		controller.enqueue(new TextEncoder().encode(broken + encodeWorkerStdoutFrame(result).trimEnd()));
+		controller.close();
+		await sub.stdoutDrained;
+		expect(received).toEqual([result]);
+	});
+
 	it("resolves stdoutDrained only after the last queued frame reaches the handlers", async () => {
 		const { sub, controller } = stdoutWorker();
 		const received: string[] = [];
@@ -268,10 +282,13 @@ describe("worker stdout frame dispatch", () => {
 	});
 
 	it("rejects an oversized machine frame at the encoding boundary with its ids", () => {
-		expect(encodeWorkerStdoutFrame({ type: "pong", id: "ok" }, 512)).toContain("omp-worker");
+		const call = { type: "tool-call", id: "tc-1", runId: "run-1", name: "read", args: {} };
+		const frame = encodeWorkerStdoutFrame(call);
+		expect(encodeWorkerStdoutFrame(call, frame.length)).toBe(frame);
+		const limit = frame.length - 1;
 		let caught: unknown;
 		try {
-			encodeWorkerStdoutFrame({ type: "tool-call", id: "tc-1", runId: "run-1", name: "read", args: {} }, 16);
+			encodeWorkerStdoutFrame(call, limit);
 		} catch (error) {
 			caught = error;
 		}
@@ -280,6 +297,7 @@ describe("worker stdout frame dispatch", () => {
 		expect(oversized.frameType).toBe("tool-call");
 		expect(oversized.frameId).toBe("tc-1");
 		expect(oversized.runId).toBe("run-1");
-		expect(oversized.message).toContain("16-char");
+		expect(oversized.chars).toBe(frame.length);
+		expect(oversized.message).toContain(`${limit}-char`);
 	});
 });

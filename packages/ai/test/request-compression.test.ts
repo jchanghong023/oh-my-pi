@@ -77,11 +77,19 @@ describe("bounded HTTP transport", () => {
 	const encoding = (call: Captured) => new Headers(call.headers as Record<string, string>).get("content-encoding");
 
 	it("admits the exact UTF-8 limit and refuses an extra byte without retrying or dispatching", async () => {
-		const { calls, fetch } = captureFetch([]);
-		const budget: RequestBudget = { httpOnly: false };
+		const sent: RequestInit["body"][] = [];
+		const events: string[] = [];
+		const fetch: FetchImpl = async (_input, init) => {
+			events.push("upload");
+			sent.push(init?.body);
+			return Response.json({});
+		};
+		const budget: RequestBudget = {
+			httpOnly: false,
+			beforePromptDispatch: () => events.push("commit"),
+		};
 		const bounded = withTransportFetch(go, { fetch, requestBudget: budget }).fetch;
 		const body = "中".repeat(33_333) + "a";
-		await bounded(goUrl, { method: "POST", body });
 		let retries = 0;
 		await expect(
 			fetchWithRetry(goUrl, {
@@ -92,12 +100,17 @@ describe("bounded HTTP transport", () => {
 				onRetry: () => retries++,
 			}),
 		).rejects.toThrow(REQUEST_SIZE_EXCEEDED);
-		expect(budget.rejected).toEqual({ bytes: REQUEST_BODY_LIMIT + 1, incremental: false });
+		expect(budget.rejected).toEqual({ bytes: 100_001, incremental: false });
 		await expect(bounded(new Request(goUrl, { method: "POST", body: `${body}b` }))).rejects.toThrow(
 			REQUEST_SIZE_EXCEEDED,
 		);
 		expect(retries).toBe(0);
-		expect(calls.map(call => call.body)).toEqual([body]);
+		expect(events).toEqual([]);
+
+		await bounded(goUrl, { method: "POST", body });
+		await bounded(goUrl, { method: "POST", body: "retry" });
+		expect(events).toEqual(["commit", "upload", "upload"]);
+		expect(sent).toEqual([body, "retry"]);
 	});
 
 	it("checks compressed upload bytes and refuses oversized raw fallback before dispatch", async () => {

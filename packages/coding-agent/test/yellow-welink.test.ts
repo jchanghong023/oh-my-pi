@@ -1,11 +1,12 @@
 import { Database } from "bun:sqlite";
 import { expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { openArchive } from "@oh-my-pi/pi-utils/ar";
 import * as locks from "@oh-my-pi/pi-utils/file-lock";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
-import { prepareWeLinkZip, readServiceStatus, runWeLinkForwarder } from "../src/commands/yellow-welink";
+import YellowWeLink, { prepareWeLinkZip, readServiceStatus, runWeLinkForwarder } from "../src/commands/yellow-welink";
 import { historyReader, TransferError, tryAcquireWeLinkLock } from "../src/welink/yellow-history";
 import { attachment, messageZip, resolveAttachment, UploadConfirmation } from "../src/welink/yellow-transfer";
 import samples from "./fixtures/welink-filelists.json";
@@ -222,6 +223,23 @@ it("reports access denial as contention only if a machine lease actually exists"
 	}
 });
 
+it("rejects an unknown forwarding action with usage and a nonzero exit status", async () => {
+	const previousExitCode = process.exitCode ?? 0;
+	const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+	// Even if dispatch accidentally accepts an unknown action, it must not reach the real service.
+	const release = vi.spyOn(os, "release").mockReturnValue("10.0.19045");
+	try {
+		process.exitCode = 0;
+		await new YellowWeLink(["restart"], { bin: "omp", version: "test", commands: new Map() }).run();
+		expect(process.exitCode).toBe(1);
+		expect(stderr.mock.calls.flat().join("\n")).toMatch(/omp yellow-welink start.*stop.*status/);
+	} finally {
+		process.exitCode = previousExitCode;
+		stderr.mockRestore();
+		release.mockRestore();
+	}
+});
+
 it("does not recognize the previous status as owned while the next service initializes", async () => {
 	await using tmp = await TempDir.create();
 	const file = path.join(tmp.path(), "status.json");
@@ -405,6 +423,20 @@ it("does not acknowledge an old STOR, a different upload, or a directory listing
 	expect(await confirmation.read(file)).toBe(true);
 });
 
+it("does not confirm a rejected upload when a late completion arrives", async () => {
+	await using tmp = await TempDir.create();
+	const file = tmp.join("log.txt");
+	const confirmation = new UploadConfirmation(0, batchName);
+	await Bun.write(file, `STOR ${batchName}\r\n150 Opening data connection.\r\n426 Transfer aborted.\r\n`);
+	expect(await confirmation.read(file)).toBe(false);
+
+	await fs.appendFile(file, "226 Transfer complete.\r\n");
+	expect(await confirmation.read(file)).toBe(false);
+
+	await fs.appendFile(file, `STOR ${batchName}\r\n226 Transfer complete.\r\n`);
+	expect(await confirmation.read(file)).toBe(true);
+});
+
 it("acknowledges after more than 2 MiB of new logs and across read and poll boundaries", async () => {
 	await using tmp = await TempDir.create();
 	const file = path.join(tmp.path(), "log.txt");
@@ -423,31 +455,39 @@ it("acknowledges after more than 2 MiB of new logs and across read and poll boun
 	expect(await confirmation.read(file)).toBe(true);
 });
 
-// RecordTab projection and three re-encoded, sanitized Windows FILELIST samples.
-// IDs, timestamps, paths and message bodies are synthetic. No client database is opened.
-it("reads Windows text, captioned images and image-only rows through the history queries", () => {
-	using db = new Database(":memory:");
+function messageHistoryFixture(db: Database) {
 	db.run(`CREATE TABLE RecordTab (
 		RECORD_ID INTEGER PRIMARY KEY, CONTENT VARCHAR(2500), FILELIST VARCHAR(2048),
 		GROUPID VARCHAR(32), GROUPNAME VARCHAR(64), SHOWTEXT VARCHAR(700), UTCSTAMP VARCHAR(32)
 	)`);
-	const insert = db.prepare("INSERT INTO RecordTab VALUES (?, ?, ?, ?, ?, ?, ?)");
+	return {
+		insert: db.prepare("INSERT INTO RecordTab VALUES (?, ?, ?, ?, ?, ?, ?)"),
+		open: () =>
+			historyReader(
+				sql =>
+					db
+						.query(sql)
+						.values()
+						.map(row => row.map(value => String(value ?? ""))),
+				"yellowomp",
+				"C:\\Mock",
+				() => {},
+			),
+	};
+}
+
+// RecordTab projection and three re-encoded, sanitized Windows FILELIST samples.
+// IDs, timestamps, paths and message bodies are synthetic. No client database is opened.
+it("reads Windows text, captioned images and image-only rows through the history queries", () => {
+	using db = new Database(":memory:");
+	const { insert, open } = messageHistoryFixture(db);
 	insert.run(1, "<msg/>", null, "100", "yellowomp", "hello", "1700000000001");
 	insert.run(2, "<msg/>", samples.original, "100", "yellowomp", "photo", "1700000000002");
 	insert.run(3, "<msg/>", samples.received, "100", "yellowomp", "preview", "1700000000003");
 	insert.run(4, "<msg/>", samples.imageOnly, "100", "yellowomp", null, "1700000000004");
 	insert.run(5, "plain", null, "100", "yellowomp", "shown", "1700000000005");
 	insert.run(6, "other", null, "200", "redomp", "other group", "1700000000006");
-	const history = historyReader(
-		sql =>
-			db
-				.query(sql)
-				.values()
-				.map(row => row.map(value => String(value ?? ""))),
-		"yellowomp",
-		"C:\\Mock",
-		() => db.close(),
-	);
+	const history = open();
 	expect(history.tail).toBe(5);
 	const ids = history.after(0);
 	expect(ids).toEqual([1, 2, 3, 4, 5]);
@@ -466,6 +506,69 @@ it("reads Windows text, captioned images and image-only rows through the history
 		});
 		expect(info?.file_md5).toBeUndefined();
 	}
+});
+
+it("preserves pending records when history is incomplete instead of delivering a partial batch", () => {
+	using db = new Database(":memory:");
+	const { insert, open } = messageHistoryFixture(db);
+	insert.run(101, "<msg/>", null, "100", "yellowomp", "first", "1700000000101");
+	insert.run(102, "<msg/>", null, "100", "yellowomp", "second", "1700000000102");
+	const history = open();
+	const pending = history.after(100);
+	expect(pending).toEqual([101, 102]);
+
+	// A row becomes unavailable between enumerating IDs and fetching their bodies.
+	db.run("DELETE FROM RecordTab WHERE RECORD_ID = 101");
+	expect(() => history.messages(pending)).toThrow("待发记录缺失，已保留待发编号");
+
+	insert.run(101, "<msg/>", null, "100", "yellowomp", "first", "1700000000101");
+	expect(history.messages(pending).map(({ id, text }) => [id, text])).toEqual([
+		[101, "first"],
+		[102, "second"],
+	]);
+});
+
+function chatHistoryFixture(db: Database) {
+	db.run("CREATE TABLE RecordTab (RECORD_ID INTEGER PRIMARY KEY, GROUPID TEXT, GROUPNAME TEXT)");
+	const insert = db.prepare("INSERT INTO RecordTab VALUES (?, ?, ?)");
+	return {
+		insert,
+		open: () =>
+			historyReader(
+				sql =>
+					db
+						.query(sql)
+						.values()
+						.map(row => row.map(value => String(value ?? ""))),
+				"yellowomp",
+				"mock-account",
+				() => {},
+			),
+	};
+}
+
+it("uses the latest group names and preserves the matching group's full ID", () => {
+	using db = new Database(":memory:");
+	const { insert, open } = chatHistoryFixture(db);
+	insert.run(101, "123", "yellowomp");
+	insert.run(102, "912345678912345678", "old");
+	insert.run(103, "123", "renamed");
+	insert.run(104, "912345678912345678", "Yellow_OMP");
+	insert.run(105, "123", "renamed");
+
+	const history = open();
+	expect(history.group).toBe("912345678912345678");
+	expect(history.groupName).toBe("Yellow_OMP");
+	expect(history.tail).toBe(104);
+	expect(history.after(102)).toEqual([104]);
+});
+
+it("rejects ambiguous latest group names instead of choosing a reply target", () => {
+	using db = new Database(":memory:");
+	const { insert, open } = chatHistoryFixture(db);
+	insert.run(101, "123", "yellowomp");
+	insert.run(102, "456", "Yellow-OMP");
+	expect(open).toThrow("找到多个 yellowomp 群");
 });
 
 it("distinguishes the masked GreeneTrans upload receipt from a data connection close", async () => {

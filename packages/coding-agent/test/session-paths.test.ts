@@ -430,7 +430,10 @@ describe("worktree session directories", () => {
 		const dir = sessionDirForCwd(target, sessionsRoot);
 		const bucket = sessionDirForCwd(matching, sessionsRoot);
 		expect(bucket).toBe(sessionDirForCwd(colliding, sessionsRoot));
+		const otherRemoved = path.join(root, `other-${hash}`, "packages", "api");
+		const misfiledBucket = sessionDirForCwd(otherRemoved, sessionsRoot);
 		fs.mkdirSync(bucket, { recursive: true });
+		fs.mkdirSync(misfiledBucket, { recursive: true });
 		for (const folder of [unrelated, unregisteredNeighbor]) {
 			fs.mkdirSync(folder, { recursive: true });
 			fs.mkdirSync(sessionDirForCwd(folder, sessionsRoot), { recursive: true });
@@ -438,6 +441,7 @@ describe("worktree session directories", () => {
 
 		const listing = await worktreeSessionListing(target, dir);
 		expect(listing.dirs).toContain(bucket);
+		expect(listing.dirs).toContain(misfiledBucket);
 		const neighborFile = path.join(sessionDirForCwd(unregisteredNeighbor, sessionsRoot), "session_neighbor.jsonl");
 		const unrelatedFile = path.join(sessionDirForCwd(unrelated, sessionsRoot), "session_unrelated.jsonl");
 		expect(listing.accept(neighborFile, unregisteredNeighbor)).toBe(false);
@@ -453,6 +457,7 @@ describe("worktree session directories", () => {
 		try {
 			for (const [id, file, cwd] of [
 				["matching", matchingSession.path, matching],
+				["misfiled", path.join(misfiledBucket, "session_misfiled.jsonl"), matching],
 				["colliding", collidingSession.path, colliding],
 				["neighbor", neighborFile, unregisteredNeighbor],
 				["unrelated", unrelatedFile, unrelated],

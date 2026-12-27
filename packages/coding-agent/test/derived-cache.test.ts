@@ -6,6 +6,7 @@ import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { JudgmentCache } from "../src/judgment/cache";
 import { StartupCache } from "../src/modes/interactive/startup-cache";
+import { DerivedCache } from "../src/utils/derived-cache";
 
 it("opens a persistent composer cache when the primary directory cannot be created", async () => {
 	await using dir = await TempDir.create();
@@ -22,6 +23,32 @@ it("opens a persistent composer cache when the primary directory cannot be creat
 		const reopened = StartupCache.open(fallback);
 		expect(reopened.read("/project").appearance).toBe("light");
 		reopened.close();
+	} finally {
+		redirect.mockRestore();
+	}
+});
+
+it("retries a safe cache write on the persistent store when the active store becomes read-only", () => {
+	using dir = TempDir.createSync();
+	const primary = dir.join("shared.db");
+	const fallback = dir.join("personal.db");
+	const redirect = vi
+		.spyOn(dirs, "intranetFallbackPath")
+		.mockImplementation(file => (file === primary ? fallback : undefined));
+	try {
+		const cache = new DerivedCache(primary, file => {
+			const db = new Database(file);
+			db.run("CREATE TABLE IF NOT EXISTS artifacts (name TEXT NOT NULL)");
+			return db;
+		});
+		try {
+			cache.run(db => db.run("INSERT INTO artifacts VALUES (?)", ["shared entry"]));
+			cache.run(db => db.run("PRAGMA query_only = ON"));
+			cache.run(db => db.run("INSERT INTO artifacts VALUES (?)", ["personal entry"]));
+			expect(cache.run(db => db.query("SELECT name FROM artifacts").all())).toEqual([{ name: "personal entry" }]);
+		} finally {
+			cache.close();
+		}
 	} finally {
 		redirect.mockRestore();
 	}

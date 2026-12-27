@@ -113,6 +113,7 @@ describe("reviewTaskGoal", () => {
 		],
 		["a truncated continuation", '{"kind":"continue","message":"half', undefined],
 		["an unbalanced extra object", '{"kind":"pass"} {', undefined],
+		["a balanced but invalid pass object", 'Verdict: {"kind":"pass",}', undefined],
 		["prose around an unknown kind", 'Here: {"kind":"done"}', undefined],
 		["an array", '[{"kind":"pass"}]', undefined],
 		["an array before a verdict", '[{"kind":"continue","message":"x"}] {"kind":"pass"}', undefined],
@@ -234,6 +235,28 @@ describe("reviewTaskGoal", () => {
 			expect(signal?.aborted).toBe(true);
 		} finally {
 			completion.resolve(createAssistantMessage('{"kind":"pass"}'));
+		}
+	});
+
+	it("times out a reviewer that never returns a verdict", async () => {
+		const started = Promise.withResolvers<AbortSignal | undefined>();
+		const completion = Promise.withResolvers<AssistantMessage>();
+		spyOn(agentCore, "instrumentedCompleteSimple").mockImplementation((_model, _context, options) => {
+			started.resolve(options?.signal);
+			return completion.promise;
+		});
+
+		vi.useFakeTimers();
+		try {
+			const verdict = review(FINAL_REPLY);
+			const signal = await started.promise;
+			vi.advanceTimersByTime(30_000);
+
+			expect(signal?.aborted).toBe(true);
+			expect(await verdict).toBeUndefined();
+		} finally {
+			completion.resolve(createAssistantMessage('{"kind":"pass"}'));
+			vi.useRealTimers();
 		}
 	});
 

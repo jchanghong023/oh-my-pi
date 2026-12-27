@@ -18,7 +18,7 @@ function start(signal: AbortSignal, messages: string[]) {
 }
 
 it.skipIf(process.platform !== "linux")(
-	"waits through removal and repeats the notice for an identical replacement",
+	"waits through unusable publications and repeats the restart notice for an identical replacement",
 	async () => {
 		await using dir = await TempDir.create("omp-notice-");
 		const file = dir.join("omp");
@@ -26,9 +26,15 @@ it.skipIf(process.platform !== "linux")(
 		await fs.writeFile(file, "same bytes", { mode: 0o755 });
 		await fs.link(file, running);
 		const stat = fs.stat;
+		let canReadPublication = true;
 		const lookup = vi.spyOn(fs, "stat").mockImplementation(((...args: Parameters<typeof fs.stat>) => {
 			if (args[0] === "/proc/self/exe") args[0] = running;
-			else args[0] = file;
+			else {
+				if (!canReadPublication) {
+					return Promise.reject(Object.assign(new Error("Permission denied"), { code: "EACCES" }));
+				}
+				args[0] = file;
+			}
 			return stat(...args);
 		}) as typeof fs.stat);
 		const controller = new AbortController();
@@ -38,15 +44,36 @@ it.skipIf(process.platform !== "linux")(
 			expect(lookup).not.toHaveBeenCalled();
 			await tick();
 			expect(messages).toHaveLength(0);
+			const unavailable = "⚠ OMP 程序文件暂不可用，请暂勿退出，等待更新完成。";
 			await fs.unlink(file);
 			await tick();
-			expect(messages[0]).toContain("暂勿退出");
+			expect(messages.splice(0)).toEqual([unavailable]);
+
+			await fs.mkdir(file);
+			await fs.chmod(file, 0o755);
+			await tick();
+			expect(messages.splice(0)).toEqual([unavailable]);
+
+			await fs.rmdir(file);
+			await fs.writeFile(file, "");
+			await fs.chmod(file, 0o755);
+			await tick();
+			expect(messages.splice(0)).toEqual([unavailable]);
+
 			await fs.copyFile(running, file);
+			await fs.chmod(file, 0o644);
+			await tick();
+			expect(messages.splice(0)).toEqual([unavailable]);
+
+			await fs.chmod(file, 0o755);
+			canReadPublication = false;
+			await tick();
+			expect(messages).toEqual([]);
+			canReadPublication = true;
 			await tick();
 			await tick();
-			expect(messages).toHaveLength(3);
-			expect(messages[1]).toContain("/resume");
-			expect(messages[2]).toBe(messages[1]);
+			expect(messages).toEqual([expect.stringContaining("/resume"), expect.stringContaining("请尽快重启")]);
+			expect(messages[1]).toBe(messages[0]);
 		} finally {
 			controller.abort();
 		}

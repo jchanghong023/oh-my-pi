@@ -14,7 +14,6 @@ import { MATCH_TIER, UnifiedMentionEngine } from "../../src/autocomplete/mention
 import { PromptActionAutocompleteProvider } from "../../src/autocomplete/prompt-actions";
 import { buildHotkeysMarkdown, hotkeyGroups } from "../../src/ui/keys/hotkeys";
 import { createInputContext, type InputContextOptions } from "../helpers/tcodingagen16";
-import { key } from "../ui/composer/harness";
 
 function wired(options: InputContextOptions = {}) {
 	const t = createInputContext(options);
@@ -24,28 +23,20 @@ function wired(options: InputContextOptions = {}) {
 }
 
 describe("explicit keybindings outrank default chords", () => {
-	it("lets a user bind Plan onto the default thinking chord", () => {
-		const manager = KeybindingsManager.inMemory({ "app.plan.toggle": "alt+e" });
-		const altE = key("\x1be");
-		expect(manager.matches(altE, "app.plan.toggle")).toBe(true);
-		expect(manager.matches(altE, "app.thinking.cycle")).toBe(false);
-		expect(manager.keysFor("app.thinking.cycle")).not.toContain("alt+e");
-
-		const t = wired({ keys: { "app.plan.toggle": "alt+e" } });
+	it.each([
+		["app.plan.toggle", "alt+e", "app.thinking.cycle"],
+		["app.thinking.cycle", "shift+tab", "app.plan.toggle"],
+	] as const)("runs only explicit %s when %s is the default for %s", (explicit, chord, displaced) => {
+		const t = wired({ keys: { [explicit]: chord } });
 		const cycle = vi.fn();
 		Object.assign(t.session, { cycleThinkingLevel: cycle });
-		expect(t.press("alt+e")).toBe("composer");
-		expect(t.fn.handlePlanModeCommand).toHaveBeenCalledTimes(1);
-		expect(cycle).not.toHaveBeenCalled();
-	});
+		const actions = { "app.plan.toggle": t.fn.handlePlanModeCommand, "app.thinking.cycle": cycle };
 
-	it("lets a user bind the thinking cycle onto Plan's default chord", () => {
-		const t = wired({ keys: { "app.thinking.cycle": "shift+tab" } });
-		const cycle = vi.fn();
-		Object.assign(t.session, { cycleThinkingLevel: cycle });
-		expect(t.press("shift+tab")).toBe("composer");
-		expect(cycle).toHaveBeenCalledTimes(1);
-		expect(t.fn.handlePlanModeCommand).not.toHaveBeenCalled();
+		t.press(chord);
+
+		expect(actions[explicit]).toHaveBeenCalledTimes(1);
+		expect(actions[displaced]).not.toHaveBeenCalled();
+		expect(t.ctx.keybindings.keysFor(displaced)).not.toContain(chord);
 	});
 
 	it("shows the resolved bindings when an existing F4 retry displaces the compact tool records shortcut", () => {

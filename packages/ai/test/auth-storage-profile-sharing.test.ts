@@ -112,6 +112,23 @@ test("named profiles share model logins, not old local keys, colliding limits or
 		}
 	}));
 
+test("limit snapshots identify the blocked shared login only in the profile that reached its limit", () =>
+	profiles(async open => {
+		const work = await open("work");
+		await work.credentials.set(go, [key("A"), key("B")]);
+		const home = await open("home");
+		const ids = work.credentials.list(go).map(row => row.id);
+		const block = {
+			credentialId: ids[1]!,
+			providerKey: `${go}:api_key`,
+			blockScope: "",
+			blockedUntilMs: Date.now() + hour,
+		};
+		work.blocks.upsert(block);
+		expect(work.blocks.list(ids)).toEqual([expect.objectContaining(block)]);
+		expect(home.blocks.list(ids)).toEqual([]);
+	}));
+
 test("rotating a limited key does not change another profile's session, limits or usage cache", () =>
 	profiles(async open => {
 		const work = await open("work");
@@ -153,6 +170,8 @@ test("rotating a limited key does not change another profile's session, limits o
 			const reports = await auth.usage.reports({ provider: "deepseek" });
 			expect(reports?.[0]?.limits[0]?.amount.usedFraction).toBe(usedFraction);
 		}
+		expect(work.usage.history({ provider: "deepseek" }).map(entry => entry.usedFraction)).toEqual([0.9]);
+		expect(home.usage.history({ provider: "deepseek" }).map(entry => entry.usedFraction)).toEqual([0.05]);
 	}));
 
 test("a late OAuth refresh cannot undo another profile's logout or hide its next update", () =>

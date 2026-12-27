@@ -215,6 +215,39 @@ it("rejects requirements creation through redirected docs even when areq does no
 	await expect(fs.access(redirectedRoot)).rejects.toHaveProperty("code", "ENOENT");
 });
 
+it("keeps Solution writes inside the project when docs/areq is redirected", async () => {
+	await using kit = new LeanSessionKit("@omp-linked-solution-root-");
+	const cwd = kit.dir.join("project");
+	const docs = path.join(cwd, "docs");
+	const outside = kit.dir.join("outside", "areq");
+	const dependencies = "docs/areq/IR-1/sr-dependencies.json";
+	const redirectedFile = path.join(outside, "IR-1", "sr-dependencies.json");
+	await fs.mkdir(docs, { recursive: true });
+	await Bun.$`git init -q`.cwd(cwd).quiet();
+	await fs.mkdir(path.dirname(redirectedFile), { recursive: true });
+	await fs.writeFile(redirectedFile, before);
+	await fs.symlink(outside, path.join(docs, "areq"), process.platform === "win32" ? "junction" : "dir");
+
+	const session = await kit.start({
+		cwd,
+		hasUI: false,
+		settings: Settings.isolated({ "tools.approvalMode": "yolo", "edit.mode": "apply_patch" }),
+		toolNames: ["read", "write", "edit"],
+	});
+	session.setVibeModeState({ enabled: true, workModeId: "solution" });
+	await session.activateVibeTools(["read"], "solution");
+	const write = session.getToolByName("write")!;
+	const edit = session.getToolByName("edit")!;
+
+	await expect(write.execute("deny-redirected-write", { path: dependencies, content: after })).rejects.toThrow(
+		solutionRefusal,
+	);
+	await expect(
+		edit.execute("deny-redirected-edit", { input: patch([dependencies, before.trim(), after.trim()]) }),
+	).rejects.toThrow(solutionRefusal);
+	expect(await fs.readFile(redirectedFile, "utf8")).toBe(before);
+});
+
 it("checks where native shortened paths recover before applying a requirements patch", async () => {
 	await using kit = new LeanSessionKit("@omp-recovered-requirements-");
 	const draft = kit.dir.join(relativeTarget);

@@ -8,7 +8,7 @@ import { IpcConnection, IpcServer, Process } from "@oh-my-pi/pi-natives";
 import * as utils from "@oh-my-pi/pi-utils";
 import { procmgr, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
-import { SESSION_LEASES_CAPABILITY } from "../../src/session/move-control";
+import { SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND } from "../../src/session/move-control";
 import { sessionDirForCwd } from "../../src/session/session-paths";
 import { daemonBuildId } from "../../src/daemon/build";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
@@ -512,6 +512,31 @@ describe("daemon client", () => {
 		} finally {
 			for (const child of children) child.kill("SIGKILL");
 			await Promise.all(children.map(child => child.exited));
+		}
+	});
+
+	it("uses the parent-resolved endpoint to reject a conflicting session lease", async () => {
+		const owner = await client();
+		const claim = { profile: path.join(harness.dir, "sessions"), key: "session:shared" };
+		expect(await owner.call(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
+
+		const savedDefault = process.env[DAEMON_DEFAULT_DIR_ENV];
+		delete process.env[DAEMON_DIR_ENV];
+		process.env[DAEMON_DEFAULT_DIR_ENV] = harness.dir;
+		try {
+			// A separately connected client inherited the resolved endpoint rather than the explicit override.
+			const contender = await probeDaemon({ capability: SESSION_LEASES_CAPABILITY });
+			try {
+				expect(await contender?.call(SESSION_LEASES_KIND, "claim", claim)).toBe(false);
+				await owner.call(SESSION_LEASES_KIND, "release", claim);
+				expect(await contender?.call(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
+			} finally {
+				contender?.close();
+			}
+		} finally {
+			process.env[DAEMON_DIR_ENV] = harness.dir;
+			if (savedDefault === undefined) delete process.env[DAEMON_DEFAULT_DIR_ENV];
+			else process.env[DAEMON_DEFAULT_DIR_ENV] = savedDefault;
 		}
 	});
 

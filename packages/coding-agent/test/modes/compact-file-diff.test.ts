@@ -375,6 +375,25 @@ describe("CompactFileDiff live rendering", () => {
 		expect(text(live)).not.toMatch(/first\.ts|second\.ts|ineffective\.ts/);
 	});
 
+	it("keeps the preview expanded but returns to the first line when a new batch replaces a scrolled batch", () => {
+		initTheme();
+		const diff = makeDiff(() => 4);
+		const changes = `@@ -1 +1,20 @@\n-old\n${Array.from({ length: 20 }, (_, i) => `+line ${i + 1}\n`).join("")}`;
+		deliver(diff, editEvent("old", "old-batch.ts", changes));
+		diff.toggle();
+		expect(text(diff)).toContain("old-batch.ts · 1/1 · 1–");
+		diff.handleKey("end");
+		expect(text(diff)).toContain("line 20");
+
+		deliver(diff, { type: "tool_execution_start", toolCallId: "search", toolName: "grep", args: {} });
+		expect(text(diff)).toContain("line 20");
+		deliver(diff, editEvent("new", "new-batch.ts", changes));
+
+		const preview = text(diff);
+		expect(preview).toContain("new-batch.ts · 1/1 · 1–");
+		expect(preview).not.toContain("old-batch.ts");
+	});
+
 	it("uses declared order for parallel edits and restores only the latest batch including unpersisted results", () => {
 		initTheme();
 		const messages: AgentMessage[] = [{ role: "user", content: "Edit, search, then edit again", timestamp: 1 }];

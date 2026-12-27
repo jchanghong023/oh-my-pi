@@ -73,6 +73,22 @@ describe("isSttModelCached completeness", () => {
 		}
 	});
 
+	it("accepts quantized auto Whisper precision on WASM but requires full precision on CPU", async () => {
+		restoreEnvValue("PI_TINY_DTYPE", "auto");
+		restoreEnvValue("PI_TINY_DEVICE", "wasm");
+		const dir = path.join(cacheDir, WHISPER_BASE_REPO);
+		await touch(path.join(dir, "config.json"));
+		await touch(path.join(dir, "onnx", "encoder_model_quantized.onnx"));
+		await touch(path.join(dir, "onnx", "decoder_model_merged_quantized.onnx"));
+		expect(await downloader.isSttModelCached("whisper-base")).toBe(true);
+
+		restoreEnvValue("PI_TINY_DEVICE", "cpu");
+		expect(await downloader.isSttModelCached("whisper-base")).toBe(false);
+		await touch(path.join(dir, "onnx", "encoder_model.onnx"));
+		await touch(path.join(dir, "onnx", "decoder_model_merged.onnx"));
+		expect(await downloader.isSttModelCached("whisper-base")).toBe(true);
+	});
+
 	it("uses the configured Whisper precision, with the environment taking precedence", async () => {
 		await Settings.init({ inMemory: true });
 		cfgProvidersTinyModelDtype.set(settings, "fp16");

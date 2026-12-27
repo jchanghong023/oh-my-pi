@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as companyProvider from "@oh-my-pi/pi-coding-agent/config/company-provider";
+import { cfgDisabledProviders } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { loadMnemopiConfig, resolveMnemopiEmbeddingOptions } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
@@ -27,6 +28,16 @@ const ENV_KEYS = [
 ] as const;
 
 type EnvKey = (typeof ENV_KEYS)[number];
+
+const cleanEmbeddingEnv = {
+	MNEMOPI_NO_EMBEDDINGS: undefined,
+	MNEMOPI_EMBEDDING_MODEL: undefined,
+	MNEMOPI_EMBEDDING_API_URL: undefined,
+	MNEMOPI_EMBEDDING_API_KEY: undefined,
+	MNEMOPI_EMBEDDINGS_VIA_API: undefined,
+	MNEMOPI_EMBEDDING_INPUT_TYPE: undefined,
+	MNEMOPI_EMBEDDING_QUERY_PREFIX: undefined,
+};
 
 function snapshotEnv(): Partial<Record<EnvKey, string>> {
 	const snapshot: Partial<Record<EnvKey, string>> = {};
@@ -71,6 +82,27 @@ afterEach(() => {
 });
 
 describe("mnemopi embedding isolation", () => {
+	it("restricts company vectors to the configured gateway and revokes an existing route when disabled", async () => {
+		const embeddings = { baseUrl: "https://vectors.test/v1", apiKey: "vector-key" };
+		using _lane = vi.spyOn(companyProvider, "isCompanyLaneActive").mockReturnValue(true);
+		using _snapshot = vi.spyOn(companyProvider, "getCompanyConfig").mockReturnValue({
+			baseUrl: "https://chat.test",
+			token: "chat-key",
+			embeddings,
+		});
+		await withEnv(cleanEmbeddingEnv, () => {
+			const settings = settingsFor({ "memory.backend": "mnemopi" });
+			const policy = resolveMnemopiEmbeddingOptions(settings).embeddings;
+			if (!policy) throw new Error("Expected a company embedding route");
+			expect(policy.allowRemote?.(embeddings.baseUrl)).toBe(true);
+			expect(policy.allowRemote?.(`${embeddings.baseUrl}/other`)).toBe(false);
+			expect(policy.requestRedirect?.()).toBe("error");
+			cfgDisabledProviders.set(settings, ["company"]);
+			expect(policy.allowRemote?.(embeddings.baseUrl)).toBe(false);
+			expect(resolveMnemopiEmbeddingOptions(settings).embeddingApiKey).toBeUndefined();
+		});
+	});
+
 	it("fork regression: uses independent company vector credentials, caps overload retries, and honors explicit routes", async () => {
 		const lane = vi.spyOn(companyProvider, "isCompanyLaneActive").mockReturnValue(true);
 		const chat = { baseUrl: "http://company-chat.test", token: "chat-key" };
@@ -79,13 +111,7 @@ describe("mnemopi embedding isolation", () => {
 		try {
 			await withEnv(
 				{
-					MNEMOPI_NO_EMBEDDINGS: undefined,
-					MNEMOPI_EMBEDDING_MODEL: undefined,
-					MNEMOPI_EMBEDDING_API_URL: undefined,
-					MNEMOPI_EMBEDDING_API_KEY: undefined,
-					MNEMOPI_EMBEDDINGS_VIA_API: undefined,
-					MNEMOPI_EMBEDDING_INPUT_TYPE: undefined,
-					MNEMOPI_EMBEDDING_QUERY_PREFIX: undefined,
+					...cleanEmbeddingEnv,
 					OPENAI_API_KEY: "generic-chat-key",
 				},
 				async () => {
@@ -123,6 +149,12 @@ describe("mnemopi embedding isolation", () => {
 						db.close();
 						transport.mockRestore();
 					}
+					const customUrl = "https://custom-vector.test/v1";
+					const custom = settingsFor({ "memory.backend": "mnemopi", "mnemopi.embeddingApiUrl": customUrl });
+					expect(resolveMnemopiEmbeddingOptions(custom)).toMatchObject({
+						embeddingApiUrl: customUrl,
+						embeddingApiKey: undefined,
+					});
 					await withEnv({ MNEMOPI_EMBEDDING_API_URL: "https://custom-vector.test/openrouter.ai/v1" }, () => {
 						expect(resolveMnemopiEmbeddingOptions(settings)).toMatchObject({
 							embeddingApiUrl: "https://custom-vector.test/openrouter.ai/v1",
@@ -177,54 +209,43 @@ describe("mnemopi embedding isolation", () => {
 			const vectorBase = `http://127.0.0.1:${server.port}/v1`;
 			try {
 				await Promise.all([loadMnemopi(), loadMnemopiCore()]);
-				await withEnv(
-					{
-						MNEMOPI_NO_EMBEDDINGS: undefined,
-						MNEMOPI_EMBEDDING_MODEL: undefined,
-						MNEMOPI_EMBEDDING_API_URL: undefined,
-						MNEMOPI_EMBEDDING_API_KEY: undefined,
-						MNEMOPI_EMBEDDINGS_VIA_API: undefined,
-						MNEMOPI_EMBEDDING_INPUT_TYPE: undefined,
-						MNEMOPI_EMBEDDING_QUERY_PREFIX: undefined,
-					},
-					async () => {
-						snapshot.mockReturnValue({
-							...chat,
-							embeddings: { baseUrl: vectorBase, apiKey: "company-vector-key" },
-						});
-						const config = loadMnemopiConfig(settings, dir.path());
-						expect(config.providerOptions.embeddingApiUrl).toBe(vectorBase);
-						// The store worker asks these policy checks synchronously; production marks
-						// them `rpcSync` when it resolves the provider options.
-						const policy = config.providerOptions.embeddings;
-						if (policy !== undefined && policy !== false) {
-							policy.batchSize = batchSize;
-							if (policy.allowRemote) policy.allowRemote = rpcSync(policy.allowRemote);
-							if (policy.requestRedirect) policy.requestRedirect = rpcSync(policy.requestRedirect);
-						}
-						const opened = new MnemopiSessionState({
+				await withEnv(cleanEmbeddingEnv, async () => {
+					snapshot.mockReturnValue({
+						...chat,
+						embeddings: { baseUrl: vectorBase, apiKey: "company-vector-key" },
+					});
+					const config = loadMnemopiConfig(settings, dir.path());
+					expect(config.providerOptions.embeddingApiUrl).toBe(vectorBase);
+					// The store worker asks these policy checks synchronously; production marks
+					// them `rpcSync` when it resolves the provider options.
+					const policy = config.providerOptions.embeddings;
+					if (policy !== undefined && policy !== false) {
+						policy.batchSize = batchSize;
+						if (policy.allowRemote) policy.allowRemote = rpcSync(policy.allowRemote);
+						if (policy.requestRedirect) policy.requestRedirect = rpcSync(policy.requestRedirect);
+					}
+					const opened = new MnemopiSessionState({
+						sessionId: sessionManager.getSessionId(),
+						config,
+						session: {
 							sessionId: sessionManager.getSessionId(),
-							config,
-							session: {
-								sessionId: sessionManager.getSessionId(),
-								settings,
-								sessionManager,
-								modelRegistry: {
-									getApiKeyForProvider: async () => undefined,
-									resolver: () => async () => undefined,
-								},
-								emitNotice: () => {},
-								getHindsightSessionState: () => undefined,
-								subscribe: () => () => {},
-							} as never,
-						});
-						state = opened;
-						// A manual recall reads the project and shared banks under
-						// `per-project-tagged`, and the shared bank also gets a broadened
-						// fallback query.
-						await opened.recallResultsScoped("project alpha espresso launch checklist");
-					},
-				);
+							settings,
+							sessionManager,
+							modelRegistry: {
+								getApiKeyForProvider: async () => undefined,
+								resolver: () => async () => undefined,
+							},
+							emitNotice: () => {},
+							getHindsightSessionState: () => undefined,
+							subscribe: () => () => {},
+						} as never,
+					});
+					state = opened;
+					// A manual recall reads the project and shared banks under
+					// `per-project-tagged`, and the shared bank also gets a broadened
+					// fallback query.
+					await opened.recallResultsScoped("project alpha espresso launch checklist");
+				});
 				// One recall spends at most four attempts: a single request for both texts
 				// (batch size 64), or one successful part plus the remaining budget for the
 				// second part (batch size 1) — never two full retry chains.
@@ -255,10 +276,7 @@ describe("mnemopi embedding isolation", () => {
 			await withEnv(
 				{
 					NODE_ENV: "test",
-					MNEMOPI_NO_EMBEDDINGS: undefined,
-					MNEMOPI_EMBEDDING_MODEL: undefined,
-					MNEMOPI_EMBEDDING_API_URL: undefined,
-					MNEMOPI_EMBEDDING_API_KEY: undefined,
+					...cleanEmbeddingEnv,
 					OPENROUTER_BASE_URL: chat.url.toString().replace(/\/+$/, ""),
 					OPENROUTER_API_KEY: "sk-or-chat",
 					OPENAI_API_KEY: "sk-openai-chat",

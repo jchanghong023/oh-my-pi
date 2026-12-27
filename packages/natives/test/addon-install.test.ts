@@ -68,3 +68,25 @@ it("preserves recovery copies through failure and only sweeps the reinstalled va
 	await expect(fs.stat(recoveryPath)).rejects.toMatchObject({ code: "ENOENT" });
 	await expect(fs.readFile(otherBackup, "utf8")).resolves.toBe("baseline recovery addon");
 }, 10_000);
+
+it("leaves recovery copies created by another build during publication", async () => {
+	const dir = tempDir();
+	const dest = path.join(dir, "pi_natives.win32-x64-modern.node");
+	const previousBackup = `${dest}.old.123.456`;
+	const concurrentBackup = `${dest}.old.234.567`;
+	const src = path.join(dir, "built-addon.node");
+	await fs.writeFile(src, "new addon");
+	await fs.writeFile(previousBackup, "previous build's recovery addon");
+
+	await installBinary(src, dest, {
+		platform: "win32",
+		async rename(from, to) {
+			await fs.writeFile(concurrentBackup, "another build's recovery addon");
+			await fs.rename(from, to);
+		},
+	});
+
+	await expect(fs.readFile(dest, "utf8")).resolves.toBe("new addon");
+	await expect(fs.stat(previousBackup)).rejects.toMatchObject({ code: "ENOENT" });
+	await expect(fs.readFile(concurrentBackup, "utf8")).resolves.toBe("another build's recovery addon");
+});

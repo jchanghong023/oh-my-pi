@@ -425,6 +425,57 @@ describe("CompactDock six-row content", () => {
 		).toEqual(["bg"]);
 	});
 
+	it("restores the named wait target when switching to compact after the wait started", () => {
+		const watched = { ...job("reader"), type: "task" as const, label: "Read implementation" };
+		const unrelated = { ...job("unrelated"), type: "task" as const };
+		const call: ToolCall = { type: "toolCall", id: "active-wait", name: "wait", arguments: {} };
+		const { dock, context } = makeDock({
+			runActive: true,
+			jobs: () => snapshot([unrelated, watched, job("shell")]),
+			messages: [{ ...assistant, content: [call], stopReason: "toolUse" }],
+		});
+		dock.setActive(false);
+		context.setToolActivity("detailed");
+		context.viewSession.agent.state.pendingToolCalls.add(call.id);
+		Object.assign(context.viewSession, {
+			activeToolExecutionUpdates: () => [
+				{
+					type: "tool_execution_update",
+					toolCallId: call.id,
+					toolName: call.name,
+					args: call.arguments,
+					partialResult: { content: [], details: { op: "wait", jobs: [{ ...watched, durationMs: 1 }] } },
+				},
+			],
+		});
+
+		context.setToolActivity("compact");
+		dock.setActive(true);
+
+		const rows = dock.render(120);
+		expect(rows.find(row => row.tag === "omp")?.text).toBe("等待 1 个子代理");
+		expect(rows.filter(row => row.tag === "wait").map(row => row.text)).toEqual([
+			expect.stringContaining("#reader · Read implementation"),
+		]);
+		expect(rows.filter(row => row.tag === "bg").map(row => row.text)).toEqual([expect.stringContaining("#shell")]);
+		dock.setActive(false);
+	});
+
+	it("stops showing a vanished background job without inventing a terminal result", () => {
+		let jobs = snapshot([job("vanished"), job("still-running")]);
+		const { dock } = makeDock({ runActive: true, jobs: () => jobs });
+		const labels = () =>
+			dock
+				.render(120)
+				.filter(row => row.tag !== "omp" && row.tag !== "think")
+				.map(row => row.text);
+		expect(labels()).toEqual([expect.stringContaining("#vanished"), expect.stringContaining("#still-running")]);
+
+		// A later snapshot need not contain the outcome (for example, if it has already aged out).
+		jobs = snapshot([job("still-running")]);
+		expect(labels()).toEqual([expect.stringContaining("#still-running")]);
+	});
+
 	it("fills the remaining job slots with the current tool and its frozen predecessors", () => {
 		const { dock, context } = makeDock({
 			runActive: true,

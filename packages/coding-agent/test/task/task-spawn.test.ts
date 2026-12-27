@@ -564,6 +564,44 @@ describe("task spawn routing", () => {
 		}
 	});
 
+	it("/maxconcurrency reset to a lower limit lets active jobs finish before dispatching the queue", async () => {
+		const runs = mockGatedRuns();
+		const { manager, session, spawn } = await setup({ "task.maxConcurrency": 1 });
+		const commandSession = {
+			settings: session.settings,
+			asyncJobManager: manager,
+			taskConcurrencyOverride: undefined as number | undefined,
+		};
+		manager.getTaskConcurrencyOverride = () => commandSession.taskConcurrencyOverride;
+		const ctx = { session: commandSession, showStatus() {} } as unknown as InteractiveModeContext;
+		const run = (arg: string) => executeBuiltinSlashCommand(`/maxconcurrency ${arg}`, { ctx, draftDetached: true });
+
+		try {
+			await run("2");
+			const first = await spawn("First");
+			const second = await spawn("Second");
+			await pollUntil(() => runs.started.length === 2);
+			const third = await spawn("Third");
+			expect(third.queued).toBe(true);
+
+			await run("reset");
+			expect([first.status, second.status]).toEqual(["running", "running"]);
+			runs.release("First");
+			await first.promise;
+			expect(third.queued).toBe(true);
+
+			runs.release("Second");
+			await pollUntil(() => runs.started.includes("Third"));
+			expect(second.status).toBe("completed");
+			runs.release("Third");
+			await third.promise;
+			expect([first.status, third.status]).toEqual(["completed", "completed"]);
+		} finally {
+			for (const id of ["First", "Second", "Third"]) runs.release(id);
+			await manager.waitForAll();
+		}
+	});
+
 	it("resizes a derived task queue using the live root limit instead of the child's settings", async () => {
 		const runs = mockGatedRuns();
 		const { manager, spawn } = await setup({ "task.maxConcurrency": 2 }, { getAgentId: () => "Child" });

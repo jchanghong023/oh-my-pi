@@ -595,7 +595,22 @@ it("reuses healthy FTPS sessions and protects slow transfers, timeouts and shutd
 		expect(stages.at(-1)).toBe("persist");
 		expect(commands.filter(verb => verb.startsWith("DELE "))).toHaveLength(3);
 		expect(controls[2].destroyed).toBe(true);
-		await poll();
+
+		const saving = Promise.withResolvers<void>();
+		const persisted = Promise.withResolvers<void>();
+		const retry = collect(abort.signal, async bytes => {
+			saving.resolve();
+			await persisted.promise;
+			saved.push(bytes.toString());
+		});
+		try {
+			await saving.promise;
+			await scheduler.yield();
+			expect(commands.at(-1)).toBe(`RETR ${a}`);
+		} finally {
+			persisted.resolve();
+			await retry;
+		}
 		expect(commands.at(-1)).toBe(`DELE ${a}`);
 		const deletes = () => commands.filter(verb => verb.startsWith("DELE ")).length;
 		const previousDeletes = deletes();

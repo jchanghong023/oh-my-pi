@@ -340,7 +340,13 @@ describe("WeLink main chat", () => {
 		vi.spyOn(history, "clientPid").mockResolvedValue("123");
 		const send = mockChatHistory(h.dir, []);
 		await h.mode.init({ suppressWelcomeIntro: true });
-		await withEnv({ WELINK_DB_KEY: "test" }, () => startYellowChat(h.mode));
+		await withEnv(
+			{ WELINK_DB_KEY: "synthetic-key", weLink_Db_Key: "synthetic-key", WELINK_TEST_MARKER: "keep" },
+			async () => {
+				await startYellowChat(h.mode);
+				expect(process.env.WELINK_DB_KEY).toBe("synthetic-key");
+			},
+		);
 		for (const state of ["off", "on", "off", "on"]) {
 			h.mode.yellowChat!.command(state);
 			await h.session.prompt("start");
@@ -348,7 +354,37 @@ describe("WeLink main chat", () => {
 		}
 		await h.term.waitFor(() => send.mock.calls.some(call => call[3] === "last"));
 		expect(send.mock.calls.map(call => call[3])).toEqual(["first", "last"]);
+		for (const [, env] of send.mock.calls) {
+			expect(env.WELINK_TEST_MARKER).toBe("keep");
+			expect(Object.keys(env).some(key => key.toUpperCase() === "WELINK_DB_KEY")).toBe(false);
+		}
 	});
+
+	it("resumes intake without replaying a failed reply", async () => {
+		const mock = createMockModel({
+			responses: [{ content: ["First answer"] }, { content: ["Next answer"] }],
+		});
+		h.session.agent.streamFn = mock.stream;
+		const texts: string[] = [];
+		vi.spyOn(history, "clientPid").mockResolvedValue("123");
+		const send = mockChatHistory(h.dir, texts).mockResolvedValueOnce("timeout");
+		await h.mode.init({ suppressWelcomeIntro: true });
+		const warnings = vi.spyOn(h.mode, "showWarning");
+		await withEnv({ WELINK_DB_KEY: "test" }, () => startYellowChat(h.mode));
+		h.mode.yellowChat!.command("on");
+
+		await h.session.prompt("First question");
+		await h.session.waitForRunEnd();
+		await h.term.waitFor(() => warnings.mock.calls.some(([text]) => text.includes("回复超时")));
+
+		texts.push("Next question, from WeLink");
+		await h.term.waitFor(() => send.mock.calls.some(call => call[3] === "Next answer"), 5000);
+		await h.session.waitForRunEnd();
+		expect(mock.calls).toHaveLength(2);
+		expect(JSON.stringify(mock.calls[1].context.messages)).toContain("Next question, from WeLink");
+		expect(send.mock.calls.map(call => call[3])).toEqual(["First answer", "Next answer"]);
+		expect(warnings.mock.calls.map(([text]) => text)).toContain("WeLink 回复超时，未自动重发");
+	}, 10000);
 
 	it("rejects /new while running and interrupts the active answer with /stop", async () => {
 		const started = Promise.withResolvers<void>();

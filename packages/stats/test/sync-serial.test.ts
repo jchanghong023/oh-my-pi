@@ -147,12 +147,15 @@ describe("stats storage fallback", () => {
 		return { primary, fallback };
 	}
 
-	it("uses the persistent DB and its sync lock when opening the preferred file fails", async () => {
+	it("reads rebuilt activity from the persistent DB even after closing the writer", async () => {
 		const { primary, fallback } = mockFallback();
 		await fs.mkdir(primary, { recursive: true });
 		await writeSessionFile();
 		await syncAllSessions({ workers: 1 });
 		expect(currentDb()?.filename).toBe(fallback);
+		expect(readDailyActivity()?.reduce((sum, point) => sum + point.requests, 0)).toBe(1);
+
+		closeDb();
 		expect(readDailyActivity()?.reduce((sum, point) => sum + point.requests, 0)).toBe(1);
 	});
 

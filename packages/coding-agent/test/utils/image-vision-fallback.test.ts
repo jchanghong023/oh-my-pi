@@ -134,14 +134,15 @@ describe("describeAttachedImagesForTextModel", () => {
 		const original = image(encodeRawPng(new Uint8Array(200 * 200 * 3), 200, 200, 3, 0).toBase64());
 		const settings = Settings.isolated();
 		settings.maxContext = 30_000;
-		const calls: string[] = [];
+		const calls: { data: string; bytes: number; httpOnly?: boolean }[] = [];
 		const complete = (async (_model, context, options) => {
 			const message = context.messages[0];
 			const input = message && Array.isArray(message.content) ? message.content[0] : undefined;
 			if (input?.type !== "image") throw new Error("expected an image in the vision request");
-			calls.push(input.data);
 			const bytes = Buffer.byteLength(JSON.stringify(context));
+			calls.push({ data: input.data, bytes, httpOnly: options?.requestBudget?.httpOnly });
 			if (bytes > REQUEST_BODY_LIMIT && options?.requestBudget) {
+				options.requestBudget.httpOnly = true;
 				options.requestBudget.rejected = { bytes, incremental: false };
 				return assistantMessage([], { stopReason: "error", errorMessage: REQUEST_SIZE_EXCEEDED });
 			}
@@ -153,10 +154,27 @@ describe("describeAttachedImagesForTextModel", () => {
 			makeDeps([textModel, visionModel], complete, settings),
 		);
 		expect(calls).toHaveLength(2);
-		expect(calls[0]).toBe(original.data);
-		expect((await new Bun.Image(Buffer.from(calls[1]!, "base64")).metadata()).width).toBe(200);
+		expect(calls[0]!.data).toBe(original.data);
+		expect(calls[1]!.httpOnly).toBe(true);
+		expect(calls[1]!.bytes).toBeLessThanOrEqual(REQUEST_BODY_LIMIT);
+		expect((await new Bun.Image(Buffer.from(calls[1]!.data, "base64")).metadata()).width).toBe(200);
 		expect(block!.text).toContain("A black square.");
 		expect(await savedImage(block!.text)).toBe(original.data);
+	});
+
+	it("does not resend a bounded image on an authentication failure and keeps the original available", async () => {
+		const settings = Settings.isolated();
+		settings.maxContext = 30_000;
+		const complete = vi.fn(async () =>
+			assistantMessage([], { stopReason: "error", errorMessage: "401 Unauthorized" }),
+		);
+		const [block] = await describeAttachedImagesForTextModel(
+			[TINY],
+			makeDeps([textModel, visionModel], complete, settings),
+		);
+		expect(complete).toHaveBeenCalledTimes(1);
+		expect(block!.text).toContain("Image description unavailable");
+		expect(await savedImage(block!.text)).toBe(TINY_PNG_BASE64);
 	});
 
 	it("counts each description against the session's cost cap and describes nothing at it", async () => {

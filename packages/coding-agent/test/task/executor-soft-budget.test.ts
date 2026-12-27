@@ -357,7 +357,12 @@ describe("runSubprocess soft request budget", () => {
 					};
 				}
 				if ((request >= 5 && request <= 10) || request === 14) return forbidden;
-				if (request >= 15) return { content: [report] };
+				if (request === 15) {
+					return {
+						content: [report, { type: "toolCall", name: "read", arguments: { path: unexecutedFile } }],
+					};
+				}
+				if (request > 15) return { content: ["Unexpected request after the final report."] };
 				return { content: [{ type: "toolCall", name: "read", arguments: { path: inputFile } }] };
 			},
 		});
@@ -398,6 +403,7 @@ describe("runSubprocess soft request budget", () => {
 			expect(calls[11]?.noticed).toBe(true);
 			expect(send.mock.calls.filter(([text]) => text === notice)).toHaveLength(1);
 			expect(calls.slice(0, 13).map(call => call.tools)).toEqual(Array.from({ length: 13 }, () => ["read"]));
+			// Exactly two report requests: the failed attempt and its recovery, despite the tool call in the reply.
 			expect(calls.slice(13)).toEqual([
 				{ tools: [], noticed: true, hasEvidence: true },
 				{ tools: [], noticed: true, hasEvidence: true },
@@ -409,6 +415,25 @@ describe("runSubprocess soft request budget", () => {
 			stopReading();
 			unregisterCustomApis(source);
 		}
+	});
+
+	it("lets a bundled scan with a zero per-agent budget finish without forced wrap-up", async () => {
+		const output = "Verified the routes and their owners.";
+		const fake = scoutSession((handle, index) => {
+			if (index !== 1) return;
+			for (let request = 1; request < 8 && handle.aborts === 0; request++) {
+				handle.say(assistantText(`exploring ${request}`));
+			}
+			if (handle.aborts === 0) handle.say(assistantText(output));
+		});
+
+		const result = await runScout("UncappedScan", fake, {
+			agent: scanAgent,
+			settings: Settings.isolated({ "task.agentSoftRequestBudget": { scan: 0 } }),
+		});
+
+		expect(result).toMatchObject({ exitCode: 0, requests: 8, output });
+		expect(fake.sentUserMessages).toEqual([]);
 	});
 
 	it("lets a project-defined scan finish beyond the bundled scan limit", async () => {
@@ -888,9 +913,9 @@ describe("runSubprocess soft request budget", () => {
 
 	it.each([
 		{
-			name: "a structured report that fails its schema",
+			name: "valid JSON with a field of the wrong type",
 			schema: { type: "object", properties: { summary: { type: "string" } }, required: ["summary"] },
-			reply: "Found the route.",
+			reply: '{"summary":42}',
 			error: "Final report did not match the requested output schema.",
 		},
 		{

@@ -15,6 +15,22 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { LeanSessionKit } from "../helpers/sdk-lean-session";
 import { resultText, toolSession } from "../helpers/Ucodingagen5";
 
+const notificationSpec = `# Notifications
+
+## Purpose
+
+Report completed background jobs to the user.
+
+## Requirements
+
+### Requirement: Report completion
+The application SHALL notify the user when a job completes.
+
+#### Scenario: Job completed
+- **WHEN** a job completes
+- **THEN** the user receives a notification
+`;
+
 it("exposes a flat object schema accepted by providers that reject root unions", () => {
 	const tool = new OpenSpecTool(toolSession("."));
 	const wire = toolWireSchema(tool);
@@ -55,6 +71,48 @@ it("rejects malformed or surplus direct and model arguments before touching proj
 	}
 	expect(await fs.readdir(project.path())).toEqual([]);
 	expect(await fs.readdir(agent.path())).toEqual([]);
+});
+
+it.each([
+	[
+		{ action: "artifact_path", change: "adjust-alerts", artifact: "specs" },
+		"artifact_path requires a change ID, an artifact ID and a path",
+	],
+	[{ action: "lifecycle" }, "lifecycle requires a hook"],
+] as const)("rejects an incomplete OpenSpec request %j before loading resources", async (args, diagnostic) => {
+	await using project = await TempDir.create("@omp-openspec-incomplete-");
+	await using agent = await TempDir.create("@omp-openspec-incomplete-agent-");
+	const tool = new OpenSpecTool(toolSession(project.path(), { agentDir: agent.path() }));
+	const routed = validateAgentToolArguments(tool, {
+		type: "toolCall",
+		id: "incomplete",
+		name: tool.name,
+		arguments: args,
+	});
+
+	await expect(tool.execute("incomplete", routed)).rejects.toThrow(diagnostic);
+	expect(await fs.readdir(agent.path())).toEqual([]);
+});
+
+it("does not move an existing OpenSpec change when the model sends an empty preview flag", async () => {
+	await using project = await TempDir.create("@omp-openspec-malformed-preview-");
+	await using agent = await TempDir.create("@omp-openspec-malformed-preview-agent-");
+	const tool = new OpenSpecTool(toolSession(project.path(), { agentDir: agent.path() }));
+	const change = "keep-active";
+	expect((await tool.execute("init", { action: "init" })).isError).toBe(false);
+	expect((await tool.execute("seed", { action: "new_change", change })).isError).toBe(false);
+	const draft = project.join(`openspec/changes/${change}/notes.md`);
+	await Bun.write(draft, "Keep this draft in the active change.");
+
+	const routed = validateAgentToolArguments(tool, {
+		type: "toolCall",
+		id: "archive",
+		name: tool.name,
+		arguments: { action: "archive", change, preview: "" },
+	});
+	await expect(tool.execute("archive", routed)).rejects.toThrow("preview cannot be null or empty");
+	expect(await fs.readdir(project.join("openspec/changes/archive"))).toEqual([".gitkeep"]);
+	expect(await Bun.file(draft).text()).toBe("Keep this draft in the active change.");
 });
 
 it("leaves /proposal unclaimed and exposes only native OpenSpec, not openspec_plan", async () => {
@@ -158,6 +216,74 @@ it("protects OpenSpec change and archive targets without prompting for unrelated
 	});
 	await expect(deniedSession.getToolByName("openspec")!.execute("deny", blocked)).rejects.toThrow(
 		'Tool "openspec" is blocked by user policy',
+	);
+});
+
+it("protects nested OpenSpec specification targets without blocking a public sibling", async () => {
+	await using kit = new LeanSessionKit("@omp-openspec-spec-approval-");
+	const setup = new OpenSpecTool(toolSession(kit.dir.path(), { agentDir: kit.dir.path() }));
+	expect((await setup.execute("init", { action: "init" })).isError).toBe(false);
+	const privateId = "platform/internal";
+	const publicId = "platform/public";
+	for (const id of [privateId, publicId]) {
+		await Bun.write(kit.dir.join(`openspec/specs/${id}/spec.md`), notificationSpec);
+	}
+	const session = await kit.start({
+		hasUI: false,
+		settings: Settings.isolated({ "tools.restrictedFolders": [`openspec/specs/${privateId}`] }),
+		toolNames: ["openspec"],
+	});
+	const tool = session.getToolByName("openspec")!;
+	const show = (id: string) => tool.execute(id, { action: "show", kind: "spec", id });
+	expect((await show(publicId)).details).toMatchObject({ markdown: notificationSpec });
+	await expect(show(privateId)).rejects.toThrow("Restricted folder:");
+	await expect(tool.execute("list", { action: "list", kind: "specs" })).rejects.toThrow("Restricted folder:");
+});
+
+it("requires OpenSpec approval to validate a change against protected formal specifications", async () => {
+	await using kit = new LeanSessionKit("@omp-openspec-validate-approval-");
+	const setup = new OpenSpecTool(toolSession(kit.dir.path(), { agentDir: kit.dir.path() }));
+	const change = "adjust-alerts";
+	expect((await setup.execute("init", { action: "init" })).isError).toBe(false);
+	expect((await setup.execute("seed", { action: "new_change", change })).isError).toBe(false);
+	const spec = "specs/alerts/spec.md";
+	await Bun.write(kit.dir.join(`openspec/${spec}`), notificationSpec);
+	await Bun.write(
+		kit.dir.join(`openspec/changes/${change}/${spec}`),
+		notificationSpec
+			.replace("## Requirements", "## MODIFIED Requirements")
+			.replace("a notification", "a desktop notification"),
+	);
+	const args = { action: "validate", kind: "change", id: change };
+	expect((await setup.execute("validate", args)).details).toMatchObject({
+		items: [{ id: change, valid: true }],
+	});
+
+	const session = await kit.start({
+		hasUI: false,
+		settings: Settings.isolated({ "tools.restrictedFolders": ["openspec/specs/alerts"] }),
+		toolNames: ["openspec"],
+	});
+	await expect(session.getToolByName("openspec")!.execute("validate", args)).rejects.toThrow("Restricted folder:");
+});
+
+it("lets OpenSpec return project creation instructions without reading a protected change", async () => {
+	await using kit = new LeanSessionKit("@omp-openspec-instruction-approval-");
+	const setup = new OpenSpecTool(toolSession(kit.dir.path(), { agentDir: kit.dir.path() }));
+	const change = "internal-alerts";
+	expect((await setup.execute("init", { action: "init" })).isError).toBe(false);
+	expect((await setup.execute("seed", { action: "new_change", change })).isError).toBe(false);
+	await Bun.write(kit.dir.join("openspec/config.yaml"), "context: Keep the project context in every new change.\n");
+	const session = await kit.start({
+		hasUI: false,
+		settings: Settings.isolated({ "tools.restrictedFolders": [`openspec/changes/${change}`] }),
+		toolNames: ["openspec"],
+	});
+	const tool = session.getToolByName("openspec")!;
+	const create = await tool.execute("create", { action: "instructions", artifact: "create" });
+	expect(create.details).toMatchObject({ context: "Keep the project context in every new change." });
+	await expect(tool.execute("archive", { action: "instructions", artifact: "archive", change })).rejects.toThrow(
+		"Restricted folder:",
 	);
 });
 

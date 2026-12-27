@@ -1,7 +1,7 @@
 import { expect, it, spyOn } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
-import { selectedCachePath, withCacheFallback, withCacheFallbackSync } from "../src/cache-fallback";
+import { findReadyCachePath, selectedCachePath, withCacheFallback, withCacheFallbackSync } from "../src/cache-fallback";
 import * as dirs from "../src/dirs";
 import * as logger from "../src/logger";
 import { mockSharedMemory, SHM_ROOT } from "./helpers/offline-cache";
@@ -67,6 +67,27 @@ it("notifies once without private details when the first usable path or both wri
 		notify.mockRestore();
 		shm.restore();
 		restoreDirs();
+	}
+});
+
+it("finds a ready personal cache on storage failure but surfaces a corrupt shared cache", async () => {
+	const primary = "shared/ready-cache";
+	const fallback = "personal/ready-cache";
+	const redirect = spyOn(dirs, "intranetFallbackPath").mockImplementation(file =>
+		file === primary ? fallback : undefined,
+	);
+	const probe = (error: Error) => async (file: string) => {
+		if (file === primary) throw error;
+		return file === fallback;
+	};
+	try {
+		await expect(
+			findReadyCachePath(primary, probe(Object.assign(new Error("shared cache unavailable"), { code: "EIO" }))),
+		).resolves.toBe(fallback);
+		const corrupt = Object.assign(new Error("malformed cache"), { code: "SQLITE_CORRUPT" });
+		await expect(findReadyCachePath(primary, probe(corrupt))).rejects.toBe(corrupt);
+	} finally {
+		redirect.mockRestore();
 	}
 });
 

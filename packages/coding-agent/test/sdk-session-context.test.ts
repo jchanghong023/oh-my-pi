@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, Context, UserMessage } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -15,6 +16,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { captureFetchBodies, LeanSessionKit } from "./helpers/sdk-lean-session";
+import { IMAGE_ONE } from "./helpers/tcodingagen23";
+import { toolCall, toolResult } from "./helpers/tcodingagen25";
 
 const MOCK_API_SOURCE = "test/sdk-session-context";
 const CHILD = "Inspector";
@@ -340,6 +343,8 @@ describe("SDK session context and dispatch", () => {
 		}
 		expect(compressor.calls).toHaveLength(1);
 		expect(JSON.stringify(compressor.calls[0]!.context)).toContain(log);
+		expect(compressor.calls[0]!.context.tools ?? []).toEqual([]);
+		expect(JSON.stringify(compressor.calls[0]!.context.messages)).not.toContain("Report the result.");
 		expect(bodies).toHaveLength(3);
 		for (const body of bodies.slice(0, 2)) {
 			expect(Buffer.byteLength(body)).toBeLessThanOrEqual(100_000);
@@ -348,6 +353,123 @@ describe("SDK session context and dispatch", () => {
 			expect(body).not.toContain(log);
 		}
 		expect(bodies[2]).toContain(log);
+	});
+
+	describe("context compressor", () => {
+		async function start(compressor: MockModel) {
+			const model = createMockModel({ id: "main" });
+			vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue([model, compressor]);
+			const options = quietOptions({ modelRoles: { compress: `mock/${compressor.id}` } });
+			options.settings.maxContext = 32_000;
+			return kit.start({ ...options, model });
+		}
+
+		it("carries the earlier tool call summary into a separately summarized failure after a size rejection", async () => {
+			const compressor = createMockModel({
+				id: "summary",
+				responses: [
+					{ stopReason: "error", errorMessage: "413 Request Entity Too Large" },
+					{ content: ["Read attempted on staging."] },
+					{ content: ["Staging file was inaccessible."] },
+				],
+			});
+			const session = await start(compressor);
+			const summary = await compressMessages(session, [
+				toolCall("file-17", "read", { path: "staging.conf" }),
+				toolResult("file-17", "read", "Permission denied", { isError: true }),
+			]);
+			expect(summary).toBe("Staging file was inaccessible.");
+			const [, first, second] = compressor.calls.map(call => JSON.stringify(call.context.messages));
+			expect(first).toContain("staging.conf");
+			expect(first).toContain("file-17");
+			expect(first).not.toContain("Permission denied");
+			expect(second).toContain("Read attempted on staging.");
+			expect(second).toContain("file-17");
+			expect(second).toContain("Permission denied");
+		});
+
+		it("discards the partial summary if the last chunk fails for a non-size reason", async () => {
+			const compressor = createMockModel({
+				id: "summary",
+				responses: [
+					{ stopReason: "error", errorMessage: "413 Request Entity Too Large" },
+					{ content: ["Deployment approved."] },
+					{ stopReason: "error", errorMessage: "401 Unauthorized" },
+				],
+			});
+			const session = await start(compressor);
+			const summary = await compressMessages(session, [
+				createAssistantMessage("Approval received."),
+				{ role: "user", content: "Cancel deployment.", timestamp: 2 },
+			]);
+			expect(JSON.stringify(compressor.calls.at(-1)?.context.messages)).toContain("Deployment approved.");
+			expect(summary).toBeUndefined();
+		});
+
+		it("does not accept a model's tool request as a summary even when it also returns text and stops", async () => {
+			const compressor = createMockModel({
+				id: "summary",
+				handler: {
+					stopReason: "stop",
+					content: ["All set", { type: "toolCall", name: "read", arguments: { path: "private.txt" } }],
+				},
+			});
+			const session = await start(compressor);
+			const summary = await compressMessages(session, [createAssistantMessage("Inspect the logs.")]);
+			expect(compressor.calls).toHaveLength(1);
+			expect(summary).toBeUndefined();
+		});
+
+		it("passes only inline image bytes to a vision summarizer, never the chat's signed URL or file handle", async () => {
+			const compressor = createMockModel({ id: "summary", handler: { content: ["Red marker."] } });
+			compressor.input.push("image");
+			const session = await start(compressor);
+			const image = {
+				...IMAGE_ONE,
+				url: "https://chat.invalid/private?signature=secret",
+				providerFile: { provider: "openai" as const, id: "chat-upload" },
+			};
+			expect(await compressMessages(session, [{ role: "user", content: [image], timestamp: 1 }])).toBe(
+				"Red marker.",
+			);
+			const sent = compressor.calls[0]!.context.messages;
+			const images = sent.flatMap(m =>
+				typeof m.content === "string" ? [] : m.content.filter(p => p.type === "image"),
+			);
+			expect(images).toEqual([IMAGE_ONE]);
+			expect(JSON.stringify(sent)).not.toContain("chat-upload");
+			expect(JSON.stringify(sent)).not.toContain("signature=secret");
+		});
+
+		it("does not send history to another provider when the session switches to offline models", async () => {
+			const compressor = createMockModel({ id: "summary", handler: { content: ["Initial summary"] } });
+			const model = createMockModel({ id: "main", provider: "local-chat" });
+			const options = quietOptions({ modelRoles: { compress: `mock/${compressor.id}` } });
+			options.settings.maxContext = 32_000;
+			kit.authStorage.keys.setRuntime(model.provider, "test-key");
+			vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue([model, compressor]);
+			const session = await kit.start({ ...options, model });
+			expect(await compressMessages(session, [createAssistantMessage("Public notes")])).toBe("Initial summary");
+
+			cfgOffline.set(options.settings, true);
+			expect(await compressMessages(session, [createAssistantMessage("Private notes")])).toBeUndefined();
+			expect(compressor.calls).toHaveLength(1);
+		});
+
+		it("propagates cancellation during a summary instead of returning partial work for fallback", async () => {
+			const controller = new AbortController();
+			const compressor = createMockModel({
+				id: "summary",
+				handler() {
+					controller.abort(new Error("Stopped by user"));
+					return { content: ["Interrupted summary"] };
+				},
+			});
+			const session = await start(compressor);
+			await expect(
+				compressMessages(session, [createAssistantMessage("Inspect the logs.")], controller.signal),
+			).rejects.toThrow("Stopped by user");
+		});
 	});
 
 	it.each([

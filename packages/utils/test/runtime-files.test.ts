@@ -210,6 +210,29 @@ describe("runtime log files", () => {
 		}
 	});
 
+	it("keeps logs out of another profile after failover", async () => {
+		const persistent = path.join(root, "profiles", "red", "logs");
+		const healthy = path.join(root, "shm", "profiles", "blue", "logs");
+		await fs.writeFile(directory, "red shared memory destination is unavailable");
+		resolver.mockImplementation(async ({ profile }) =>
+			profile === "red" ? { directory, fallback: persistent } : { directory: healthy },
+		);
+		const red = { offline: true, profile: "red" };
+		const blue = { offline: true, profile: "blue" };
+		files.write(red, "omp", [record("warn", "red first")], onFailure);
+		await files.drain();
+		files.write(blue, "omp", [record("warn", "blue")], onFailure);
+		files.write(red, "omp", [record("warn", "red next")], onFailure);
+		await files.drain();
+
+		expect((await readRecords(path.join(persistent, "warn_omp.log"))).map(log => log.message)).toEqual([
+			"red first",
+			"red next",
+		]);
+		expect((await readRecords(path.join(healthy, "warn_omp.log"))).map(log => log.message)).toEqual(["blue"]);
+		expect(failures).toBe(0);
+	});
+
 	it("preserves the original when the compaction temp write fails", async () => {
 		const existing = sized("info", 10 * MiB, "existing");
 		files.write(source, "omp", [existing, existing], onFailure);

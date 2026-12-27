@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { setImmediate as flush } from "node:timers/promises";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import unattendedBlock from "../src/prompts/goals/goal-autopilot-unattended.md" with { type: "text" };
@@ -46,10 +47,6 @@ function createHarness(options?: {
 		onChange: () => {},
 	});
 	return { checks, sends, supervisor };
-}
-
-async function flush(): Promise<void> {
-	for (let index = 0; index < 12; index++) await Promise.resolve();
 }
 
 async function startRun(harness: SupervisorHarness): Promise<void> {
@@ -221,30 +218,51 @@ describe("TaskGoalSupervisor continuations", () => {
 		expect(stateOf(harness).phase).toBe("pending");
 	});
 
-	it("guards a held continuation send against a run that started after the verdict", async () => {
-		const heldSend = Promise.withResolvers<void>();
-		const sendStarted = Promise.withResolvers<() => boolean>();
+	it("does not deliver a held continuation into a newer primary round", async () => {
+		const releaseSend = Promise.withResolvers<void>();
+		const delivered: string[] = [];
 		const harness = createHarness({
-			deliver: (_text, isStillCurrent) => {
-				sendStarted.resolve(isStillCurrent);
-				return heldSend.promise;
+			deliver: async (text, isStillCurrent) => {
+				await releaseSend.promise;
+				if (isStillCurrent()) delivered.push(text);
 			},
 		});
 		harness.supervisor.set("发送竞态");
 		await startRun(harness);
-		await resolveCheck(harness, 0, { kind: "continue", message: "请继续补齐。" });
-		const isStillCurrent = await sendStarted.promise;
-		expect(isStillCurrent()).toBe(true);
-
-		harness.supervisor.onPrimaryStart();
-		expect(isStillCurrent()).toBe(false);
-		heldSend.resolve();
-		await flush();
-		expect(stateOf(harness).phase).toBe("executing");
+		try {
+			await resolveCheck(harness, 0, { kind: "continue", message: "请继续补齐。" });
+			harness.supervisor.onPrimaryStart();
+			harness.supervisor.onPrimaryEnd();
+		} finally {
+			releaseSend.resolve();
+			await flush();
+		}
+		expect(delivered).toEqual([]);
+		expect(stateOf(harness).phase).toBe("checking");
+		await resolveCheck(harness, 1, { kind: "pass" });
+		expect(stateOf(harness).phase).toBe("complete");
 	});
 });
 
 describe("TaskGoalSupervisor busy host", () => {
+	it("defers the initial acceptance until the host finishes post-round work", async () => {
+		let idle = false;
+		const harness = createHarness({ isIdle: () => idle });
+		harness.supervisor.set("先收尾再验收");
+
+		await startRun(harness);
+		harness.supervisor.onIdle();
+		await flush();
+		expect(harness.checks).toHaveLength(0);
+		expect(stateOf(harness).phase).toBe("executing");
+
+		idle = true;
+		harness.supervisor.onIdle();
+		expect(harness.checks).toHaveLength(1);
+		await resolveCheck(harness, 0, { kind: "pass" });
+		expect(stateOf(harness).phase).toBe("complete");
+	});
+
 	it("discards a verdict that lands while the host is busy without completing or sending", async () => {
 		let idle = true;
 		const harness = createHarness({ isIdle: () => idle });
@@ -429,6 +447,25 @@ describe("TaskGoalSupervisor invalidation", () => {
 		expect(harness.checks).toHaveLength(1);
 
 		harness.supervisor.onIdle();
+		expect(harness.checks).toHaveLength(2);
+		await resolveCheck(harness, 1, { kind: "pass" });
+		expect(stateOf(harness).phase).toBe("complete");
+	});
+
+	it("remembers an idle notification while a detach-cancelled check is still settling", async () => {
+		const harness = createHarness();
+		harness.supervisor.set("返回主会话后验收");
+		await startRun(harness);
+
+		harness.supervisor.detach();
+		harness.supervisor.attach();
+		harness.supervisor.onIdle();
+		expect(harness.checks).toHaveLength(1);
+		expect(harness.checks[0].signal.aborted).toBe(true);
+		expect(stateOf(harness).phase).toBe("pending");
+
+		await resolveCheck(harness, 0, { kind: "continue", message: "旧验收不得要求续办。" });
+		expect(harness.sends).toEqual([]);
 		expect(harness.checks).toHaveLength(2);
 		await resolveCheck(harness, 1, { kind: "pass" });
 		expect(stateOf(harness).phase).toBe("complete");

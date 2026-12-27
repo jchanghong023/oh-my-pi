@@ -145,6 +145,42 @@ describe("compact terminal states", () => {
 		expect(omp()).toContain("失败：boom");
 		expect(color(omp(), "omp")).toEqual(color(tool("out.ts"), glyph("status.error")));
 	});
+	scenario("Home and End browse individual tool records and Escape returns to the intact draft", async mark => {
+		const { mode, term } = fixture;
+		const files = ["oldest.ts", "second.ts", "third.ts", "fourth.ts", "newest.ts"];
+		for (const path of files) {
+			const finish = await begin("read", { path });
+			await finish({});
+		}
+		await dispatch({ type: "agent_end", messages: [createAssistantMessage("Done.")] });
+		term.type("Keep this unsent draft");
+		await mark("completed");
+		expect(omp()).toContain("已完成");
+		expect(mode.composer.text()).toBe("Keep this unsent draft");
+
+		term.feed("\x1bOS"); // F4 opens the individual tool log.
+		await mark("newest records");
+		expect(tool("newest.ts")).toContain("newest.ts");
+		expect(tool("oldest.ts")).toBe("");
+
+		term.press("end");
+		await mark("oldest records");
+		expect(tool("oldest.ts")).toContain("oldest.ts");
+		expect(tool("newest.ts")).toBe("");
+
+		term.press("home");
+		await mark("newest records again");
+		expect(tool("newest.ts")).toContain("newest.ts");
+		expect(tool("oldest.ts")).toBe("");
+
+		term.press("escape");
+		await mark("back to the editor");
+		expect(omp()).toContain("已完成");
+		expect(mode.composer.text()).toBe("Keep this unsent draft");
+		term.type("!");
+		await mark("draft still editable");
+		expect(mode.composer.text()).toBe("Keep this unsent draft!");
+	});
 	scenario("cancellation stops the tool and offers a retry on an interrupted tail", async mark => {
 		const finish = await begin("bash", { command: "sleep 30" });
 		await finish({ cancelled: true });

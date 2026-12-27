@@ -452,6 +452,35 @@ describe("installGlobalProxyFetch", () => {
 		]);
 	});
 
+	it("re-evaluates the system proxy when a redirect enters and leaves the intranet", async () => {
+		const entry = "https://public.example.test/start";
+		const intranet = "https://build.huawei.com/artifact";
+		const outside = "https://build.huawei.com.example.test/artifact";
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = String(input);
+			calls.push({ url, proxy: (init as { proxy?: unknown } | undefined)?.proxy });
+			switch (url) {
+				case entry:
+					return Response.redirect(intranet, 302);
+				case intranet:
+					return Response.redirect(outside, 302);
+				case outside:
+					return new Response("artifact");
+				default:
+					throw new Error("Unexpected redirect destination");
+			}
+		}) as typeof globalThis.fetch;
+		__setWindowsSystemProxyReader(() => ({ https: PROXY }));
+		installGlobalProxyFetch();
+
+		expect(await (await fetch(entry)).text()).toBe("artifact");
+		expect(calls).toEqual([
+			{ url: entry, proxy: PROXY },
+			{ url: intranet, proxy: undefined },
+			{ url: outside, proxy: PROXY },
+		]);
+	});
+
 	it("carries Request semantics across manually followed redirect hops", async () => {
 		type HopInit = RequestInit & { proxy?: string | false };
 		const hops: HopInit[] = [];

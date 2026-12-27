@@ -65,12 +65,18 @@ test("intranet filter and redaction run before sending; large records remain val
 		`
 		logger.startRuntimeLogging(); logger.setRuntimeLogSender(send);
 		logger.info('suppressed'); logger.debug('suppressed');
-		logger.warn('safe', {headers:{Authorization:'unsafe'},requestBody:{value:'unsafe'}});
-		logger.withContext({sessionId:'s'},()=>logger.error('汉'.repeat(100000)));`,
+		logger.warn('safe', {headers:{Authorization:'unsafe'},requestBody:{value:'unsafe'},status:503});
+		logger.withContext({sessionId:'s'},()=>logger.error('prefix:' + '😀'.repeat(50000)));`,
 		true,
 	);
-	expect(batches).toMatchObject([[{ message: "safe" }], [{ level: "error", truncated: true, sessionId: "s" }]]);
+	expect(batches).toMatchObject([
+		[{ message: "safe", status: 503 }],
+		[{ level: "error", truncated: true, sessionId: "s" }],
+	]);
 	expect(JSON.stringify(batches)).not.toContain("unsafe");
+	const message: string = batches[1][0].message;
+	expect(message).toStartWith("prefix:😀");
+	expect(message.isWellFormed()).toBe(true);
 	expect(Buffer.byteLength(JSON.stringify(batches[1]))).toBeLessThan(65536);
 });
 

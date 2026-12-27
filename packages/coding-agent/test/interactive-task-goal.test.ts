@@ -357,6 +357,49 @@ describe("InteractiveMode /task-goal", () => {
 			}
 		});
 
+		it("keeps a failed supervised handoff at the head until the user retries", async () => {
+			const primary = immediatePrimary(h);
+			const passed = Promise.withResolvers<void>();
+			await open(h, VIBE_VARIANT);
+			installReviews(async () => {
+				await passed.promise;
+				return { kind: "pass" };
+			});
+
+			try {
+				await submit(h, "/task-goal set " + first);
+				await waitForStatus(h, "监督验收中");
+				await submit(h, "/goal-queue " + next);
+				vi.spyOn(h.modelRegistry, "getApiKey").mockRejectedValueOnce(new Error("Initial delivery refused"));
+				passed.resolve();
+
+				await waitForStatus(h, /Goal start failed:.*Initial delivery refused/);
+				await submit(h, "/goal-queue");
+				const listing = await waitForStatus(h, /^.*Goal start failed\. Use \/goal-queue retry\./);
+				expect(listing.join("\n")).toContain("Document the importer.");
+				expect(h.session.taskGoalState).toMatchObject({ phase: "complete", objective: first });
+
+				await h.session.prompt("Report the current delivery status.");
+				expect(callUserTexts(primary.calls.at(-1)!).at(-1)).toBe("Report the current delivery status.");
+				expect(userTexts(h.session)).not.toContain(next);
+
+				await submit(h, "/goal-queue retry");
+				await waitUntil(
+					() => h.session.taskGoalState?.objective === next && h.session.taskGoalState.phase === "complete",
+					"the retried objective to pass its own review",
+				);
+				expect(primary.calls.map(call => callUserTexts(call).at(-1))).toEqual([
+					first,
+					"Report the current delivery status.",
+					next,
+				]);
+				await submit(h, "/goal-queue");
+				await waitForStatus(h, empty);
+			} finally {
+				passed.resolve();
+			}
+		});
+
 		it("keeps the completed goal visible when clearing an undelivered supervised queue head", async () => {
 			const primary = immediatePrimary(h);
 			const passed = Promise.withResolvers<void>();

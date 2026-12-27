@@ -210,14 +210,18 @@ export default api => api.registerCommand("package-probe", { handler: async () =
 			const mock = createMockModel({
 				responses: [
 					{
-						content: [{ type: "toolCall", name: "read", arguments: { path: "skill://package-probe" } }],
+						content: [{ type: "toolCall", name: "read", arguments: { path: "skill://package-probe/guide.txt" } }],
 					},
 				],
 				handler: { content: ["Done"] },
 			});
 			session.agent.streamFn = mock.stream;
 			await session.prompt("Inspect this project.");
-			expect(mock.calls[1]?.context.messages.some(message => message.role === "toolResult")).toBe(true);
+			const denied = mock.calls[1]?.context.messages.find(message => message.role === "toolResult");
+			expect(denied).toMatchObject({ isError: true });
+			expect(JSON.stringify(denied?.content)).toContain(
+				"--pi: invoke /skill:package-probe before reading this skill.",
+			);
 
 			await session.refreshProjectScope();
 			await session.reloadSources(true);

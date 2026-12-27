@@ -1,4 +1,5 @@
 import { describe, expect, test, vi } from "bun:test";
+import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { Context } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { streamBoundedRequest } from "@oh-my-pi/pi-coding-agent/session/bounded-request";
@@ -17,6 +18,7 @@ import {
 } from "../../ai/test/helpers/tai5";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
+import { toolCall, toolResult } from "./helpers/tcodingagen25";
 
 const model = createCodexTestModel(CHATGPT_BACKEND);
 const large = " evidence".repeat(12_000);
@@ -26,6 +28,58 @@ function prompt(text: string): Context {
 
 describe("bounded conversation transport", () => {
 	installCodexTestHooks();
+
+	test("reuses an accepted reduction only while the original history remains an unchanged prefix", () => {
+		const limit = new ContextLimit(8_000);
+		const tokenizer = new Tokenizer(model);
+		const source = prompt("Deploy to staging").messages;
+		limit.stageRequest(source, prompt("Staging summary").messages);
+		limit.accept();
+		const followUp = prompt("Continue").messages;
+		const fit = (messages: Context["messages"]) => limit.fit(model, { messages }, {}, tokenizer, "main").messages;
+		expect(fit([...structuredClone(source), ...followUp])).toEqual([
+			...prompt("Staging summary").messages,
+			...followUp,
+		]);
+
+		const rewritten = [...prompt("Cancel deployment").messages, ...followUp];
+		expect(fit(rewritten)).toEqual(rewritten);
+		expect(fit(source)).toEqual(source);
+	});
+
+	test("keeps complete tool exchanges but drops mismatched results and oversized logs during recovery", () => {
+		const limit = new ContextLimit(4_096);
+		const call = toolCall("save", "write", { path: "notes.txt" });
+		const result = toolResult("save", "write", "saved");
+		const context: Context = {
+			messages: [
+				...prompt("Keep the saved notes.").messages,
+				toolCall("inspect", "read", { path: "log.txt" }),
+				toolResult("inspect", "read", large),
+				call,
+				result,
+				toolCall("pending", "read", { path: "other.txt" }),
+				toolResult("unrelated", "read", "wrong file"),
+			],
+		};
+		const fitted = limit.fit(model, context, {}, new Tokenizer(model), "main");
+		expect(fitted.messages.filter(m => m.role === "assistant" || m.role === "toolResult")).toEqual([call, result]);
+	});
+
+	test("shares a small window between the original goal and latest instruction without editing local history", () => {
+		const messages = [
+			...prompt(`Goal: audit ${large} read only`).messages,
+			...prompt(`Now: compare ${large} report here`).messages,
+		];
+		const original = structuredClone(messages);
+		const fitted = new ContextLimit(4_096).fit(model, { messages }, {}, new Tokenizer(model), "main");
+		expect(fitted.messages.filter(m => m.role === "user").map(m => m.content)).toEqual([
+			expect.stringMatching(/^Goal: audit[\s\S]*read only$/),
+			expect.stringMatching(/^Now: compare[\s\S]*report here$/),
+		]);
+		expect(messages).toEqual(original);
+	});
+
 	test("reduces only an oversized append, keeps its socket, and reuses that exact prefix", async () => {
 		await using kit = new LeanSessionKit();
 		const settings = Settings.isolated();
@@ -63,7 +117,9 @@ describe("bounded conversation transport", () => {
 		expect(ws.requests.map(r => r.previous_response_id)).toEqual([undefined, "resp_1", "resp_2"]);
 		expect(JSON.stringify(ws.requests[1])).toContain("Start");
 		expect(JSON.stringify(ws.requests[1])).toContain("End");
-		expect(JSON.stringify(ws.requests[2])).not.toContain("evidence");
+		const append = JSON.stringify(ws.requests[2]);
+		expect(append).toContain("Continue");
+		expect(append).not.toContain("evidence");
 		for (const request of ws.requests)
 			expect(Buffer.byteLength(JSON.stringify(request))).toBeLessThanOrEqual(100_000);
 	});

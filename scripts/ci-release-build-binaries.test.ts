@@ -2,6 +2,7 @@ import { expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { cnbBinaryBuildArgs } from "./cnb-build";
 
 const root = path.resolve(import.meta.dir, "..");
@@ -100,6 +101,103 @@ it("plans GNU and musl together when they use different addon filenames", async 
 });
 
 const supportsSdk = (process.platform === "win32" || process.platform === "linux") && process.arch === "x64";
+
+it.skipIf(!supportsSdk)(
+	"packages tracked SDK inputs with the release addon, manifest, and verifiable checksum",
+	async () => {
+		await using work = await TempDir.create("omp-sdk-archive-test-");
+		const env = {
+			...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_"))),
+			GIT_CONFIG_NOSYSTEM: "1",
+			GIT_CONFIG_GLOBAL: work.join("unused.gitconfig"),
+			GIT_TERMINAL_PROMPT: "0",
+			OMP_RELEASE_NATIVE_DIR: work.join("release-native"),
+		};
+		const run = async (...command: string[]) => {
+			const child = Bun.spawn(command, { cwd: work.path(), env, stdout: "pipe", stderr: "pipe" });
+			const [exit, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
+			if (exit !== 0) throw new Error(`${command.join(" ")} failed (${exit}): ${stderr}`);
+			return stdout.trim();
+		};
+
+		for (const source of [
+			"scripts/pack-sdk.ts",
+			"scripts/host-detect.ts",
+			"scripts/compile-sdk-host.ts",
+			"packages/natives/native/version-sentinel.js",
+		]) {
+			await Bun.write(work.join(source), Bun.file(path.join(root, source)));
+		}
+		await Bun.write(
+			work.join("tsconfig.json"),
+			JSON.stringify({
+				compilerOptions: {
+					paths: { "@oh-my-pi/pi-utils/fs-error": [path.join(root, "packages/utils/src/fs-error.ts")] },
+				},
+			}),
+		);
+		const tracked = {
+			"packages/coding-agent/package.json": '{"version":"18.2.0"}',
+			"packages/natives/package.json": '{"version":"3.4.5"}',
+			"packages/natives/native/version-sentinel.js": null,
+			"packages/coding-agent/src/sdk-entry.ts": "export const answer = 42;\n",
+			"packages/coding-agent/test/private-fixture.txt": "tracked test fixture\n",
+		};
+		for (const [name, content] of Object.entries(tracked)) {
+			if (content !== null) await Bun.write(work.join(name), content);
+		}
+		await Bun.write(work.join("packages/coding-agent/src/untracked.ts"), "uncommitted private source\n");
+		await run("git", "init", "--quiet", "--template=");
+		await run("git", "add", "--", ...Object.keys(tracked));
+		await run(
+			"git",
+			"-c",
+			"user.name=SDK Test",
+			"-c",
+			"user.email=sdk@example.test",
+			"commit",
+			"--quiet",
+			"-m",
+			"SDK fixture",
+		);
+		const commit = await run("git", "rev-parse", "HEAD");
+
+		const canonical = `pi_natives.${process.platform}-x64.node`;
+		const variant = process.platform === "win32" ? "modern" : "baseline";
+		const addon = "PI_NATIVES_VERSION_STAMP:3.4.5".padEnd(64, "\0");
+		await Bun.write(work.join("release-native", `pi_natives.${process.platform}-x64-${variant}.node`), addon);
+		const zip = work.join("output", "sdk.zip");
+		const stdout = await run(process.execPath, "--no-install", "scripts/pack-sdk.ts", zip);
+		expect(stdout).toContain(`SHA-256: ${Bun.SHA256.hash(await Bun.file(zip).bytes(), "hex")}`);
+
+		const unpacked = work.join("unpacked");
+		await fs.mkdir(unpacked);
+		if (process.platform === "win32") {
+			const tar = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe");
+			await run(tar, "-xf", zip, "-C", unpacked);
+		} else {
+			await run("unzip", "-q", zip, "-d", unpacked);
+		}
+
+		expect(await Bun.file(path.join(unpacked, "omp-sdk.json")).json()).toEqual({
+			format: 1,
+			version: "18.2.0",
+			commit,
+			bun: Bun.version,
+			platform: process.platform,
+			arch: "x64",
+			addons: [canonical],
+		});
+		expect(await Bun.file(path.join(unpacked, "packages/natives/native", canonical)).text()).toBe(addon);
+		expect(await Bun.file(path.join(unpacked, "packages/coding-agent/src/sdk-entry.ts")).text()).toBe(
+			"export const answer = 42;\n",
+		);
+		expect(await Bun.file(path.join(unpacked, "packages/coding-agent/src/untracked.ts")).exists()).toBe(false);
+		expect(await Bun.file(path.join(unpacked, "packages/coding-agent/test/private-fixture.txt")).exists()).toBe(
+			false,
+		);
+	},
+);
 
 for (const [label, wrongVersion, diagnostic] of [
 	["missing", false, /No SDK native addon/],

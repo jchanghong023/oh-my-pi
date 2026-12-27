@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "bun:test";
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -36,6 +37,32 @@ it("bypasses npm batch launchers and preserves multiline WeLink replies as one l
 	await fs.chmod(node, 0o755);
 	expect(findReplyCli(searchPath)).toEqual([node, wrapper]);
 	expect(await sendReply([process.execPath, wrapper], {}, "123", "hi & 100%", () => true)).toBeUndefined();
+});
+
+it("halts when takeover ends after the first reply segment", async () => {
+	await using tmp = await TempDir.create();
+	const received = tmp.join("received.txt");
+	const cli = tmp.join("send.ts");
+	await Bun.write(
+		cli,
+		`import { appendFileSync } from "node:fs";
+		appendFileSync(process.argv[2], JSON.stringify(process.argv.at(-1)) + "\\n");
+		console.log(JSON.stringify({ resultCode: "0" }));`,
+	);
+
+	const result = await sendReply(
+		[process.execPath, cli, received],
+		{},
+		"123",
+		"first " + "后".repeat(1500),
+		() => !existsSync(received),
+	);
+	expect(result).toBeUndefined();
+	const segments = (await Bun.file(received).text())
+		.trimEnd()
+		.split("\n")
+		.map(line => JSON.parse(line));
+	expect(segments).toEqual([expect.stringMatching(/^【OMP】\nfirst /)]);
 });
 
 it("accepts long WeLink successes but stops on a long rejection despite exit zero, without logging receipt data", async () => {

@@ -28,7 +28,8 @@ import { convertToLlm, VIBE_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-codin
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as executor from "@oh-my-pi/pi-coding-agent/task/executor";
-import type { VibeToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/vibe";
+import { AgentOutputManager } from "@oh-my-pi/pi-coding-agent/task/output-manager";
+import type { VibeSpawnOutcome, VibeToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/vibe";
 import { VIBE_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
@@ -1589,6 +1590,64 @@ describe("InteractiveMode vibe mode toggle", () => {
 	it("keeps running and queued Team work on a vetoed /new or /delete", () => verifyTeamWorkSurvives(true));
 	it("keeps running and queued Team work until the user explicitly confirms exit", () =>
 		verifyTeamWorkSurvives(false));
+
+	it("keeps a pending Team spawn when the user declines to exit", async () => {
+		const manager = new AsyncJobManager({});
+		const fixture = openMode(["read", "todo"], undefined, { ownedAsyncJobManager: manager });
+		const { mode, session, term } = fixture;
+		const allocationStarted = Promise.withResolvers<void>();
+		const releaseAllocation = Promise.withResolvers<void>();
+		const reserve = AgentOutputManager.prototype.reserve;
+		let spawn: Promise<VibeSpawnOutcome> | undefined;
+		using _worker = vi.spyOn(executor, "runSubprocess").mockImplementation(async options => finishedVibeRun(options));
+		using _allocation = vi.spyOn(AgentOutputManager.prototype, "reserve").mockImplementation(async function (
+			this: AgentOutputManager,
+			...args
+		) {
+			allocationStarted.resolve();
+			await releaseAllocation.promise;
+			return reserve.apply(this, args);
+		});
+		try {
+			await persistVibe(fixture, undefined, "team");
+			const parent = vibeParent(manager, {
+				getAgentId: () => session.getAgentId() ?? null,
+				getSessionId: () => session.sessionManager.getSessionId(),
+				getSessionFile: () => session.sessionFile ?? null,
+				getAgentSession: () => session,
+				sessionManager: session.sessionManager,
+			});
+			const registry = VibeSessionRegistry.global();
+			spawn = registry.spawn(parent, { cli: "fast", prompt: "Review the report export." });
+			await Promise.race([
+				allocationStarted.promise,
+				spawn.then(() => {
+					throw new Error("Team worker started before its allocation was released");
+				}),
+			]);
+
+			const exiting = mode.handleVibeModeCommand(undefined, undefined, "team");
+			try {
+				await term.waitFor(rows => rows.some(row => row.includes("Exit /team?")), 1_500);
+				term.press("enter");
+			} finally {
+				releaseAllocation.resolve();
+				await exiting;
+			}
+			expect(mode.vibeModeEnabled).toBe(true);
+			const { id, jobId } = await spawn;
+			expect((await registry.wait(parent, { sessions: [id] })).settled).toMatchObject([
+				{ id, jobId, status: "completed" },
+			]);
+		} finally {
+			releaseAllocation.resolve();
+			try {
+				await spawn?.catch(() => {});
+			} finally {
+				await close(fixture);
+			}
+		}
+	});
 
 	it("asks before exiting Team while a worker runs a task sent directly by the user", async () => {
 		const manager = new AsyncJobManager({});

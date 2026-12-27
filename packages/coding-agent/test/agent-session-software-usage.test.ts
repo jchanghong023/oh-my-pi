@@ -27,6 +27,7 @@ describe("OMP software usage", () => {
 	it("posts only the three agreed fields and reserves each account's local day before attempting delivery", async () => {
 		let status = 204;
 		const received: Array<{ path: string; method: string; headers: Record<string, string>; body: unknown }> = [];
+		const destinations: Array<{ url: string; agent: http.RequestOptions["agent"] }> = [];
 		using server = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
@@ -41,8 +42,7 @@ describe("OMP software usage", () => {
 			},
 		});
 		const request = (url: string, options: http.RequestOptions, callback: (res: http.IncomingMessage) => void) => {
-			expect(url).toBe(CENTER);
-			expect(options.agent).toBe(false);
+			destinations.push({ url, agent: options.agent });
 			const { pathname, search } = new URL(url);
 			return http.request(new URL(`${pathname}${search}`, server.url), options, callback);
 		};
@@ -72,6 +72,7 @@ describe("OMP software usage", () => {
 			expect(await report({ day: "2030-01-05" })).toBe(true);
 		});
 		expect(received.map(entry => entry.path)).toEqual(["/software-usage", "/software-usage", "/software-usage"]);
+		expect(destinations).toEqual(Array(3).fill({ url: CENTER, agent: false }));
 	});
 
 	it("does not transmit without a recognizable login, a version, or a writable reservation", async () => {
@@ -81,7 +82,15 @@ describe("OMP software usage", () => {
 		const source = { username: "00Ab_12", version: "19.6.0", home: harness.dir.path(), day: INITIAL_DAY, request };
 		const notADirectory = harness.dir.join("not-a-directory");
 		await Bun.write(notADirectory, "blocked");
-		for (const overrides of [{ username: "" }, { username: "Guest1" }, { version: " " }, { home: notADirectory }]) {
+		for (const overrides of [
+			{ username: "" },
+			{ username: "Guest1" },
+			{ username: "alice" },
+			{ username: "alice-42" },
+			{ username: "员工42" },
+			{ version: " " },
+			{ home: notADirectory },
+		]) {
 			expect(await usage.reportDailyOmpUsage(0, { ...source, ...overrides })).toBe(false);
 		}
 		expect(request).not.toHaveBeenCalled();
