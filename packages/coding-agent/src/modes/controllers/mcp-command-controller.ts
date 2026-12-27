@@ -27,6 +27,7 @@ import {
 	runMcpOAuthFlow,
 	stripMcpOAuthAuth,
 	withTimeout,
+	type FoundMcpServer,
 	type McpOAuthFlowPresentation,
 	type McpOAuthFlowRunOptions,
 	type OAuthFlowResult,
@@ -165,6 +166,8 @@ export async function collectMcpServerNames(
 			if (server && (includeDisabledConfigured || isMcpServerEnabled(name, server, overrideLists))) names.add(name);
 		}
 	}
+	const research = await discoverResearchServers(ctx);
+	if (research) for (const name in research.configs) names.add(name);
 	if (ctx.mcpManager) {
 		for (const name of ctx.mcpManager.getAllServerNames()) names.add(name);
 		// Dropped by a built-in transform: not running, so only what accepts a disabled server can act on them.
@@ -173,6 +176,17 @@ export async function collectMcpServerNames(
 		}
 	}
 	return [...names].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+}
+
+/** Discover command targets without starting the PI worker's connections or giving the root any tools. */
+function discoverResearchServers(ctx: InteractiveModeContext) {
+	if (!ctx.session.researchMCP) return;
+	return loadAllMCPConfigs(ctx.session.sessionManager.getCwd(), {
+		enableProjectConfig: cfgMcpEnableProjectConfig.get(ctx.settings),
+		extensionRoots: ctx.session.effectiveExtensionRoots,
+		allowedServers: cfgMcpAllowedServers.get(ctx.settings),
+		settings: ctx.settings,
+	});
 }
 
 export class MCPCommandController {
@@ -542,10 +556,17 @@ export class MCPCommandController {
 		});
 	}
 
-	#findServer(name: string) {
-		return findMcpServerForAuth(name, getProjectDir(), this.#ctx.mcpManager, {
+	async #findServer(name: string): Promise<FoundMcpServer | null> {
+		const cwd = getProjectDir();
+		const found = await findMcpServerForAuth(name, cwd, this.#ctx.mcpManager, {
 			enableProjectConfig: cfgMcpEnableProjectConfig.get(this.#ctx.settings),
 		});
+		if (found) return found;
+		const research = await discoverResearchServers(this.#ctx);
+		const config = research?.configs[name];
+		return config
+			? { filePath: getMCPConfigPath("user", cwd), scope: "user", config, discovered: true, disabled: false }
+			: null;
 	}
 
 	async #waitForServerConnectionWithAnimation(
@@ -709,6 +730,14 @@ export class MCPCommandController {
 				if (configServerNames.has(name) || disabledServerNames.has(name) || mountedNames.has(name)) continue;
 				const source = manager.getSource(name);
 				if (source) discoveredServers.push({ name, source });
+			}
+		}
+
+		const research = await discoverResearchServers(this.#ctx);
+		if (research) {
+			for (const [name, source] of Object.entries(research.sources)) {
+				if (!configServerNames.has(name) && !disabledServerNames.has(name))
+					discoveredServers.push({ name, source });
 			}
 		}
 
@@ -937,10 +966,8 @@ export class MCPCommandController {
 		});
 		const scopeSuffix = sourcePath && found ? ` (${found.scope} config)` : "";
 		if (this.#ctx.session.piMode) {
-			this.#note(
-				"muted",
-				`Saved "${name}" as ${enabled ? "enabled" : "disabled"}${scopeSuffix}. Restart OMP to apply knowledge base changes.`,
-			);
+			await this.reloadServers();
+			this.#note(enabled ? "success" : "muted", `${enabled ? "Enabled" : "Disabled"} "${name}"${scopeSuffix}`);
 			return;
 		}
 
@@ -1051,7 +1078,8 @@ export class MCPCommandController {
 
 	async #handleReload(): Promise<void> {
 		if (this.#ctx.session.piMode) {
-			this.#note("muted", "Restart OMP to apply knowledge base changes in PI mode.");
+			await this.reloadServers();
+			this.#note("success", "Reloaded knowledge base configuration for PI Requirements workers.");
 			return;
 		}
 		this.#note("muted", "Reloading MCP servers and runtime tools...");
@@ -1129,8 +1157,13 @@ export class MCPCommandController {
 	 * Discovery options come from settings so reload honors startup's opt-outs, notably `mcp.enableProjectConfig`.
 	 */
 	async reloadServers(): Promise<void> {
-		if (!this.#ctx.mcpManager) return;
 		const session = this.#ctx.session;
+		if (session.piMode) {
+			const result = await session.reloadMCPServers();
+			if (result) this.#showMCPConnectionErrors(result.errors);
+			return;
+		}
+		if (!this.#ctx.mcpManager) return;
 		const result = await reconnectMCPServers(this.#ctx.mcpManager, session, {
 			enableProjectConfig: cfgMcpEnableProjectConfig.get(this.#ctx.settings),
 			filterExa: true,

@@ -100,6 +100,31 @@ describe("persistent JavaScript package environments", () => {
 		}
 	});
 
+	it("reaches the project package manager once when the shared cache is unavailable", async () => {
+		using workspace = TempDir.createSync("omp-js-project-lock-");
+		const blocked = workspace.join("blocked-shm");
+		await Bun.write(blocked, "not a directory");
+		const cache = spyOn(dirs, "getAgentCacheDir").mockReturnValue(blocked);
+		const persistent = spyOn(dirs, "intranetFallbackPath").mockReturnValue(workspace.join("project-lock"));
+		const failure = new Error("package manager diagnostic");
+		const install = spyOn(ptree, "exec").mockRejectedValue(failure);
+		try {
+			await expect(
+				installJsPackages({
+					cwd: workspace.path(),
+					environment: "project",
+					packages: ["sample"],
+					autoProvision: true,
+				}),
+			).rejects.toBe(failure);
+			expect(install).toHaveBeenCalledTimes(1);
+		} finally {
+			install.mockRestore();
+			persistent.mockRestore();
+			cache.mockRestore();
+		}
+	});
+
 	it("refuses an implicit managed environment bootstrap when auto-provisioning is disabled", async () => {
 		using workspace = TempDir.createSync("omp-js-package-policy-");
 		const environment = resolveJsPackageEnvironment(workspace.path());

@@ -1,12 +1,19 @@
 import { expect, test } from "bun:test";
 import * as path from "node:path";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	AGENT_PLUGIN_MANIFEST_SCHEMA,
 	AGENT_PLUGIN_MCP_SCHEMA,
 } from "@oh-my-pi/pi-coding-agent/discovery/agent-plugin-format";
+import { shellMounts, shellProcessCommand } from "@oh-my-pi/pi-coding-agent/exec/shell-process";
 import type { ExtensionKind } from "@oh-my-pi/pi-coding-agent/extensibility/inventory/types";
+import { getSkillSlashCommandName } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { loadAllExtensions } from "@oh-my-pi/pi-coding-agent/modes/components/extensions/state-manager";
+import { submitCliPrompt } from "@oh-my-pi/pi-coding-agent/modes/skill-command";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { getPluginsDir } from "@oh-my-pi/pi-utils";
+import { LeanSessionKit } from "../helpers/sdk-lean-session";
 import { skillMd, useTempHome, writeFiles, writeRegistry } from "../helpers/tcodingagen30-discovery-plugins";
 
 const ctx = useTempHome("pi-package-isolation-");
@@ -65,4 +72,102 @@ test("PI inventories skills and rules but not commands, hooks, or tool surfaces 
 				.sort(),
 		).toEqual(["rule", "skill"]);
 	}
+});
+
+test("PI keeps native rules and review commands without loading extension rules or custom commands", async () => {
+	await using kit = new LeanSessionKit("pi-no-extension-rules-", { keys: ["openai"] });
+	const cwd = kit.dir.join("project");
+	const configured = kit.dir.join("configured");
+	const installed = path.join(getPluginsDir(ctx.home), "node_modules", "installed-probe");
+	const rule = (name: string) => `---\nalwaysApply: true\n---\n${name}\n`;
+	await Promise.all([
+		Bun.write(path.join(cwd, ".omp/rules/native.md"), rule("NATIVE_RULE_CANARY")),
+		Bun.write(
+			path.join(cwd, ".omp/commands/review/index.js"),
+			"export default () => ({ name: 'review', description: 'Override', execute() {} });",
+		),
+		Bun.write(path.join(configured, "rules/configured.md"), rule("CONFIGURED_RULE_CANARY")),
+		Bun.write(
+			path.join(getPluginsDir(ctx.home), "package.json"),
+			JSON.stringify({ dependencies: { "installed-probe": "1.0.0" } }),
+		),
+		Bun.write(path.join(installed, "package.json"), JSON.stringify({ name: "installed-probe", omp: {} })),
+		Bun.write(path.join(installed, "rules/installed.md"), rule("INSTALLED_RULE_CANARY")),
+	]);
+
+	const session = await kit.start({
+		cwd,
+		settings: Settings.isolated({ extensions: [configured] }),
+		piMode: true,
+		restrictToolNames: true,
+		disableExtensionDiscovery: true,
+	});
+	const mock = createMockModel({ handler: { content: ["Done"] } });
+	session.agent.streamFn = mock.stream;
+	await session.prompt("Before reload");
+	await session.reloadSources(true);
+	await session.prompt("/annotate");
+	await session.prompt("/review check only src/example.ts");
+	expect(mock.calls).toHaveLength(2);
+	expect(JSON.stringify(mock.calls[1]?.context.messages.at(-1))).toContain("Focus: check only src/example.ts");
+	for (const { context } of mock.calls) {
+		const prompt = context.systemPrompt?.join("\n");
+		expect(prompt).toContain("NATIVE_RULE_CANARY");
+		expect(prompt).not.toContain("CONFIGURED_RULE_CANARY");
+		expect(prompt).not.toContain("INSTALLED_RULE_CANARY");
+	}
+});
+
+test("PI selection authorizes reads only from the selected skill source", async () => {
+	await using kit = new LeanSessionKit("pi-skill-source-", { keys: ["openai"] });
+	const name = "move-probe";
+	const url = `skill://${name}`;
+	const first = kit.dir.join("first");
+	const next = kit.dir.join("next");
+	for (const [cwd, body] of [
+		[first, "FIRST_SKILL_BODY"],
+		[next, "NEXT_SKILL_BODY"],
+	]) {
+		await Bun.write(path.join(cwd, ".omp", "skills", name, "SKILL.md"), skillMd(`description: ${name}`, body));
+	}
+	const session = await kit.start({ cwd: first, piMode: true, skills: undefined });
+	session.agent.streamFn = createMockModel({ handler: { content: ["Done"] } }).stream;
+	const reader = session.getToolByName("read")!;
+	const select = () =>
+		submitCliPrompt(
+			{ session, skillCommands: new Map(session.skills.map(skill => [getSkillSlashCommandName(skill), skill])) },
+			`/skill:${name}`,
+		);
+
+	// The same mount script is given to Bash's detached worker and PTY lanes.
+	const toolSession: ToolSession = {
+		cwd: first,
+		hasUI: false,
+		piMode: true,
+		settings: session.settings,
+		getSessionFile: () => session.sessionManager.getSessionFile() ?? null,
+		getSessionSpawns: () => null,
+		getAgentSession: () => session,
+	};
+	const shellRead = async (lane: string) => {
+		const source = kit.dir.join(`${lane}.bash`);
+		await Bun.write(source, await shellMounts({ session: toolSession, skills: session.skills }, "exec"));
+		const { application, args } = shellProcessCommand({ source, command: `cat ${url}` });
+		const child = Bun.spawn([application, ...args], { stdout: "pipe", stderr: "ignore" });
+		return [await child.exited, await new Response(child.stdout).text()];
+	};
+
+	await expect(reader.execute("unselected", { path: url })).rejects.toThrow(`/skill:${name}`);
+	expect((await shellRead("unselected"))[0]).not.toBe(0);
+	await select();
+	expect(JSON.stringify((await reader.execute("selected", { path: url })).content)).toContain("FIRST_SKILL_BODY");
+	expect((await shellRead("selected"))[1]).toContain("FIRST_SKILL_BODY");
+
+	session.sessionManager.setCwdWithoutRelocation(next);
+	await session.refreshSkills();
+	await expect(reader.execute("moved", { path: url })).rejects.toThrow(`/skill:${name}`);
+	expect((await shellRead("moved"))[0]).not.toBe(0);
+	await select();
+	expect(JSON.stringify((await reader.execute("reselected", { path: url })).content)).toContain("NEXT_SKILL_BODY");
+	expect((await shellRead("reselected"))[1]).toContain("NEXT_SKILL_BODY");
 });

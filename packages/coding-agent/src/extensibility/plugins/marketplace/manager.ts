@@ -53,6 +53,7 @@ import { buildPluginId, nameSegmentCollisionKey, parsePluginId } from "./types";
 
 const RUNTIME_PACKAGE_NAME_RE = /^(?:@[a-zA-Z0-9][a-zA-Z0-9._~-]*\/)?[a-zA-Z0-9][a-zA-Z0-9._~-]*$/;
 const MAX_RUNTIME_PACKAGE_NAME_LENGTH = 214;
+const OFFLINE_MARKETPLACE_UPDATE_ERROR = "Cannot refresh online marketplace catalogs in offline mode.";
 
 /** Returns a bare runtime package name, throwing for invalid names or versioned specs. */
 export function assertRuntimePackageName(name: string): string {
@@ -209,6 +210,9 @@ export class MarketplaceManager {
 			throw new Error(`Marketplace "${name}" not found`);
 		}
 
+		if (isCompanyOffline() && classifySource(existing.sourceUri) !== "local") {
+			throw new Error(OFFLINE_MARKETPLACE_UPDATE_ERROR);
+		}
 		const { catalog, clonePath } = await fetchMarketplace(existing.sourceUri, this.#opts.marketplacesCacheDir);
 
 		// Guard against upstream catalog silently renaming itself — the registry
@@ -250,10 +254,14 @@ export class MarketplaceManager {
 
 	async updateAllMarketplaces(): Promise<MarketplaceRegistryEntry[]> {
 		const marketplaces = await this.listMarketplaces();
+		const offline = isCompanyOffline();
 		const results: MarketplaceRegistryEntry[] = [];
 		for (const m of marketplaces) {
-			const updated = await this.updateMarketplace(m.name);
-			results.push(updated);
+			if (offline && classifySource(m.sourceUri) !== "local") continue;
+			results.push(await this.updateMarketplace(m.name));
+		}
+		if (offline && marketplaces.length > 0 && results.length === 0) {
+			throw new Error(OFFLINE_MARKETPLACE_UPDATE_ERROR);
 		}
 		return results;
 	}

@@ -5,9 +5,8 @@
 - MUST distinguish OMP Python Eval and tooling interpreters from the project's interpreter. Keep the project's target Python version and supported syntax and dependencies.
 - Use the command syntax of the tool you are calling. The `bash` tool runs Bash regardless of the user's login shell.
 - When the Red Zone Modules initialization script is readable, OMP loads it once per new Bash tool session. Use `module avail`, `module load`, and `module list` to select project-required versions.
-- When a project needs C Shell setup, MUST initialize and run the command in the same `csh` process and tool call, for example `/bin/csh -c 'source ./setup.csh && exec ./run.sh'`.
-  EDA versions, environment variables, and aliases established by project setup apply to that shell and its children.
-  Avoid `csh -f` and `tcsh -f` because they skip startup files.
+- When a step needs C Shell setup, MUST source the setup and start the step from the same `csh` in one tool call. Child processes inherit exported variables, not aliases. If the C Shell step needs those aliases, source both files: `/bin/csh -c 'source ./setup.csh && source ./run.csh'`. If it needs only exported variables, execute it normally after setup, using its shebang.
+  AVOID `csh -f` and `tcsh -f`: both skip startup files.
 </system-notice>
 
 {% if linux %}

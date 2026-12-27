@@ -35,8 +35,8 @@ export function configuredRelayUrl(session: ToolSession, env: Record<string, str
 
 /**
  * The browser an open drives, by precedence: an explicit `app` (executable path, CDP URL, or a
- * keyword; `tern`/`webkit` throw when unavailable), Tern (`target` adopts a block over the
- * `browser.tern` setting; `headed` does not opt out), the relay, `browser.cdpUrl`, a cmux surface, then
+ * keyword; `tern`/`webkit` throw when unavailable), then Tern for new tabs, the relay,
+ * `browser.cdpUrl`, Tern for target adoption, a cmux surface, then
  * {@link ownBrowserKind}. `app: "auto"` skips the relay. Tern and cmux are automatic only while no
  * other omp owns the terminal, and no user surface is automatic for a subagent.
  * `PI_BROWSER_RELAY=only` (side-panel sessions) sends every open to the relay and rejects any other `app`.
@@ -104,20 +104,22 @@ export function selectBrowserKind(
 	// work. A subagent has no pane either (its tabs would pile over the parent's), so it skips both
 	// even when PI_BROWSER_TERN=1 or PI_BROWSER_CMUX=1 forces them for the parent.
 	const ownsPane = ownsTerminal(env);
-	if (params.action !== "allowDownloads" && (!subagent || params.target !== undefined)) {
-		// `target` inside Tern names a browser block to adopt: an explicit request, like `app: "tern"`.
-		const ternKind = resolveTernKind(
-			{ settingEnabled: params.target !== undefined || (ownsPane && cfgBrowserTern.get(session.settings)) },
-			env,
-		);
-		if (ternKind) return ternKind;
-	}
+	const explicitTarget = params.target !== undefined;
+	const ternKind =
+		params.action !== "allowDownloads" && (!subagent || explicitTarget)
+			? resolveTernKind(
+					{ settingEnabled: explicitTarget || (ownsPane && cfgBrowserTern.get(session.settings)) },
+					env,
+				)
+			: null;
+	if (ternKind && !explicitTarget && params.action !== "targets") return ternKind;
 	if (app !== "auto" && !subagent) {
 		const relayKind = selectRelayKind({ settingEnabled: cfgBrowserRelay.get(session.settings), url: relayUrl }, env);
 		if (relayKind) return relayKind;
 	}
 	const configuredCdpUrl = cfgBrowserCdpUrl.get(session.settings)?.trim();
 	if (configuredCdpUrl) return { kind: "connected", cdpUrl: configuredCdpUrl.replace(/\/+$/, "") };
+	if (ternKind) return ternKind;
 	if (!subagent) {
 		const cmuxKind = resolveCmuxKind({ settingEnabled: ownsPane && cfgBrowserCmux.get(session.settings) }, env);
 		if (cmuxKind) return cmuxKind;

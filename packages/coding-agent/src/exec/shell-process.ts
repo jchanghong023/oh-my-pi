@@ -14,6 +14,7 @@ import { SHELL_PROCESS_SELECTOR } from "@oh-my-pi/pi-utils";
 import { getActiveSkills } from "../extensibility/skills";
 import { LocalProtocolHandler, resolveLocalRoot } from "../internal-urls/local-protocol";
 import { InternalUrlRouter } from "../internal-urls/router";
+import { allowsSessionSkill } from "../internal-urls/skill-protocol";
 import type { ResolveContext } from "../internal-urls/types";
 import { resolveCliEntryCmd } from "../subprocess/worker-client";
 import { TIER_RANK } from "../tools/approval";
@@ -52,6 +53,7 @@ export async function shellMounts(context: ResolveContext, tier: ToolTier): Prom
 		script += mount(readOnly ? "-r " : "", "local://", root);
 	}
 	for (const skill of context.skills ?? getActiveSkills()) {
+		if (!allowsSessionSkill(context, skill)) continue;
 		// A namespaced skill (`<plugin>/<name>`) spans two URL segments.
 		const url = `skill://${skill.name.split("/").map(encodeURIComponent).join("/")}`;
 		script += mount("-r ", url, skill.baseDir);

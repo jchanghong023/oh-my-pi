@@ -932,8 +932,10 @@ describe("ACP agent", () => {
 		await harness.findSession(created.sessionId)!.switchSession(stored.sessionManager.getSessionFile()!);
 		await harness.agent.closeSession({ sessionId: created.sessionId });
 
-		expect((await SessionManager.list(harness.cwdA)).map(info => info.id)).toContain(stored.sessionId);
-		await harness.agent.loadSession(params);
+		const listed = await harness.agent.listSessions({ cwd: harness.cwdA });
+		const saved = listed.sessions.find(info => info.sessionId === stored.sessionId);
+		if (!saved) throw new Error("Saved mode-only session missing from editor history");
+		await harness.agent.loadSession({ ...options, sessionId: saved.sessionId });
 		const reopened = harness.sessions.at(-1)!;
 		expect(reopened.sessionManager.getBranchView().findLast(entry => entry.type === "mode_change")).toMatchObject({
 			mode: "vibe",
@@ -4063,6 +4065,74 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 		} finally {
 			refreshSpy.mockRestore();
 		}
+	}, 15_000);
+
+	it("queries MCP servers selected by ACP and applies disable before the command completes", async () => {
+		const results: Record<string, unknown> = {
+			initialize: {
+				protocolVersion: "2025-03-26",
+				capabilities: { tools: {}, resources: {}, prompts: {} },
+				serverInfo: { name: "fixture", version: "0.0.0" },
+			},
+			"tools/list": { tools: [{ name: "lookup", inputSchema: { type: "object" } }] },
+			"resources/list": { resources: [{ uri: "fixture://guide", name: "guide" }] },
+			"prompts/list": { prompts: [{ name: "review" }] },
+		};
+		using server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: async request => {
+				if (request.method !== "POST") return new Response(null, { status: 405 });
+				if (new URL(request.url).pathname === "/denied") return new Response(null, { status: 401 });
+				const body = (await request.json()) as { id?: number; method: string };
+				if (body.id === undefined) return new Response(null, { status: 202 });
+				const result = results[body.method];
+				return Response.json(
+					result
+						? { jsonrpc: "2.0", id: body.id, result }
+						: { jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "no method" } },
+				);
+			},
+		});
+		const harness = await createHarness();
+		cfgMcpAcpServers.set(Settings.instance, ["knowledge-fixture"]);
+		cfgMcpStartupTimeoutMs.set(Settings.instance, 2_000);
+		const url = new URL("mcp", server.url).href;
+		await Bun.write(
+			path.join(harness.cwdA, ".mcp.json"),
+			JSON.stringify({
+				mcpServers: { "knowledge-fixture": { type: "http", url } },
+			}),
+		);
+		const { sessionId } = await harness.agent.newSession({
+			cwd: harness.cwdA,
+			mcpServers: [{ name: "denied", type: "http", url: new URL("denied", server.url).href, headers: [] }],
+		});
+		await pollUntil(() => harness.updates.some(update => chunkText(update).includes('MCP server "denied" failed')));
+		const command = async (args: string) => {
+			const before = harness.updates.length;
+			await promptText(harness, sessionId, `/mcp ${args}`);
+			return harness.updates.slice(before).map(chunkText).filter(Boolean).join("\n");
+		};
+		expect(await command("list"), harness.updates.map(chunkText).filter(Boolean).join("\n")).toContain(
+			"knowledge-fixture | http | connected",
+		);
+		expect(await command("test knowledge-fixture")).toContain("lookup");
+		for (const [noun, item] of [
+			["resources", "fixture://guide"],
+			["prompts", "review"],
+		]) {
+			const text = await command(noun);
+			expect(text).toContain(`knowledge-fixture/${item}`);
+			expect(text).toContain(`Could not list ${noun} from:`);
+			expect(text).toContain("denied: HTTP 401");
+		}
+		expect(await command("disable knowledge-fixture")).toContain('Server "knowledge-fixture" disabled');
+		expect(await command("list")).not.toContain("knowledge-fixture");
+		expect(await command("enable knowledge-fixture")).toContain('Server "knowledge-fixture" enabled');
+		expect(await command("disable denied")).toContain('Server "denied" disabled');
+		expect(await command("reload")).toContain("Reloaded MCP runtime.");
+		expect(await command("list")).toBe("knowledge-fixture | http | connected");
 	}, 15_000);
 
 	it("binds a slow server's tools before session/new returns when mcp.startupTimeoutMs covers it (#19253)", async () => {

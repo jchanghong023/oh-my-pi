@@ -359,7 +359,17 @@ export function enumerateEvalPythonRuntimes(cwd: string, baseEnv: Record<string,
 		runtimes.unshift({ pythonPath: COMPANY_OFFLINE_PYTHON, env, reserveFallbackTime: true });
 	}
 	const seen = new Set(runtimes.map(runtime => runtime.pythonPath));
-	for (const command of ["python3.15", "python3.14", "python3.13", "python3.12", "python3.11", "python3", "python"]) {
+	for (const command of [
+		"python3.15",
+		"python3.14",
+		"python3.13",
+		"python3.12",
+		"python3.11",
+		"python3.10",
+		"python3.9",
+		"python3",
+		"python",
+	]) {
 		for (const pythonPath of $whichAll(command, { PATH: baseEnv.PATH })) {
 			if (seen.has(pythonPath)) continue;
 			seen.add(pythonPath);

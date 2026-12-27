@@ -36,7 +36,7 @@ export async function discoverSessionExtensionPaths(
 ): Promise<string[]> {
 	const roots = options.extensionRoots?.();
 	const explicit = roots?.explicit ?? options.additionalExtensionPaths ?? [];
-	const explicitOnly = options.piMode || (roots ? roots.mode === "explicit-only" : options.disableExtensionDiscovery);
+	const explicitOnly = options.piMode || (roots ? roots.mode !== "merge" : options.disableExtensionDiscovery);
 	const configuredPaths = explicitOnly
 		? [...explicit]
 		: [...explicit, ...(roots?.configured ?? cfgExtensions.get(settings))];

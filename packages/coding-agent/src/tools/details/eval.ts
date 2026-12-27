@@ -84,6 +84,8 @@ export interface EvalToolDetails {
 	/** Changed files past the {@link changes} caps, which got no card; absent when every change has one. */
 	changesOmitted?: number;
 	isError?: boolean;
+	/** Structured timeout outcome for the async job diagnostics. */
+	timedOut?: boolean;
 	meta?: OutputMeta;
 	/** First backend that produced cells. Kept for transcript compatibility. */
 	language?: EvalLanguage;

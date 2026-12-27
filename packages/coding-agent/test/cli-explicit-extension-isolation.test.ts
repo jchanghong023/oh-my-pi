@@ -158,7 +158,11 @@ export default api => api.registerCommand("package-probe", { handler: async () =
 	setAgentDir(kit.dir.path());
 	try {
 		setProjectDir(cwd);
-		for (const pi of [true, false]) {
+		for (const { pi, noExtensions } of [
+			{ pi: true, noExtensions: true },
+			{ pi: true, noExtensions: false },
+			{ pi: false, noExtensions: false },
+		]) {
 			const settings = Settings.isolated({
 				extensions: [root],
 				"skills.enableSkillCommands": true,
@@ -171,7 +175,7 @@ export default api => api.registerCommand("package-probe", { handler: async () =
 				explicitSkill,
 				"--skills",
 				"package-probe",
-				...(pi ? ["--pi"] : ["--hook", hook]),
+				...(pi ? ["--pi", ...(noExtensions ? ["--no-extensions"] : [])] : ["--hook", hook]),
 			);
 			const eventBus = new EventBus();
 			const preloadedExtensions = await loadSessionExtensions(resolved, cwd, settings, eventBus);
@@ -188,7 +192,7 @@ export default api => api.registerCommand("package-probe", { handler: async () =
 				preloadedExtensions,
 				bindProcessState: false,
 			});
-			expect(session.skills.map(getSkillSlashCommandName)).toContain("skill:package-probe");
+			expect(session.skills.map(getSkillSlashCommandName).includes("skill:package-probe")).toBe(!noExtensions);
 			const names = session.slashCommands.map(command => command.name);
 			expect(names).toContain("native-file-probe");
 			expect(names.includes("package-file-probe")).toBe(!pi);
@@ -197,9 +201,16 @@ export default api => api.registerCommand("package-probe", { handler: async () =
 				expect(dashboard.find(row => row.path === hookPath)?.state).toBe(pi ? undefined : "active");
 			}
 			const systemPrompt = session.systemPrompt.join("\n");
-			for (const text of [rule, projectContext, appendPrompt]) expect(systemPrompt).toContain(text);
+			for (const text of [projectContext, appendPrompt]) expect(systemPrompt).toContain(text);
+			expect(systemPrompt.includes(rule)).toBe(!noExtensions);
 			expect(session.extensionRunner?.getCommand("package-probe") !== undefined).toBe(!pi);
 			expect(await Bun.file(packageLoaded).exists()).toBe(!pi);
+			if (noExtensions) {
+				await session.refreshProjectScope();
+				expect(session.skills.map(getSkillSlashCommandName)).not.toContain("skill:package-probe");
+				expect(session.systemPrompt.join("\n")).not.toContain(rule);
+				continue;
+			}
 			if (!pi) {
 				expect(systemPrompt).toContain(skillDescription);
 				expect(session.extensionRunner?.getCommand("explicit-probe")).toBeDefined();
@@ -248,6 +259,23 @@ export default api => api.registerCommand("package-probe", { handler: async () =
 				"/skill:explicit-skill",
 			);
 			expect(session.getEnabledToolNames()).toEqual(piTools);
+
+			const replacement = path.join(cwd, ".omp", "skills", "package-probe", "SKILL.md");
+			await Bun.write(replacement, "---\nname: package-probe\ndescription: Local replacement\n---\nLocal body\n");
+			await Bun.write(path.join(path.dirname(replacement), "guide.txt"), "local guide material");
+			try {
+				await session.refreshSkills();
+				const refreshed = new Map(session.skills.map(skill => [getSkillSlashCommandName(skill), skill]));
+				expect(refreshed.get("skill:package-probe")?.filePath).toBe(replacement);
+				for (const target of ["skill://package-probe", "skill://package-probe/guide.txt"]) {
+					await expect(reader.execute("replaced", { path: target })).rejects.toThrow("/skill:package-probe");
+				}
+				await submitCliPrompt({ session, skillCommands: refreshed }, "/skill:package-probe");
+				const reselected = await reader.execute("reselected-guide", { path: "skill://package-probe/guide.txt" });
+				expect(JSON.stringify(reselected.content)).toContain("local guide material");
+			} finally {
+				await fs.rm(path.dirname(replacement), { recursive: true });
+			}
 		}
 	} finally {
 		try {

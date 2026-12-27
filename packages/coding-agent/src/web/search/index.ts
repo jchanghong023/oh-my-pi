@@ -626,18 +626,8 @@ export interface RunSearchQueryOptions {
  * Company intranet mode disables external web search before any credential
  * discovery or provider selection, so no public endpoint is contacted.
  */
-function offlineSearchResult():
-	| {
-			content: Array<{ type: "text"; text: string }>;
-			details: SearchResultDetails;
-	  }
-	| undefined {
-	if (!isCompanyOffline()) return undefined;
-	const message = "Web Search is disabled in OMP_OFFLINE mode.";
-	return {
-		content: [{ type: "text", text: `Error: ${message}` }],
-		details: { response: { provider: "none", sources: [] }, error: message },
-	};
+function offlineSearchResult() {
+	if (isCompanyOffline()) return searchError("Web Search is disabled in OMP_OFFLINE mode.");
 }
 
 /**

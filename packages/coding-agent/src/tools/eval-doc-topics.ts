@@ -13,6 +13,8 @@ export interface EvalToolDescriptionOptions {
 	js?: boolean;
 	/** Parent spawn policy: `true`/omitted unrestricted, `false`/`""` hides `agent()`, a comma list sets the default. */
 	spawns?: boolean | string | null;
+	/** Eval can await model completions, but not subagents. */
+	completionOnlyWait?: boolean;
 	/** Advertise auto-backgrounding of long-running cells in the tool prompt. */
 	timedPromotion?: boolean;
 	/** Advertise `@tool` / `tool(fn)` and the `tools` spawn option (`eval.tools.enabled`). */
@@ -53,6 +55,7 @@ export function evalTemplateContext(options: EvalToolDescriptionOptions) {
 		waitTool: options.waitTool ?? true,
 		timedPromotion: options.timedPromotion ?? true,
 		spawns: spawnPolicy.enabled,
+		completionOnlyWait: options.completionOnlyWait === true,
 		spawnDefaultAgent: spawnPolicy.defaultAgent,
 		spawnAllowedAgentsText: spawnPolicy.allowedPromptText,
 		autoProvision: options.autoProvision ?? true,

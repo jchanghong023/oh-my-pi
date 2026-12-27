@@ -3,12 +3,14 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type PluginCommandArgs, runPluginCommand } from "@oh-my-pi/pi-coding-agent/cli/plugin-cli";
+import Install from "@oh-my-pi/pi-coding-agent/commands/install";
 import Plugin from "@oh-my-pi/pi-coding-agent/commands/plugin";
 import Update from "@oh-my-pi/pi-coding-agent/commands/update";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import type { CliConfig } from "@oh-my-pi/pi-utils/cli";
 import { initTheme } from "../src/ui/theme/service";
+import { tuiSlash } from "./helpers/codingagen-29";
 
 const PLUGIN_ID = "hello@fixmkt";
 const LINKED = "lp";
@@ -146,20 +148,63 @@ describe("plugin --dry-run beyond install, uninstall and link", () => {
 		}
 	}
 
-	test.each([
-		{ args: ["upgrade"] },
-		{ args: ["upgrade", PLUGIN_ID, "remote-pkg", "--dry-run"] },
-		{ args: ["marketplace", "update", "fixmkt"] },
-	])("rejects intranet plugin updates without changing state (%j)", async ({ args }) => {
+	test.each([{ args: ["upgrade"] }, { args: ["upgrade", PLUGIN_ID, "remote-pkg", "--dry-run"] }])(
+		"rejects intranet plugin updates without changing state (%j)",
+		async ({ args }) => {
+			spyOn(piUtils, "isCompanyOffline").mockReturnValue(true);
+			const before = await snapshotTree(root);
+
+			await refused(
+				() => new Plugin([...args], CLI_CONFIG).run(),
+				"OMP cannot check for or install plugin updates in offline mode.",
+			);
+
+			expect(await snapshotTree(root)).toEqual(before);
+		},
+	);
+
+	test("rejects previews of known npm and Git replacements in intranet mode", async () => {
 		spyOn(piUtils, "isCompanyOffline").mockReturnValue(true);
-		const before = await snapshotTree(root);
-
-		await refused(
-			() => new Plugin([...args], CLI_CONFIG).run(),
-			"OMP cannot check for or install plugin updates in offline mode.",
+		await Bun.write(
+			path.join(pluginsDir, "package.json"),
+			JSON.stringify({ dependencies: { "remote-pkg": "1.0.0", "git-pkg": "github:test/plugin#v1" } }),
 		);
-
+		const before = await snapshotTree(root);
+		await refused(
+			() => new Plugin(["install", "remote-pkg@2.0.0", "--dry-run"], CLI_CONFIG).run(),
+			'Cannot replace installed plugin "remote-pkg"',
+		);
+		await refused(
+			() => new Install(["github:test/plugin#v2", "--dry-run"], CLI_CONFIG).run(),
+			'Cannot replace installed plugin "git-pkg"',
+		);
+		expect(output.join("\n")).not.toContain("Would install");
 		expect(await snapshotTree(root)).toEqual(before);
+	});
+
+	test("refreshes only local marketplace catalogs in intranet mode", async () => {
+		const fetch = spyOn(globalThis, "fetch").mockResolvedValue(
+			new Response(JSON.stringify({ name: "online", owner: { name: "fixture" }, plugins: [] })),
+		);
+		await command("marketplace", ["add", "https://example.com/marketplace.json"]);
+		fetch.mockClear();
+
+		spyOn(piUtils, "isCompanyOffline").mockReturnValue(true);
+		await refused(
+			() => command("marketplace", ["update", "online"]),
+			"Cannot refresh online marketplace catalogs in offline mode.",
+		);
+		const tui = tuiSlash({ sessionManager: { getCwd: () => piUtils.getProjectDir() } });
+		await tui.run("/marketplace update fixmkt");
+		expect(tui.showStatus.mock.calls).toEqual([["Updated marketplace: fixmkt"]]);
+		await tui.run("/marketplace discover fixmkt");
+		expect(tui.showStatus.mock.calls.at(-1)?.[0]).toContain("hello@2.0.0");
+
+		await writeMarketplace(marketplaceDir, "fixmkt", "3.0.0");
+		expect(await record(() => command("marketplace", ["update"]))).toContain("Updated 1 marketplace(s)");
+		await tui.run("/marketplace discover fixmkt");
+		expect(tui.showStatus.mock.calls.at(-1)?.[0]).toContain("hello@3.0.0");
+		expect(fetch).not.toHaveBeenCalled();
 	});
 
 	test.each(["named", "all", "update command"] as const)(

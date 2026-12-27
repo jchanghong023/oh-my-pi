@@ -1,6 +1,7 @@
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { type PtyRunResult, PtySession } from "@oh-my-pi/pi-natives";
+import { isCompanyOffline } from "@oh-my-pi/pi-utils";
 import { Settings } from "../config/settings";
 import { buildNonInteractiveEnv } from "../exec/non-interactive-env";
 import { cfgPtyNotify } from "../modes/settings";
@@ -32,7 +33,10 @@ export interface BashInteractiveResult extends OutputSummary {
  */
 function terminalEnv(exports: Record<string, string>): Record<string, string> {
 	const env = { ...exports };
-	const guards = buildNonInteractiveEnv();
+	// Red Zone Agent Bash has the same locale with or without a terminal.
+	const guards = buildNonInteractiveEnv(undefined, {
+		inheritLocale: process.platform === "linux" && isCompanyOffline(),
+	});
 	for (const name in guards) {
 		if (env[name] === guards[name]) delete env[name];
 	}

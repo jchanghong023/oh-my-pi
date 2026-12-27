@@ -8,6 +8,7 @@ import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import {
 	getAgentDir,
 	getBlobsDir,
+	getMCPConfigPath,
 	isEnoent,
 	logger,
 	normalizePathForComparison,
@@ -57,6 +58,7 @@ import {
 	type Usage,
 } from "@oh-my-pi/pi-utils/acp";
 import { disableProvider, enableProvider } from "../../capability";
+import { clearCache as clearFsCache } from "../../capability/fs";
 import acpPlanNotApprovedPrompt from "../../prompts/system/acp-plan-not-approved.md" with { type: "text" };
 import { formatModelStringWithRouting, resolveExactModelIdentity } from "../../config/model-resolver";
 import { Settings } from "../../config/settings";
@@ -73,6 +75,7 @@ import { getSessionSlashCommands } from "../../extensibility/extensions/get-comm
 import { parseSkillInvocation } from "../../extensibility/skills";
 import { PYTHON_KERNEL_CANCEL_BUDGET_MS } from "../../eval/py/kernel";
 import { loadAllMCPConfigs } from "../../mcp/config";
+import { readDisabledServers } from "../../mcp/config-writer";
 import { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { MCPServerConfig } from "../../mcp/types";
@@ -423,6 +426,7 @@ type ManagedSessionRecord = {
 	session: AgentSession;
 	setToolUIContext: ((uiContext: ExtensionUIContext, hasUI: boolean) => void) | undefined;
 	mcpManager: MCPManager | undefined;
+	mcpServers: McpServer[];
 	// Ordered queue of MCP tool refreshes for this record. Rebuilt per
 	// `#configureMcpServers` call; drained on reconfigure so a stale in-flight
 	// refresh can never land after a newer configuration's tools.
@@ -1559,6 +1563,17 @@ export class AcpAgent implements Agent {
 			// ACP-declared servers (`session/new` `mcpServers`) live in this
 			// manager, in no writable config file; `/mcp` lookups must consult it.
 			mcpManager: record.mcpManager,
+			reloadMcpServers: async disabledServer => {
+				if (disabledServer) {
+					await record.mcpManager?.disconnectServer(disabledServer);
+					await record.mcpRefreshChain;
+					await this.#trackCommandDelivery(promptTurn, () => this.#emitAvailableCommandsUpdate(record));
+				} else {
+					clearFsCache();
+					await this.#configureMcpServers(record, record.mcpServers);
+					await this.#emitBootstrapUpdates(record.protocolSessionId, record);
+				}
+			},
 			// `/plan` switches the same session mode the client's mode selector does.
 			setPlanMode: async enabled => {
 				await this.setSessionMode({
@@ -2191,6 +2206,7 @@ export class AcpAgent implements Agent {
 			session,
 			setToolUIContext,
 			mcpManager: undefined,
+			mcpServers: [],
 			mcpRefreshChain: undefined,
 			pendingMcpStartupChunks: [],
 			prePlanModel: undefined,
@@ -3703,6 +3719,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #configureMcpServers(record: ManagedSessionRecord, servers: McpServer[]): Promise<void> {
+		record.mcpServers = servers;
 		if (record.mcpManager) {
 			const previous = record.mcpManager;
 			record.mcpManager = undefined;
@@ -3734,7 +3751,14 @@ export class AcpAgent implements Agent {
 			Object.assign(configs, discovered.configs);
 			Object.assign(sources, discovered.sources);
 		}
+		const disabled = servers.length
+			? await readDisabledServers(getMCPConfigPath("user", record.session.sessionManager.getCwd())).catch(error => {
+					logger.warn("Ignoring unreadable user MCP config for ACP server denylist", { error: String(error) });
+					return [];
+				})
+			: [];
 		for (const server of servers) {
+			if (disabled.includes(server.name)) continue;
 			configs[server.name] = this.#toMcpConfig(server);
 			sources[server.name] = {
 				provider: "acp",

@@ -73,8 +73,26 @@ function extensionRootMode(ctx: LoadContext): OmpExtensionRootMode {
 	return ctx.extensionRoots?.mode ?? invocationRootScope.getStore()?.mode ?? injectedCliRootMode;
 }
 
+export function isPiExtensionRootMode(mode: OmpExtensionRootMode): boolean {
+	return mode === "pi" || mode === "pi-explicit-only";
+}
+
+export function isExplicitOnlyExtensionRootMode(mode: OmpExtensionRootMode): boolean {
+	return mode === "explicit-only" || mode === "pi-explicit-only";
+}
+
+export function selectExtensionRootMode(
+	pi: boolean | undefined,
+	explicitOnly: boolean | undefined,
+	inherited: OmpExtensionRootMode = "merge",
+): OmpExtensionRootMode {
+	const explicit = explicitOnly || isExplicitOnlyExtensionRootMode(inherited);
+	if (pi || isPiExtensionRootMode(inherited)) return explicit ? "pi-explicit-only" : "pi";
+	return explicit ? "explicit-only" : "merge";
+}
+
 export function isPiExtensionDiscovery(ctx: LoadContext): boolean {
-	return extensionRootMode(ctx) === "pi";
+	return isPiExtensionRootMode(extensionRootMode(ctx));
 }
 
 export function allowsExtensionPackageSurface(ctx: LoadContext, surface: ExtensionPackageSurface): boolean {
@@ -281,11 +299,9 @@ async function isDirectory(p: string): Promise<boolean> {
  * 3. Installed npm/link plugins under `<plugins>/node_modules/`, added only in
  *    `merge` and `pi` modes. Marketplace installs load via `claude-plugins`.
  *
- * `explicit-only` mode (an SDK `disableExtensionDiscovery` session) contributes
- * the explicit lane alone — no ambient `extensions:`, installed plugins, or
- * disk config — identically inside and outside the construction scope.
- * PI uses the same roots as `merge`, but package providers admit only skills
- * and rules; task agent definitions are discovered separately.
+ * Explicit-only modes contribute the explicit lane alone, including when
+ * combined with PI. PI modes admit only skills and rules from these roots;
+ * task agent definitions are discovered separately.
  *
  * Only entries that resolve to a directory on disk are returned; file
  * entrypoints contribute zero sub-discovery surface and are filtered out.
@@ -303,7 +319,7 @@ export async function listOmpExtensionRoots(ctx: LoadContext): Promise<OmpExtens
 					root.relativePath ? { ...root, path: path.resolve(ctx.cwd, root.relativePath) } : root,
 				);
 	let candidates: InjectedRoot[] = explicitSeed;
-	if (extensionRootMode(ctx) !== "explicit-only") {
+	if (!isExplicitOnlyExtensionRootMode(extensionRootMode(ctx))) {
 		const installedPlugins = await listInstalledPluginRoots(ctx);
 		// Configured lane. When a session supplies the effective value (reload
 		// struct or invocation-scoped snapshot), its provenance came from

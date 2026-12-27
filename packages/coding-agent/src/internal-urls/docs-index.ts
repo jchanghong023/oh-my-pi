@@ -186,6 +186,14 @@ export function getDocsDiskRoot(): string | null {
 }
 
 /** Resolve a documentation file's content, or `undefined` when not found. */
-export function getEmbeddedDoc(relativePath: string): Promise<string | undefined> {
-	return getIndex().getBody(relativePath);
+export async function getEmbeddedDoc(relativePath: string): Promise<string | undefined> {
+	const body = await getIndex().getBody(relativePath);
+	if (body !== undefined && (relativePath === "secrets.md" || relativePath === "settings.md")) {
+		return (
+			"> **This distribution:** `secrets.enabled` defaults to `off`, not `auto` as stated in the upstream reference below. " +
+			"Set it explicitly to `auto` or `on` in `/settings` to enable protection when pasting credentials.\n\n" +
+			body
+		);
+	}
+	return body;
 }

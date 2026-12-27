@@ -274,10 +274,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const session = this.session;
 		if (!session) return {};
 		const backends = resolveAdvertisedEvalBackends(session);
-		const depthAllowsSpawning = canSpawnAtDepth(
-			cfgTaskMaxRecursionDepth.get(session.settings),
-			session.taskDepth ?? 0,
-		);
+		const allowsSpawning =
+			!session.piMode && canSpawnAtDepth(cfgTaskMaxRecursionDepth.get(session.settings), session.taskDepth ?? 0);
+		const toolNames = session.getAdvertisedEvalToolNames?.();
 		const perCallModel = perCallModelEnabled(session.settings, "eval");
 		const perCallModelAdvertisement =
 			session.advertisedPerCallModel?.() ??
@@ -287,7 +286,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		return {
 			py: backends.python,
 			js: backends.js,
-			spawns: depthAllowsSpawning ? (session.getSessionSpawns?.() ?? "*") : false,
+			spawns: allowsSpawning ? (session.getSessionSpawns?.() ?? "*") : false,
+			completionOnlyWait: session.piMode,
 			timedPromotion: session.timedPromotion !== false,
 			evalTools: cfgEvalToolsEnabled.get(session.settings),
 			eagerDelegation: sessionDelegationBias(session) === "eager",
@@ -298,7 +298,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			autoProvision: cfgEvalAutoProvision.get(session.settings),
 			perCallModel,
 			perCallModelAdvertisement,
-			toolNames: session.getAdvertisedEvalToolNames?.(),
+			toolNames: session.piMode ? toolNames?.filter(name => name !== "task" && name !== "wait") : toolNames,
 			maxTimeout: cfgToolsMaxTimeout.get(session.settings),
 		};
 	}
@@ -439,8 +439,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		};
 
 		const autoBgManager = session.asyncJobManager;
-		// At the running-job cap, run in the foreground instead of failing until a slot frees up.
-		if (!autoBgManager || autoBgManager.atCapacity) {
+		if (!autoBgManager) {
 			return await run(signal, emitToolUpdate);
 		}
 
@@ -528,7 +527,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const backgroundStartResult = (reason?: string) =>
 			buildBackgroundStartResult(jobId, cell, latestText, latestDetails, deadlineSec, reason);
 		// Foreground-backed jobs stay hidden and undelivered until backgroundJob() promotes them.
-		const waitResult = await raceJobSettlement(
+		let waitResult = await raceJobSettlement(
 			completion.promise,
 			foregroundWaitMs,
 			signal,
@@ -538,6 +537,24 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		// running: the detach and the hard abort land in the same tick, so the wait can
 		// still report the abort. The request decides, not which signal won the race.
 		const detachRequested = ctx?.toolCall?.detachSignal?.aborted === true;
+		if (
+			waitResult.kind !== "completed" &&
+			waitResult.kind !== "failed" &&
+			(waitResult.kind !== "aborted" || detachRequested)
+		) {
+			backgrounded = autoBgManager.backgroundJob(jobId, {
+				foregroundWindowSpent: waitResult.kind === "elapsed" && !detachRequested,
+			});
+			if (backgrounded) {
+				return backgroundStartResult(
+					waitResult.kind === "steer" || detachRequested ? "incoming message" : undefined,
+				);
+			}
+			// The tool never handed off the cell: keep tracking its foreground result.
+			waitResult = detachRequested
+				? await completion.promise
+				: await raceJobSettlement(completion.promise, undefined, signal);
+		}
 		switch (waitResult.kind) {
 			case "completed":
 				autoBgManager.releaseForegroundJob(jobId);
@@ -545,17 +562,11 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			case "failed":
 				autoBgManager.releaseForegroundJob(jobId);
 				throw waitResult.error;
-			case "aborted":
-				if (!detachRequested) {
-					autoBgManager.cancel(jobId);
-					autoBgManager.releaseForegroundJob(jobId);
-					throw new ToolAbortError(latestText || "Eval cell aborted");
-				}
+			default:
+				autoBgManager.cancel(jobId);
+				autoBgManager.releaseForegroundJob(jobId);
+				throw new ToolAbortError(latestText || "Eval cell aborted");
 		}
-		backgrounded = true;
-		autoBgManager.backgroundJob(jobId, { foregroundWindowSpent: waitResult.kind === "elapsed" && !detachRequested });
-		// "steer": a queued message arrived mid-wait; background the cell so it injects promptly.
-		return backgroundStartResult(waitResult.kind === "steer" || detachRequested ? "incoming message" : undefined);
 	}
 
 	/**
@@ -791,6 +802,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			// Transcripts draw changed files only after the settled cell.
 			Object.assign(details, await changes.details());
 			if (failed) details.isError = true;
+			if (result.timedOut) details.timedOut = true;
 			return toolResult(details)
 				.content([{ type: "text", text: notice ? `${notice}\n\n${outputText}` : outputText }, ...images])
 				.truncationFromSummary(summary, { direction: "tail" })

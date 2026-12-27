@@ -227,6 +227,7 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 				output: summary.output,
 				exitCode: undefined,
 				cancelled: true,
+				timedOut,
 				truncated: summary.truncated,
 				artifactId: summary.artifactId,
 				artifactElidedBytes: summary.artifactElidedBytes,

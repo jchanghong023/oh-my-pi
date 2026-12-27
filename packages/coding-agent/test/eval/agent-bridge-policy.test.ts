@@ -224,6 +224,33 @@ function evalEnv(sessionSettings?: Settings): EvalEnv {
 }
 
 describe("runEvalAgent", () => {
+	it("queues a second agent() turn at the live subagent limit", async () => {
+		mockAgents();
+		const session = makeSession();
+		const manager = session.asyncJobManager as AsyncJobManager;
+		manager.getTaskConcurrencyOverride = () => 1;
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const executor = spyRun(async options => {
+			started.resolve();
+			await release.promise;
+			return singleResult(options);
+		});
+		const first = await runEvalAgent({ prompt: "first" }, { session });
+		let second: string | undefined;
+		try {
+			await started.promise;
+			second = (await runEvalAgent({ prompt: "second" }, { session })).id;
+			expect(manager.getJob(second)?.queued).toBe(true);
+			expect(executor).toHaveBeenCalledTimes(1);
+		} finally {
+			release.resolve();
+		}
+		await manager.getJob(first.id)!.promise;
+		await manager.getJob(second!)!.promise;
+		expect(manager.getJob(second!)?.status).toBe("completed");
+	});
+
 	it("resolves the default agent, overrides, and the first allowed spawn", async () => {
 		mockAgents();
 		const runSpy = spyRun(options => singleResult(options, { output: options.agent.name }));

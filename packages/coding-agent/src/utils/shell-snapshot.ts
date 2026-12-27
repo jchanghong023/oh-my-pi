@@ -132,13 +132,7 @@ __omp_funcs=$(
 ${functionExtractor}
 )
 ${fnEnvHelper}
-${
-	initFile
-		? `# Let Modules extend the user's captured PATH before restoring user definitions.
-printf 'export PATH=%s\\n' "$(__omp_sq_quote "\${PATH-}")" >> "$SNAPSHOT_FILE"
-printf '%s\\n' ${quotePosixArgument(initializerApplyBlock(initFile))} >> "$SNAPSHOT_FILE"`
-		: `echo "export PATH='$PATH'" >> "$SNAPSHOT_FILE"`
-}
+${initFile ? `printf 'export PATH=%s\\n' "$(__omp_sq_quote "\${PATH-}")" >> "$SNAPSHOT_FILE"` : `echo "export PATH='$PATH'" >> "$SNAPSHOT_FILE"`}
 
 echo "# Functions" >> "$SNAPSHOT_FILE"
 printf '%s\\n' "$__omp_funcs" >> "$SNAPSHOT_FILE"
@@ -152,6 +146,8 @@ echo "# Captured function environment" >> "$SNAPSHOT_FILE"
 printf '%s\\n' "$__omp_funcs" | __omp_emit_referenced_exports >> "$SNAPSHOT_FILE"
 unset -f __omp_sq_quote __omp_emit_export_for __omp_emit_referenced_exports 2>/dev/null
 unset __omp_funcs __omp_qbuf __omp_qout __omp_sq __omp_xv __omp_name 2>/dev/null
+
+${initFile ? `printf '%s\\n' ${quotePosixArgument(initializerApplyBlock(initFile))} >> "$SNAPSHOT_FILE"` : ""}
 
 ${optionsScript}
 
@@ -252,8 +248,8 @@ function rcFileStamp(rcFile: string): string {
  *
  * `timeoutMs` is configurable so callers exercising failure handling do not
  * have to wait out the production startup budget.
- * `initFile`, if provided, is sourced on snapshot replay, before user functions,
- * options, and aliases are restored.
+ * `initFile`, if provided, is sourced on snapshot replay after restoring the
+ * user's captured environment and before restoring shell options and aliases.
  */
 export async function getOrCreateSnapshot(
 	shell: string,
@@ -278,7 +274,8 @@ export async function getOrCreateSnapshot(
 	if (inflight) return inflight;
 
 	const rcFile = getShellConfigFile(shell, env);
-	const failure = failedSnapshots.get(cacheKey);
+	// The initializer runs only on replay. An rc capture failure applies to either snapshot variant.
+	const failure = failedSnapshots.get(shell);
 	if (failure) {
 		if (
 			performance.now() < failure.retryAt &&
@@ -287,7 +284,7 @@ export async function getOrCreateSnapshot(
 		) {
 			return null;
 		}
-		failedSnapshots.delete(cacheKey);
+		failedSnapshots.delete(shell);
 	}
 
 	// Snapshot creation is best-effort: an unexpected throw counts as a failure.
@@ -297,7 +294,7 @@ export async function getOrCreateSnapshot(
 		if (snapshotPath) {
 			cachedSnapshots.set(cacheKey, snapshotPath);
 		} else {
-			failedSnapshots.set(cacheKey, {
+			failedSnapshots.set(shell, {
 				rcStamp: rcFileStamp(rcFile),
 				envStamp: Bun.hash(JSON.stringify(env)),
 				retryAt: performance.now() + SNAPSHOT_FAILURE_RETRY_MS,

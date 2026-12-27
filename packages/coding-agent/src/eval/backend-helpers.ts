@@ -14,6 +14,7 @@ export function toExecutorBackendResult(result: ExecutorBackendResult): Executor
 		output: result.output,
 		exitCode: result.exitCode,
 		cancelled: result.cancelled,
+		timedOut: result.timedOut,
 		truncated: result.truncated,
 		artifactId: result.artifactId,
 		artifactElidedBytes: result.artifactElidedBytes,

@@ -90,7 +90,12 @@ function toolResultHasError(result: AgentToolResult): boolean {
 
 function getTool(session: ToolSession, name: string): AgentTool {
 	const tool = session.getToolForEvalBridge ? session.getToolForEvalBridge(name) : session.getToolByName?.(name);
-	if (tool) return tool;
+	if (tool) {
+		if (session.piMode && (tool.name === "task" || tool.name === "wait")) {
+			throw new ToolError(`--pi: call ${tool.name} directly, not from eval.`);
+		}
+		return tool;
+	}
 	// A registry hit means the tool exists, but the session does not expose it here.
 	if (session.getToolForEvalBridge && session.getToolByName?.(name)) {
 		throw new ToolError(`Tool is registered but not available in this session: ${name}`);
@@ -291,6 +296,9 @@ export function callSessionTool(name: string, args: unknown, options: ToolBridge
 }
 
 async function dispatchSessionTool(name: string, args: unknown, options: ToolBridgeOptions): Promise<ToolValue> {
+	if (options.session.piMode && (name === EVAL_AGENT_BRIDGE_NAME || name === EVAL_WORKPOOL_BRIDGE_NAME)) {
+		throw new ToolError("--pi: use the task tool directly to delegate.");
+	}
 	if (name === "__prelude__") {
 		const request = parsePreludeRequest(args);
 		const toolCallId = `prelude-${request.name}-${crypto.randomUUID()}`;

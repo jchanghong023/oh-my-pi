@@ -172,7 +172,7 @@ describe("enumerateEvalPythonRuntimes company-offline ordering", () => {
 	it.skipIf(process.platform !== "linux")("selects a compatible Python when the company preset hangs", async () => {
 		const cwd = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-python-probe-"));
 		const preset = path.join(cwd, "preset");
-		const fallback = path.join(cwd, "python3");
+		const fallback = path.join(cwd, "python3.9");
 		try {
 			await fs.promises.writeFile(preset, '#!/bin/sh\nkill -STOP "$$"\n', { mode: 0o700 });
 			await fs.promises.writeFile(fallback, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
@@ -183,7 +183,7 @@ describe("enumerateEvalPythonRuntimes company-offline ordering", () => {
 				const managed = vi.spyOn(piUtils, "getPythonEnvDir").mockReturnValue(path.join(cwd, "managed"));
 				const which = vi
 					.spyOn(piUtils, "$whichAll")
-					.mockImplementation(bin => (bin === "python3" ? [fallback] : []));
+					.mockImplementation(bin => (bin === "python3.9" ? [fallback] : []));
 				const exists = vi.spyOn(fs, "existsSync").mockImplementation(candidate => candidate === companyPy);
 				try {
 					return enumerateEvalPythonRuntimes(cwd, { VIRTUAL_ENV: path.join(cwd, "no-venv") });
@@ -230,9 +230,17 @@ describe("enumerateEvalPythonRuntimes company-offline ordering", () => {
 			const managedBin = path.join(managedDir, "bin");
 			const managedPy = path.join(managedBin, "python");
 			const systemPy = path.join(path.sep, "usr", "bin", "python3");
+			const python310 = path.join(path.sep, "opt", "python3.10");
+			const python39 = path.join(path.sep, "opt", "python3.9");
+			const pathInterpreters: Record<string, string> = {
+				python3: systemPy,
+				python: systemPy,
+				"python3.10": python310,
+				"python3.9": python39,
+			};
 			vi.spyOn(piUtils, "getPythonEnvDir").mockReturnValue(managedDir);
 			vi.spyOn(piUtils, "$whichAll").mockImplementation(bin =>
-				bin === "python3" || bin === "python" ? [systemPy] : [],
+				pathInterpreters[bin] ? [pathInterpreters[bin]] : [],
 			);
 			vi.spyOn(fs, "existsSync").mockImplementation(
 				candidate => candidate === venvPy || candidate === managedPy || candidate === companyPy,
@@ -248,11 +256,19 @@ describe("enumerateEvalPythonRuntimes company-offline ordering", () => {
 			};
 			const runtimes = enumerateEvalPythonRuntimes(workDir, baseEnv);
 
-			expect(runtimes.map(runtime => runtime.pythonPath)).toEqual([companyPy, venvPy, managedPy, systemPy]);
-			expect(runtimes.map(runtime => runtime.reserveFallbackTime)).toEqual([true, undefined, undefined, undefined]);
-			const [preset, venv, managed, system] = runtimes;
+			expect(runtimes.map(runtime => runtime.pythonPath)).toEqual([
+				companyPy,
+				venvPy,
+				managedPy,
+				systemPy,
+				python310,
+				python39,
+			]);
+			const [preset, venv, managed, ...system] = runtimes;
+			expect(preset.reserveFallbackTime).toBe(true);
+			expect(runtimes.slice(1).every(runtime => runtime.reserveFallbackTime === undefined)).toBe(true);
 			// The preset and PATH fallbacks lose the unrelated venv's dirty env.
-			for (const cleaned of [preset, system]) {
+			for (const cleaned of [preset, ...system]) {
 				expect(cleaned.env.VIRTUAL_ENV).toBeUndefined();
 				expect(cleaned.env.CONDA_PREFIX).toBeUndefined();
 				expect(cleaned.env.CONDA_DEFAULT_ENV).toBeUndefined();

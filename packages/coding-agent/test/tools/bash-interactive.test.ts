@@ -12,6 +12,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { extensionTheme } from "../../src/ui/extensions/render-output";
 import { keyEvent } from "../helpers/input-harness";
+import { withEnv } from "../helpers/Ucodingagen4";
 
 type InteractiveUi = Pick<NonNullable<AgentToolContext["ui"]>, "custom">;
 
@@ -57,7 +58,7 @@ describe("runInteractiveBashPty", () => {
 
 	/** Run the env probe on a real PTY as a program started from the session exports `env`. */
 	async function probe(env: Record<string, string>): Promise<string> {
-		const command = `printf 'probe=%s term=%s ci=%s no_color=%s git_editor=%s gpg_tty=%s tty=%s\\n' "\${OMP_PTY_PROBE-unset}" "$TERM" "\${CI-unset}" "\${NO_COLOR-unset}" "\${GIT_EDITOR-unset}" "\${GPG_TTY-unset}" "$([ -t 0 ] && echo yes)"`;
+		const command = `printf 'probe=%s term=%s ci=%s no_color=%s git_editor=%s gpg_tty=%s tty=%s lang=%s lc_all=%s\\n' "\${OMP_PTY_PROBE-unset}" "$TERM" "\${CI-unset}" "\${NO_COLOR-unset}" "\${GIT_EDITOR-unset}" "\${GPG_TTY-unset}" "$([ -t 0 ] && echo yes)" "$LANG" "$LC_ALL"`;
 		const result = await runInteractiveBashPty(headlessUi(), {
 			command,
 			application: "/bin/bash",
@@ -106,6 +107,16 @@ describe("runInteractiveBashPty", () => {
 			"term=session-term ci=session-ci no_color=session-no-color git_editor=session-git-editor gpg_tty=session-gpg-tty",
 		);
 	});
+	it.skipIf(ptyUnavailable || process.platform !== "linux")(
+		"keeps the Red Zone locale from the Bash session exports",
+		async () => {
+			await withEnv({ OMP_OFFLINE: "1", LANG: "C", LC_ALL: "C" }, async () => {
+				const output = await probe({ LANG: "en_US.UTF-8", LC_ALL: "en_US.UTF-8" });
+				expect(output).toContain("lang=en_US.UTF-8 lc_all=en_US.UTF-8");
+			});
+		},
+	);
+
 	it.skipIf(ptyUnavailable)("forwards keys typed into the console to the program", async () => {
 		const started = Promise.withResolvers<void>();
 		let view: UiNode | undefined;

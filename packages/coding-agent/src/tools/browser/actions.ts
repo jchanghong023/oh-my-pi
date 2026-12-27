@@ -402,7 +402,7 @@ function puppeteerViewport(viewport: EmulationViewport): Viewport {
  * cannot host it, and saying so in the result:
  * - A Tern PiP (not forced with `app: "tern"`) that Tern cannot show — no
  *   window, an unsupported platform, a refused or failed connection — goes to
- *   omp's own browser, as an open outside Tern would. Adopting a Tern block
+ *   the next automatic browser, as an open outside Tern would. Adopting a Tern block
  *   (`target`) never falls back: no other browser has that page.
  * - omp's WebKit host (not forced with `app: "webkit"`) that cannot start,
  *   cannot open its first tab, or could not be downloaded
@@ -430,8 +430,6 @@ async function openBrowser(
 	const autoTern = resolved.kind === "tern" && params.app !== "tern" && params.target === undefined;
 	const autoWebKit = params.app !== "webkit";
 	const existing = getTab(name);
-	// cmux is only ever chosen automatically; a live cmux tab under the name stays there.
-	const autoCmux = resolved.kind === "cmux" && existing?.kindTag !== "cmux";
 	const existingKind = existing?.browser.kind;
 	let kind = resolved;
 	if (autoTern && existing && existing.kindTag !== "tern") {
@@ -498,7 +496,16 @@ async function openBrowser(
 			failures.push({ backend: "webkit", reason: chromiumOnly });
 			kind = chromiumKind(params, session);
 		}
-		const opened = kind.kind === "webkit" ? "omp's WebKit browser" : "Chromium";
+		const opened =
+			kind.kind === "webkit"
+				? "omp's WebKit browser"
+				: kind.kind === "relay"
+					? "Chrome through the relay"
+					: kind.kind === "connected"
+						? "the configured CDP browser"
+						: kind.kind === "cmux"
+							? "cmux"
+							: "Chromium";
 		const notes = failures.map(failure =>
 			failure.backend === "tern"
 				? `Tern cannot show a browser here (${failure.reason}); opened ${opened} instead. Pass app: "own" to skip Tern, or app: "tern" to require it.`
@@ -514,11 +521,11 @@ async function openBrowser(
 			let next: BrowserKind;
 			if (kind.kind === "tern" && autoTern && isTernUnavailable(error)) {
 				failures.push({ backend: "tern", reason: error.message });
-				next = ownBrowserKind(params, session);
+				next = await resolveBrowserKind(params, session, { ...process.env, PI_BROWSER_TERN: "0" });
 			} else if (kind.kind === "webkit" && autoWebKit && error instanceof WebKitUnavailableError) {
 				failures.push({ backend: "webkit", reason: error.message });
 				next = chromiumKind(params, session);
-			} else if (kind.kind === "cmux" && autoCmux && error instanceof CmuxUnavailableError) {
+			} else if (kind.kind === "cmux" && existing?.kindTag !== "cmux" && error instanceof CmuxUnavailableError) {
 				failures.push({ backend: "cmux", reason: error.message });
 				next = ownBrowserKind(params, session);
 			} else {
@@ -869,8 +876,7 @@ async function listTargets(
 	timeoutMs: number,
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<unknown>> {
-	// Resolve as an open naming a target: inside Tern that selects Tern even when the `browser.tern` setting is off.
-	const resolved = await resolveBrowserKind({ ...params, target: params.target ?? "" }, session);
+	const resolved = await resolveBrowserKind(params, session);
 	if (resolved.kind !== "tern" && resolved.kind !== "relay" && resolved.kind !== "connected") {
 		throw new ToolError(
 			`No pages to adopt here (the browser would be ${describeKind(resolved)}): targets exist only inside a Tern pane (its browser blocks), with the omp relay (app: "relay" or the browser.relay setting), or at a CDP endpoint (app: "http://127.0.0.1:9222" or the browser.cdpUrl setting).`,

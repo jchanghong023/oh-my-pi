@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { gzipSync } from "node:zlib";
-import { decodeDocsIndex } from "@oh-my-pi/pi-coding-agent/internal-urls/docs-index";
+import { decodeDocsIndex, getEmbeddedDoc } from "@oh-my-pi/pi-coding-agent/internal-urls/docs-index";
 import { buildDocsIndexPayload } from "../../scripts/generate-docs-index";
 
 function embed(files: readonly string[], bodies: readonly string[]): string {
@@ -10,6 +10,14 @@ function embed(files: readonly string[], bodies: readonly string[]): string {
 const files = ["agent.md", "tools/read.md"];
 const bodies = ["agent body", "read body"];
 const embedPayload = embed(files, bodies);
+
+it.each(["secrets.md", "settings.md"])(
+	"shows the shipped protection default before the upstream %s reference",
+	async file => {
+		const body = await getEmbeddedDoc(file);
+		expect(body?.split("\n\n", 1)[0]).toContain("`secrets.enabled` defaults to `off`");
+	},
+);
 
 // The embed path only runs in compiled binaries / the npm bundle; dev tests
 // otherwise exercise the disk fallback (empty placeholder), so a regression in

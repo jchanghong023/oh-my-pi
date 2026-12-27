@@ -106,6 +106,8 @@ export interface EvalCellResult {
 	exitCode: number | undefined;
 	/** Whether the execution was cancelled via signal */
 	cancelled: boolean;
+	/** Whether a structured timeout, rather than a plain cancellation, stopped the cell. */
+	timedOut?: boolean;
 	/** Whether the output was truncated */
 	truncated: boolean;
 	/** Artifact ID if full output was saved to artifact storage */

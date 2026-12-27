@@ -20,7 +20,7 @@
 import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getAgentCacheDir, hasFsCode, isEnoent } from "@oh-my-pi/pi-utils";
+import { getAgentCacheDir, hasFsCode, isCompanyOffline, isEnoent } from "@oh-my-pi/pi-utils";
 import { stageRunnerFiles } from "../runner-cache";
 import PYHOOK from "./_omp_pyhook.py" with { type: "text" };
 import PRELOAD from "./_omp_preload.cjs" with { type: "text" };
@@ -45,8 +45,9 @@ export async function touchHookDir(): Promise<string> {
 }
 
 async function stageHooks(dir: string): Promise<string> {
-	// `BUN_OPTIONS=--preload=<path>` cannot quote a path with whitespace.
-	if (/\s/.test(dir)) return stageRunnerFiles("omp-touch-hook", HOOK_FILES);
+	if (/\s/.test(dir) && !(process.platform === "linux" && isCompanyOffline())) {
+		return stageRunnerFiles("omp-touch-hook", HOOK_FILES);
+	}
 	for (const name in HOOK_FILES) {
 		const target = path.join(dir, name);
 		if (fs.existsSync(target)) continue;

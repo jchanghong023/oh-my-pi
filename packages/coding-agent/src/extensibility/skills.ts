@@ -285,7 +285,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 	});
 
 	const skillMap = new Map<string, Skill>();
-	const realPathSet = new Set<string>();
+	const realPathNames = new Map<string, string>();
 	const collisionWarnings: SkillWarning[] = [];
 
 	// Check if skill name matches any of the include patterns
@@ -343,10 +343,10 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 		const capSkill = filteredSkills[i];
 		const resolvedPath = realPaths[i];
 
-		// Skip silently if we've already loaded this exact file (via symlink)
-		if (realPathSet.has(resolvedPath)) {
-			continue;
-		}
+		// An alias for the same file must not reserve a second name, but
+		// same-name candidates still compete on source priority.
+		const loadedName = realPathNames.get(resolvedPath);
+		if (loadedName !== undefined && loadedName !== capSkill.name) continue;
 
 		const skill: Skill = {
 			name: capSkill.name,
@@ -359,7 +359,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 			hide: capSkill.frontmatter?.hide === true || capSkill.frontmatter?.disableModelInvocation === true,
 			_source: capSkill._source,
 		};
-		if (admit(skill)) realPathSet.add(resolvedPath);
+		if (admit(skill)) realPathNames.set(resolvedPath, skill.name);
 	}
 
 	const customDirectoryResults = await Promise.all(
@@ -411,8 +411,9 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 	for (let i = 0; i < allCustomSkills.length; i++) {
 		const skill = allCustomSkills[i];
 		const resolvedPath = customRealPaths[i];
-		if (realPathSet.has(resolvedPath)) continue;
-		if (admit(skill)) realPathSet.add(resolvedPath);
+		const loadedName = realPathNames.get(resolvedPath);
+		if (loadedName !== undefined && loadedName !== skill.name) continue;
+		if (admit(skill)) realPathNames.set(resolvedPath, skill.name);
 	}
 
 	// Managed (auto-learn) skills resolve dead-last with first-wins. Source from
@@ -452,7 +453,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 	for (let i = 0; i < managedCandidates.length; i++) {
 		const capSkill = managedCandidates[i];
 		const resolvedPath = managedRealPaths[i];
-		if (realPathSet.has(resolvedPath)) continue;
+		if (realPathNames.has(resolvedPath)) continue;
 		if (enabledAuthoredNames.has(capSkill.name)) continue; // an enabled authored skill owns this name
 		// Already claimed — e.g. by a custom-directory skill. LOAD-BEARING: custom
 		// dirs never enter `result.all`, so they are absent from `enabledAuthoredNames`
@@ -473,7 +474,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 			hide: capSkill.frontmatter?.hide === true || capSkill.frontmatter?.disableModelInvocation === true,
 			_source: capSkill._source,
 		});
-		realPathSet.add(resolvedPath);
+		realPathNames.set(resolvedPath, capSkill.name);
 	}
 
 	const skills = Array.from(skillMap.values()).filter(skill => matchesIncludePatterns(skill.name));
@@ -860,7 +861,7 @@ export async function loadSkillPrompt(
 	} catch (error) {
 		if (!host || !isEnoent(error)) throw error;
 		const fresh = await findRediscoveredSkill(skill, host);
-		if (!fresh || fresh.filePath === skill.filePath) throw error;
+		if (!fresh) throw error;
 		return { skill: fresh, body: await loadSkillPromptBody(fresh) };
 	}
 }

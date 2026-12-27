@@ -84,6 +84,7 @@ function parseSingleRef(args: unknown): EvalHandleRef {
 function resolveHandle(ref: EvalHandleRef, options: EvalHandleBridgeOptions): ResolvedHandle {
 	const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
 	if (ref.kind === "agent") {
+		if (options.session.piMode) throw new ToolError("--pi: use the wait tool directly for subagent results.");
 		const manager = options.session.asyncJobManager;
 		const job = manager?.getJob(ref.id);
 		if (manager && job) {

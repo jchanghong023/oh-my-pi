@@ -20,11 +20,13 @@ function select(
 	options: Partial<BrowserParams> = {},
 	settings: Record<string, unknown> = {},
 	env: Record<string, string> = pane,
+	taskDepth = 0,
 ) {
 	const session = toolSession("/tmp", {
+		taskDepth,
 		settings: Settings.isolated({ "browser.webkit": false, "browser.relay": false, ...settings }),
 	});
-	return resolveBrowserKind({ ...options, action: "open" }, session, env);
+	return resolveBrowserKind({ action: "open", ...options }, session, env);
 }
 
 it("requires a daemon socket and numeric pane, and gives the env precedence over settings", () => {
@@ -61,13 +63,27 @@ it.each<[string, Partial<BrowserParams>, Record<string, unknown>, Record<string,
 	expect(await select(options, settings, env)).toMatchObject(expected);
 });
 
-it("prefers an available Tern pane over configured browsers, unless Chrome is required", async () => {
+it("prefers Tern for new tabs, not when finding or adopting an existing page from a configured browser", async () => {
 	expect(await select({}, { ...relay, ...cdp })).toEqual(tern);
 	expect(await select({}, cdp)).toEqual(tern);
+	for (const options of [{ target: "github" }, { action: "targets" }] as const) {
+		expect(await select(options, { ...relay, ...cdp })).toMatchObject({ kind: "relay" });
+		expect(await select(options, cdp)).toEqual({ kind: "connected", cdpUrl });
+		expect(await select({ ...options, app: "tern" }, cdp)).toEqual(tern);
+	}
 	expect(await select({ app: "relay" })).toMatchObject({ kind: "relay" });
 	expect(await select({}, {}, { ...pane, PI_BROWSER_RELAY: "only" })).toMatchObject({ kind: "relay" });
 	expect(await select({}, { ...disabled, ...relay })).toMatchObject({ kind: "relay" });
 	expect(await select({}, cdp, occupied)).toMatchObject({ kind: "connected", cdpUrl });
+});
+
+it("lists Tern targets implicitly only when the session could select Tern automatically", async () => {
+	const options = { action: "targets" } as const;
+	expect(await select(options, {}, ternEnv)).toEqual(tern);
+	expect(await select(options, disabled, ternEnv)).toMatchObject({ kind: "headless" });
+	expect(await select(options, {}, { ...ternEnv, ...otherOwner })).toMatchObject({ kind: "headless" });
+	expect(await select(options, {}, { ...ternEnv, PI_BROWSER_TERN: "1" }, 1)).toMatchObject({ kind: "headless" });
+	expect(await select({ ...options, app: "tern" }, disabled, ternEnv, 1)).toEqual(tern);
 });
 
 it("honors an explicit CDP URL and rejects app:tern outside Tern", async () => {

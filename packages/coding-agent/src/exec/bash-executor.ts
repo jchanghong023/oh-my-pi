@@ -36,7 +36,7 @@ import {
 	resolveOutputSinkArtifactMaxBytes,
 	resolveOutputSinkWindows,
 } from "../tools/output-meta";
-import { quotePosixArgv } from "../utils/shell-quote";
+import { quotePosixArgument, quotePosixArgv } from "../utils/shell-quote";
 import { getOrCreateInitializerSnapshot, getOrCreateSnapshot } from "../utils/shell-snapshot";
 import { StreamNewlineNormalizer } from "../utils/stream-newlines";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
@@ -63,6 +63,7 @@ import {
 } from "./settings";
 
 const OFFLINE_MODULES_INIT = "/software/hicad/modules/1.0/lnx/3.2.6/init/bash";
+const OFFLINE_MODULES_PROBE_MS = 500;
 
 /**
  * Environment naming the agent session a command runs for: `PI_SESSION_ID` and
@@ -444,6 +445,8 @@ export async function applyDirenvPreflight(
 }
 
 const shellSessions = new Map<string, Shell>();
+/** Manual Bash shells still waiting for their user startup snapshot to become available. */
+const shellSessionsMissingRc = new WeakSet<Shell>();
 /** Session keys with a command currently in flight on the persistent Shell. */
 const shellSessionsInUse = new Set<string>();
 
@@ -908,13 +911,19 @@ async function executeUserShellPty(run: {
 	};
 }
 
-async function prepareSnapshot(
-	shell: string | null,
-	env: Record<string, string>,
-	initFile: string | undefined,
-): Promise<string | null> {
-	const snapshot = shell ? await getOrCreateSnapshot(shell, env, undefined, initFile) : null;
-	return snapshot ?? (initFile === undefined ? null : getOrCreateInitializerSnapshot(initFile));
+async function probeModulesInit(signal: AbortSignal | undefined): Promise<string | undefined> {
+	const timeout = AbortSignal.timeout(OFFLINE_MODULES_PROBE_MS);
+	try {
+		return await untilAborted(signal ? AbortSignal.any([signal, timeout]) : timeout, () =>
+			fs.access(OFFLINE_MODULES_INIT, fs.constants.R_OK).then(
+				() => OFFLINE_MODULES_INIT,
+				() => undefined,
+			),
+		);
+	} catch (error) {
+		if (error instanceof AbortError && timeout.aborted && !signal?.aborted) return undefined;
+		throw error;
+	}
 }
 
 export async function executeBash(command: string, options?: BashExecutorOptions): Promise<BashResult> {
@@ -992,9 +1001,14 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// the configured shell `prefix` after any `unset -v` it prepends. A URL cwd
 	// has no `.envrc` on the host. The rc snapshot is independent, so both load
 	// concurrently.
+	let rcSnapshot: string | null = null;
+	const prepareSnapshot = async (capture: boolean, modulesInit?: string) => {
+		if (capture) rcSnapshot = await getOrCreateSnapshot(shell, shellEnv, undefined, modulesInit);
+		return rcSnapshot ?? (modulesInit === undefined ? null : getOrCreateInitializerSnapshot(modulesInit));
+	};
 	const prepare = (captureSnapshot: boolean, modulesInit?: string) =>
 		Promise.all([
-			prepareSnapshot(captureSnapshot ? shell : null, shellEnv, modulesInit),
+			prepareSnapshot(captureSnapshot, modulesInit),
 			applyDirenvPreflight(command, commandCwd ?? process.cwd(), {
 				callerEnv: options?.env,
 				signal: userSignal,
@@ -1008,20 +1022,11 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	try {
 		// A cold shell gets one attempt. Its key is independent of the probe and
 		// snapshot so a recovered share never replaces live shell state.
-		const reuseModules =
-			modulesSeed !== undefined || (modulesSessionKey !== undefined && shellSessions.has(modulesSessionKey));
-		let modulesInit: string | undefined;
-		if (probeModules && !reuseModules) {
-			// Cancel the wait, not the filesystem call. Only access errors mean the
-			// initializer is unavailable; cancellation must not start the fallback.
-			modulesInit = await untilAborted(startupSignal, () =>
-				fs.access(OFFLINE_MODULES_INIT, fs.constants.R_OK).then(
-					() => OFFLINE_MODULES_INIT,
-					() => undefined,
-				),
-			);
-		}
-		const captureSnapshot = bashShell && !reuseModules;
+		const liveShell = modulesSessionKey === undefined ? undefined : shellSessions.get(modulesSessionKey);
+		const reuseModules = modulesSeed !== undefined || liveShell !== undefined;
+		const modulesInit = probeModules && !reuseModules ? await probeModulesInit(startupSignal) : undefined;
+		const captureSnapshot =
+			bashShell && (!reuseModules || (liveShell !== undefined && shellSessionsMissingRc.has(liveShell)));
 		// A cold initializer load spends the command's budget; other startup does not.
 		if (modulesInit === undefined) startupDeadline = undefined;
 		prepared =
@@ -1099,7 +1104,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const commandEnv = buildNonInteractiveEnv(preflight.env, { inheritLocale: options?.useUserShell === true });
 	// Never wrap in cmd.exe: it is only the Windows no-bash fallback for spawn
 	// paths, and the embedded shell runs the POSIX line better directly.
-	const finalCommand = useExternalShell ? buildUserShellCommand(shell, args, preflight.command) : preflight.command;
+	let finalCommand = useExternalShell ? buildUserShellCommand(shell, args, preflight.command) : preflight.command;
 
 	if (usePty && ptyRequest) {
 		const requestedMs = options?.timeout;
@@ -1152,10 +1157,33 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 						buildSessionKey(shell, prefix, snapshotPath, sessionEnv, options.seedSessionKey, minimizer),
 					);
 		shellSession = seed?.fork() ?? new Shell(shellOptions);
+		if (modulesSessionKey !== undefined && options?.useUserShell && bashShell && rcSnapshot === null) {
+			shellSessionsMissingRc.add(shellSession);
+		}
 		shellSessions.set(sessionKey, shellSession);
 	}
 	const busyShell = sessionBusy ? shellSessions.get(sessionKey) : undefined;
 	const executionShell = shellSession ?? busyShell?.fork() ?? new Shell(shellOptions);
+	const recoveredRc = shellSession !== undefined && shellSessionsMissingRc.has(shellSession) ? rcSnapshot : null;
+	if (recoveredRc !== null) {
+		// A cold snapshot clears aliases and may define its own module function.
+		// Restore the live definitions and keep loaded tools ahead of the recovered PATH.
+		const initialPath = quotePosixArgument(shellEnv.PATH ?? Bun.env.PATH ?? "");
+		finalCommand = `__omp_live_path=$PATH
+__omp_live_aliases=$(builtin alias -p)
+__omp_live_module=$(builtin declare -f module) || true
+builtin source ${quotePosixArgument(recoveredRc)} >/dev/null 2>&1
+if [[ -n "$__omp_live_module" ]]; then
+	builtin unalias module 2>/dev/null || true
+	builtin eval "$__omp_live_module"
+fi
+builtin eval "$__omp_live_aliases"
+if [[ "$__omp_live_path" != ${initialPath} && "$__omp_live_path" != "$PATH" ]]; then
+	export PATH="$__omp_live_path\${PATH:+:$PATH}"
+fi
+unset __omp_live_path __omp_live_aliases __omp_live_module
+${finalCommand}`;
+	}
 	if (shellSession) {
 		shellSessionsInUse.add(sessionKey);
 	}
@@ -1304,6 +1332,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			abortDeferred.promise.then(kind => ({ kind })),
 		]);
 
+		if (winner.kind === "result" && !winner.result.cancelled && recoveredRc !== null && shellSession) {
+			shellSessionsMissingRc.delete(shellSession);
+		}
 		if (winner.kind === "timeout" || winner.kind === "abort") {
 			acceptingChunks = false;
 			const cleanupPromise = abortShell();

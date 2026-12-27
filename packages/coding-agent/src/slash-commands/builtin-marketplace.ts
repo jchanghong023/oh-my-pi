@@ -76,7 +76,7 @@ async function runMarketplaceVerb(
 		await output(text);
 		return false;
 	};
-	if ((verb === "update" || verb === "upgrade") && isCompanyOffline()) {
+	if (verb === "upgrade" && isCompanyOffline()) {
 		return reject("OMP cannot check for or install plugin updates in offline mode.");
 	}
 	const listMarketplaces = async (short: boolean) => {

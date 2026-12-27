@@ -5,6 +5,7 @@ import { type } from "@oh-my-pi/omptype";
 import type { AsyncJob, AsyncJobManagerApi } from "../async";
 import type { Settings } from "../config/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
+import { subagentPermit } from "../task/concurrency";
 import { createEvalCustomTools, describeEvalTools } from "../task/eval-tools";
 import type { AgentLaunch } from "../task/output-manager";
 import {
@@ -302,12 +303,17 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 		const { id } = launch;
 		pendingLaunch = launch;
 		const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
+		const permit = subagentPermit(options.session);
+		let permitHeld = false;
 		manager.register(
 			"task",
 			id,
 			async ({ signal, reportProgress, markRunning }) => {
 				let latestProgress: AgentProgress | undefined;
 				try {
+					await permit.acquire(signal);
+					permitHeld = true;
+					signal.throwIfAborted();
 					await markRunning();
 					signal.throwIfAborted();
 					pendingLaunch = undefined;
@@ -344,12 +350,13 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 					pendingLaunch = undefined;
 				}
 			},
-			{ id, agentId: id, ownerId },
+			{ id, agentId: id, ownerId, queued: true },
 		);
 		const registeredJob = manager.getJob(id);
 		if (registeredJob) {
 			const { entries, entry } = createAgentHandleEntry(ownerId, id, manager, registeredJob);
 			void registeredJob.promise.finally(() => {
+				if (permitHeld) permit.release();
 				if (!captureAgentHandleSnapshot(entries, id, entry, manager.getJob(id) ?? registeredJob)) {
 					deleteAgentHandleEntry(entries, id, entry);
 				}

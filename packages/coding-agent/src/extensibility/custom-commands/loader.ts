@@ -153,21 +153,24 @@ export interface LoadCustomCommandsOptions {
 	cwd?: string;
 	/** Agent config directory. Default: from getAgentDir() */
 	agentDir?: string;
+	/** Load only the review and annotation commands, without discovering third-party modules. */
+	piMode?: boolean;
 }
 
 /**
  * Load bundled commands (shipped with pi-coding-agent).
  */
-function loadBundledCommands(sharedApi: CustomCommandAPI): LoadedCustomCommand[] {
+function loadBundledCommands(sharedApi: CustomCommandAPI, piMode: boolean): LoadedCustomCommand[] {
 	const bundled: LoadedCustomCommand[] = [];
 
-	// Add bundled commands here
-	bundled.push({
-		path: "bundled:green",
-		resolvedPath: "bundled:green",
-		command: new GreenCommand(sharedApi),
-		source: "bundled",
-	});
+	if (!piMode) {
+		bundled.push({
+			path: "bundled:green",
+			resolvedPath: "bundled:green",
+			command: new GreenCommand(sharedApi),
+			source: "bundled",
+		});
+	}
 	bundled.push({
 		path: "bundled:review",
 		resolvedPath: "bundled:review",
@@ -189,14 +192,6 @@ function loadBundledCommands(sharedApi: CustomCommandAPI): LoadedCustomCommand[]
  */
 export async function loadCustomCommands(options: LoadCustomCommandsOptions = {}): Promise<CustomCommandsLoadResult> {
 	const cwd = options.cwd ?? getProjectDir();
-	const agentDir = options.agentDir ?? getAgentDir();
-
-	const { paths } = await discoverCustomCommands({ cwd, agentDir });
-
-	const commands: LoadedCustomCommand[] = [];
-	const errors: Array<{ path: string; error: string }> = [];
-	const seenNames = new Set<string>();
-
 	// Shared API object - all commands get the same instance
 	const sharedApi: CustomCommandAPI = {
 		cwd,
@@ -211,10 +206,11 @@ export async function loadCustomCommands(options: LoadCustomCommandsOptions = {}
 	};
 
 	// 1. Load bundled commands first (lowest priority - can be overridden)
-	for (const loaded of loadBundledCommands(sharedApi)) {
-		seenNames.add(loaded.command.name);
-		commands.push(loaded);
-	}
+	const commands = loadBundledCommands(sharedApi, options.piMode === true);
+	const errors: CustomCommandsLoadResult["errors"] = [];
+	if (options.piMode) return { commands, errors };
+
+	const { paths } = await discoverCustomCommands({ cwd, agentDir: options.agentDir ?? getAgentDir() });
 
 	// 2. Load user/project commands (can override bundled)
 	for (const { path: commandPath, source } of paths) {
@@ -234,7 +230,6 @@ export async function loadCustomCommands(options: LoadCustomCommandsOptions = {}
 					if (existing.source === "bundled") {
 						// Override bundled command
 						commands.splice(existingIdx, 1);
-						seenNames.delete(command.name);
 					} else {
 						// Conflict between user/project commands
 						errors.push({
@@ -245,7 +240,6 @@ export async function loadCustomCommands(options: LoadCustomCommandsOptions = {}
 					}
 				}
 
-				seenNames.add(command.name);
 				commands.push({
 					path: commandPath,
 					resolvedPath: path.resolve(commandPath),

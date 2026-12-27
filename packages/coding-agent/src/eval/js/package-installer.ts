@@ -1,6 +1,13 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { acquireFileLock, getAgentCacheDir, isEnoent, ptree, writeRuntimeManifest } from "@oh-my-pi/pi-utils";
+import {
+	acquireFileLock,
+	getAgentCacheDir,
+	intranetFallbackPath,
+	isEnoent,
+	ptree,
+	writeRuntimeManifest,
+} from "@oh-my-pi/pi-utils";
 import { selectedCachePath, withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import { ToolError } from "../../tools/tool-errors";
 import { trackDownload } from "../../downloads/activity";
@@ -49,7 +56,8 @@ function projectRoot(cwd: string): string {
 
 function projectLockPath(cwd: string): string {
 	const projectKey = Bun.hash(path.resolve(cwd)).toString(16).padStart(16, "0");
-	return path.join(getAgentCacheDir(), "eval-js", "project-locks", projectKey);
+	const lock = path.join(getAgentCacheDir(), "eval-js", "project-locks", projectKey);
+	return intranetFallbackPath(lock) ?? lock;
 }
 
 /** Resolve the shared project package root without creating files. */

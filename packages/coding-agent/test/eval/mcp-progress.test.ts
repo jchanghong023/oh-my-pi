@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
@@ -10,7 +10,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import type { EvalStatusEvent, EvalToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/eval";
 import type { MCPProgress } from "@oh-my-pi/pi-coding-agent/tools/mcp-progress";
-import { setAgentDir, TempDir, untilAborted } from "@oh-my-pi/pi-utils";
+import { logger, setAgentDir, TempDir, untilAborted } from "@oh-my-pi/pi-utils";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
 
 let temp: TempDir;
@@ -171,17 +171,24 @@ describe("MCP progress through the shared Eval tool bridge", () => {
 		}
 	});
 
-	it("still times out an MCP call that continuously reports progress", async () => {
+	it("logs a background Eval timeout even while the MCP call keeps reporting progress", async () => {
 		const mcp = gatedMcpTool(true);
-		const evalTool = new EvalTool(makeSession(mcp.tool));
-		await warm(evalTool);
+		const session = makeSession(mcp.tool);
+		await warm(new EvalTool(session));
+		const manager = new AsyncJobManager({});
+		managers.push(manager);
+		const evalTool = new EvalTool({ ...session, asyncJobManager: manager });
+		using warn = vi.spyOn(logger, "warn");
 		try {
-			const run = runCell(evalTool, "timeout", "await tool.mcp__fixture_progress({})", 1);
-			const { frames } = run;
+			const run = runCell(evalTool, "timeout", "await tool.mcp__fixture_progress({})", 1.15);
 			const result = await run.result;
-			expect(result.details?.cells?.[0]?.output).toContain("timed out");
-			expect(result.details?.cells?.[0]?.status).toBe("error");
-			expect(frames.filter(frame => progressEvents(frame).length > 0).length).toBeGreaterThan(3);
+			const jobId = result.details?.async?.jobId;
+			if (!jobId) throw new Error("expected a backgrounded job");
+			const job = manager.getJob(jobId);
+			await job?.promise;
+			expect(job?.errorText).toContain("timed out");
+			expect(run.frames.filter(frame => progressEvents(frame).length > 0).length).toBeGreaterThan(3);
+			expect(warn).toHaveBeenCalledWith("Async job settled", expect.objectContaining({ jobId, outcome: "timeout" }));
 		} finally {
 			mcp.release();
 		}

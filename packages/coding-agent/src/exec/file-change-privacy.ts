@@ -33,8 +33,11 @@ export function getFileChangePrivacy({
 	add(getSessionsDir());
 	add(getBlobsDir());
 	const logsDir = getLogsDir();
-	add(logsDir);
-	add(intranetFallbackPath(logsDir));
+	const persistentLogs = intranetFallbackPath(logsDir);
+	// The shared log directory is scoped by configuration root. Keep the entire
+	// shared logs tree and the unscoped persistent fallback out of file tracking.
+	add(persistentLogs ? path.dirname(logsDir) : logsDir);
+	if (persistentLogs) add(path.dirname(persistentLogs));
 	add(getDaemonDir());
 	add(daemonDir());
 	add(getNativesDir());

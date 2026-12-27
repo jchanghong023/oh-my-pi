@@ -5,6 +5,7 @@ import type { EffectiveExtensionRoots } from "../../../capability/types";
 import { PROVENANCE_LABELS, type RawSettings, type Settings } from "../../../config/settings";
 import { getAllProvidersInfo } from "../../../discovery";
 import type { CustomTool } from "../../../extensibility/custom-tools/types";
+import type { Skill } from "../../../extensibility/skills";
 import { setMcpServerEnabled } from "../../../mcp/config-writer";
 import type { AuthStorage } from "../../../session/auth-storage";
 import type { MCPManager } from "../../../mcp/manager";
@@ -23,6 +24,7 @@ export function createExtensionDashboardRuntime(options: {
 	settings: Settings;
 	/** Session extension-package lanes, so plugin and configured-package modules are listed. */
 	extensionRoots?: () => EffectiveExtensionRoots;
+	getSkills?: () => readonly Skill[];
 	mcpManager?: MCPManager;
 	/** The session's credentials, for the same MCP discovery decisions startup makes. */
 	authStorage?: AuthStorage;
@@ -34,6 +36,7 @@ export function createExtensionDashboardRuntime(options: {
 		cwd,
 		settings,
 		extensionRoots,
+		getSkills,
 		mcpManager,
 		authStorage,
 		eventBus,
@@ -79,7 +82,7 @@ export function createExtensionDashboardRuntime(options: {
 		},
 		getProviders: getAllProvidersInfo,
 		loadExtensions: disabledIds =>
-			loadAllExtensions(cwd, disabledIds, extensionRoots?.(), mcpManager?.getBuiltinDrops()),
+			loadAllExtensions(cwd, disabledIds, extensionRoots?.(), mcpManager?.getBuiltinDrops(), getSkills?.()),
 		toggleProvider,
 		async persistMcpToggle(name, enabled, sourcePath) {
 			await setMcpServerEnabled({

@@ -42,6 +42,28 @@ const agentReply =
 	() => ({ id, agent });
 const waitReply = (text: string) => () => ({ items: [{ status: "completed", text }] });
 
+it("requires direct task and wait calls instead of bridging delegation in PI", async () => {
+	const reachTool = () => {
+		throw new Error("bridged dispatch reached the underlying tool");
+	};
+	const session: ToolSession = {
+		cwd: process.cwd(),
+		hasUI: false,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		settings: Settings.isolated(),
+		piMode: true,
+		getToolForEvalBridge: name => ({ name, execute: reachTool }) as unknown as AgentTool,
+	};
+	const sandbox = loadPrelude((name, args) => callSessionTool(name, args, { session }));
+	for (const code of [`agent("inspect")`, "__omp_call_tool__('__workpool__', {})", "tool.task({})", "tool.wait({})"]) {
+		await expect(Promise.resolve(vm.runInContext(code, sandbox))).rejects.toThrow(/--pi:.*(?:task|wait)/);
+	}
+	await expect(
+		callSessionTool("__wait__", { items: [{ kind: "agent", id: "old-task" }] }, { session }),
+	).rejects.toThrow("--pi: use the wait tool directly");
+});
+
 describe("eval js agent() handle", () => {
 	it("returns an AgentHandle carrying the bridge id, agent name, and agent:// uri", async () => {
 		const { calls, run } = prelude({ __agent__: agentReply("abc123") });

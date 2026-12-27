@@ -7,6 +7,7 @@ import { getWslWindowsHomeCandidate, runHostProbe } from "@oh-my-pi/pi-coding-ag
 import { getBundledJchResourceRoot, loadBundledJchSkills } from "@oh-my-pi/pi-coding-agent/discovery/bundled-jch";
 import {
 	type LoadSkillsOptions,
+	loadSkillPrompt,
 	loadSkills,
 	loadSkillsFromDir,
 	parseSkillInvocation,
@@ -14,8 +15,16 @@ import {
 } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { SkillProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/skill-protocol";
+import { loadAllExtensions } from "@oh-my-pi/pi-coding-agent/modes/components/extensions/state-manager";
 import { buildSystemPrompt } from "@oh-my-pi/pi-coding-agent/system-prompt";
-import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir, setProfile, TempDir } from "@oh-my-pi/pi-utils";
+import {
+	__resetDirsFromEnvForTests,
+	getAgentDir,
+	removeWithRetries,
+	setAgentDir,
+	setProfile,
+	TempDir,
+} from "@oh-my-pi/pi-utils";
 import { stubBundledSkills } from "./helpers/tcodingagen30-discovery-builtin";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
@@ -354,23 +363,29 @@ describe("bundled JCH skill discovery", () => {
 		}
 	});
 
-	it("repairs a completed JCH resource cache missing a linked document", async () => {
-		await using temp = await TempDir.create("jch-cache-repair-");
-		const context = { cwd: temp.path(), home: temp.path(), repoRoot: null };
-		const original = temp.join("original-agent");
-		const next = temp.join("next-agent");
-		await loadBundledJchSkills({ ...context, agentDir: original });
-		const nextRoot = getBundledJchResourceRoot(next);
-		// Files left by an earlier run, including its completion record; `next` has not been loaded in this process.
-		await fs.cp(getBundledJchResourceRoot(original), nextRoot, { recursive: true });
-		const linkedDocument = path.join(nextRoot, "jch-codebase-design", "DEEPENING.md");
-		await fs.unlink(linkedDocument);
+	it("repairs the current JCH cache when a skill is invoked after its files are removed", async () => {
+		await using temp = await TempDir.create(path.join(isolatedHome, "jch-cache-repair-"));
+		const previousAgent = getAgentDir();
+		setAgentDir(temp.join("agent"));
+		restoreBundledSkills?.();
+		try {
+			const discover = async () => (await loadCustom([], { cwd: temp.path() })).skills;
+			const skills = await discover();
+			const skill = skills.find(candidate => candidate.name === "jch-codebase-design")!;
+			const linkedDocument = path.join(skill.baseDir, "DEEPENING.md");
+			const originalBody = (await loadSkillPrompt(skill)).body;
+			await Promise.all([fs.unlink(skill.filePath), fs.unlink(linkedDocument)]);
 
-		const { items } = await loadBundledJchSkills({ ...context, agentDir: next });
-		expect(items.find(skill => skill.name === "jch-codebase-design")?.path).toBe(
-			path.join(nextRoot, "jch-codebase-design", "SKILL.md"),
-		);
-		await expect(fs.readFile(linkedDocument, "utf8")).resolves.toContain("## Dependency categories");
+			const loaded = await loadSkillPrompt(skill, {
+				skillRediscoveryHost: () => ({ skills, refreshSkills: discover }),
+			});
+			expect(loaded.skill.filePath).toBe(skill.filePath);
+			expect(loaded.body).toBe(originalBody);
+			await expect(fs.readFile(linkedDocument, "utf8")).resolves.toContain("## Dependency categories");
+		} finally {
+			setAgentDir(previousAgent);
+			restoreBundledSkills = stubBundledSkills();
+		}
 	});
 
 	it("retries JCH resource cache preparation after an unusable directory is fixed", async () => {
@@ -395,14 +410,17 @@ describe("bundled JCH skill discovery", () => {
 });
 
 describe("collision handling", () => {
-	it("merges default skills into named profiles without overriding profile or project skills", async () => {
+	it.each([false, true])("merges default skills into named profiles (relocated: %s)", async relocated => {
 		await using project = await TempDir.create(path.join(isolatedHome, "skills-profile-"));
 		const root = project.join("config");
 		const previous = process.env.OMP_CONFIG_ROOT;
+		const previousAgent = getAgentDir();
 		try {
 			process.env.OMP_CONFIG_ROOT = root;
+			const defaultAgent = relocated ? project.join("relocated-agent") : path.join(root, "agent");
+			setAgentDir(defaultAgent);
 			setProfile("work");
-			const defaults = path.join(root, "agent/skills");
+			const defaults = path.join(defaultAgent, "skills");
 			const profile = path.join(root, "profiles/work/agent/skills");
 			const local = project.join(".omp/skills");
 			for (const dir of [defaults, project.join(".codex/skills")]) {
@@ -423,7 +441,7 @@ describe("collision handling", () => {
 			expect(fileOf(other.skills, "personal")).toBe(skillFile(defaults, "personal"));
 		} finally {
 			restoreEnvValue("OMP_CONFIG_ROOT", previous);
-			setProfile(undefined);
+			setAgentDir(previousAgent);
 		}
 	});
 
@@ -441,6 +459,15 @@ describe("collision handling", () => {
 			const { skills } = await loadSkills({ cwd: project.path(), customDirectories: [first] });
 			const interviews = skills.filter(skill => skill.name.endsWith("jch-grill-me"));
 			expect(interviews.map(skill => skill._source?.provider)).toEqual(["bundled-jch"]);
+			const dashboard = (await loadAllExtensions(project.path(), [], undefined, undefined, skills)).filter(
+				row => row.kind === "skill" && row.name === "jch-grill-me",
+			);
+			expect(dashboard.filter(row => row.state === "active").map(row => row.path)).toEqual(
+				interviews.map(skill => skill.filePath),
+			);
+			expect(dashboard.find(row => row.path === skillFile(project.join(".omp/skills"), "jch-grill-me"))?.state).toBe(
+				"shadowed",
+			);
 			expect(skills.filter(skill => skill.name.endsWith("calendar")).map(skill => skill.filePath)).toEqual([
 				skillFile(project.join(".codex/skills")),
 			]);
@@ -449,6 +476,23 @@ describe("collision handling", () => {
 		} finally {
 			restoreBundledSkills = stubBundledSkills();
 		}
+	});
+
+	it("prefers the Codex path even when Claude and Codex link to the same skill", async () => {
+		await using project = await TempDir.create(path.join(isolatedHome, "symlinked-skill-priority-"));
+		const claude = project.join(".claude/skills");
+		const codex = project.join(".codex/skills");
+		await writeSkills(claude, { calendar: "description: Shared calendar" });
+		const codexFile = skillFile(codex);
+		if (process.platform === "win32") {
+			await fs.mkdir(codex, { recursive: true });
+			await fs.symlink(path.dirname(skillFile(claude)), path.dirname(codexFile), "junction");
+		} else {
+			await fs.mkdir(path.dirname(codexFile), { recursive: true });
+			await fs.symlink(skillFile(claude), codexFile);
+		}
+		const { skills } = await loadSkills({ cwd: project.path() });
+		expect(fileOf(skills, "calendar")).toBe(codexFile);
 	});
 
 	it("keeps custom directory precedence over other project skills", async () => {

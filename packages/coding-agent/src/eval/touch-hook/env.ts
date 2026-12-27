@@ -12,6 +12,7 @@
  * No host-only imports: the JS eval worker uses this too.
  */
 import * as path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** `"1"` in eval cells: the host may flush mid-run, so clients must not dedupe repeated paths. */
 export const TOUCH_SYNC_ENV = "PI_TOUCH_SYNC";
@@ -28,6 +29,8 @@ export const TOUCH_WORKER = "_omp_touch_worker.cjs";
 
 // Both staging layouts end in the base36 content hash. Never remove an unrelated user's preload.
 const STAGED_HOOK = /(?:^|[\\/])(?:cache[\\/]touch-hook|omp-touch-hook(?:-\d+(?:-[\w-]+)?)?)[\\/][a-z0-9]+$/;
+const BUN_PRELOAD = "--preload=";
+const BUN_TOUCH_IMPORT = "data:application/javascript,import%20%22";
 
 function ownedPreload(file: string, current: string): boolean {
 	return file === current || (path.basename(file) === TOUCH_PRELOAD && STAGED_HOOK.test(path.dirname(file)));
@@ -56,10 +59,20 @@ function nodePreloads(options: string, file: string): string {
 	return kept.join(" ");
 }
 
+function ownedBunPreload(option: string, current: string): boolean {
+	if (!option.startsWith(BUN_PRELOAD)) return false;
+	const value = option.slice(BUN_PRELOAD.length);
+	if (!value.startsWith(BUN_TOUCH_IMPORT) || !value.endsWith("%22")) return ownedPreload(value, current);
+	try {
+		return ownedPreload(fileURLToPath(decodeURIComponent(value.slice(BUN_TOUCH_IMPORT.length, -3))), current);
+	} catch {
+		return false;
+	}
+}
+
 /**
  * The variables giving the programs a process launches the hook in `hook`: `env`'s `PYTHONPATH`,
- * `NODE_OPTIONS` and `BUN_OPTIONS` with it added, where it is not already. `BUN_OPTIONS` cannot quote,
- * so a hook path with whitespace leaves Bun without it.
+ * `NODE_OPTIONS` and `BUN_OPTIONS` with it added, where it is not already.
  */
 export function touchHookEnv(hook: string, env: Readonly<Record<string, string | undefined>>): Record<string, string> {
 	const vars: Record<string, string> = {};
@@ -69,11 +82,12 @@ export function touchHookEnv(hook: string, env: Readonly<Record<string, string |
 	const preload = path.join(hook, TOUCH_PRELOAD);
 	const node = nodePreloads(env.NODE_OPTIONS ?? "", preload);
 	if (node !== env.NODE_OPTIONS) vars.NODE_OPTIONS = node;
-	// Bun accepts an unquoted --preload=path. Keep all other flags, including user preloads.
-	const flags = (env.BUN_OPTIONS?.match(/\S+/g) ?? []).filter(
-		word => !word.startsWith("--preload=") || !ownedPreload(word.slice("--preload=".length), preload),
-	);
-	if (!/\s/.test(preload)) flags.push(`--preload=${preload}`);
+	// BUN_OPTIONS splits at whitespace and cannot quote paths. A data module can import the file URL.
+	const flags = (env.BUN_OPTIONS?.match(/\S+/g) ?? []).filter(word => !ownedBunPreload(word, preload));
+	const bunPreload = /\s/.test(preload)
+		? `${BUN_TOUCH_IMPORT}${encodeURIComponent(pathToFileURL(preload).href)}%22`
+		: preload;
+	flags.push(`${BUN_PRELOAD}${bunPreload}`);
 	const bun = flags.join(" ");
 	if (bun !== (env.BUN_OPTIONS ?? "")) vars.BUN_OPTIONS = bun;
 	return vars;

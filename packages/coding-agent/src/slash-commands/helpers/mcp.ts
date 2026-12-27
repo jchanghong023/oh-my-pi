@@ -8,6 +8,7 @@ import {
 	readMCPConfigFile,
 	removeMCPServer,
 	setMcpServerEnabled,
+	setServerDisabled,
 } from "../../mcp/config-writer";
 import { normalizeMCPTransportError } from "../../mcp/errors";
 import { MCPManager } from "../../mcp/manager";
@@ -69,8 +70,17 @@ async function readMcpConfigEntries(runtime: SlashCommandRuntime): Promise<McpCo
 	return [...entries.values()];
 }
 
-async function getMcpConfiguredServers(runtime: SlashCommandRuntime): Promise<McpConfigEntry[]> {
-	return (await readMcpConfigEntries(runtime)).filter(entry => entry.enabled);
+async function getMcpConfiguredServers(
+	runtime: SlashCommandRuntime,
+): Promise<Pick<McpConfigEntry, "name" | "config">[]> {
+	if (!runtime.reloadMcpServers) return (await readMcpConfigEntries(runtime)).filter(entry => entry.enabled);
+	const manager = runtime.mcpManager;
+	return (
+		manager?.getAllServerNames().flatMap(name => {
+			const config = manager.getServerConfig(name);
+			return config ? [{ name, config }] : [];
+		}) ?? []
+	);
 }
 
 function parseMcpAddArgs(rest: string): ParsedMcpAddArgs | { error: string } {
@@ -251,6 +261,15 @@ function describeServerLocation(config: MCPServerConfig): string | undefined {
 
 async function handleListCommand(runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
 	try {
+		if (runtime.reloadMcpServers) {
+			const servers = runtime.mcpManager?.listServers() ?? [];
+			await runtime.output(
+				servers.length > 0
+					? servers.map(({ name, transport, status }) => `${name} | ${transport} | ${status}`).join("\n")
+					: "No MCP servers configured.",
+			);
+			return;
+		}
 		const entries = await readMcpConfigEntries(runtime);
 		await runtime.output(
 			entries.length === 0
@@ -278,7 +297,17 @@ async function handleEnableDisableCommand(
 	try {
 		const entry = (await readMcpConfigEntries(runtime)).find(item => item.name === name);
 		const userPath = getMCPConfigPath("user", runtime.cwd);
-		if (!entry && enabled) {
+		const liveConfig = runtime.mcpManager?.getServerConfig(name);
+		if (runtime.reloadMcpServers) {
+			const denied = (await readDisabledServers(userPath)).includes(name);
+			if (denied || runtime.mcpManager?.getSource(name)?.provider === "acp") {
+				await setServerDisabled(userPath, name, !enabled);
+				await runtime.reloadMcpServers(enabled ? undefined : name);
+				await runtime.output(`Server "${name}" ${enabled ? "enabled" : "disabled"}.`);
+				return;
+			}
+		}
+		if (!entry && !liveConfig && (enabled || runtime.reloadMcpServers)) {
 			const [disabledList, enabledList] = await Promise.all([
 				readDisabledServers(userPath),
 				readEnabledServers(userPath),
@@ -296,6 +325,7 @@ async function handleEnableDisableCommand(
 			name,
 			enabled,
 		});
+		await runtime.reloadMcpServers?.(enabled ? undefined : name);
 		await runtime.output(
 			`Server "${name}" ${enabled ? "enabled" : "disabled"}${entry ? ` (${entry.scope} config)` : ""}.`,
 		);
@@ -444,8 +474,13 @@ async function dispatchMcp(verb: string, rest: string, runtime: SlashCommandRunt
 		case "add":
 			return handleAddCommand(rest, runtime);
 		case "reload":
-			await runtime.refreshCommands();
-			await runtime.output("MCP runtime reload requested.");
+			if (runtime.reloadMcpServers) {
+				await runtime.reloadMcpServers();
+				await runtime.output("Reloaded MCP runtime.");
+			} else {
+				await runtime.refreshCommands();
+				await runtime.output("MCP runtime reload requested.");
+			}
 			return;
 		case "list":
 			return handleListCommand(runtime);

@@ -112,7 +112,7 @@ function findGitPackageName(
 			continue;
 		}
 		const installedSource = parseGitUrl(value);
-		if (installedSource?.host !== source.host) continue;
+		if (installedSource?.host !== source.host || installedSource.port !== source.port) continue;
 		const installedPath = ignorePathCase ? installedSource.path.toLowerCase() : installedSource.path;
 		if (installedPath === sourcePath) return key;
 	}
@@ -553,20 +553,9 @@ export class PluginManager {
 			validatePackageName(spec.packageName);
 		}
 
-		if (options.dryRun) {
-			return {
-				name: spec.packageName,
-				version: "0.0.0-dryrun",
-				path: "",
-				manifest: { version: "0.0.0-dryrun" },
-				enabledFeatures: spec.features === "*" ? null : (spec.features as string[] | null),
-				enabled: true,
-			};
-		}
-
-		const pkgJsonPath = getPluginsPackageJson();
-		const depsBefore = await this.#readDeps(pkgJsonPath);
 		const offline = isCompanyOffline();
+		const pkgJsonPath = getPluginsPackageJson();
+		const depsBefore = options.dryRun && !offline ? {} : await this.#readDeps(pkgJsonPath);
 		const existingActualName = gitSource
 			? findGitPackageName(gitSource, depsBefore, offline)
 			: extractPackageName(spec.packageName);
@@ -579,6 +568,17 @@ export class PluginManager {
 			) {
 				throw new Error(`Cannot replace installed plugin "${name}" from an online source in offline mode.`);
 			}
+		}
+
+		if (options.dryRun) {
+			return {
+				name: spec.packageName,
+				version: "0.0.0-dryrun",
+				path: "",
+				manifest: { version: "0.0.0-dryrun" },
+				enabledFeatures: spec.features === "*" ? null : (spec.features as string[] | null),
+				enabled: true,
+			};
 		}
 
 		await this.#ensurePackageJson();

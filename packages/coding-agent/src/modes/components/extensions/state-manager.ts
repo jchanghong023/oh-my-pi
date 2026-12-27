@@ -23,6 +23,7 @@ import {
 	loadCapability,
 } from "../../../discovery";
 import { createSourceMeta, getExtensionNameFromPath } from "../../../discovery/helpers";
+import { isPiExtensionRootMode } from "../../../discovery/omp-extension-roots";
 import { isExtensionFile, listPackageExtensionModules } from "../../../extensibility/extensions/loader";
 import { isMcpServerEnabled, mcpServerOverrideLists } from "../../../mcp/config";
 import { readMCPConfigFile } from "../../../mcp/config-writer";
@@ -37,6 +38,7 @@ import {
 	makeExtensionId,
 	sourceFromMeta,
 } from "../../../extensibility/inventory/types";
+import type { Skill as SessionSkill } from "../../../extensibility/skills";
 
 /**
  * State of one discovered item: item-level disable and shadowing first, then the
@@ -118,18 +120,20 @@ export async function loadAllExtensions(
 	disabledIds?: string[],
 	extensionRoots?: EffectiveExtensionRoots,
 	builtinDrops?: ReadonlyMap<string, MCPDroppedServer>,
+	sessionSkills?: readonly SessionSkill[],
 ): Promise<Extension[]> {
 	const extensions: Extension[] = [];
 	const effectiveDisabledIds = disabledIds ?? [];
 	const disabledExtensions = new Set<string>(effectiveDisabledIds);
 
 	// Helper to convert capability items to extensions
-	function addItems<T extends { name: string; path: string; _source: SourceMeta }>(
+	function addItems<T extends { name: string; path: string; _source: SourceMeta; _shadowed?: boolean }>(
 		items: T[],
 		kind: ExtensionKind,
 		opts?: {
 			getDescription?: (item: T) => string | undefined;
 			getTrigger?: (item: T) => string | undefined;
+			isShadowed?: (item: T) => boolean | undefined;
 			getShadowedBy?: (item: T) => string | undefined;
 			/** Skip the provider gate for items only `disabledExtensions` controls. */
 			itemGateOnly?: boolean;
@@ -141,7 +145,7 @@ export async function loadAllExtensions(
 			const { state, disabledReason }: { state: ExtensionState; disabledReason?: DisabledReason } =
 				opts?.itemGateOnly && !isDisabled
 					? { state: "active" }
-					: resolveState(item._source, isDisabled, (item as { _shadowed?: boolean })._shadowed);
+					: resolveState(item._source, isDisabled, opts?.isShadowed?.(item) ?? item._shadowed);
 
 			extensions.push({
 				id,
@@ -163,7 +167,7 @@ export async function loadAllExtensions(
 	const loadOpts = {
 		cwd,
 		// The inventory normally scans disk, but must honor a PI session's isolation.
-		extensionRoots: extensionRoots?.mode === "pi" ? extensionRoots : undefined,
+		extensionRoots: extensionRoots && isPiExtensionRootMode(extensionRoots.mode) ? extensionRoots : undefined,
 		includeDisabled: true,
 		disabledExtensions: effectiveDisabledIds,
 		isSourceDisabled: (source: SourceMeta) => resolveState(source, false, undefined).state === "disabled",
@@ -172,7 +176,12 @@ export async function loadAllExtensions(
 	// Load skills
 	try {
 		const skills = await loadCapability<Skill>("skills", loadOpts);
+		const winners = new Map(sessionSkills?.map(skill => [skill.name, skill]));
 		addItems(skills.all, "skill", {
+			isShadowed: skill => {
+				const winner = winners.get(skill.name);
+				return winner && (winner.filePath !== skill.path || winner._source?.provider !== skill._source.provider);
+			},
 			getDescription: s => s.frontmatter?.description,
 			getTrigger: s => s.frontmatter?.globs?.join(", "),
 		});

@@ -2,6 +2,7 @@
  * Tool wrappers for extensions.
  */
 import {
+	resolveToolEffect,
 	type AgentTool,
 	type AgentToolContext,
 	type AgentToolResult,
@@ -28,6 +29,7 @@ import {
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
+import { earlierCalls, OBSERVED_BY } from "../../tools/earlier-calls";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
@@ -352,7 +354,6 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			approvalMode === "always-ask-cached"
 				? getApprovalGrants(approvalSettings?.getAgentDir(), this.runner.sessionId)
 				: undefined;
-		const restrictions = approvalRestrictions(approvalSettings, this.runner.cwd);
 		const secrets = context?.toolSecrets;
 		const toolName = this.tool.name;
 		const prepare = (input: typeof params): typeof params =>
@@ -364,7 +365,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			approvalMode,
 			userPolicies,
 			originalPrivateParams === params ? approvalGrants : undefined,
-			restrictions,
+			undefined,
 			context,
 		);
 		if (preResolved.policy === "deny") {
@@ -463,7 +464,14 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			Bun.deepEquals(effectiveParams, context.acpApprovedArgs);
 		const resolvedArgs = approvalArgs(privateParams, context);
 		try {
-			this.tool.bindApprovalTargets?.(resolvedArgs);
+			if (this.tool.bindApprovalTargets) {
+				// Earlier batch effects can create or move the targets that need approval.
+				const effect = resolveToolEffect(this.tool, privateParams as Record<string, unknown>);
+				const earlier = earlierCalls(context, signal, OBSERVED_BY[effect]);
+				if (earlier) await earlier;
+				signal?.throwIfAborted();
+				this.tool.bindApprovalTargets(resolvedArgs);
+			}
 		} catch (error) {
 			cancelPreflight();
 			throw error;
@@ -474,7 +482,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			approvalMode,
 			userPolicies,
 			privateApproval ? undefined : approvalGrants,
-			restrictions,
+			approvalRestrictions(approvalSettings, this.runner.cwd),
 			context,
 		);
 		context?.toolCommandTierResolved?.(resolved.tier);

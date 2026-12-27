@@ -79,8 +79,7 @@ function refuseDryRun(flags: { dryRun?: boolean }, command: string): void {
  * Run a plugin command.
  */
 export async function runPluginCommand(cmd: PluginCommandArgs): Promise<void> {
-	const updatesPlugins = cmd.action === "upgrade" || (cmd.action === "marketplace" && cmd.args[0] === "update");
-	if (updatesPlugins && isCompanyOffline()) {
+	if (cmd.action === "upgrade" && isCompanyOffline()) {
 		console.error(chalk.red("OMP cannot check for or install plugin updates in offline mode."));
 		process.exit(1);
 	}

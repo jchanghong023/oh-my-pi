@@ -107,7 +107,7 @@ function mockModulesInit(probe: () => Promise<void> = () => Promise.resolve()): 
 	);
 }
 
-function useFixtureModulesInit(dir: string): void {
+function useFixtureModulesInit(dir: string): string {
 	const initFile = path.join(dir, "Modules' init.sh");
 	fs.writeFileSync(
 		initFile,
@@ -122,6 +122,7 @@ function useFixtureModulesInit(dir: string): void {
 	const create = shellSnapshot.getOrCreateInitializerSnapshot;
 	vi.spyOn(piUtils, "getAgentCacheDir").mockReturnValue(dir);
 	vi.spyOn(shellSnapshot, "getOrCreateInitializerSnapshot").mockImplementation(() => create(initFile));
+	return initFile;
 }
 
 function pinShell(shell: string, env: Record<string, string>, args?: string[]): void {
@@ -1072,6 +1073,74 @@ describe("executeBash", () => {
 		}
 	});
 
+	it.skipIf(!unix || !fs.existsSync(snapshotBash))(
+		"uses Red Zone Modules even when .bashrc defines another module function",
+		async () => {
+			mockModulesInit();
+			const initFile = useFixtureModulesInit(tempDir);
+			const bashPath = path.join(tempDir, "test-bash");
+			fs.symlinkSync(snapshotBash, bashPath);
+			fs.writeFileSync(
+				path.join(tempDir, ".bashrc"),
+				'module () { printf "%s\\n" "$OMP_TEST_SELECTED_MODULE"; }\nOMP_TEST_SELECTED_MODULE=wrong\n',
+			);
+			mockShellConfig(bashPath, { HOME: tempDir });
+			const capture = shellSnapshot.getOrCreateSnapshot;
+			vi.spyOn(shellSnapshot, "getOrCreateSnapshot").mockImplementation(async (shell, env, timeoutMs) => {
+				const snapshot = await capture(shell, env, timeoutMs, initFile);
+				expect(snapshot).not.toBeNull();
+				return snapshot;
+			});
+			try {
+				expect(await run("module load demo", { sessionKey: tempDir })).toMatchObject({
+					exitCode: 0,
+					output: "load:1:demo\n",
+				});
+				expect(await run("module list", { sessionKey: tempDir })).toMatchObject({
+					exitCode: 0,
+					output: "list:1:demo\n",
+				});
+			} finally {
+				releaseShellSessions(tempDir);
+			}
+		},
+	);
+
+	it("recovers a failed manual Bash startup snapshot without replacing the live shell", async () => {
+		mockModulesInit();
+		useFixtureModulesInit(tempDir);
+		pinShell(snapshotBash, { HOME: tempDir });
+		const recovered = path.join(tempDir, "recovered.sh");
+		fs.writeFileSync(
+			recovered,
+			[
+				"unalias -a",
+				`export PATH=${shellQuote(`/rc/bin:${Bun.env.PATH ?? ""}`)}`,
+				"module () { printf 'wrong-module\\n'; }",
+				"shopt -s expand_aliases",
+				`alias startup='printf "startup:%s\\n" "$LIVE"'`,
+			].join("\n") + "\n",
+		);
+		vi.spyOn(shellSnapshot, "getOrCreateSnapshot").mockResolvedValueOnce(null).mockResolvedValue(recovered);
+		const options = { sessionKey: tempDir, useUserShell: true };
+		try {
+			expect(
+				await run(
+					`export LIVE=kept PATH="/module/bin:$PATH"; alias saved='echo live-alias'; module load demo`,
+					options,
+				),
+			).toMatchObject({ exitCode: 0, output: "load:1:demo\n" });
+			expect(
+				await run(
+					'[[ "$PATH" == /module/bin:* && ":$PATH:" == *:/rc/bin:* ]] && startup; saved; module list',
+					options,
+				),
+			).toMatchObject({ exitCode: 0, output: "startup:kept\nlive-alias\nlist:1:demo\n" });
+		} finally {
+			releaseShellSessions(tempDir);
+		}
+	});
+
 	it("keeps the fallback shell's variables and functions after the Modules share recovers", async () => {
 		let readable = false;
 		mockModulesInit(async () => {
@@ -1128,41 +1197,40 @@ describe("executeBash", () => {
 		}
 	});
 
-	it.each(["abort", "timeout"] as const)(
-		"stops waiting for a stalled Modules access probe on %s without starting the command",
-		async reason => {
-			const probeStarted = Promise.withResolvers<void>();
-			const probe = Promise.withResolvers<void>();
-			mockModulesInit(() => {
-				probeStarted.resolve();
-				return probe.promise;
-			});
-			mockShellConfig(snapshotBash, { HOME: tempDir });
-			vi.spyOn(shellSnapshot, "getOrCreateSnapshot").mockResolvedValue(null);
-			const controller = new AbortController();
-			const watchdog = AbortSignal.timeout(1_000);
-			const sessionKey = `modules-probe-${reason}-${crypto.randomUUID()}`;
-			const onStart = vi.fn();
-			const running = run("printf unexpected", {
-				signal: controller.signal,
-				timeout: reason === "timeout" ? 25 : 0,
-				sessionKey,
-				onStart,
-			});
-			try {
-				await untilAborted(watchdog, probeStarted.promise);
-				if (reason === "abort") controller.abort();
-				const result = await untilAborted(watchdog, running);
+	it.each(["abort", "timeout", "fallback"] as const)("handles a stalled Modules access probe: %s", async reason => {
+		const probeStarted = Promise.withResolvers<void>();
+		const probe = Promise.withResolvers<void>();
+		mockModulesInit(() => {
+			probeStarted.resolve();
+			return probe.promise;
+		});
+		mockShellConfig(snapshotBash, { HOME: tempDir });
+		vi.spyOn(shellSnapshot, "getOrCreateSnapshot").mockResolvedValue(null);
+		const controller = new AbortController();
+		const watchdog = AbortSignal.timeout(2_000);
+		const sessionKey = `modules-probe-${reason}-${crypto.randomUUID()}`;
+		const running = run("printf ran", {
+			signal: controller.signal,
+			timeout: reason === "timeout" ? 25 : 0,
+			sessionKey,
+		});
+		try {
+			await untilAborted(watchdog, probeStarted.promise);
+			if (reason === "abort") controller.abort();
+			const result = await untilAborted(watchdog, running);
+			if (reason === "fallback") {
+				expect(result).toMatchObject({ cancelled: false, exitCode: 0, output: "ran" });
+			} else {
 				expect(result).toMatchObject({ cancelled: true, exitCode: undefined });
 				expect(result.timedOut === true).toBe(reason === "timeout");
 				expect(result.output).toContain(reason === "timeout" ? "timed out" : "[cancelled]");
-				expect(onStart).not.toHaveBeenCalled();
-			} finally {
-				probe.resolve();
-				await running.finally(() => releaseShellSessions(sessionKey));
+				expect(result.output).not.toContain("ran");
 			}
-		},
-	);
+		} finally {
+			probe.resolve();
+			await running.finally(() => releaseShellSessions(sessionKey));
+		}
+	});
 
 	it.skipIf(!unix).each(["abort", "timeout"] as const)(
 		"stops waiting for a cold Modules snapshot on %s without starting the command",

@@ -84,6 +84,19 @@ describe("eval tool description", () => {
 		}
 	});
 
+	it("advertises completion waits but not delegation through Eval in PI", () => {
+		const tool = new EvalTool({
+			...makeSession({ spawns: "*" }),
+			piMode: true,
+			getAdvertisedEvalToolNames: () => ["read", "task", "wait"],
+		});
+		expect(tool.docTopics().agents).toBeUndefined();
+		expect(tool.description).not.toContain("workpool(");
+		expect(tool.description).not.toContain("agent/completion barrier");
+		expect(tool.description).toContain("completion barrier");
+		expect(tool.description).toContain("Session tool names: read.");
+	});
+
 	it("gates only tool-definition guidance, not budget or completion", () => {
 		const enabled = getEvalDocTopics({ evalTools: true });
 		const disabled = getEvalDocTopics({ evalTools: false });

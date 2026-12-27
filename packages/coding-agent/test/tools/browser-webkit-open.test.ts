@@ -7,6 +7,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import * as launch from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import * as registry from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import { cfgBrowserCdpUrl } from "@oh-my-pi/pi-coding-agent/tools/browser/settings";
 import * as supervisor from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { isolateEnv } from "../helpers/Ucodingagen6";
@@ -196,6 +197,22 @@ describe("browser.open on omp's WebKit host", () => {
 		expect(text).toStartWith('Opened tab "wk-after-tern" on omp\'s headless WebKit browser');
 		expect(text).toContain("Tern cannot show a browser here");
 		expect(text).toContain("opened omp's WebKit browser instead");
+	});
+
+	it("tries the configured CDP browser when the automatic Tern pane is unavailable", async () => {
+		const host = await useFakeHost();
+		process.env.TERN_PANE_SOCKET = `${host.dir}/no-tern.sock`;
+		process.env.TERN_PANE = "3";
+		const cdpUrl = "http://127.0.0.1:9222";
+		const acquireBrowser = registry.acquireBrowser;
+		spyOn(registry, "acquireBrowser").mockImplementation(async (kind, opts) => {
+			if (kind.kind === "connected" && kind.cdpUrl === cdpUrl)
+				throw new Error("fixture CDP browser refused connection");
+			return acquireBrowser(kind, opts);
+		});
+		const session = makeSession("session-tern-cdp");
+		cfgBrowserCdpUrl.set(session.settings, cdpUrl);
+		await expect(open(session, "after-tern-cdp")).rejects.toThrow(/fixture CDP browser refused connection/);
 	});
 
 	it("goes on to Chromium when neither Tern nor the WebKit host can open the tab", async () => {

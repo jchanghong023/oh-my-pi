@@ -229,6 +229,29 @@ async function findUrlSkillAnew(
 	return findUrlSkill(url, (await host.rediscoverForUnknownName?.()) ?? skills);
 }
 
+/** A PI session must have selected this exact source, not just another skill with its name. */
+export function allowsSessionSkill(context: ResolveContext | undefined, skill: Skill): boolean {
+	return (
+		!context?.session?.piMode ||
+		context.session
+			.getAgentSession?.()
+			?.messages.some(
+				message =>
+					message.role === "custom" &&
+					isUserInvokedSkillPrompt(message) &&
+					isRecord(message.details) &&
+					message.details.name === skill.name &&
+					message.details.path === skill.filePath,
+			) === true
+	);
+}
+
+function assertSkillSelected(context: ResolveContext | undefined, skill: Skill): void {
+	if (!allowsSessionSkill(context, skill)) {
+		throw new Error(`--pi: invoke /skill:${skill.name} before reading this skill.`);
+	}
+}
+
 /**
  * {@link skillTargetPath}, resolved once more when the skill that owns the target is stale. Its
  * stand-in is the same skill of the same plugin ({@link findStaleSkillStandIn}), which a collision
@@ -247,19 +270,7 @@ async function locateSkillTarget(
 	const skills = context?.skills ?? getActiveSkills();
 	const host = contextRediscoveryHost(skills, context);
 	const named = await findUrlSkillAnew(url, skills, host);
-	if (
-		context?.session?.piMode &&
-		!context.session
-			.getAgentSession?.()
-			?.messages.some(
-				message =>
-					message.role === "custom" &&
-					isUserInvokedSkillPrompt(message) &&
-					isRecord(message.details) &&
-					message.details.name === named.skill.name,
-			)
-	)
-		throw new Error(`--pi: invoke /skill:${named.skill.name} before reading this skill.`);
+	assertSkillSelected(context, named.skill);
 	let target = await skillTargetPath(url, named, directory, create, contain);
 	let stats = await statIfExists(target.path);
 	if (await isStaleTarget(target, stats, host)) {
@@ -273,14 +284,17 @@ async function locateSkillTarget(
 				contain,
 			);
 			const heldStats = await statIfExists(heldTarget.path);
-			if (!(await isStaleTarget(heldTarget, heldStats, host)))
+			if (!(await isStaleTarget(heldTarget, heldStats, host))) {
+				assertSkillSelected(context, heldTarget.skill);
 				return { path: heldTarget.path, stats: heldStats, skill: heldTarget.skill };
+			}
 		}
 		const rediscovered = findStaleSkillStandIn(named.skill, await rediscoverSkills(host));
 		// Not an UnknownSkillError: when an upgrade dropped the skill, another plugin's colliding skill
 		// can own its name now, and neither an MCP server nor a second lookup (`resolve` after `locate`
 		// defers) may answer for the dropped one with it.
 		if (!rediscovered) throw new Error(`Unknown skill: ${named.skill.name}`);
+		assertSkillSelected(context, rediscovered);
 		target = await skillTargetPath(url, { skill: rediscovered, urlPath: named.urlPath }, directory, create, contain);
 		stats = await statIfExists(target.path);
 	}

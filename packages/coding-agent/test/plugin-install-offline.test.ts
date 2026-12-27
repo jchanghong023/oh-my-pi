@@ -25,6 +25,7 @@ describe("plugin install in company offline mode", () => {
 	test.each([
 		[`${name}@2.0.0[feature]`, "1.0.0"],
 		["https://github.com/TEST/Offline-Plugin#v2", "github:test/offline-plugin#v1"],
+		["git@GIT.EXAMPLE.COM:test/plugin.git", "git+ssh://git@git.example.com:22/test/plugin.git"],
 	])("rejects an online replacement via %s before contacting the source", async (spec, recorded) => {
 		await writeManifest(env, { [name]: recorded });
 		await writePackage(env, name, { version: "1.0.0" });
@@ -48,9 +49,10 @@ describe("plugin install in company offline mode", () => {
 		expect((await Bun.file(env.lockfile).json()).plugins[name].version).toBe("2.0.0");
 	});
 
-	test("keeps differently cased paths distinct on a Git host with no case-insensitive repository rules", async () => {
-		const existingSpec = "git+https://git.example.com/test/Offline-Plugin.git";
-		const spec = "git+https://git.example.com/test/offline-plugin.git";
+	test.each([
+		["git+https://git.example.com/test/Offline-Plugin.git", "git+https://git.example.com/test/offline-plugin.git"],
+		["git+https://git.example.com:8443/test/plugin.git", "git+https://git.example.com:9443/test/plugin.git"],
+	])("allows a first Git install of %s alongside %s", async (spec, existingSpec) => {
 		const separate = "@test/separate-plugin";
 		await writeManifest(env, { [name]: existingSpec });
 		await writePackage(env, name, { version: "1.0.0" });

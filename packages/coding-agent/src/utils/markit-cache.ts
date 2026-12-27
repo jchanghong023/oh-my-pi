@@ -1,4 +1,4 @@
-import { selectedCachePath, withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
+import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -50,16 +50,23 @@ function parseCacheEntry(raw: string): MarkitConversionCacheEntry | null {
 }
 
 export async function readMarkitConversionCache(key: string): Promise<MarkitConversionCacheReadResult> {
-	const target = selectedCachePath(cacheEntryPath(key));
-	let raw: string;
+	let target = cacheEntryPath(key);
+	let raw: string | undefined;
 	try {
-		raw = await Bun.file(target).text();
+		raw = await withCacheFallback(target, async file => {
+			target = file;
+			try {
+				return await Bun.file(file).text();
+			} catch (error) {
+				if (isEnoent(error)) return undefined;
+				throw error;
+			}
+		});
 	} catch (error) {
-		if (!isEnoent(error)) {
-			logger.debug("document conversion cache read failed", { error: errorMessage(error) });
-		}
+		logger.debug("document conversion cache read failed", { error: errorMessage(error) });
 		return { status: "miss" };
 	}
+	if (raw === undefined) return { status: "miss" };
 
 	let entry: MarkitConversionCacheEntry | null;
 	try {

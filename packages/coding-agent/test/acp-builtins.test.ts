@@ -2,7 +2,7 @@ import { beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type { ResetCreditTarget, UsageReport } from "@oh-my-pi/pi-ai";
+import { AuthStorage, type ResetCreditTarget, SqliteAuthCredentialStore, type UsageReport } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins";
 import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
@@ -115,6 +115,7 @@ function createRuntime() {
 		getAvailableModels: (): FakeModel[] => [],
 		scopedModels: [],
 		modelRegistry: {
+			authStorage: { credentials: { poll: async () => false } },
 			getAll: (): FakeModel[] => session.getAvailableModels(),
 			getAvailable: (): FakeModel[] => session.getAvailableModels(),
 			awaitBackgroundRefresh: async () => {},
@@ -704,6 +705,33 @@ describe("ACP builtin slash commands", () => {
 			expect(setModel).toHaveBeenCalledWith(haiku);
 			expect(output[0]).toContain("Model set to anthropic/claude-haiku-4-5");
 			expect(counts).toEqual({ title: 1, config: 1 });
+		});
+
+		it("/model sees logins added or removed by another open credential store", async () => {
+			using dir = TempDir.createSync("omp-model-login-update-");
+			const db = dir.join("agent.db");
+			const peer = await SqliteAuthCredentialStore.open(db);
+			const auth = new AuthStorage(await SqliteAuthCredentialStore.open(db));
+			try {
+				const { output, runtime, session, setModel } = withModels();
+				session.modelRegistry.authStorage = auth;
+				setModel.mockImplementation(async model => {
+					if (!auth.credentials.has(opus.provider)) throw new Error(`No API key for ${opus.provider}`);
+					session.model = model as FakeModel;
+				});
+
+				await auth.credentials.reload();
+				await peer.upsertAuthCredential(opus.provider, { type: "api_key", key: "peer-login" });
+				expect(await run(`/model ${opus.provider}/${opus.id}`, runtime)).toEqual(CONSUMED);
+				expect(output.at(-1)).toContain(`Model set to ${opus.provider}/${opus.id}`);
+
+				await peer.deleteAuthCredentials(opus.provider, "deleted by user");
+				expect(await run(`/model ${opus.provider}/${opus.id}`, runtime)).toEqual(FAILED);
+				expect(output.at(-1)).toContain(`No API key for ${opus.provider}`);
+			} finally {
+				auth.close();
+				peer.close();
+			}
 		});
 
 		it("/model <unknown> fails without notifying", async () => {

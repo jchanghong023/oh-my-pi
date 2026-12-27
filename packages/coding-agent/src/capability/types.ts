@@ -6,8 +6,8 @@
  * a unified array of MCP servers.
  */
 
-/** `explicit-only` suppresses ambient packages; `pi` limits what packages contribute. */
-export type ExtensionRootMode = "merge" | "explicit-only" | "pi";
+/** `explicit-only` suppresses ambient packages; PI limits what packages contribute. */
+export type ExtensionRootMode = "merge" | "explicit-only" | "pi" | "pi-explicit-only";
 
 /**
  * Session-local extension-root inputs for sub-discovery, threaded as one value

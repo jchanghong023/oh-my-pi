@@ -8,6 +8,8 @@ export type GitSource = {
 	repo: string;
 	/** Git host domain (e.g., "github.com") */
 	host: string;
+	/** Non-default port, if specified */
+	port?: string;
 	/** Repository path (e.g., "user/repo") */
 	path: string;
 	/** Git ref (branch, tag, commit) if specified */
@@ -80,11 +82,18 @@ function extractGitLab(pathname: string, _hash: string): { user: string; project
 	return { user, project };
 }
 
-/**
- * Try to parse a URL against known git hosts.
- * Returns `{ domain, user, project, committish }` or null.
- */
-function tryKnownHost(candidate: string): { domain: string; user: string; project: string; committish: string } | null {
+function nonDefaultPort(url: URL): string | undefined {
+	// URL already omits default HTTP(S) ports, but not SSH or Git ports.
+	if ((url.protocol === "ssh:" && url.port === "22") || (url.protocol === "git:" && url.port === "9418")) {
+		return undefined;
+	}
+	return url.port || undefined;
+}
+
+/** Try to parse a URL against known git hosts. */
+function tryKnownHost(
+	candidate: string,
+): { domain: string; port?: string; user: string; project: string; committish: string } | null {
 	let parsed: URL;
 	try {
 		parsed = new URL(candidate);
@@ -92,7 +101,7 @@ function tryKnownHost(candidate: string): { domain: string; user: string; projec
 		return null;
 	}
 
-	const hostname = parsed.hostname.startsWith("www.") ? parsed.hostname.slice(4) : parsed.hostname;
+	const hostname = parsed.hostname.toLowerCase().replace(/^www\./, "");
 	const extractor = KNOWN_HOSTS[hostname];
 	if (!extractor) return null;
 
@@ -110,6 +119,7 @@ function tryKnownHost(candidate: string): { domain: string; user: string; projec
 
 	return {
 		domain: hostname,
+		port: nonDefaultPort(parsed),
 		user: segments.user,
 		project: segments.project,
 		committish,
@@ -179,6 +189,7 @@ function tryKnownHostSource(
 		type: "git",
 		repo: stripUrlCredentials(repoUrl),
 		host: info.domain,
+		port: info.port,
 		path: `${info.user}/${info.project}`.replace(/\.git$/, ""),
 		ref: info.committish || split.ref || undefined,
 		pinned: Boolean(info.committish || split.ref),
@@ -189,11 +200,12 @@ function parseGenericGitUrl(url: string): GitSource | null {
 	const { repo: repoWithoutRef, ref } = splitRef(url);
 	let repo = repoWithoutRef;
 	let host = "";
+	let port: string | undefined;
 	let repoPath = "";
 
 	const scpLikeMatch = repoWithoutRef.match(/^git@([^:]+):(.+)$/);
 	if (scpLikeMatch) {
-		host = scpLikeMatch[1] ?? "";
+		host = scpLikeMatch[1]?.toLowerCase() ?? "";
 		repoPath = scpLikeMatch[2] ?? "";
 	} else if (/^https?:\/\/|^ssh:\/\/|^git:\/\//.test(repoWithoutRef)) {
 		try {
@@ -205,7 +217,8 @@ function parseGenericGitUrl(url: string): GitSource | null {
 					return null;
 				}
 			}
-			host = parsed.hostname;
+			host = parsed.hostname.toLowerCase();
+			port = nonDefaultPort(parsed);
 			repoPath = parsed.pathname.replace(/^\/+/, "");
 			repo = stripUrlCredentials(repoWithoutRef);
 		} catch {
@@ -217,7 +230,8 @@ function parseGenericGitUrl(url: string): GitSource | null {
 		repo = `https://${repoWithoutRef}`;
 		try {
 			const parsed = new URL(repo);
-			host = parsed.hostname;
+			host = parsed.hostname.toLowerCase();
+			port = nonDefaultPort(parsed);
 			repoPath = parsed.pathname.replace(/^\/+/, "");
 			repo = stripUrlCredentials(repo);
 		} catch {
@@ -229,7 +243,7 @@ function parseGenericGitUrl(url: string): GitSource | null {
 	const normalizedPath = repoPath.replace(/\.git$/, "").replace(/^\/+/, "");
 	if (!host || !normalizedPath || normalizedPath.split("/").length < 2) return null;
 
-	return { type: "git", repo, host, path: normalizedPath, ref, pinned: Boolean(ref) };
+	return { type: "git", repo, host, port, path: normalizedPath, ref, pinned: Boolean(ref) };
 }
 
 /**

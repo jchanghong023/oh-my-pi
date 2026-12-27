@@ -7,7 +7,7 @@ import * as path from "node:path";
 import {
 	getActiveProfile,
 	getAgentDir,
-	getBaseConfigRoot,
+	getDefaultProfileAgentDir,
 	logger,
 	normalizePathForComparison,
 	parseFrontmatter,
@@ -345,7 +345,7 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 
 	// First match wins: project, active profile, then shared default skills.
 	const userDirs = [getAgentDir()];
-	if (getActiveProfile()) userDirs.push(path.join(getBaseConfigRoot(), "agent"));
+	if (getActiveProfile()) userDirs.push(getDefaultProfileAgentDir());
 	for (const dir of userDirs) {
 		scans.push(
 			scanSkillsFromDir(ctx, {

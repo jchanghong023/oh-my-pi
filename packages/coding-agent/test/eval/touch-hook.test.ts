@@ -43,6 +43,7 @@ async function runHook(
 	options?: {
 		interruptFirst?: boolean;
 		crossDirectory?: boolean;
+		hook?: () => Promise<string>;
 		sync?: boolean;
 		setup?: (root: string) => void;
 		ack?: (root: string, body: Buffer) => number;
@@ -91,7 +92,7 @@ async function runHook(
 			cwd,
 			env: {
 				...process.env,
-				...touchHookEnv(await touchHookDir(), process.env),
+				...touchHookEnv(await (options?.hook ?? touchHookDir)(), process.env),
 				PI_TOUCH_SYNC: options?.sync ? "1" : "0",
 				PI_TOUCH_SOCK: sock,
 				PI_TOUCH_ID: "h",
@@ -382,6 +383,56 @@ console.log(await touchHookDir());`,
 		const dir = stdout.trim();
 		expect(path.dirname(dir)).toBe(path.join(xdg, "omp", "cache", "touch-hook"));
 		expect(await Bun.file(path.join(dir, "_omp_preload.cjs")).exists()).toBe(true);
+	},
+);
+
+it.skipIf(process.platform !== "linux")(
+	"loads Bun's hook from persistent storage with spaces after ENOSPC",
+	async () => {
+		using temp = piUtils.TempDir.createSync("omp-touch-offline-");
+		const config = temp.join("personal config");
+		const previous = {
+			OMP_OFFLINE: process.env.OMP_OFFLINE,
+			OMP_CONFIG_ROOT: process.env.OMP_CONFIG_ROOT,
+			PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+			OMP_PROFILE: process.env.OMP_PROFILE,
+			PI_PROFILE: process.env.PI_PROFILE,
+		};
+		const profile = `test-${crypto.randomUUID()}`;
+		const shared = path.join(piUtils.resolveLinuxPrivateCacheRoot()!, "profiles", profile);
+		process.env.OMP_OFFLINE = "1";
+		process.env.OMP_CONFIG_ROOT = config;
+		delete process.env.PI_CODING_AGENT_DIR;
+		process.env.OMP_PROFILE = profile;
+		process.env.PI_PROFILE = profile;
+		piUtils.__resetDirsFromEnvForTests();
+		const mkdir = fs.promises.mkdir;
+		const failShm = vi.spyOn(fs.promises, "mkdir").mockImplementation((async (target, options) => {
+			if (String(target).startsWith(`${shared}${path.sep}`))
+				throw Object.assign(new Error("full"), { code: "ENOSPC" });
+			return mkdir(target, options);
+		}) as typeof mkdir);
+		try {
+			const { cwd, frames, after } = await runHook(process.execPath, "-e", js, {
+				crossDirectory: true,
+				hook: async () => {
+					const hook = await touchHookDir();
+					expect(hook).toStartWith(path.join(config, "profiles", profile) + path.sep);
+					return hook;
+				},
+			});
+			expect(frames[0]?.body).toEqual(touchFrame(path.dirname(cwd), targetName));
+			expect(frames[0]?.before).toBe("before");
+			expect(after).toBe("after!");
+		} finally {
+			failShm.mockRestore();
+			for (const [key, value] of Object.entries(previous)) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+			piUtils.__resetDirsFromEnvForTests();
+			await fs.promises.rm(shared, { recursive: true, force: true });
+		}
 	},
 );
 

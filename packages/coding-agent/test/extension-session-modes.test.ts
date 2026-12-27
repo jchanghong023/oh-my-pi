@@ -66,7 +66,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	async function createSession(
 		extension: ExtensionFactory,
 		settings: Record<string, unknown> = {},
-		options: Pick<CreateAgentSessionOptions, "hasUI" | "restrictToolNames"> = {},
+		options: Pick<CreateAgentSessionOptions, "hasUI" | "restrictToolNames" | "piMode"> = {},
 	) {
 		const dir = TempDir.createSync("omp-session-modes-");
 		cleanups.push(() => dir.removeSync());
@@ -761,8 +761,12 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		expect(requestNames()).not.toContain("ask");
 	});
 
-	it("does not submit a goal's objective when --no-tools refuses the mode", async () => {
-		const { session, provider } = await createSession(() => {}, {}, { restrictToolNames: true });
+	it.each(["--no-tools", "--pi"])("names %s when refusing goals without submitting their objectives", async flag => {
+		const { session, provider } = await createSession(
+			() => {},
+			{},
+			{ restrictToolNames: true, piMode: flag === "--pi" },
+		);
 		const term = createModeTerminal();
 		const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
 		cleanups.push(
@@ -771,8 +775,10 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		);
 		const submitted = vi.fn();
 		mode.onInputCallback = submitted;
-		for (const command of ["/goal Ship attended", "/goal-autopilot set Ship unattended"]) {
+		const warning = vi.spyOn(mode, "showWarning");
+		for (const command of ["/goal set Ship attended", "/goal-autopilot set Ship unattended"]) {
 			await executeBuiltinSlashCommand(command, { ctx: mode });
+			expect(warning).toHaveBeenLastCalledWith(expect.stringContaining(flag));
 		}
 		expect(session.getGoalModeState()).toBeUndefined();
 		expect(submitted).not.toHaveBeenCalled();

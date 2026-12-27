@@ -73,7 +73,7 @@ describe("auto-learn skill notice", () => {
 		setAgentDir(originalAgentDir);
 	});
 
-	const startSession = (sessionManager = SessionManager.inMemory(cwd), toolNames?: string[]) =>
+	const startSession = (sessionManager = SessionManager.inMemory(cwd), toolNames?: string[], piMode = false) =>
 		kit.start({
 			cwd,
 			agentDir: getAgentDir(),
@@ -81,6 +81,7 @@ describe("auto-learn skill notice", () => {
 			settings: Settings.isolated({ "compaction.enabled": false, "autolearn.enabled": true }),
 			model: getBundledModel("venice", "deepseek-v4-1-flash"),
 			skills: undefined,
+			piMode,
 			...(toolNames ? { toolNames } : {}),
 		});
 
@@ -159,19 +160,25 @@ describe("auto-learn skill notice", () => {
 		expect(noticeCount(third)).toBe(1);
 	});
 
-	it("does not announce the skill again after a resume", async () => {
+	it.each([false, true])("uses the current skill notice policy after resume (PI = %s)", async piMode => {
 		const sessionManager = SessionManager.create(cwd, kit.dir.join("sessions"));
 		const session = await startSession(sessionManager);
 		await learnBetweenTurns(session);
 		await session.dispose();
 
-		const resumed = await startSession(await SessionManager.open(sessionManager.getSessionFile()!));
+		const resumed = await startSession(
+			await SessionManager.open(sessionManager.getSessionFile()!),
+			piMode ? ["read"] : undefined,
+			piMode,
+		);
 		await resumed.sendUserMessage("third");
 
-		const [first, , third] = turns() as [string, string, string];
-		// The cache is still warm, so the resume keeps the persisted head: the skill stays out of the prompt
-		// and the earlier notice is replayed, not repeated.
-		expect(systemPrompt(third)).toBe(systemPrompt(first));
-		expect(noticeCount(third)).toBe(1);
+		const [first, second, third] = turns() as [string, string, string];
+		expect(noticeCount(second)).toBe(1);
+		if (piMode) expect(third).not.toContain(SKILL);
+		else {
+			expect(systemPrompt(third)).toBe(systemPrompt(first));
+			expect(noticeCount(third)).toBe(1);
+		}
 	});
 });

@@ -11,7 +11,8 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getAgentDir, parseFrontmatter } from "@oh-my-pi/pi-utils";
+import { getAgentCacheSubdir, getAgentDir, parseFrontmatter } from "@oh-my-pi/pi-utils";
+import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import { registerProvider } from "../capability";
 import { type Skill, type SkillFrontmatter, skillCapability } from "../capability/skill";
 import type { LoadContext, LoadResult } from "../capability/types";
@@ -55,18 +56,18 @@ const RESOURCE_VERSION = new Bun.CryptoHasher("sha256")
 
 /** Directory holding the materialized JCH skill files for this build. */
 export function getBundledJchResourceRoot(agentDir: string = getAgentDir()): string {
-	return path.resolve(agentDir, "cache", "jch-skills", RESOURCE_VERSION);
+	const subdir = path.join("jch-skills", RESOURCE_VERSION);
+	return agentDir === getAgentDir() ? getAgentCacheSubdir(subdir) : path.resolve(agentDir, "cache", subdir);
 }
 
 const preparations = new Map<string, Promise<string>>();
 
-/** Materialize the embedded skill files once per root. */
+/** Share concurrent preparation, but recheck the cache on later discoveries. */
 function prepareResources(root: string): Promise<string> {
 	let prepared = preparations.get(root);
 	if (!prepared) {
-		prepared = writeResources(root).catch(error => {
+		prepared = withCacheFallback(root, writeResources).finally(() => {
 			preparations.delete(root);
-			throw error;
 		});
 		preparations.set(root, prepared);
 	}
@@ -127,15 +128,15 @@ function buildSkill(root: string, name: string, markdown: string): Skill {
 }
 
 export async function loadBundledJchSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
-	const root = getBundledJchResourceRoot(ctx.agentDir ?? getAgentDir());
+	const requestedRoot = getBundledJchResourceRoot(ctx.agentDir);
 	try {
-		await prepareResources(root);
+		const root = await prepareResources(requestedRoot);
 		return { items: SKILLS.map(([name, files]) => buildSkill(root, name, files["SKILL.md"])) };
 	} catch (error) {
 		return {
 			items: [],
 			warnings: [
-				`Failed to prepare bundled JCH skills at ${root}: ${error instanceof Error ? error.message : String(error)}`,
+				`Failed to prepare bundled JCH skills at ${requestedRoot}: ${error instanceof Error ? error.message : String(error)}`,
 			],
 		};
 	}

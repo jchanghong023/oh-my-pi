@@ -2,16 +2,35 @@
  * Successful markit conversions are cached by content hash + normalized extension; failed and
  * imageDir conversions never are. The converter is mocked to count calls.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Markit } from "@oh-my-pi/pi-coding-agent/markit";
+import * as offlineRoot from "@oh-my-pi/pi-natives/offline-root";
 import { convertBufferWithMarkit, convertFileWithMarkit } from "@oh-my-pi/pi-coding-agent/utils/markit";
-import { pruneMarkitConversionCache } from "@oh-my-pi/pi-coding-agent/utils/markit-cache";
-import { __resetDirsFromEnvForTests, getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import {
+	markitConversionCacheKey,
+	MARKIT_CONVERSION_CACHE_VERSION,
+	pruneMarkitConversionCache,
+} from "@oh-my-pi/pi-coding-agent/utils/markit-cache";
+import {
+	__resetDirsFromEnvForTests,
+	getAgentDir,
+	getDocumentConversionCacheDir,
+	setAgentDir,
+	TempDir,
+} from "@oh-my-pi/pi-utils";
+import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import { usePlatformEnv } from "../helpers/ucodingagen14";
 
-usePlatformEnv(["PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE", "XDG_CACHE_HOME"]);
+usePlatformEnv([
+	"PI_CODING_AGENT_DIR",
+	"OMP_PROFILE",
+	"PI_PROFILE",
+	"XDG_CACHE_HOME",
+	"OMP_OFFLINE",
+	"OMP_CONFIG_ROOT",
+]);
 
 describe("document conversion cache", () => {
 	let tempDir: TempDir;
@@ -33,6 +52,44 @@ describe("document conversion cache", () => {
 		expect(await convertBufferWithMarkit(bytes, "pdf")).toEqual({ ok: true, content: "cached body", cache: "miss" });
 		expect(await convertBufferWithMarkit(bytes, ".pdf")).toEqual({ ok: true, content: "cached body", cache: "hit" });
 		expect(convert).toHaveBeenCalledTimes(1);
+	});
+
+	it.skipIf(process.platform !== "linux")("keeps converted text out of a linked shared cache directory", async () => {
+		const shared = path.join(testDir, "shm");
+		const outside = path.join(testDir, "workspace");
+		const config = path.join(testDir, "personal");
+		const parent = path.join(shared, "agent", "cache");
+		await fs.mkdir(parent, { recursive: true });
+		await fs.mkdir(outside);
+		await fs.symlink(outside, path.join(parent, "document-conversions"));
+		process.env.OMP_OFFLINE = "1";
+		process.env.OMP_CONFIG_ROOT = config;
+		delete process.env.PI_CODING_AGENT_DIR;
+		__resetDirsFromEnvForTests();
+		spyOn(offlineRoot, "resolveCacheRoot").mockReturnValue(shared);
+		const convert = vi.spyOn(Markit.prototype, "convert").mockResolvedValue({ markdown: "private text" });
+		const data = new TextEncoder().encode("uncached pdf");
+		expect(await convertBufferWithMarkit(data, "pdf")).toMatchObject({ cache: "miss", content: "private text" });
+		expect(await convertBufferWithMarkit(data, "pdf")).toMatchObject({ cache: "hit", content: "private text" });
+		expect(convert).toHaveBeenCalledTimes(1);
+		expect(await fs.readdir(outside)).toEqual([]);
+		expect(await fs.readdir(path.join(config, "agent", "cache", "document-conversions"))).toMatchObject([
+			expect.stringMatching(/\.json$/),
+		]);
+	});
+
+	it("uses an existing personal conversion when the shared entry cannot be read", async () => {
+		const bytes = new TextEncoder().encode("previously converted PDF");
+		const filename = `${markitConversionCacheKey(bytes, "pdf")}.json`;
+		const shared = path.join(getDocumentConversionCacheDir(), filename);
+		const personal = path.join(testDir, "personal", filename);
+		await fs.mkdir(shared, { recursive: true }); // Opening this entry as a file fails.
+		await Bun.write(personal, JSON.stringify({ version: MARKIT_CONVERSION_CACHE_VERSION, content: "cached PDF" }));
+		spyOn(dirs, "intranetFallbackPath").mockImplementation(file => (file === shared ? personal : undefined));
+		const convert = vi.spyOn(Markit.prototype, "convert").mockRejectedValue(new Error("converter unavailable"));
+
+		expect(await convertBufferWithMarkit(bytes, "pdf")).toEqual({ ok: true, content: "cached PDF", cache: "hit" });
+		expect(convert).not.toHaveBeenCalled();
 	});
 
 	it("does not cache failed conversions", async () => {
