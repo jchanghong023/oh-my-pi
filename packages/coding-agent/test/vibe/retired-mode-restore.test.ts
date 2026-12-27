@@ -27,10 +27,10 @@ describe("persisted Vibe mode restoration", () => {
 		expect(session.getVibeModeState()).toEqual({ enabled: true, workModeId: "team" });
 	});
 
-	it("retires /proposal and its workers across branches before another mode can reuse them", async () => {
+	it("retires a removed mode and its workers across branches before another mode can reuse them", async () => {
 		const { mode, session } = h;
 		const manager = session.sessionManager;
-		const retiredMode = manager.appendModeChange("vibe", { workModeId: "proposal" });
+		const retiredMode = manager.appendModeChange("vibe", { workModeId: "legacy-mode" });
 		await manager.ensureOnDisk();
 		const parentFile = manager.getSessionFile()!;
 		const workerIds = ["retired-off-branch-worker", "retired-on-branch-worker"];
