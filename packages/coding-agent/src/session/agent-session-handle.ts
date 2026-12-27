@@ -31,7 +31,7 @@ import { currentThreadId } from "../thread/identity";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession } from "./agent-session";
 import type { RawSseSource } from "../debug/raw-sse-buffer";
-import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-events";
+import type { AgentSessionEvent, AgentSessionEventListener, WakeSources } from "./agent-session-events";
 import type {
 	AgentSessionDisposeOptions,
 	AsyncJobInspection,
@@ -330,6 +330,8 @@ export interface TemporaryModelOptions {
 
 /** Extra surface the TUI reads on a focused subagent (`ctx.viewSession`). */
 export interface AgentViewSession extends AgentSessionHandle {
+	/** Background work that can resume a paused run in this view. */
+	readonly wakeSources: WakeSources | undefined;
 	/** Child checkout used by this session's internal URLs. */
 	readonly activeRepoRoot?: string;
 	/** Agent loop pause flag, live state, and pending tool results. */

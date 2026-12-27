@@ -559,7 +559,7 @@ export interface AsyncJobManagerApi {
 	getAllJobs(filter?: AsyncJobFilter): AsyncJob[];
 	/** Native runs and cleanup still in flight, including cancelled and foreground jobs. */
 	getUnsettledJobs(): AsyncJob[];
-	/** Promote a foreground-backed job to a background job; false for unknown ids. */
+	/** Promote a foreground-backed job; false if unknown or a running Eval cannot acquire a slot. */
 	backgroundJob(jobId: string, options?: Pick<AsyncJob, "foregroundWindowSpent">): boolean;
 	/** Drop a foreground-backed job whose result the foreground call already returned. */
 	releaseForegroundJob(jobId: string): void;
@@ -640,6 +640,10 @@ function distinctJobIds(jobIds: string[]): string[] {
 /** Holders a job-limit refusal names before counting the rest as "N more". */
 const MAX_LISTED_JOB_HOLDERS = 8;
 
+function occupiesBackgroundSlot(job: AsyncJob): boolean {
+	return job.status === "running" && !job.queued && !(job.type === "eval" && job.foreground);
+}
+
 /**
  * `"Main" 20, "Scout" 12, 3 more; 2 without an owner`: running jobs per owner, most first, then by id. Ownerless jobs
  * get their own clause so no owner id can pass for them.
@@ -648,7 +652,7 @@ function formatJobHolders(jobs: Iterable<AsyncJob>): string {
 	const holders = new Map<string, number>();
 	let ownerless = 0;
 	for (const job of jobs) {
-		if (job.status !== "running" || job.queued) continue;
+		if (!occupiesBackgroundSlot(job)) continue;
 		if (job.ownerId === undefined) ownerless++;
 		else holders.set(job.ownerId, (holders.get(job.ownerId) ?? 0) + 1);
 	}
@@ -853,7 +857,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#runningJobCount(): number {
 		let activeCount = 0;
 		for (const job of this.#jobs.values()) {
-			if (job.status === "running" && !job.queued) activeCount++;
+			if (occupiesBackgroundSlot(job)) activeCount++;
 		}
 		return activeCount;
 	}
@@ -910,7 +914,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			throw new Error(options?.parentJob ? RETIRED_SHELL_PARENT : "Async job manager is disposed");
 		}
 		const maxRunningJobs = this.#maxRunningJobs;
-		if (!options?.admitted && this.#runningJobCount() >= maxRunningJobs) {
+		if (
+			!options?.admitted &&
+			!(type === "eval" && options?.foreground) &&
+			this.#runningJobCount() >= maxRunningJobs
+		) {
 			throw this.#capacityError(maxRunningJobs);
 		}
 
@@ -1198,12 +1206,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/**
 	 * Promote a foreground-backed job to a real background job: it becomes
 	 * visible to listings and its completion is delivered (re-enqueued when it
-	 * already settled during the foreground wait). Returns false for unknown ids.
+	 * already settled during the foreground wait). Returns false when no job
+	 * exists or a foreground Eval cell cannot acquire a background slot.
 	 */
 	backgroundJob(jobId: string, options?: Pick<AsyncJob, "foregroundWindowSpent">): boolean {
 		const job = this.#jobs.get(jobId);
 		if (!job) return false;
 		if (!job.foreground) return true;
+		if (job.type === "eval" && job.status === "running" && this.atCapacity) return false;
 		if (options?.foregroundWindowSpent) job.foregroundWindowSpent = true;
 		job.foreground = undefined;
 		this.#usedAutoIds.add(jobId);

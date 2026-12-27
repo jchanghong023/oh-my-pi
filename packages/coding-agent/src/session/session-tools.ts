@@ -63,7 +63,6 @@ import mcpInstructionsNoticePrompt from "../prompts/system/mcp-instructions-noti
 import sessionAgentNoticePrompt from "../prompts/system/session-agent-notice.md" with { type: "text" };
 import skillNoticePrompt from "../prompts/system/skill-notice.md" with { type: "text" };
 import toolCommandMountNoticePrompt from "../prompts/system/tool-command-mount-notice.md" with { type: "text" };
-import toolRosterNoticePrompt from "../prompts/system/tool-roster-notice.md" with { type: "text" };
 import evalPreludeGuidePrompt from "../prompts/tools/eval-prelude-first-call.md" with { type: "text" };
 import { type BuildSystemPromptResult, toolReadsSkillUris } from "../system-prompt";
 import { isMCPToolName, normalizeToolNames, presentationOrder } from "../tools/builtin-names";
@@ -106,7 +105,12 @@ import type { ClientBridge } from "./client-bridge";
 import { requestPermissionWithSteering } from "./acp-permission-steering";
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "./tool-approval-records";
 import { resolveToolWireName } from "../utils/tool-wire-name";
-import type { CustomMessage } from "./messages";
+import {
+	type CustomMessage,
+	renderToolRosterNotice,
+	TOOL_ROSTER_NOTICE_MESSAGE_TYPE,
+	type ToolRosterNoticeDetails,
+} from "./messages";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { SessionManager } from "./session-manager";
 import { carriesToolChanges, redefinableTools } from "@oh-my-pi/pi-ai/utils/tool-carry";
@@ -372,7 +376,6 @@ export function projectMountedMCPToolCommandGuidance(
 	return { mappings, hasOmittedMappings };
 }
 
-const TOOL_ROSTER_NOTICE_MESSAGE_TYPE = "tool-roster-notice";
 const TOOL_COMMAND_MOUNT_NOTICE_MESSAGE_TYPE = "tool-command-mount-notice";
 const EVAL_PRELUDE_NOTICE_MESSAGE_TYPE = "eval-prelude-notice";
 const MCP_INSTRUCTIONS_NOTICE_MESSAGE_TYPE = "mcp-instructions-notice";
@@ -405,16 +408,6 @@ function coalesceNameDelta(
 /** Whether two prompts carry the same blocks in the same order. */
 export function samePromptBlocks(left: readonly string[], right: readonly string[]): boolean {
 	return left.length === right.length && left.every((block, index) => block === right[index]);
-}
-
-/** Tool names added/removed by one hidden {@link TOOL_ROSTER_NOTICE_MESSAGE_TYPE} message. */
-interface ToolRosterNoticeDetails {
-	added: string[];
-	removed: string[];
-	/** Declared tools whose live parameters differ from the declared ones. */
-	changed: string[];
-	/** Declared tools an earlier notice called removed or changed that are callable as declared again. */
-	restored?: string[];
 }
 
 const NO_ROSTER_DIFFERENCE: ToolRosterNoticeDetails = { added: [], removed: [], changed: [] };
@@ -2657,16 +2650,12 @@ export class SessionTools {
 		if (added.length === 0 && removed.length === 0 && changed.length === 0 && restored.length === 0) {
 			return undefined;
 		}
+		const details = { added, removed, changed, ...(restored.length > 0 ? { restored } : {}) };
 		return {
 			role: "custom",
 			customType: TOOL_ROSTER_NOTICE_MESSAGE_TYPE,
-			content: prompt.render(toolRosterNoticePrompt, {
-				added: added.length > 0 ? added.join(", ") : undefined,
-				removed: removed.length > 0 ? removed.join(", ") : undefined,
-				changed: changed.length > 0 ? changed.join(", ") : undefined,
-				restored: restored.length > 0 ? restored.join(", ") : undefined,
-			}),
-			details: { added, removed, changed, ...(restored.length > 0 ? { restored } : {}) },
+			content: renderToolRosterNotice(details),
+			details,
 			attribution: "agent",
 			display: false,
 			timestamp: Date.now(),

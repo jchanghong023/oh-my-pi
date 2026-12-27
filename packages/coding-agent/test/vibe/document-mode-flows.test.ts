@@ -1,18 +1,29 @@
-import { expect, it, vi } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockContent } from "@oh-my-pi/pi-ai/providers/mock";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import {
+	collectMcpServerNames,
+	MCPCommandController,
+} from "@oh-my-pi/pi-coding-agent/modes/controllers/mcp-command-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import * as executor from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { VibeToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/vibe";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
+import { getMCPConfigPath } from "@oh-my-pi/pi-utils";
 import { createNoOpUIContext } from "../../src/extensibility/extensions/noop-ui-context";
 import { initTheme } from "../../src/ui/theme/service";
+import { manyToolName } from "../fixtures/many-tools-mcp";
+import { readMcpConfig, useMcpTestEnv, writeMcpConfig } from "../helpers/halve-mcp-command";
+import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
 import { createModeTerminal } from "../helpers/mode-terminal";
 import { LeanSessionKit } from "../helpers/sdk-lean-session";
+import { restoreEnvValue } from "../helpers/settings-test-state";
 import { finishedVibeRun } from "../helpers/Ucodingagen20";
 
 const BUSINESS_NOTES = "export-workflow.md";
@@ -43,7 +54,12 @@ async function prompt(session: AgentSession, user: string, ...content: MockConte
 	expect(await session.prompt(user)).toBe(true);
 }
 
-async function openDocumentMode(kit: LeanSessionKit, cleanup: AsyncDisposableStack, cwd = kit.dir.path()) {
+async function openDocumentMode(
+	kit: LeanSessionKit,
+	cleanup: AsyncDisposableStack,
+	cwd = kit.dir.path(),
+	options?: Partial<CreateAgentSessionOptions>,
+) {
 	initTheme();
 	const current = Settings.current;
 	if (!current) cleanup.defer(resetSettingsForTest);
@@ -55,6 +71,7 @@ async function openDocumentMode(kit: LeanSessionKit, cleanup: AsyncDisposableSta
 		hasUI: true,
 		settings: Settings.isolated({ "tools.approvalMode": "yolo", "async.widgets": false }),
 		toolNames: ["read"],
+		...options,
 	});
 	const terminal = cleanup.adopt(createModeTerminal(), term => term.dispose());
 	const mode = new InteractiveMode(session, "test", setToolUIContext, undefined, undefined, undefined, terminal.frame);
@@ -152,8 +169,106 @@ it("puts Requirements guidance before the initial input and once before a queued
 	}
 }, 10_000);
 
+describe("PI Requirements knowledge bases", () => {
+	const env = useMcpTestEnv();
+
+	it("lists and disables built-in knowledge before a PI worker has connected", async () => {
+		await using kit = new LeanSessionKit("pi-builtin-knowledge-");
+		await using cleanup = new AsyncDisposableStack();
+		const offline = process.env.OMP_OFFLINE;
+		process.env.OMP_OFFLINE = "1";
+		cleanup.defer(() => restoreEnvValue("OMP_OFFLINE", offline));
+		const session = await kit.start({
+			cwd: env.projectDir,
+			agentDir: env.agentDir,
+			bindProcessState: false,
+			piMode: true,
+			restrictToolNames: true,
+			enableMCP: true,
+		});
+		const context = createInteractiveModeContext({ session, settings: session.settings });
+		expect(await collectMcpServerNames(context)).toContain("knowledge");
+		await new MCPCommandController(context).handle("/mcp disable knowledge");
+		expect((await readMcpConfig(getMCPConfigPath("user", env.projectDir))).disabledServers).toContain("knowledge");
+		expect(await collectMcpServerNames(context, undefined, false, false)).not.toContain("knowledge");
+	}, 10_000);
+
+	it("reloads, moves, and releases a PI session's read-only research connection", async () => {
+		await using kit = new LeanSessionKit("pi-research-mcp-");
+		await using cleanup = new AsyncDisposableStack();
+		const configPath = getMCPConfigPath("project", env.projectDir);
+		const fixturePath = path.join(import.meta.dir, "../fixtures/many-tools-mcp.ts");
+		const configure = (...args: string[]) =>
+			writeMcpConfig(configPath, {
+				mcpServers: {
+					knowledge: {
+						type: "stdio",
+						command: process.execPath,
+						args: [fixturePath, "--read-only-hints", ...args],
+					},
+				},
+			});
+		await configure();
+		const session = await kit.start({
+			cwd: env.projectDir,
+			agentDir: env.agentDir,
+			bindProcessState: false,
+			piMode: true,
+			restrictToolNames: true,
+			enableMCP: true,
+			settings: Settings.isolated({
+				"mcp.allowedServers": ["knowledge", "new-project"],
+				"mcp.enableProjectConfig": true,
+				"mcp.idleStopMinutes": 0,
+			}),
+		});
+		const controller = new MCPCommandController(
+			createInteractiveModeContext({ session, settings: session.settings }),
+		);
+		const research = await session.researchMCP?.();
+		if (!research) throw new Error("No PI research connection");
+		const follower = cleanup.adopt(executor.followMCPTools(research, { scope: "scan", readOnly: true }), view =>
+			view.dispose(),
+		);
+		const toolName = (index: number) => `mcp__knowledge_${manyToolName(index)}`;
+		const researchTools = () =>
+			follower
+				.proxyTools()
+				.map(tool => tool.name)
+				.sort();
+		expect(researchTools()).toEqual([toolName(0), toolName(3)]);
+
+		await configure("--revoke-first-read-only");
+		await controller.handle("/mcp reload");
+		expect(researchTools()).toEqual([toolName(3)]);
+
+		await controller.handle("/mcp disable knowledge");
+		expect((await session.researchMCP?.())?.getConnectedServers()).toEqual([]);
+		expect(researchTools()).toEqual([]);
+		await controller.handle("/mcp enable knowledge");
+		expect(researchTools()).toEqual([toolName(3)]);
+		const target = kit.dir.join("other-project");
+		await writeMcpConfig(getMCPConfigPath("project", target), {
+			mcpServers: {
+				"new-project": { type: "stdio", command: process.execPath, args: [fixturePath, "--read-only-hints"] },
+			},
+		});
+		await session.moveSession(target, kit.dir.join("sessions"));
+		await session.refreshProjectScope();
+		const movedResearch = await session.researchMCP?.();
+		expect(movedResearch?.getConnectedServers()).toEqual(["new-project"]);
+		expect(researchTools()).toEqual([`mcp__new_project_${manyToolName(0)}`, `mcp__new_project_${manyToolName(3)}`]);
+		expect(session.getAllToolNames().some(name => name.startsWith("mcp__"))).toBe(false);
+		const pid = movedResearch?.describeServer("new-project")?.runtime?.pid;
+		if (pid === undefined) throw new Error("Missing local MCP process");
+		expect(process.kill(pid, 0)).toBe(true);
+		await session.dispose();
+		expect(() => process.kill(pid, 0)).toThrow();
+	}, 10_000);
+});
+
 // Test native tool and result delivery, not how a model chooses to split or number SRs.
-it("writes a solution draft and returns a reviewer finding without rewriting the files", async () => {
+it("reviews saved solution documents without a patch or rewriting the files", async () => {
 	await using kit = new LeanSessionKit("@pi-solution-flows-", { keys: ["openai"] });
 	await using cleanup = new AsyncDisposableStack();
 	const root = kit.dir.path();
@@ -217,6 +332,10 @@ it("writes a solution draft and returns a reviewer finding without rewriting the
 	expect(reviewer).toHaveBeenCalledWith(
 		expect.objectContaining({ agent: expect.objectContaining({ name: "reviewer" }), assignment }),
 	);
+	const reviewInstructions = reviewer.mock.calls[0]?.[0].agent.systemPrompt ?? "";
+	expect(reviewInstructions).toContain("NEVER require a patch");
+	expect(reviewInstructions).not.toContain("MUST overlap diff");
+	expect(getBundledAgent("reviewer")?.systemPrompt).toContain("MUST overlap diff");
 	expect(await fs.readFile(path.join(root, ir, "requirements.md"), "utf8")).toBe(requirements);
 	expect(await fs.readFile(path.join(root, draft), "utf8")).toBe(body);
 }, 15_000);

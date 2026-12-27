@@ -269,6 +269,9 @@ function withRun(view: ToolView, run: WaitRun | undefined): ToolView {
 
 function resultView(result: ToolResult<CoordinationDetails>, state: ToolViewState): ToolView {
 	const run = (state.renderContext as WaitContext | undefined)?.run;
+	if (state.isPartial && result.details?.replyFrom?.length) {
+		return withRun({ label: waitHead(), term: { look: "wait" } }, run);
+	}
 	// The job output that cut the wait short is the card's own: no "interrupted by message".
 	if (run && run.reports.length > 0 && result.details?.interrupted && !result.isError) {
 		return withRun({ label: waitHead(), tone: "info", term: { look: "wait", wait: { kind: "run" } } }, run);

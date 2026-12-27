@@ -9,6 +9,7 @@ import type { ToolSession } from "../tools";
 import { isSessionIrcEnabled } from "../irc/messaging";
 import { ToolError } from "../tools/tool-errors";
 import { isCompletionProbeEnabled } from "./completion-probe";
+import { subagentPermit, taskConcurrencyLimit } from "./concurrency";
 import { runSubagentFollowUpTurn, softRequestBudgetFor } from "./executor";
 import type { AgentLaunch } from "./output-manager";
 import {
@@ -20,7 +21,7 @@ import { type AgentProgress, oneLineLabel, type SingleResult, type TaskToolDetai
 import { buildWorkPoolOutputSchema, type WorkPoolYieldItem } from "./workpool-yield";
 
 import { cfgEvalWorkpoolFreshAgents } from "../eval/settings";
-import { cfgTaskMaxConcurrency, cfgTaskMaxRuntimeMs } from "./settings";
+import { cfgTaskMaxRuntimeMs } from "./settings";
 
 /** One user-supplied unit tracked through a workpool batch. */
 export interface WorkPoolItem {
@@ -156,9 +157,7 @@ export class WorkPool {
 
 	/** Current worker ceiling, including the root session's temporary override. */
 	limit(): number {
-		const configured =
-			this.session.asyncJobManager?.taskConcurrencyOverride ?? cfgTaskMaxConcurrency.get(this.session.settings);
-		return configured > 0 ? configured : Infinity;
+		return taskConcurrencyLimit(this.session) || Infinity;
 	}
 
 	/** Queue items and start the aggregate pool job on the first non-empty push. */
@@ -202,6 +201,7 @@ export class WorkPool {
 				};
 				if (signal.aborted) onAbort();
 				else signal.addEventListener("abort", onAbort, { once: true });
+				const unwatch = this.freshAgents ? manager.onJobsChanged(() => this.#dispatchFreshQueue()) : undefined;
 				try {
 					await this.#waitForDrain();
 					const batchIds = this.batches.flatMap(batch => (batch.jobId === undefined ? [] : [batch.jobId]));
@@ -218,6 +218,7 @@ export class WorkPool {
 					this.#card(signal.aborted ? "cancelled" : "completed", this.ownerId, summary);
 					return this.#renderAggregateResult();
 				} finally {
+					unwatch?.();
 					signal.removeEventListener("abort", onAbort);
 				}
 			},
@@ -377,7 +378,6 @@ export class WorkPool {
 			status: "running",
 		};
 		for (const item of items) {
-			item.status = "running";
 			item.agentId = agent.id;
 			item.batchId = batch.id;
 		}
@@ -415,6 +415,8 @@ export class WorkPool {
 			return;
 		}
 		let jobId: string;
+		const permit = subagentPermit(this.session);
+		let permitHeld = false;
 		try {
 			const workPoolYieldItems: WorkPoolYieldItem[] = batch.items.map((item, index) => ({
 				id: item.id,
@@ -426,17 +428,24 @@ export class WorkPool {
 				batch.id,
 				async ({ signal, reportProgress, markRunning }) => {
 					try {
-						// Unreachable with the local manager: a remote manager's closed RPC or
-						// transport failure lands here so the batch is not left running.
+						await permit.acquire(signal);
+						permitHeld = true;
+						signal.throwIfAborted();
+					} catch (error) {
+						launch?.release();
+						throw this.#rejectBatch(agent, batch, error, "cancelled");
+					}
+					try {
 						await markRunning();
 					} catch (error) {
 						launch?.release();
 						throw this.#rejectBatch(agent, batch, error);
 					}
-					if (launch && signal.aborted) {
-						launch.release();
-						throw this.#rejectBatch(agent, batch, signal.reason, "cancelled");
+					if (signal.aborted || batch.items[0].status === "cancelled") {
+						launch?.release();
+						throw this.#rejectBatch(agent, batch, signal.reason ?? "Workpool closed", "cancelled");
 					}
+					for (const item of batch.items) item.status = "running";
 					const onProgress = (progress: AgentProgress): void => {
 						if (progress.contextTokens !== undefined) agent.contextTokens = progress.contextTokens;
 						if (progress.contextWindow !== undefined) agent.contextWindow = progress.contextWindow;
@@ -499,7 +508,7 @@ export class WorkPool {
 					}
 					return this.#settleTurn(agent, batch, result);
 				},
-				{ id: batch.id, agentId: agent.id, ownerId: this.ownerId },
+				{ id: batch.id, agentId: agent.id, ownerId: this.ownerId, queued: true },
 			);
 		} catch (error) {
 			launch?.release();
@@ -509,23 +518,34 @@ export class WorkPool {
 		batch.jobId = jobId;
 		agent.jobId = jobId;
 		manager.watchJobs([jobId]);
-		if (!this.freshAgents) {
-			void manager.getJob(jobId)?.promise.then(() => {
-				if (agent.state !== "dead") agent.state = "idle";
-				if (this.closed) return;
-				// Backfill only after the preceding job releases its shared slot.
-				let slots = this.#freeWorkerSlots();
-				for (let i = 0; i < this.agents.length && slots > 0;) {
-					const worker = this.agents[i]!;
-					if (worker.state === "idle" && worker.queue.length > 0) {
-						this.#drain(worker);
-						// A rejected admission removes the worker and shifts the next one here.
-						if (this.agents[i] !== worker) continue;
-						slots--;
-					}
-					i++;
-				}
-			});
+		void manager.getJob(jobId)?.promise.then(() => {
+			if (permitHeld) permit.release();
+			if (this.closed || this.freshAgents) return;
+			if (agent.state !== "dead") agent.state = "idle";
+			// Backfill only after the preceding job releases its shared slot.
+			this.#drainIdleWorkers();
+		});
+	}
+
+	#drainIdleWorkers(): void {
+		let slots = this.#freeWorkerSlots();
+		for (let i = 0; i < this.agents.length && slots > 0;) {
+			const worker = this.agents[i]!;
+			if (worker.state === "idle" && worker.queue.length > 0) {
+				this.#drain(worker);
+				// A rejected admission removes the worker and shifts the next one here.
+				if (this.agents[i] !== worker) continue;
+				slots--;
+			}
+			i++;
+		}
+	}
+
+	#dispatchFreshQueue(): void {
+		if (this.closed || this.#freshQueue.length === 0) return;
+		const count = this.limit() - this.agents.length;
+		if (count > 0) {
+			for (const item of this.#freshQueue.splice(0, count)) this.#queueDispatch(item);
 		}
 	}
 
@@ -553,8 +573,7 @@ export class WorkPool {
 		agent.state = "dead";
 		const index = this.agents.indexOf(agent);
 		if (index !== -1) this.agents.splice(index, 1);
-		const next = this.freshAgents ? this.#freshQueue.shift() : undefined;
-		if (next) this.#queueDispatch(next);
+		if (this.freshAgents) this.#dispatchFreshQueue();
 		for (const item of agent.queue.splice(0)) {
 			item.agentId = undefined;
 			item.batchId = undefined;
@@ -704,7 +723,7 @@ export class WorkPool {
 		};
 	}
 
-	/** Stop accepting work and cancel items not yet assigned to a turn. */
+	/** Stop accepting work and cancel items whose turn has not started. */
 	close(): { dropped: string[] } {
 		this.closed = true;
 		const dropped: string[] = [];
@@ -712,6 +731,11 @@ export class WorkPool {
 			if (item.status !== "queued") continue;
 			item.status = "cancelled";
 			dropped.push(item.id);
+		}
+		for (const batch of this.batches) {
+			if (batch.jobId !== undefined && batch.status === "running" && batch.items[0].status === "cancelled") {
+				this.session.asyncJobManager?.cancel(batch.jobId, { ownerId: this.ownerId });
+			}
 		}
 		for (const agent of this.agents) agent.queue.splice(0);
 		this.#freshQueue.splice(0);

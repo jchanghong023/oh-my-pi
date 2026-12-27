@@ -141,7 +141,7 @@ export class VibeSendTool implements AgentTool<typeof vibeSendSchema, VibeToolDe
 				? `Started a new turn on \`${outcome.id}\` (job \`${outcome.jobId}\`). Its result will be delivered when the turn finishes.`
 				: outcome.mode === "steered"
 					? `Steered \`${outcome.id}\` mid-turn — the running turn sees your message at its next step.`
-					: `\`${outcome.id}\` is mid-turn; your message is queued and runs automatically as the next turn.`;
+					: `Your message to \`${outcome.id}\` is queued and runs automatically as the next turn when a background slot is available.`;
 		return textResult(ack, { op: "send", ...wallOf(this.session), send: outcome });
 	}
 }

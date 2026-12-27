@@ -334,7 +334,7 @@ export const cfgTaskStructured = register({
 		group: "Subagents",
 		label: "Structured Task Results",
 		description:
-			"Expose outputSchema/schemaMode on the task tool and honor agent output schemas; a subagent with a schema returns its result through the yield tool, validated against it. Off: task subagents ignore schemas, except agents whose definition sets structured: true. A subagent without a schema has no yield tool and returns its final message. Eval agent()/workpool spawns always honor schemas.",
+			"Expose outputSchema/schemaMode on the task tool and honor agent output schemas. A schema-conforming final JSON reply can complete a task without yield. Off: task subagents ignore schemas unless the agent sets structured: true. Workers without a schema return their final message. Eval agent()/workpool spawns always honor schemas.",
 	},
 });
 
@@ -347,7 +347,7 @@ export const cfgTaskSpeculativeLaunch = register({
 		group: "Subagents",
 		label: "Speculative Task Launch",
 		description:
-			"Prepare each batch subagent as soon as its tasks[] item finishes streaming instead of waiting for the whole task call: agent id, preflight, and concurrency permit are reserved early, but the run executes only after dispatch admits it within the background-job limit. Prepared agents are aborted if the finished call fails validation, is blocked, or its arguments change. Requires auto-allowed task approval and no extension tool lifecycle handlers.",
+			"Prepare each batch subagent as soon as its item finishes streaming. Background tasks wait for admission; inline tasks may execute before the full call is validated. Discarding a task cannot undo actions it already took. Requires auto-allowed task approval and no extension tool lifecycle handlers.",
 	},
 });
 

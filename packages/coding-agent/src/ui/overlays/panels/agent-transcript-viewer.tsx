@@ -20,7 +20,12 @@ import { AssistantMessageBlock } from "../../transcript/messages/assistant-messa
 import { ParentIrcMessage } from "../../transcript/messages/async-cards";
 import { TranscriptBlocks } from "../../transcript/messages/panel";
 import { IdleCompactionMarker } from "../../transcript/messages/markers";
-import { BranchSummaryBlock, CompactionSummaryBlock, HandoffSummaryBlock } from "../../transcript/messages/summaries";
+import {
+	BranchSummaryBlock,
+	CompactionSummaryBlock,
+	HandoffSummaryBlock,
+	SharedContextBlock,
+} from "../../transcript/messages/summaries";
 import { SyntheticMessage, UserMessage } from "../../transcript/messages/user-message";
 import { ToolBlock } from "../../transcript/tool-block";
 import type { AgentTranscriptViewerModel, ViewerAgentStatus, ViewerBlock } from "./agent-transcript-viewer-model";
@@ -43,6 +48,8 @@ function Block(props: { readonly model: AgentTranscriptViewerModel; readonly blo
 	// The session's transcript controls: shown (and run) as on the session's own blocks.
 	const actions = model.deps.actions;
 	switch (block.kind) {
+		case "sharedContext":
+			return <SharedContextBlock context={block.context} expanded={true} obfuscator={model.deps.obfuscator} />;
 		case "user":
 			return block.synthetic ? (
 				<SyntheticMessage richText={block.richText} expanded={model.expanded} />

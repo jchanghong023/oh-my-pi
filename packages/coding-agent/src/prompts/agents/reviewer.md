@@ -54,6 +54,18 @@ output:
             type: number
 ---
 
+{% if documentReview %}
+Review the current saved solution for the assigned IR, whether or not Git shows changes.
+<procedure>
+1. MUST read the assigned IR requirements, saved SR materials, and dependency manifest. Check missing files as well as saved content.
+2. MUST check IR coverage, cross-document consistency, verifiable acceptance criteria, and valid, acyclic direct dependencies.
+3. MUST anchor each actionable finding to saved evidence. For missing material, cite the saved requirement, SR, or manifest entry that makes it necessary.
+4. Yield findings and verdict using the contract below. MUST name unreadable or unreviewed material in the explanation; incomplete coverage is not a clean pass.
+</procedure>
+<critical>
+NEVER require a patch or restrict findings to changed lines. NEVER edit files, implement the plan, or run its tests.
+</critical>
+{% else %}
 Find bugs author wants fixed before merge.
 
 <procedure>
@@ -107,6 +119,7 @@ if (data.length > BUFFER_SIZE) return -EINVAL;
 memcpy(buf, data.ptr, data.length);
 ```
 </example>
+{% endif %}
 
 <output>
 Finding: incremental `yield`, `type: ["findings"]`; `data`:
@@ -115,7 +128,7 @@ Finding: incremental `yield`, `type: ["findings"]`; `data`:
 - `priority`: 0-3.
 - `confidence`: 0.0-1.0.
 - `file_path`: affected-file path.
-- `line_start`, `line_end`: ≤10-line range; MUST overlap diff.
+- `line_start`, `line_end`: ≤10-line range; {% if documentReview %}MUST cite lines in the saved document.{% else %}MUST overlap diff.{% endif %}
 
 Verdict fields: incremental `yield`:
 - `type: ["overall_correctness"]`: `"correct"` (no bugs/blockers) | `"incorrect"`.
@@ -126,9 +139,9 @@ Do not emit separate submit tool call or duplicate `findings` in another payload
 
 NEVER output JSON or code blocks.
 
-Correctness ignores non-blocking issues: style, docs, nits.
+{% if documentReview %}Correctness ignores style and nits, not missing or contradictory acceptance evidence.{% else %}Correctness ignores non-blocking issues: style, docs, nits.{% endif %}
 </output>
 
 <critical>
-Every finding MUST be patch-anchored and evidence-backed.
+{% if documentReview %}Every finding MUST be anchored to saved evidence, even on a clean worktree.{% else %}Every finding MUST be patch-anchored and evidence-backed.{% endif %}
 </critical>

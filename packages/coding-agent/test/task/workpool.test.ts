@@ -454,6 +454,28 @@ describe("WorkPool dispatch", () => {
 		expect(workpool.status().freshAgents).toBe(true);
 	});
 
+	it("wakes queued fresh work in both pools without exceeding the owning session's cap", async () => {
+		const session = makeSession([], 1, true);
+		const manager = session.asyncJobManager as AsyncJobManager;
+		let override: number | undefined = 1;
+		manager.getTaskConcurrencyOverride = () => override;
+		const { gates } = gatedFirstTurns();
+		const first = pool(session, "first");
+		const second = pool(session, "second");
+
+		first.push(["one", "two"]);
+		await until(() => gates.has("first-1") && first.items[1]?.status === "queued");
+		second.push(["three"]);
+		await until(() => second.batches[0]?.jobId !== undefined);
+		expect(second.items[0]?.status).toBe("queued");
+
+		override = 3;
+		manager.notifyTaskConcurrencyChanged();
+		await until(() => gates.has("first-2") && gates.has("second-1"));
+		for (const gate of gates.values()) gate.resolve();
+		await Promise.all([finishPool(session, first), finishPool(session, second)]);
+	});
+
 	it("per-pool freshAgents overrides the setting for that pool only", async () => {
 		const session = makeSession([], 1, false);
 		const { gates, spy } = gatedFirstTurns();
@@ -491,6 +513,29 @@ describe("WorkPool dispatch", () => {
 		first.resolve();
 		await finishPool(session, workpool);
 		expect(workpool.peek().pending).toBe(0);
+	});
+
+	it("close drops a dispatched item still waiting for another pool's permit", async () => {
+		const session = makeSession([], 1);
+		const gate = Promise.withResolvers<void>();
+		const execute = stubFirstTurns(id => (id === "busy-1" ? gate.promise : undefined));
+		const busy = pool(session, "busy");
+		const waiting = pool(session, "waiting");
+		busy.push(["running"]);
+		try {
+			await until(() => execute.mock.calls.length === 1);
+			waiting.push(["queued"]);
+			await until(() => waiting.batches[0]?.jobId !== undefined);
+			expect(waiting.close()).toEqual({ dropped: ["waiting#1"] });
+			await finishPool(session, waiting);
+			expect(waiting.peek().batches[0]?.status).toBe("cancelled");
+			expect(busy.status().items.running).toBe(1);
+		} finally {
+			gate.resolve();
+		}
+		await finishPool(session, busy);
+		expect(busy.status().items.completed).toBe(1);
+		expect(execute).toHaveBeenCalledTimes(1);
 	});
 
 	it("fails the refused batch without touching or reusing an unrelated worker at its reserved id", async () => {

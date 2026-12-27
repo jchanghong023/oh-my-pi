@@ -2,8 +2,8 @@
 /**
  * Yield (Submit Result): the submitted data instead of the model-facing
  * acknowledgement. The head names the sections or workpool item it fills
- * and the data's size; the body is the error, the data (JSON tree or
- * Markdown) and, for a settled call without data, where the result comes from.
+ * and the data's size; the body is the error, the data (JSON or Markdown)
+ * and, for a settled call without data, where the result comes from.
  *
  * Terminal look: `yield` (`src/ui/styles/tools/yield.ts`).
  */
@@ -40,19 +40,28 @@ function sizeMeta(data: unknown): string | undefined {
 	return undefined;
 }
 
-function dataNode(data: unknown): JSXNode {
+function dataNode(data: unknown, expanded: boolean): JSXNode {
 	if (data === undefined) return undefined;
 	if (typeof data === "string")
 		return data.trim() ? <md text={data} stream={false} /> : <NoteText message="(empty)" />;
-	return <json open={OPEN_DEPTH} value={data} />;
+	// The JSON tree folds long arrays into non-expandable index ranges.
+	return expanded ? (
+		<code lang="json" text={JSON.stringify(data, null, 2)} wrap />
+	) : (
+		<json open={OPEN_DEPTH} value={data} />
+	);
 }
 
-function present(args: YieldArgs | undefined, result: ToolResult<YieldDetails> | undefined): ToolView {
+function present(
+	args: YieldArgs | undefined,
+	result: ToolResult<YieldDetails> | undefined,
+	expanded = false,
+): ToolView {
 	const details = result?.isError ? undefined : result?.details;
 	const type = details?.type ?? args?.type ?? undefined;
 	const incremental = Array.isArray(type) && type.length > 0;
 	const data = details?.data !== undefined ? details.data : (args?.data ?? undefined);
-	let error = args?.error || undefined;
+	let error = details?.error || args?.error || undefined;
 	if (result?.isError) error = resultText(result) || `${TITLE} failed`;
 	else if (result && details?.status === "aborted") error = details.error || resultText(result) || "Aborted";
 	const settled = result !== undefined;
@@ -76,7 +85,7 @@ function present(args: YieldArgs | undefined, result: ToolResult<YieldDetails> |
 		tone: settled && error !== undefined ? "error" : undefined,
 		body: [
 			error !== undefined ? <ErrorText message={error} /> : undefined,
-			dataNode(data),
+			dataNode(data, expanded),
 			note ? <NoteText message={note} token="dim" /> : undefined,
 		],
 	};
@@ -85,7 +94,7 @@ function present(args: YieldArgs | undefined, result: ToolResult<YieldDetails> |
 export const yieldPresenter: ToolPresenter<YieldArgs, YieldDetails> = {
 	merge: true,
 	call: args => present(args, undefined),
-	result: (result, _state, args) => present(args, result),
+	result: (result, state, args) => present(args, result, state.expanded),
 };
 
 registerToolPresenter("yield", yieldPresenter);

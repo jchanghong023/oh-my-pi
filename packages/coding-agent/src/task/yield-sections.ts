@@ -1,4 +1,6 @@
+import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { GENERIC_ABORT_SENTINEL } from "../session/transcript/messages";
 import type { YieldItem } from "./task-details";
 
 /**
@@ -39,6 +41,31 @@ export function yieldItem(details: unknown): YieldItem | undefined {
 		complete: details.complete === true ? true : undefined,
 		schemaOverridden: details.schemaOverridden === true ? true : undefined,
 	};
+}
+
+/** Accepted data or error: a submitted answer, not a failed tool execution or an empty finalizer. */
+export function isSubmittedYield(details: unknown): boolean {
+	return (
+		isRecord(details) &&
+		details.status === "success" &&
+		(details.data !== undefined || typeof details.error === "string")
+	);
+}
+
+/** Older workers recorded an empty abort immediately after completing a workpool batch. */
+export function isLegacyWorkPoolEndAbort(message: AssistantMessage, previous?: ToolResultMessage): boolean {
+	if (
+		message.stopReason !== "aborted" ||
+		message.errorMessage !== GENERIC_ABORT_SENTINEL ||
+		message.content.length ||
+		message.usage.totalTokens ||
+		previous?.toolName !== "yield" ||
+		previous.isError
+	) {
+		return false;
+	}
+	const item = yieldItem(previous.details);
+	return item?.status === "success" && item.complete === true;
 }
 
 /**

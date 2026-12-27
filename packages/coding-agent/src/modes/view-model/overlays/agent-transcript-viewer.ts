@@ -1,5 +1,5 @@
 import type * as fs from "node:fs";
-import type { CompactionEntry } from "../../../session/session-entries";
+import type { CompactionEntry, SessionInitEntry } from "../../../session/session-entries";
 import type { SessionMessageEntryLike } from "../../../session/transcript/transcript-entry";
 
 /**
@@ -9,6 +9,7 @@ import type { SessionMessageEntryLike } from "../../../session/transcript/transc
 export type AgentTranscriptEntry =
 	| SessionMessageEntryLike
 	| CompactionEntry
+	| Pick<SessionInitEntry, "type" | "id" | "context">
 	| { type: "model_change"; model: string }
 	| { type: "custom"; customType: string; timestamp: string; data?: unknown };
 

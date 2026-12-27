@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import { createSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
@@ -103,6 +104,14 @@ function ircRecord(from: string, body: string, id: string, timestamp = Date.now(
 /** Emit `count` assistant requests that never yield. */
 function burn(fake: FakeSession, count: number, label = "burning request"): void {
 	for (let i = 1; i <= count; i++) fake.say(assistantText(`${label} ${i}`));
+}
+
+function scanRequest(fake: FakeSession, index: number): void {
+	fake.say({
+		role: "assistant",
+		content: [{ type: "toolCall", id: `scan-read-${index}`, name: "read", arguments: { path: "routes.txt" } }],
+		stopReason: "toolUse",
+	});
 }
 
 /** Never yields: budget 2 → stop at 3, grace exhausted at 3 + 5 = 8. */
@@ -268,7 +277,7 @@ describe("runSubprocess soft request budget", () => {
 			if (index === 1) {
 				while (handle.aborts === 0 && explored < 10) {
 					explored += 1;
-					handle.say(assistantText(`exploring ${explored}`));
+					scanRequest(handle, explored);
 				}
 				return;
 			}
@@ -462,7 +471,7 @@ describe("runSubprocess soft request budget", () => {
 			if (index === 1) {
 				while (handle.aborts === 0 && explored < 10) {
 					explored += 1;
-					handle.say(assistantText(`exploring ${explored}`));
+					scanRequest(handle, explored);
 				}
 				return;
 			}
@@ -507,11 +516,45 @@ describe("runSubprocess soft request budget", () => {
 		expect(result).toMatchObject({ aborted: true, exitCode: 1, requests: 6 });
 	});
 
-	it("does not request a wrap-up for an early scan result", async () => {
-		const fake = scoutSession(handle => handle.say(assistantText("Found the owner in the route table.")));
-		const result = await runScout("EarlyScan", fake, { agent: scanAgent, settings: Settings.isolated() });
+	it.each([1, 6])("does not request a wrap-up when scan reports on request %d", async requests => {
+		const output = "Found the owner in the route table.";
+		const fake = scoutSession((handle, index) => {
+			for (let i = 1; i < requests; i++) scanRequest(handle, i);
+			handle.say(assistantText(index === 1 ? output : "Unexpected wrap-up."));
+		});
+		const result = await runScout("CompletedScan", fake, { agent: scanAgent, settings: Settings.isolated() });
 
-		expect(result).toMatchObject({ exitCode: 0, requests: 1, output: "Found the owner in the route table." });
+		expect(fake.prompts).toHaveLength(1);
+		expect(result).toMatchObject({ exitCode: 0, requests, output });
+	});
+
+	it("accepts a valid yield after six provider failures before yield execution", async () => {
+		const settings = Settings.isolated();
+		settings.maxContext = 30_000;
+		const data = { summary: "Found the route." };
+		const fake = scoutSession(handle => {
+			for (let i = 0; i < 6 && handle.aborts === 0; i++) {
+				const toolCall = yieldCall(`interrupted-${i}`, { data }).content[0]!;
+				handle.say({ role: "assistant", content: [toolCall], stopReason: "error" });
+				const { content, details } = createSyntheticToolResultMessage(toolCall, "error");
+				handle.emit({
+					type: "tool_execution_end",
+					toolCallId: toolCall.id,
+					toolName: toolCall.name,
+					result: { content, details },
+					isError: true,
+				});
+			}
+			if (handle.aborts === 0) {
+				handle.say(yieldCall("successful", { data }));
+				handle.emit(yieldEnd(data, { id: "successful" }));
+			}
+		});
+
+		Object.assign(fake.session, { settings });
+		const result = await runScout("RecoveredYield", fake, { settings, outputSchema: reportSchema });
+
+		expect(result).toMatchObject({ exitCode: 0, requests: 7, structuredOutput: { status: "valid", data } });
 	});
 
 	it("persists a bundled scan's tool-less budget wrap-up on its spawn contract for revival", async () => {
@@ -534,7 +577,7 @@ describe("runSubprocess soft request budget", () => {
 				if (index === 1) {
 					while (handle.aborts === 0 && explored < 10) {
 						explored += 1;
-						handle.say(assistantText(`exploring ${explored}`));
+						scanRequest(handle, explored);
 					}
 					return;
 				}
@@ -913,10 +956,17 @@ describe("runSubprocess soft request budget", () => {
 
 	it.each([
 		{
-			name: "valid JSON with a field of the wrong type",
+			name: "valid JSON",
+			schema: reportSchema,
+			reply: '{"summary":"Found the route."}',
+			structured: { status: "valid", data: { summary: "Found the route." } },
+		},
+		{
+			name: "JSON with a field of the wrong type",
 			schema: { type: "object", properties: { summary: { type: "string" } }, required: ["summary"] },
 			reply: '{"summary":42}',
 			error: "Final report did not match the requested output schema.",
+			structured: { status: "invalid" },
 		},
 		{
 			name: "an empty plain-text report",
@@ -924,12 +974,12 @@ describe("runSubprocess soft request budget", () => {
 			reply: "",
 			error: "SYSTEM WARNING: Subagent ended without a final message.",
 		},
-	])("a scan wake turn stopped on budget reports $name as a failure", async ({ schema, reply, error }) => {
-		const id = "WakeInvalidBudgetScan";
+	])("a scan wake turn delivers $name to its parent", async ({ schema, reply, error, structured }) => {
+		const id = "WakeStructuredBudgetScan";
 		const manager = new AsyncJobManager({});
-		const delivered: string[] = [];
-		manager.registerDeliverySink("Parent", (_jobId, text) => {
-			delivered.push(text);
+		const delivered: Array<{ text: string; structured: unknown }> = [];
+		manager.registerDeliverySink("Parent", (_jobId, text, job) => {
+			delivered.push({ text, structured: job?.structured });
 		});
 		try {
 			const fake = scoutSession(handle => handle.say(assistantText(reply)));
@@ -979,11 +1029,16 @@ describe("runSubprocess soft request budget", () => {
 			await manager.waitForAll();
 			await manager.drainDeliveries({ timeoutMs: 1000 });
 
-			expect(manager.getJob(id)).toMatchObject({ status: "failed", errorText: expect.stringContaining(error) });
-			expect(delivered).toEqual([expect.stringContaining(error)]);
+			expect(manager.getJob(id)?.status).toBe(error ? "failed" : "completed");
+			expect(delivered).toEqual([
+				{
+					text: expect.stringContaining(error ?? "Found the route."),
+					structured: structured ? expect.objectContaining(structured) : undefined,
+				},
+			]);
 			const body = (await relay)?.body ?? "";
-			expect(body).toMatch(/^Wake turn failed: /);
-			expect(body).toContain(error);
+			if (error) expect(body).toMatch(/^Wake turn failed: /);
+			expect(body).toContain(error ?? "Found the route.");
 		} finally {
 			await manager.dispose({ timeoutMs: 1000 });
 		}

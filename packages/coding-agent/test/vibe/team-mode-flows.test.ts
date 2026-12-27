@@ -7,6 +7,7 @@ import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import * as executor from "@oh-my-pi/pi-coding-agent/task/executor";
+import type { VibeWaitOutcome } from "@oh-my-pi/pi-coding-agent/tools/details/vibe";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { VibeListTool, VibeSendTool, VibeSpawnTool, VibeWaitTool } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
@@ -15,12 +16,21 @@ import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 import { finishedVibeRun, vibeParent } from "../helpers/Ucodingagen20";
 
-it("runs a queued Team message on the same worker after its current turn settles", async () => {
+it.each([
+	["runs queued Team messages with room for another job", "available"],
+	["runs queued Team messages in order after waiting for a slot", "capacity"],
+	["cancels queued Team messages when exit is confirmed", "exit"],
+] as const)("%s", async (_, scenario) => {
+	const atCapacity = scenario === "capacity";
+	const exiting = scenario === "exit";
 	const ownerId = "vibe-queued-parent";
-	const manager = new AsyncJobManager({ onJobComplete: () => {} });
+	const manager = new AsyncJobManager({ maxRunningJobs: atCapacity ? 1 : 2, onJobComplete: () => {} });
 	const parent = vibeParent(manager, { getAgentId: () => ownerId });
+	const started = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
+	const releaseOtherJob = Promise.withResolvers<string>();
 	using _initial = vi.spyOn(executor, "runSubprocess").mockImplementation(async options => {
+		started.resolve();
 		await release.promise;
 		AgentRegistry.global().register({
 			id: options.id,
@@ -40,6 +50,7 @@ it("runs a queued Team message on the same worker after its current turn settles
 	try {
 		const spawned = await new VibeSpawnTool(parent, "team").execute("spawn", { cli: "fast", prompt: "Start work" });
 		const { id, jobId } = spawned.details!.spawned!;
+		await Promise.race([started.promise, manager.getJob(jobId)!.promise]);
 		const message = "Apply the revised requirement";
 		const sent = await new VibeSendTool(parent).execute("send", { session: id, message });
 		expect(sent.details?.send).toEqual({ id, mode: "queued" });
@@ -48,16 +59,60 @@ it("runs a queued Team message on the same worker after its current turn settles
 
 		const wait = new VibeWaitTool(parent);
 		const first = wait.execute("wait-first", { sessions: [id], timeout: 1 });
+		let otherJobId: string | undefined;
+		if (atCapacity) {
+			// Another tool claims the slot on settlement, before the queue can use it.
+			const unsubscribe = manager.onJobSettled(() => {
+				unsubscribe();
+				otherJobId = manager.register("task", "unrelated work", () => releaseOtherJob.promise);
+			});
+		}
+		const registry = VibeSessionRegistry.global();
+		const scope = registry.ownerScope(parent);
+		using _admission = exiting ? registry.holdTurnAdmissionForExit(scope) : undefined;
 		release.resolve();
 		expect((await first).details?.wait?.settled).toEqual([{ id, jobId, status: "completed" }]);
-		const next = await wait.execute("wait-next", { sessions: [id], timeout: 1 });
-		expect(next.details?.wait?.settled).toMatchObject([{ id, status: "completed" }]);
-		expect(next.details?.wait?.settled[0]?.jobId).not.toBe(jobId);
+		if (exiting) {
+			expect(registry.screens(parent)).toMatchObject([{ id, queued: 1, state: "idle" }]);
+			await registry.killAll(parent, scope);
+			expect(registry.screens(parent)).toMatchObject([{ id, queued: 0, state: "dead" }]);
+			expect(followUp).not.toHaveBeenCalled();
+			return;
+		}
+
+		let nextMessage = message;
+		let nextWait: Promise<VibeWaitOutcome>;
+		if (atCapacity) {
+			const pending = await new VibeListTool(parent).execute();
+			expect(pending.details?.screens).toMatchObject([{ id, queued: 1 }]);
+			const later = "Also update the acceptance example";
+			const queued = await new VibeSendTool(parent).execute("later", { session: id, message: later });
+			expect(queued.details?.send).toEqual({ id, mode: "queued" });
+			expect(followUp).not.toHaveBeenCalled();
+			nextMessage += `\n\n${later}`;
+			for (const sessions of [[id], undefined]) {
+				expect(await registry.wait(parent, { sessions, timeoutMs: 5 })).toEqual({
+					settled: [],
+					stillRunning: [id],
+					timedOut: true,
+				});
+			}
+			nextWait = registry.wait(parent, { timeoutMs: 1_000 });
+			releaseOtherJob.resolve("done");
+			await manager.getJob(otherJobId!)!.promise;
+		} else {
+			nextWait = registry.wait(parent, { sessions: [id], timeoutMs: 1_000 });
+		}
+		const { settled } = await nextWait;
+		expect(settled).toMatchObject([{ id, status: "completed" }]);
+		expect(settled[0]?.jobId).not.toBe(jobId);
+		expect(manager.isJobResultConsumed(settled[0]!.jobId)).toBe(true);
 		expect(followUp.mock.calls.map(([options]) => ({ id: options.id, message: options.message }))).toEqual([
-			{ id, message },
+			{ id, message: nextMessage },
 		]);
 	} finally {
 		release.resolve();
+		releaseOtherJob.resolve("done");
 		await manager.dispose({ timeoutMs: 100 });
 		VibeSessionRegistry.resetGlobalForTests();
 		AgentRegistry.resetGlobalForTests();

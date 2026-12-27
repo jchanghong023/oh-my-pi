@@ -43,6 +43,7 @@ import { extractSessionInit } from "../session/session-manager";
 import { customSessionStorage } from "../session/session-storage";
 import { collectSubSessions } from "../session/sub-sessions";
 import type { EventBus } from "../utils/event-bus";
+import { taskConcurrencyLimit } from "./concurrency";
 import { runSubagentFollowUpTurn } from "./executor";
 import { persistedAgentDefinition, persistedAgentRequestBudget } from "./persisted-revive";
 import { readStepProgress } from "./steps";
@@ -119,7 +120,7 @@ export async function restoreSession(session: AgentSession, options: RestoreOpti
 	if (manager && revivals.length > 0) {
 		// If not everyone can start together, let descendants start first: a
 		// resumed parent may wait on them while holding its own slot.
-		if (revivals.length > manager.availableSlots && manager instanceof AsyncJobManager) {
+		if (revivals.length > availableRevivalSlots(session, manager) && manager instanceof AsyncJobManager) {
 			startQueuedRevivals(session, manager, revivals, options);
 		} else {
 			for (const revival of revivals) startRevival(session, manager, revival, revivals, options);
@@ -226,15 +227,27 @@ function startQueuedRevivals(
 	}
 }
 
+function availableRevivalSlots(session: AgentSession, manager: AsyncJobManagerApi): number {
+	const available = manager.availableSlots;
+	const limit = taskConcurrencyLimit(session);
+	if (available === 0 || limit === 0) return available;
+	let remaining = limit;
+	for (const job of manager.getRunningJobs()) {
+		if (job.type === "task" && job.agentId !== undefined && !job.queued && --remaining === 0) return 0;
+	}
+	return Math.min(available, remaining);
+}
+
 /** Wait for capacity without losing the registered id or claiming a slot while queued. */
 function waitForRevivalSlot(
+	session: AgentSession,
 	manager: AsyncJobManagerApi,
 	signal: AbortSignal,
 	markRunning: AsyncJobRunContext["markRunning"],
 ): Promise<void> {
 	const { promise, resolve, reject } = Promise.withResolvers<void>();
 	const unsubscribe = manager.onJobsChanged(() => {
-		if (manager.atCapacity) return;
+		if (availableRevivalSlots(session, manager) === 0) return;
 		cleanup();
 		try {
 			resolve(markRunning());
@@ -273,7 +286,10 @@ function startRevival(
 		id,
 		async ({ jobId, signal, markRunning }) => {
 			try {
-				const admission = manager.atCapacity ? waitForRevivalSlot(manager, signal, markRunning) : markRunning();
+				const admission =
+					availableRevivalSlots(session, manager) === 0
+						? waitForRevivalSlot(session, manager, signal, markRunning)
+						: markRunning();
 				if (admission) await admission;
 				signal.throwIfAborted();
 			} catch (error) {

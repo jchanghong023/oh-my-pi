@@ -56,6 +56,7 @@ async function restoreInterruptedChild(
 		pause?: "async-result" | "user-prompt";
 		backgroundKind?: "eval" | "bash";
 		workPoolBatch?: boolean;
+		piMode?: boolean;
 	} = {},
 ) {
 	const background = Promise.withResolvers<string>();
@@ -86,9 +87,11 @@ async function restoreInterruptedChild(
 	child.appendSessionInit({
 		systemPrompt: [
 			"Read the notes and summarize.\n\n# Tool Inventory\nread, report_issue\n\n<critical>\nAutomated QA: any tool output inconsistent with the described behavior for its parameters → run `report_issue '<tool-name>: <concise description>'`. False positives fine; omit names, hosts, IDs, secrets.\n</critical>",
+			"Saved skill catalog from the ordinary launch.",
 		],
 		task: "report what notes.txt says",
-		tools: options.yields || options.workPoolBatch ? ["read", "yield", "report_issue"] : ["read", "report_issue"],
+		tools:
+			options.yields || options.workPoolBatch ? ["read", "yield", "report_issue"] : ["read", "grep", "report_issue"],
 		agent: "task",
 		resolvedModel: `mock/${SPAWN_MODEL}`,
 		...(options.workPoolBatch
@@ -133,6 +136,7 @@ async function restoreInterruptedChild(
 	const modelRegistry = new ModelRegistry(authStorage);
 	const readResults: Record<string, string[]> = { [SPAWN_MODEL]: [], [HANDOFF_MODEL]: [] };
 	const resumedPrompts: string[] = [];
+	const resumedTools: string[][] = [];
 	const readEfforts: Record<string, (string | undefined)[]> = { [SPAWN_MODEL]: [], [HANDOFF_MODEL]: [] };
 	const mocks = [SPAWN_MODEL, HANDOFF_MODEL].map(id =>
 		Object.assign(
@@ -167,6 +171,7 @@ async function restoreInterruptedChild(
 					}
 					if (last?.role !== "toolResult" || last.toolName !== "read") return { content: ["label"] };
 					resumedPrompts.push(context.systemPrompt?.join("\n") ?? "");
+					resumedTools.push(context.tools?.map(tool => tool.name) ?? []);
 					readResults[id]!.push(JSON.stringify(last.content));
 					readEfforts[id]!.push(streamOptions?.reasoning);
 					const answer = `restored: 42 (${id})`;
@@ -193,12 +198,24 @@ async function restoreInterruptedChild(
 		sessionManager: active,
 		asyncJobManager: workspace.manager,
 		settings,
-		effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
+		effectiveExtensionRoots: {
+			explicit: [],
+			mode: options.piMode ? "pi" : "merge",
+			configured: [],
+			configuredLevel: "user",
+		},
 		preparedExtensions: undefined,
 		restoreInterruptedTurn: async () => false,
 	} as unknown as AgentSession;
 	AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
-		createPersistedSubagentReviverFactory({ session, authStorage, modelRegistry, settings, enableLsp: false }),
+		createPersistedSubagentReviverFactory({
+			session,
+			authStorage,
+			modelRegistry,
+			settings,
+			enableLsp: false,
+			piMode: options.piMode,
+		}),
 		() => 0,
 	);
 	const delivered = Promise.withResolvers<string>();
@@ -227,7 +244,7 @@ async function restoreInterruptedChild(
 		background.resolve(BACKGROUND_RESULT);
 		await workspace.manager.waitForAll();
 		await workspace.manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID }, timeoutMs: 5_000 });
-		return { delivered: text, deliveredIds, readResults, readEfforts, resumedPrompts };
+		return { delivered: text, deliveredIds, readResults, readEfforts, resumedPrompts, resumedTools };
 	} finally {
 		await active.close();
 		authStorage.close();
@@ -244,6 +261,14 @@ it("revives a subagent a crash cut off mid tool call, runs the call again, and d
 	expect(resumedPrompts[0]).toContain("Read the notes and summarize.");
 	expect(resumedPrompts[0]).toContain("# Tool Inventory\nread");
 	expect(resumedPrompts[0]).not.toContain("report_issue");
+}, 20_000);
+
+it("resumes the interrupted worker under PI without its old skill catalog or extra tools", async () => {
+	const { delivered, resumedPrompts, resumedTools } = await restoreInterruptedChild({ piMode: true });
+	expect(delivered).toContain(`restored: 42 (${SPAWN_MODEL})`);
+	expect(resumedPrompts[0]).toContain("You are a coding assistant in OMP.");
+	expect(resumedPrompts[0]).not.toContain("Saved skill catalog");
+	expect(resumedTools).toEqual([["read"]]);
 }, 20_000);
 
 it("revives a subagent on the model and effort a prewalk handoff switched it to, not its spawn model", async () => {

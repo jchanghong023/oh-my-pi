@@ -379,7 +379,7 @@ describe("restoreSession (omp --restore)", () => {
 		}
 	});
 
-	it("drops a killed queued revival across restarts and admits another immediately when capacity grows", async () => {
+	it("resizes the revival queue live without losing pending or resurrecting killed jobs", async () => {
 		tempDir = TempDir.createSync("pi-restore-pending-");
 		const cwd = tempDir.path();
 		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
@@ -394,15 +394,18 @@ describe("restoreSession (omp --restore)", () => {
 		setSystemTime();
 
 		const active = await SessionManager.open(mainFile);
-		const jobs = new AsyncJobManager({ maxRunningJobs: 1 });
+		const jobs = new AsyncJobManager({ maxRunningJobs: 2 });
 		manager = jobs;
+		let limit = 1;
+		jobs.getTaskConcurrencyOverride = () => limit;
+		const letFirstFinish = Promise.withResolvers<void>();
 		const letRunningFinish = Promise.withResolvers<void>();
 		const firstTwo = Promise.withResolvers<void>();
 		const started: string[] = [];
 		vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async ({ id }) => {
 			started.push(id);
 			if (started.length === 2) firstTwo.resolve();
-			await letRunningFinish.promise;
+			await (started.length === 1 ? letFirstFinish.promise : letRunningFinish.promise);
 			return taskResult(id, id);
 		});
 		const session = {
@@ -424,15 +427,24 @@ describe("restoreSession (omp --restore)", () => {
 			expect(
 				await Bun.file(getAgentTombstonePath(path.join(mainFile.slice(0, -6), `${killed}.jsonl`))).exists(),
 			).toBe(true);
-			jobs.getTaskConcurrencyOverride = () => 2;
+			limit = 2;
 			jobs.notifyTaskConcurrencyChanged();
 			await firstTwo.promise;
 			expect(started[1]).toBe(waiting!.id);
 			expect(jobs.getJob(started[0]!)?.status).toBe("running");
 			expect(postponed?.queued).toBe(true);
+
+			limit = 1;
+			jobs.notifyTaskConcurrencyChanged();
+			letFirstFinish.resolve();
+			await jobs.getJob(started[0]!)!.promise;
+			expect(waiting?.status).toBe("running");
+			expect(postponed?.queued).toBe(true);
+			expect(started).toHaveLength(2);
 		} finally {
 			// Shutdown leaves the still-queued task eligible for the next restore.
 			const disposal = jobs.dispose();
+			letFirstFinish.resolve();
 			letRunningFinish.resolve();
 			await disposal;
 			await active.close();

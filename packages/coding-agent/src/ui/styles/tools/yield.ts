@@ -1,4 +1,4 @@
-/** `yield`: a status box with the error, the data (JSON tree or Markdown source) and a note. */
+/** `yield`: a status box with the error, data and a note. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { jsonRows } from "@oh-my-pi/pi-tui/term/painters/json";
@@ -29,7 +29,7 @@ export function statusBodyLines(node: UiNode, cx: PaintContext, expanded: boolea
 	const content = Math.max(1, cx.width - 2);
 	const lines: string[] = [];
 	for (const child of node.children()) {
-		const props = child.props() as { value?: unknown; text?: string };
+		const props = child.props() as { value?: unknown; text?: string; tone?: string };
 		switch (child.kind) {
 			case "json": {
 				const tree = jsonRows(theme, props.value, expanded ? { open: Infinity } : COLLAPSED_JSON);
@@ -49,7 +49,7 @@ export function statusBodyLines(node: UiNode, cx: PaintContext, expanded: boolea
 				break;
 			}
 			case "code":
-				lines.push(...styledLines(theme, "error", props.text ?? ""));
+				for (const line of displayLines(props.text ?? "")) lines.push(theme.fg(props.tone ?? "muted", line));
 				break;
 			default:
 				lines.push(...styledLines(theme, nodeStyle(child), nodePlain(child)));

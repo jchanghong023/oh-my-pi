@@ -82,7 +82,6 @@ import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
 import { intersectMCPServers, scopeMCPManager, unscopeMCPManager } from "../mcp/server-scope";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import { initializeExtensions } from "../modes/runtime-init";
-import piSystemPrompt from "../prompts/system/pi.md" with { type: "text" };
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
 import subagentJobsBlockTemplate from "../prompts/system/subagent-jobs-block.md" with { type: "text" };
 import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
@@ -150,6 +149,7 @@ import { ToolAbortError } from "../tools/tool-errors";
 import { resetYieldTurnState } from "../tools/yield";
 import { type EventBus, emitSubagentFrame } from "../utils/event-bus";
 import { trackLateCleanup } from "../utils/late-cleanup";
+import { calculateAssistantTokensPerSecond } from "../utils/token-rate";
 import { isMainThread } from "../thread/identity";
 import { runFollowUpTurnOnHome, runSubprocessPlaced } from "../thread/executor-routing";
 import { existingSubagentWorkerPool, subagentWorkerPool } from "../thread/subagent-worker";
@@ -286,7 +286,7 @@ export function softRequestBudgetFor(
 			agent.name,
 			Number(cfgTaskSoftRequestBudget.get(settings)) || 0,
 			cfgTaskAgentSoftRequestBudget.get(settings),
-			reportsOnlyOnBudgetStop(agent),
+			isBundledScan(agent),
 		),
 		softRequestBudgetNotice: cfgTaskSoftRequestBudgetNotice.get(settings),
 	};
@@ -295,13 +295,7 @@ export function softRequestBudgetFor(
 /** Extra requests allowed after a budget stop for the forced yield to land before the run is hard-aborted. */
 export const BUDGET_STOP_GRACE_REQUESTS = 5;
 
-/**
- * Whether `agent` is the bundled `scan` scout, whose soft-budget stop wraps up
- * with one tool-less report instead of a forced `yield` (see
- * {@link driveSessionToResult}). A cold-revived agent reports no source, so
- * its persisted contract carries this answer instead.
- */
-function reportsOnlyOnBudgetStop(agent: Pick<AgentDefinition, "name" | "source">): boolean {
+function isBundledScan(agent: Pick<AgentDefinition, "name" | "source">): boolean {
 	return agent.name === "scan" && agent.source === "bundled";
 }
 
@@ -2234,6 +2228,11 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		refreshRecentOutput();
 		refreshStreamingCall();
 		const now = Date.now();
+		const message = activeSession?.agent.state.streamMessage;
+		progress.outputTokensPerSecond =
+			progress.status === "running" && message?.role === "assistant"
+				? (calculateAssistantTokensPerSecond(message, true, now) ?? undefined)
+				: undefined;
 		lastProgressCheckMs = now;
 		// The registry's liveness follows the agent's work, not the published cadence: a reasoning
 		// agent whose snapshots are dropped is still active now.
@@ -2665,7 +2664,13 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					}
 				}
 				if (event.toolName === "yield") {
-					if (event.isError && !abortSent) {
+					const details = event.result?.details;
+					const providerInterruptedYield =
+						activeSession?.settings.maxContext &&
+						isRecord(details) &&
+						details.__synthetic === true &&
+						(details.source === "assistant_stop_error" || details.source === "assistant_stop_aborted");
+					if (event.isError && !abortSent && !providerInterruptedYield) {
 						consecutiveYieldToolErrors++;
 						const yieldErrorText = toolResultText(event.result);
 						if (consecutiveYieldToolErrors >= MAX_YIELD_TOOL_ERRORS) {
@@ -3405,7 +3410,10 @@ async function driveSessionToResult(
 
 		/** A valid report delivers the current step. Only the last step's report completes the run. */
 		const acceptedReportTurn = (): FinalizeSubprocessOutputResult | undefined => {
-			if (!structured || monitor.yieldCalled() || monitor.hasUnansweredToolResult()) return undefined;
+			if (!structured && !options.reportOnlyOnBudgetStop) return undefined;
+			if (monitor.yieldCalled() || monitor.hasUnansweredToolResult()) return undefined;
+			// Workpool workers submit a keyed result or error for each item, not a merged report.
+			if (session.getWorkPoolYieldItems().length > 0) return undefined;
 			if (session.getLastAssistantMessage()?.stopReason !== "stop") return undefined;
 			const text = monitor.lastReportTurnText();
 			if (!text?.trim()) return undefined;
@@ -4742,7 +4750,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// output there, which `agent://<id>` must not be offered for.
 				const outputPublished = result?.outputPath !== undefined;
 				let notifiedOwnerId = wakeJob?.ownerId;
-				if (wakeJob && (yielded || messageResult) && result) {
+				if (wakeJob && (yielded || messageResult || budgetReport !== undefined) && result) {
 					const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 					const structured = result.structuredOutput;
 					if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {
@@ -5177,7 +5185,7 @@ async function driveFollowUpTurn(
 				outputSchema: options.outputSchema,
 				outputSchemaMode: options.outputSchemaMode,
 				outputSchemaSource: options.outputSchemaSource,
-				reportOnlyOnBudgetStop: options.reportOnlyOnBudgetStop ?? reportsOnlyOnBudgetStop(agent),
+				reportOnlyOnBudgetStop: options.reportOnlyOnBudgetStop ?? isBundledScan(agent),
 				restore: options.restore,
 				continuing: options.continuing,
 				steps: options.steps,
@@ -6018,7 +6026,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		maxRuntimeMs,
 		softRequestBudget,
 		softRequestBudgetNotice,
-		reportOnlyOnBudgetStop: reportsOnlyOnBudgetStop(agent),
+		reportOnlyOnBudgetStop: isBundledScan(agent),
 		outputSchema,
 		outputSchemaMode: options.outputSchemaMode,
 		outputSchemaSource: options.outputSchemaSource,
@@ -6333,7 +6341,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const perCallModelGrants = options.perCallModelGrants;
 			let prewalk: Prewalk | undefined;
 			const judgmentUsage: JudgmentUsage[] = [];
-			const canPrewalk = !perCallModelGrants && (toolNames === undefined || canArmPrewalkHandoff(toolNames));
+			const canPrewalk =
+				!options.piMode && !perCallModelGrants && (toolNames === undefined || canArmPrewalkHandoff(toolNames));
 			const unconditionalPattern = !canPrewalk
 				? undefined
 				: resolveAgentPrewalkPattern({
@@ -6404,8 +6413,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					logger.warn("Agent mcp declaration names unknown MCP servers", { agent: agent.name, servers: unknown });
 				}
 			}
-			const enableMCP = !restrictToolNames && mcpServers?.length !== 0;
-			const allowReadOnlyMCP = restrictToolNames && options.allowReadOnlyMCP === true && mcpServers?.length !== 0;
+			const allowReadOnlyMCP =
+				mcpServers?.length !== 0 && (restrictToolNames ? options.allowReadOnlyMCP === true : isBundledScan(agent));
+			const enableMCP = !restrictToolNames && !allowReadOnlyMCP && mcpServers?.length !== 0;
 			const mcpManager = enableMCP || allowReadOnlyMCP ? parentMcp : undefined;
 
 			if (options.parentTelemetry && subagentAgentIdentity) {
@@ -6465,7 +6475,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					// warm after the subagent settles; the user's `off` still wins.
 					cacheWarming: "streaming",
 					toolNames,
-					customSystemPrompt: piDefaults ? prompt.render(piSystemPrompt, { delegation: false }).trim() : undefined,
+					piShortPrompt: piDefaults,
 					outputSchema,
 					outputSchemaMode: options.outputSchemaMode,
 					restrictToolNames,
@@ -6756,7 +6766,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				parentToolCallId: options.parentToolCallId,
 				// A revived agent always reports `source: "user"`, so its budget wrap-up must
 				// travel in the contract instead of being re-derived from the agent identity.
-				...(reportsOnlyOnBudgetStop(agent) ? { reportOnlyOnBudgetStop: true } : undefined),
+				...(isBundledScan(agent) ? { reportOnlyOnBudgetStop: true } : undefined),
 			});
 
 			abortSignal.addEventListener(
@@ -6821,7 +6831,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				outputSchema,
 				outputSchemaMode: options.outputSchemaMode,
 				outputSchemaSource: options.outputSchemaSource,
-				reportOnlyOnBudgetStop: reportsOnlyOnBudgetStop(agent),
+				reportOnlyOnBudgetStop: isBundledScan(agent),
 				steps: options.steps?.length ? { prompts: options.steps, sent: 1 } : undefined,
 				stepReports: options.parentAgentId ? { from: id, to: options.parentAgentId } : undefined,
 				pendingJobs,

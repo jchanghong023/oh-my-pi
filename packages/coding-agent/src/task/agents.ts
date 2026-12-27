@@ -139,6 +139,14 @@ export function getBundledAgent(name: string): AgentDefinition | undefined {
 	return loadBundledAgents().find(a => a.name === name);
 }
 
+export const SOLUTION_REVIEW_TOOLS: readonly string[] = ["read", "find", "grep", "glob", "web_search", "ast_grep"];
+
+/** The native reviewer with its evidence scope set to saved solution documents. */
+export function getBundledSolutionReviewer(): AgentDefinition {
+	const reviewer = parseAgent("embedded:reviewer.md", prompt.render(reviewerMd, { documentReview: true }), "bundled");
+	return { ...reviewer, tools: [...SOLUTION_REVIEW_TOOLS], spawns: undefined };
+}
+
 /**
  * Get all bundled agents as a map keyed by name.
  */

@@ -19,6 +19,7 @@ import {
 	SUBAGENT_WARNING_MISSING_YIELD,
 } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { buildWorkPoolOutputSchema } from "@oh-my-pi/pi-coding-agent/task/workpool-yield";
 import { YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -580,16 +581,27 @@ describe("runSubprocess", () => {
 		expect(texts[3]).not.toContain("**Resume work**");
 	});
 
-	it("asks a workpool worker for keyed items, never the unkeyed whole-result yield", async () => {
+	it("asks for keyed workpool items and rejects a JSON reply with a null item", async () => {
+		const items = [
+			{ id: "batch#1", index: 1 },
+			{ id: "batch#2", index: 2 },
+		];
 		const texts: string[] = [];
 		const session = createMockSession(
 			ctx => {
 				texts.push(ctx.text);
-				stop(ctx, "still no yield");
+				if (ctx.promptIndex === 1) {
+					ctx.emit(yieldEnd({ status: "success", type: ["batch#1"], data: { ok: true } }));
+				}
+				stop(ctx, '{"batch#2":null}');
 			},
-			{ getWorkPoolYieldItems: () => [{ id: "batch#1", index: 1 }] },
+			{ getWorkPoolYieldItems: () => items },
 		);
-		await run(session, { outputSchema: { type: "object" } });
+		const { result } = await run(session, {
+			outputSchema: buildWorkPoolOutputSchema(items),
+			outputSchemaMode: "strict",
+		});
+		expect(result).toMatchObject({ exitCode: 1, structuredOutput: { status: "invalid" } });
 		for (const reminder of texts.slice(1)) {
 			expect(reminder).toContain("numbered `key`");
 			expect(reminder).not.toContain("**Yield the result**");

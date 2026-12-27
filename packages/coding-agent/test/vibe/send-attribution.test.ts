@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 
+import { fakeSession } from "../helpers/ucodingagen9";
 import { finishedVibeRun, vibeParent } from "../helpers/Ucodingagen20";
 
 const ATTRIBUTION_OWNER = "vibe-parent";
@@ -25,6 +27,42 @@ describe("vibe_send attribution", () => {
 		VibeSessionRegistry.resetGlobalForTests();
 		AgentRegistry.resetGlobalForTests();
 	});
+
+	it("stops a stalled scan follow-up at the configured runtime limit", async () => {
+		const settings = Settings.isolated({ "task.maxRuntimeMs": 50, "task.completionProbe": false });
+		settings.maxContext = 30_000;
+		parent.settings = settings;
+		const stalled = Promise.withResolvers<void>();
+		const fake = fakeSession({
+			onPrompt: () => stalled.promise,
+			onAbort: () => stalled.resolve(),
+			extra: { settings, setWorkPoolYieldItems: async () => {} },
+		});
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			AgentRegistry.global().register({
+				id: options.id,
+				displayName: options.id,
+				kind: "sub",
+				parentId: ATTRIBUTION_OWNER,
+				session: fake.session,
+				status: "idle",
+			});
+			return finishedVibeRun(options);
+		});
+
+		const registry = VibeSessionRegistry.global();
+		const spawned = await registry.spawn(parent, { cli: "scan", prompt: "initial work" });
+		await manager.getJob(spawned.jobId)?.promise;
+		const outcome = await registry.send(parent, { session: spawned.id, message: "continue checking" });
+		if (outcome.mode !== "turn" || !outcome.jobId) throw new Error("Expected a new worker turn");
+		await manager.waitForAll();
+
+		expect(fake.prompts).toHaveLength(1);
+		expect(manager.getJob(outcome.jobId)).toMatchObject({
+			status: "failed",
+			errorText: expect.stringContaining("Subagent runtime limit exceeded (task.maxRuntimeMs=50)"),
+		});
+	}, 1_000);
 
 	it.each([false, true])("sends agent-authored steers only while a worker is streaming: %s", async isStreaming => {
 		const release = Promise.withResolvers<void>();

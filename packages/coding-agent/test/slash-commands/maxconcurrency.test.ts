@@ -28,6 +28,7 @@ describe("/maxconcurrency", () => {
 		const gate = Promise.withResolvers<string>();
 		const running: Promise<void>[] = [];
 		let started = 0;
+		const foreground = jobs.register("eval", "foreground cell", () => gate.promise, { foreground: true });
 		try {
 			for (let i = 0; i < 100; i++) {
 				const id = jobs.register(
@@ -38,17 +39,21 @@ describe("/maxconcurrency", () => {
 						started++;
 						return gate.promise;
 					},
-					{ foreground: true, queued: true },
+					{ queued: true },
 				);
 				running.push(jobs.getJob(id)!.promise);
 			}
 			expect(started).toBe(100);
+			expect(jobs.backgroundJob(foreground)).toBe(false);
+			expect(jobs.getRunningJobs().some(job => job.id === foreground)).toBe(false);
 			expect(() => jobs.register("task", "overflow", () => gate.promise)).toThrow(
 				"Background job limit reached (100)",
 			);
 		} finally {
 			gate.resolve("done");
 			await Promise.all(running);
+			await jobs.getJob(foreground)?.promise;
+			jobs.releaseForegroundJob(foreground);
 		}
 		for (const arg of ["0", "101", "1.5", "16 32"]) await run(arg);
 		expect(warning).toHaveBeenCalledTimes(4);
@@ -68,5 +73,12 @@ describe("/maxconcurrency", () => {
 		await session.switchSession(original);
 		await run();
 		expect(status).toHaveBeenLastCalledWith(expect.stringMatching(/\b8$/));
+
+		cfgTaskMaxConcurrency.override(session.settings, 0.5);
+		await run();
+		expect(status).toHaveBeenLastCalledWith("Max concurrent tasks: Unlimited");
+		await run("2");
+		await run("reset");
+		expect(status).toHaveBeenLastCalledWith("Max concurrent tasks: Unlimited");
 	});
 });

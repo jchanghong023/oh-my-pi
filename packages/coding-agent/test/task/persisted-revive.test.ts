@@ -43,10 +43,11 @@ import {
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
-import type { SessionEntryBase, SessionInitEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { PersistedSessionInit } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { spotlightAllowed } from "@oh-my-pi/pi-coding-agent/spotlight/access";
+import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { buildWakeRelayBody } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -179,7 +180,7 @@ function createRevivedSession(activeToolNames: string[][], extensionRunner?: unk
 	};
 }
 
-type InitContract = Partial<Omit<SessionInitEntry, keyof SessionEntryBase | "type" | "systemPrompt">>;
+type InitContract = Partial<PersistedSessionInit>;
 
 async function createPersistedSession(cwd: string, init: InitContract = {}): Promise<string> {
 	const manager = SessionManager.create(cwd, path.join(cwd, "sessions"));
@@ -199,6 +200,7 @@ async function createPersistedSession(cwd: string, init: InitContract = {}): Pro
 
 interface ReviveOwnerOptions {
 	piMode?: boolean;
+	workModeId?: "solution" | "team";
 	researchMCP?: AgentSession["researchMCP"];
 	extensionRoots?: () => EffectiveExtensionRoots;
 	preparedExtensions?: readonly PreparedExtension[];
@@ -229,6 +231,7 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 		researchMCP: owner.researchMCP,
 		allowRestrictedExtensionTools: owner.allowRestrictedExtensionTools === true,
 		getSessionAgents: () => owner.sessionAgents ?? [],
+		getVibeModeState: () => owner.workModeId && { enabled: true, workModeId: owner.workModeId },
 		model: owner.model,
 	} as unknown as AgentSession;
 	return createPersistedSubagentReviverFactory({
@@ -528,6 +531,40 @@ describe("persisted subagent revival", () => {
 		expect(created.activeToolNames).toEqual([["read", "yield"]]);
 	});
 
+	it.each(["solution", "team"] as const)(
+		"cold-revives an old reviewer under the current %s mode",
+		async workModeId => {
+			const oldPrompt = getBundledAgent("reviewer")!.systemPrompt;
+			const context = "Review the acceptance criteria in docs/areq/IR-123/requirements.md.";
+			const { revive } = await realReviver(
+				makeTempDir(),
+				{
+					agent: "reviewer",
+					tools: ["read", "bash", "task"],
+					spawns: "scout",
+					mcpServers: [],
+					systemPrompt: [oldPrompt],
+					context,
+				},
+				{ workModeId },
+			);
+			const session = await revive();
+			const tools = session.getActiveToolNames();
+			const systemPrompt = session.systemPrompt.join("\n");
+			expect(tools).toContain("read");
+			if (workModeId === "solution") {
+				expect(tools).not.toContain("bash");
+				expect(tools).not.toContain("task");
+				expect(systemPrompt).toContain(context);
+				expect(systemPrompt).toContain("NEVER require a patch");
+				expect(systemPrompt).not.toContain("MUST overlap diff");
+			} else {
+				expect(tools).toContain("bash");
+				expect(session.systemPrompt).toEqual([oldPrompt]);
+			}
+		},
+	);
+
 	it.each([
 		{ owner: "a PI session", piMode: true },
 		{ owner: "an ordinary session", piMode: false },
@@ -539,11 +576,20 @@ describe("persisted subagent revival", () => {
 			`await Bun.write(${JSON.stringify(marker)}, "imported");
 export default () => ({ name: "revive-probe", description: "Revive fixture", execute: () => "probe" });`,
 		);
-		const { revive } = await realReviver(cwd, { modelRole: "default", tools: ["read"], mcpServers: [] }, { piMode });
+		const { revive } = await realReviver(
+			cwd,
+			{ modelRole: "default", tools: ["read", "grep"], mcpServers: [], systemPrompt: ["old skill catalog"] },
+			{ piMode },
+		);
 
 		const revived = await revive();
 		expect(await Bun.file(marker).exists()).toBe(!piMode);
-		expect(revived.getActiveToolNames()).toEqual(["read"]);
+		expect(revived.getActiveToolNames()).toEqual(piMode ? ["read"] : ["read", "grep"]);
+		const prompt = revived.systemPrompt.join("\n");
+		if (piMode) {
+			expect(prompt).toContain("You are a coding assistant in OMP.");
+			expect(prompt).not.toContain("old skill catalog");
+		} else expect(prompt).toContain("old skill catalog");
 	});
 
 	it.each([
@@ -551,56 +597,59 @@ export default () => ({ name: "revive-probe", description: "Revive fixture", exe
 		{ policy: "legacy restricted session", allowReadOnlyMCP: undefined, piMode: false },
 		{ policy: "PI requirements scan", allowReadOnlyMCP: true, piMode: true },
 		{ policy: "PI scan with MCP disabled", allowReadOnlyMCP: true, piMode: true, disabled: true },
-	])("cold-revives a $policy with only authorized MCP tools", async ({ allowReadOnlyMCP, piMode, disabled }) => {
-		const mcpTool = (name: string, mcpReadOnlyHint?: boolean): CustomTool => ({
-			name: `mcp__knowledge_${name}`,
-			label: `knowledge/${name}`,
-			description: `Knowledge fixture: ${name}`,
-			parameters: type({}),
-			mcpServerName: "knowledge",
-			mcpToolName: name,
-			...(mcpReadOnlyHint !== undefined ? { mcpReadOnlyHint } : {}),
-			approval: "write",
-			async execute() {
-				return { content: [{ type: "text", text: `Knowledge result: ${name}` }] };
-			},
-		});
-		const lookup = mcpTool("lookup", true);
-		const denied = [mcpTool("update", false), mcpTool("read_notes")];
-		const manager = fakeMcpManager(() => [lookup, ...denied]);
-		MCPManager.setInstance(piMode ? fakeMcpManager(() => [mcpTool("other_session", true)]) : manager);
-		const { revive } = await realReviver(
-			makeTempDir(),
-			{
-				agent: piMode ? "scan" : "scout",
-				modelRole: "default",
-				restrictToolNames: true,
-				...(allowReadOnlyMCP ? { allowReadOnlyMCP } : {}),
-				// Current annotations win over saved names, including a newly available lookup.
-				tools: ["read", "yield", ...denied.map(tool => tool.name), ...(allowReadOnlyMCP ? [] : [lookup.name])],
-			},
-			{ piMode, researchMCP: piMode && !disabled ? async () => manager : undefined },
-		);
+		{ policy: "ordinary bundled scan", allowReadOnlyMCP: true, piMode: false, bundledScan: true },
+	])(
+		"cold-revives a $policy with only authorized MCP tools",
+		async ({ allowReadOnlyMCP, piMode, disabled, bundledScan }) => {
+			const mcpTool = (name: string, mcpReadOnlyHint?: boolean): CustomTool => ({
+				name: `mcp__knowledge_${name}`,
+				label: `knowledge/${name}`,
+				description: `Knowledge fixture: ${name}`,
+				parameters: type({}),
+				mcpServerName: "knowledge",
+				mcpToolName: name,
+				...(mcpReadOnlyHint !== undefined ? { mcpReadOnlyHint } : {}),
+				approval: "write",
+				async execute() {
+					return { content: [{ type: "text", text: `Knowledge result: ${name}` }] };
+				},
+			});
+			const lookup = mcpTool("lookup", true);
+			const denied = [mcpTool("update", false), mcpTool("read_notes")];
+			const manager = fakeMcpManager(() => [lookup, ...denied]);
+			MCPManager.setInstance(piMode ? fakeMcpManager(() => [mcpTool("other_session", true)]) : manager);
+			const { revive } = await realReviver(
+				makeTempDir(),
+				{
+					agent: piMode || bundledScan ? "scan" : "scout",
+					modelRole: "default",
+					...(bundledScan ? { reportOnlyOnBudgetStop: true } : { restrictToolNames: true, allowReadOnlyMCP }),
+					// Current annotations win over saved names, including a newly available lookup.
+					tools: ["read", "yield", ...denied.map(tool => tool.name), ...(allowReadOnlyMCP ? [] : [lookup.name])],
+				},
+				{ piMode, researchMCP: piMode && !disabled ? async () => manager : undefined },
+			);
 
-		const revived = await revive();
-		const enabled = revived.getEnabledToolNames();
-		const authorized = allowReadOnlyMCP && !disabled;
-		expect(enabled.filter(name => name.startsWith("mcp__"))).toEqual(authorized ? [lookup.name] : []);
-		expect(revived.getActiveToolNames()).toEqual(
-			expect.arrayContaining(authorized ? ["read", "yield", lookup.name] : ["read", "yield"]),
-		);
-		for (const name of ["write", "edit", "bash"]) expect(enabled).not.toContain(name);
-		for (const tool of denied) expect(revived.getToolByName(tool.name)).toBeUndefined();
+			const revived = await revive();
+			const enabled = revived.getEnabledToolNames();
+			const authorized = allowReadOnlyMCP && !disabled;
+			expect(enabled.filter(name => name.startsWith("mcp__"))).toEqual(authorized ? [lookup.name] : []);
+			expect(revived.getActiveToolNames()).toEqual(
+				expect.arrayContaining(authorized ? ["read", "yield", lookup.name] : ["read", "yield"]),
+			);
+			for (const name of ["write", "edit", "bash"]) expect(enabled).not.toContain(name);
+			for (const tool of denied) expect(revived.getToolByName(tool.name)).toBeUndefined();
 
-		const restoredLookup = revived.getToolByName(lookup.name);
-		if (!authorized) {
-			expect(restoredLookup).toBeUndefined();
-			return;
-		}
-		if (!restoredLookup) throw new Error("Missing revived read-only MCP lookup");
-		const result = await restoredLookup.execute("lookup", {});
-		expect(result.content).toEqual([{ type: "text", text: "Knowledge result: lookup" }]);
-	});
+			const restoredLookup = revived.getToolByName(lookup.name);
+			if (!authorized) {
+				expect(restoredLookup).toBeUndefined();
+				return;
+			}
+			if (!restoredLookup) throw new Error("Missing revived read-only MCP lookup");
+			const result = await restoredLookup.execute("lookup", {});
+			expect(result.content).toEqual([{ type: "text", text: "Knowledge result: lookup" }]);
+		},
+	);
 
 	it("preserves explicitly writable cold-revival contracts", async () => {
 		const created = stubCreate();

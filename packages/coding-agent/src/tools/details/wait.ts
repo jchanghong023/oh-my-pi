@@ -143,6 +143,8 @@ export interface CoordinationDetails {
 	toLabel?: string;
 	receipts?: IrcDeliveryReceipt[];
 	jobs?: JobSnapshot[];
+	/** Message senders an active reply-only wait is watching. */
+	replyFrom?: readonly string[];
 	cancelled?: { id: string; status: CancelStatus }[];
 	/** Running subagents not represented by a job row in this result. */
 	agents?: AgentActivitySnapshot[];

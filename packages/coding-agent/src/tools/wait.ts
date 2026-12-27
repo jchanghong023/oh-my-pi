@@ -770,6 +770,13 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		let elapsedTails: ElapsedTails | undefined;
 		let wake: "job" | "message" | "service" | "unanswerable" | "timeout" | "abort";
 		try {
+			if (onUpdate && asked.length > 0) {
+				try {
+					onUpdate({ content: [], details: { op: "wait", replyFrom: asked } });
+				} catch (error) {
+					skipLateRead(error, "Wait progress");
+				}
+			}
 			if (onUpdate && manager && jobs.length > 0) {
 				const emitProgress = () => {
 					progressTimer = undefined;

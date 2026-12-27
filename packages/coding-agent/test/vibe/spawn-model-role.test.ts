@@ -205,10 +205,18 @@ describe("vibe worker spawn options", () => {
 					(mode === "requirements" && cli === "scan") || (mode === "solution" && cli === "scout");
 				if (documentResearch) {
 					expect(options).toMatchObject({ restrictToolNames: true, allowReadOnlyMCP: true, enableLsp: false });
+				} else if (mode === "solution" && cli === "reviewer") {
+					expect(options).toMatchObject({
+						restrictToolNames: true,
+						enableMCP: false,
+						enableLsp: false,
+						agent: { tools: ["read", "find", "grep", "glob", "web_search", "ast_grep"], spawns: undefined },
+					});
 				} else {
 					expect(options?.restrictToolNames).toBeUndefined();
 					expect(options?.allowReadOnlyMCP).toBeUndefined();
 					expect(options?.enableLsp).toBe(true);
+					if (cli === "reviewer") expect(options?.agent.tools).toContain("bash");
 				}
 			}
 			expect(run).toHaveBeenCalledTimes(Object.keys(workers).length);

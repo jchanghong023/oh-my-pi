@@ -10,7 +10,7 @@
  * read-only.
  */
 import type * as fs from "node:fs";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { getPreservedArchive } from "@oh-my-pi/snapcompact";
 import type { CustomMessageContent } from "../../../session/messages";
 import {
@@ -42,12 +42,13 @@ import { fileChangeToolCall, ToolCall, type ToolCallOptions, type ToolCallResult
 import type { LineValue } from "./common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { sendOperatorMessage } from "../../../registry/agent-chat";
+import { isLegacyWorkPoolEndAbort, isSubmittedYield } from "../../../task/yield-sections";
 
 export type ViewerAgentStatus = "running" | "idle" | "parked" | "aborted";
 
-/** An entry the viewer replays: a message, a compaction, or a backgrounded call's final job frame ({@link jobResultOf}). */
+/** An entry the viewer replays, including backgrounded calls' final job frames ({@link jobResultOf}). */
 type ViewerEntry =
-	| Extract<AgentTranscriptEntry, { type: "message" | "compaction" }>
+	| Extract<AgentTranscriptEntry, { type: "message" | "compaction" | "session_init" }>
 	| { readonly type: "jobResult"; readonly at: number; readonly data: JobResultData };
 
 /** The registry entry the viewer reads. */
@@ -154,6 +155,7 @@ export type ViewerBlock =
 			readonly usage: TurnUsageSummary | undefined;
 	  }
 	| { readonly kind: "tool"; readonly id: string; readonly call: ToolCall }
+	| { readonly kind: "sharedContext"; readonly id: string; readonly context: string }
 	| (CompactionSummary & { readonly kind: "compaction"; readonly id: string; readonly frameCount: number })
 	| { readonly kind: "handoff"; readonly id: string; readonly content: CustomMessageContent }
 	| { readonly kind: "compactionMarker"; readonly id: string; readonly info: IdleCompactionMarkerInfo }
@@ -257,6 +259,7 @@ export class AgentTranscriptViewerModel {
 	#loading = false;
 	#idlePolls = 0;
 	#tools = new Map<string, ToolCall>();
+	#previousYield: ToolResultMessage | undefined;
 	#tally = new TurnUsageTally();
 	#poll: NodeJS.Timeout | undefined;
 	#disposed = false;
@@ -530,7 +533,7 @@ export class AgentTranscriptViewerModel {
 			if (entry.type === "message") {
 				messages.push(entry);
 				if (!this.model && entry.message.role === "assistant") this.model = entry.message.model;
-			} else if (entry.type === "compaction") messages.push(entry);
+			} else if (entry.type === "compaction" || entry.type === "session_init") messages.push(entry);
 			else if (entry.type === "model_change") this.model = entry.model;
 			else {
 				const data = jobResultOf(entry);
@@ -552,13 +555,19 @@ export class AgentTranscriptViewerModel {
 
 	#rebuild(entries: readonly ViewerEntry[]): void {
 		this.#retireCalls();
+		this.#previousYield = undefined;
 		this.#tally.reset();
 		this.#append(entries);
 	}
 
 	#append(entries: readonly ViewerEntry[]): void {
 		const added: ViewerBlock[] = [];
+		let init: Extract<ViewerEntry, { type: "session_init" }> | undefined;
 		for (const entry of entries) {
+			if (entry.type === "session_init") {
+				init = entry;
+				continue;
+			}
 			if (entry.type === "jobResult") {
 				// The job's last frame supersedes the call's "running" result; its files follow from when it settled.
 				const { toolCallId, toolName, result: frame } = entry.data;
@@ -569,11 +578,15 @@ export class AgentTranscriptViewerModel {
 				this.#addFileChanges(added, toolCallId, toolName, frame.details, entry.at);
 				continue;
 			}
+			const previous = this.#previousYield;
+			this.#previousYield = undefined;
 			if (entry.type === "compaction") {
 				added.push(compactionBlock(entry.id, entry, getPreservedArchive(entry.preserveData)?.frames.length ?? 0));
 				continue;
 			}
 			const message = entry.message;
+			if (message.role === "toolResult" && message.toolName === "yield") this.#previousYield = message;
+			if (message.role === "assistant" && isLegacyWorkPoolEndAbort(message, previous)) continue;
 			// A turn's prompt starts its clock, as in the main transcript (`/skill:` and collab prompts included).
 			this.#tally.observe(message);
 			switch (message.role) {
@@ -639,6 +652,8 @@ export class AgentTranscriptViewerModel {
 						false,
 					);
 					call.seal();
+					if (message.toolName === "yield" && !message.isError && isSubmittedYield(message.details))
+						call.setExpanded(true);
 					this.#addFileChanges(added, message.toolCallId, message.toolName, message.details, message.timestamp);
 					break;
 				}
@@ -669,7 +684,16 @@ export class AgentTranscriptViewerModel {
 					break;
 			}
 		}
-		if (added.length > 0) this.blocks.set([...untrack(this.blocks), ...added]);
+		const current = untrack(this.blocks);
+		const shared = current[0]?.kind === "sharedContext" ? current[0] : undefined;
+		if (init && !this.deps.remote && (init.context || undefined) !== shared?.context) {
+			const next = [...current, ...added];
+			if (shared) next.shift();
+			if (init.context) next.unshift({ kind: "sharedContext", id: init.id, context: init.context });
+			this.blocks.set(next);
+		} else if (added.length > 0) {
+			this.blocks.set([...current, ...added]);
+		}
 		this.touch();
 	}
 
@@ -678,7 +702,10 @@ export class AgentTranscriptViewerModel {
 	toggleExpanded(): void {
 		const expanded = !untrack(this.expanded);
 		this.expanded.set(expanded);
-		for (const call of this.#tools.values()) call.setExpanded(expanded);
+		for (const call of this.#tools.values()) {
+			const result = call.name === "yield" ? untrack(call.facts.result) : undefined;
+			call.setExpanded(expanded || (!!result && !result.isError && isSubmittedYield(result.details)));
+		}
 		this.touch();
 	}
 

@@ -133,6 +133,7 @@ describe("EventController — run paused on outside work", () => {
 				instanceKey: "worker-thread:remote",
 				runStartedAt: 1,
 				hasPendingWake: true,
+				wakeSources: { jobs: ["worker-only"], agents: ["Scout"], queued: false },
 				get isStreaming() {
 					return streaming;
 				},
@@ -140,7 +141,7 @@ describe("EventController — run paused on outside work", () => {
 		});
 		const controller = new EventController(ctx);
 		await controller.handleEvent(yieldedPause());
-		expect(controller.asyncWaitLabel).toBe("Waiting for background work");
+		expect(controller.asyncWaitLabel).toBe("Waiting for background job worker-only; agent Scout");
 		streaming = true;
 		await controller.handleEvent(AGENT_START);
 		expect(controller.asyncWaitLabel).toBeUndefined();

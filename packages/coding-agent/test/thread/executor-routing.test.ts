@@ -27,6 +27,7 @@ import { SessionManager } from "../../src/session/session-manager";
 import { FileSessionStorage } from "../../src/session/session-storage";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../../src/task/executor";
 import { createPersistedSubagentReviverFactory } from "../../src/task/persisted-revive";
+import { SessionObserverRegistry } from "../../src/task/session-observer-registry";
 import { type AgentDefinition, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/task/types";
 import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "../../src/thread/subagent-worker";
 import { EventBus } from "../../src/utils/event-bus";
@@ -44,6 +45,7 @@ setDefaultTimeout(120_000);
  */
 const SCRIPT_ID = Bun.randomUUIDv7("hex");
 const HANG_TASK = `omp-test-scripted-hang-${SCRIPT_ID}`;
+const RATE_TASK = `omp-test-scripted-rate-${SCRIPT_ID}`;
 const BG_JOB_TASK = `omp-test-scripted-bg-job-${SCRIPT_ID}`;
 /** In the routed agent's system prompt only, so a request without it is never the run's own turn. */
 const AGENT_MARKER = `omp-test-agent-${SCRIPT_ID}`;
@@ -167,6 +169,22 @@ class FakeModelServer {
 			reply = { text: `tool said: ${messageText(last.content)}` };
 		} else if (runTurn && userText.includes(BG_JOB_TASK)) {
 			reply = { tool: "bash", args: { command: "echo bg-done", timeout: 1 } };
+		} else if (runTurn && userText.includes(RATE_TASK)) {
+			return new Response(
+				new ReadableStream({
+					async start(stream) {
+						await Bun.sleep(200); // Let the live message exceed the minimum duration for a meaningful rate.
+						const frame = {
+							id: "chatcmpl-fake",
+							object: "chat.completion.chunk",
+							choices: [{ index: 0, delta: { content: "working" }, finish_reason: null }],
+							usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+						};
+						stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(frame)}\n\n`));
+					},
+				}),
+				{ headers: { "content-type": "text/event-stream" } },
+			);
 		} else if (runTurn && userText.includes(HANG_TASK)) {
 			const held = Promise.withResolvers<void>();
 			this.#hangs.push(held.resolve);
@@ -397,6 +415,21 @@ describe("subagent runs routed into pooled workers", () => {
 		expect(["completed", "failed"]).toContain(bash[0]!.status);
 	});
 
+	it("reports the live rate of a worker-homed child without opening its session", async () => {
+		const observer = new SessionObserverRegistry();
+		observer.subscribeToEventBus(eventBus, eventBus);
+		const controller = new AbortController();
+		const running = runSubprocess(runOptions("Rate", RATE_TASK, { signal: controller.signal }));
+		try {
+			await waitFor(() => (observer.getSession("Rate")?.progress?.outputTokensPerSecond ?? 0) > 0);
+		} finally {
+			controller.abort();
+			await running;
+		}
+		expect(observer.getSession("Rate")?.status).toBe("aborted");
+		expect(observer.getSession("Rate")?.progress?.outputTokensPerSecond).toBeUndefined();
+	});
+
 	it("holds a worker-homed child's pending wake while its run streams and aborts the run with main's signal", async () => {
 		const controller = new AbortController();
 		const running = runSubprocess(runOptions("Hang", HANG_TASK, { signal: controller.signal }));
@@ -422,12 +455,13 @@ describe("subagent runs routed into pooled workers", () => {
 			ownerId: "WakeFromMain",
 		});
 		try {
-			expect(mirror.hasPendingWake).toBe(true);
+			expect(mirror.wakeSources?.jobs).toEqual([id]);
 		} finally {
 			jobs.cancel(id);
 			work.resolve("done");
 		}
 		await waitFor(() => !mirror.hasPendingWake);
+		expect(mirror.wakeSources).toBeUndefined();
 	});
 
 	it("parks a finished worker-homed child and revives it in a worker for a follow-up turn and for an IRC message", async () => {

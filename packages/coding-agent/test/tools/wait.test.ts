@@ -1396,8 +1396,19 @@ describe("wait", () => {
 			const { child } = registerParentAndChild();
 			await answer("which codeword?");
 			await send("Child", "Main", "checking", { progress: true });
-			const waiting = waitAs("Main");
+			const onUpdate = vi.fn();
+			const waiting = new WaitTool(session(new AsyncJobManager({}), "Main")).execute(
+				"Main-wait",
+				{},
+				undefined,
+				onUpdate,
+			);
 			expect(await stillPending(waiting)).toBe(true);
+			expect(onUpdate).toHaveBeenCalledWith(
+				expect.objectContaining({
+					details: { op: "wait", replyFrom: ["Child"] },
+				}),
+			);
 			child.endTurn();
 			// The stalled agent is news to act on, not an idle poll.
 			for (const result of [await waiting, await waitAs("Main")]) {

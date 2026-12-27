@@ -219,21 +219,28 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		);
 	});
 
-	it("retains inherited MCP proxy tools for normal children", async () => {
+	it.each([
+		{ name: "scan", source: "bundled", readOnly: true },
+		{ name: "scan", source: "project", readOnly: false },
+		{ name: "scout", source: "bundled", readOnly: false },
+	] as const)("inherits permitted MCP tools for $source $name", async ({ name, source, readOnly }) => {
 		const mcpManager = {
-			getTools: () => [{ name: "mcp__private_read", label: "private/read" }],
+			getTools: () => [
+				{ name: "mcp__private_read", label: "private/read", mcpReadOnlyHint: true },
+				{ name: "mcp__private_send", label: "private/send", mcpReadOnlyHint: false },
+			],
 			addToolsChangedListener: () => () => {},
 			openToolScope: () => true,
 			closeToolScope: () => [],
 			grantToolScope: () => {},
 		} as unknown as MCPManager;
 
-		const { forwarded } = await spawnWith({ mcpManager });
+		const { forwarded } = await spawnWith({ mcpManager, agent: { ...taskAgent, name, source } });
 
-		expect(forwarded?.enableMCP).toBe(true);
-		expect(forwarded?.mcpManager).toBe(mcpManager);
-		expect(forwarded?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__private_read"]);
-		expect(forwarded?.customTools).toBeUndefined();
+		expect(forwarded?.enableMCP).toBe(!readOnly);
+		expect(forwarded?.mcpTools?.map(tool => tool.name)).toEqual(
+			readOnly ? ["mcp__private_read"] : ["mcp__private_read", "mcp__private_send"],
+		);
 	});
 
 	it("resolves thinking level: task.maxEffort caps it, a role suffix beats the agent default", async () => {

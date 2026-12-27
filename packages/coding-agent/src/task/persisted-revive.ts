@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { validateAgentAccountPools } from "../config/account-pools";
@@ -20,6 +20,7 @@ import type { Settings } from "../config/settings";
 import { MCPManager, type MCPManagerApi } from "../mcp/manager";
 import { intersectMCPServers, scopeMCPManager, unscopeMCPManager } from "../mcp/server-scope";
 import { initializeExtensions } from "../modes/runtime-init";
+import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
 import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
 import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
@@ -56,6 +57,7 @@ import {
 	subagentRetryFallbackRole,
 	usesYield,
 } from "./executor";
+import { getBundledSolutionReviewer, SOLUTION_REVIEW_TOOLS } from "./agents";
 import { isCompletionProbeEnabled } from "./completion-probe";
 import { discoverAgents, getAgent } from "./discovery";
 import {
@@ -130,6 +132,7 @@ export interface PersistedReviveSpec {
 	/** {@link root}'s `allowRestrictedExtensionTools` policy, applied when the revived contract is restricted. */
 	readonly allowRestrictedExtensionTools: boolean;
 	readonly piMode?: boolean;
+	readonly solutionReview?: boolean;
 	readonly researchMCP?: { manager: MCPManagerApi; servers: readonly string[] | undefined };
 	readonly authStorage: AuthStorage;
 	readonly modelRegistry: ModelRegistry;
@@ -239,6 +242,10 @@ export function createPersistedSubagentReviverFactory(
 		return async (expectedRef, wait) => {
 			// Live root state is read per revive, so a later `/new` or cwd move is followed.
 			const root = ctx.session;
+			const rootAgentId = root.getAgentId?.() ?? MAIN_AGENT_ID;
+			const mode =
+				init.agent === "reviewer" && expectedRef.parentId === rootAgentId ? root.getVibeModeState() : undefined;
+			const solutionReview = mode?.enabled === true && mode.workModeId === "solution";
 			// PI owns a private research connection. Pass the manager and server scope separately across workers.
 			const research =
 				ctx.piMode && init.restrictToolNames && init.allowReadOnlyMCP && init.mcpServers?.length !== 0
@@ -254,7 +261,7 @@ export function createPersistedSubagentReviverFactory(
 				root,
 				backgroundLifecycle: root.backgroundLifecycle,
 				timedPromotion: root.timedPromotion,
-				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
+				rootAgentId,
 				extensionRoots: rpcSync(() => root.effectiveExtensionRoots),
 				rootSessionId: expectedRef.history?.rootSessionId ?? ctx.session.sessionManager.getSessionId(),
 				costGate: ctx.session.costGate,
@@ -263,6 +270,7 @@ export function createPersistedSubagentReviverFactory(
 				preparedExtensions: ctx.session.preparedExtensions,
 				allowRestrictedExtensionTools: ctx.session.allowRestrictedExtensionTools,
 				piMode: ctx.piMode,
+				solutionReview,
 				researchMCP: research && unscopeMCPManager(research),
 				authStorage: ctx.authStorage,
 				modelRegistry: ctx.modelRegistry,
@@ -355,6 +363,18 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	const resolveParentSession = () =>
 		ref.parentId === spec.rootAgentId ? spec.root : registry.get(ref.parentId ?? "")?.session;
 	const parentSession = resolveParentSession();
+	// File definitions follow the live parent's discovery scope. A missing parent
+	// can use current root file discovery, never unrelated root-local pseudonyms.
+	const discoverySession = parentSession ?? spec.root;
+	const findConfiguredAgent = async (name: string): Promise<AgentDefinition | undefined> => {
+		const { agents } = await discoverAgents(
+			discoverySession.sessionManager.getCwd(),
+			undefined,
+			discoverySession.effectiveExtensionRoots,
+		);
+		return getAgent(agents, name) ?? getAgent([...(parentSession?.getSessionAgents() ?? [])], name);
+	};
+	let configuredAgent: AgentDefinition | undefined;
 	let perCallModel: Model | undefined;
 	let assertApprovedModel: ((model: Model) => void) | undefined;
 	if (init.perCallModel) {
@@ -371,24 +391,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 					`Cannot revive subagent "${ref.id}": its per-call model ${init.perCallModelIdentity} is no longer available. A per-call worker revives only on its exact saved model.`,
 				);
 			}
-			// File definitions follow the live parent's discovery scope; a missing parent
-			// can use current root file discovery, never unrelated root-local pseudonyms.
-			const discoverySession = parentSession ?? spec.root;
-			const configuredAgent = init.agent
-				? getAgent(
-						[
-							...(
-								await discoverAgents(
-									discoverySession.sessionManager.getCwd(),
-									undefined,
-									discoverySession.effectiveExtensionRoots,
-								)
-							).agents,
-							...(parentSession?.getSessionAgents() ?? []),
-						],
-						init.agent,
-					)
-				: undefined;
+			if (init.agent) configuredAgent = await findConfiguredAgent(init.agent);
 			const matchPreferences = structuredClone(getModelMatchPreferences(spec.settings.grantAuthority()));
 			// One grants object per live parent model keeps approval decisions cached across requests.
 			const grantsByParentModel = new Map<string | undefined, PerCallModelGrants>();
@@ -491,10 +494,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			: spawnModelPattern;
 	const artifactManager = spec.artifactManager;
 	if (artifactManager) reopened.adoptArtifactManager(artifactManager);
-	// Apply the live owner's PI restriction even to contracts predating PI.
-	// Read-only MCP still requires the grant recorded by a restricted spawn.
-	const restrictToolNames = spec.piMode === true || init.restrictToolNames === true;
-	const allowReadOnlyMCP = init.restrictToolNames === true && init.allowReadOnlyMCP === true;
+	// Current owner restrictions also apply to contracts that predate them.
+	const { solutionReview } = spec;
+	const restrictToolNames = solutionReview || spec.piMode === true || init.restrictToolNames === true;
+	const allowReadOnlyMCP = !solutionReview && (init.allowReadOnlyMCP === true || init.reportOnlyOnBudgetStop === true);
 	// A subagent limited to no MCP server revives without one, as it spawned.
 	const mcpServers = intersectMCPServers(spec.researchMCP?.servers, init.mcpServers);
 	const mcpManager =
@@ -525,8 +528,22 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			: taskCeiling;
 
 	let session: AgentSession;
+	let toolNames = init.tools.filter(name =>
+		solutionReview
+			? SOLUTION_REVIEW_TOOLS.includes(name) || (name === "yield" && usesYield(init.outputSchema))
+			: name !== REPORT_ISSUE_COMMAND_NAME,
+	);
 	try {
 		const cwd = spec.root.sessionManager.getCwd();
+		if (spec.piMode && !init.perCallModel && init.agent) configuredAgent = await findConfiguredAgent(init.agent);
+		const piDefaultTools = ["read", "bash", "edit", "write"];
+		const crossingIntoPi = spec.piMode === true && init.restrictToolNames !== true;
+		if (crossingIntoPi) {
+			const granted = configuredAgent?.tools ?? piDefaultTools;
+			toolNames = toolNames.filter(
+				name => granted.includes(name) || (name === "yield" && usesYield(init.outputSchema)),
+			);
+		}
 		// A list its spawn narrowed comes back as that fixed list; without one, the session rediscovers every skill.
 		const skills =
 			init.skills &&
@@ -535,7 +552,22 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				settings: subagentSettings,
 				extensionRoots: spec.extensionRoots(),
 			}));
-		const systemPrompt = stripLegacyReportIssuePrompt(init.systemPrompt);
+		const systemPrompt =
+			solutionReview || spec.piMode
+				? (base: string[]) => [
+						...base,
+						prompt.render(subagentSystemPromptTemplate, {
+							agent: solutionReview
+								? getBundledSolutionReviewer().systemPrompt
+								: (configuredAgent?.systemPrompt ?? ""),
+							context: init.context,
+							cwd,
+							structured: usesYield(init.outputSchema),
+							outputSchema: init.outputSchema,
+							workPoolYieldItems: init.workPoolYieldItems,
+						}),
+					]
+				: () => stripLegacyReportIssuePrompt(init.systemPrompt);
 		const { session: revived, modelFallbackMessage } = await createAgentSession({
 			cwd,
 			costGate: spec.costGate,
@@ -576,28 +608,29 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			taskDepth,
 			// Same cap as a fresh spawn: bridge long tool waits, never warm after the subagent settles.
 			cacheWarming: "streaming",
-			toolNames: init.tools.filter(name => name !== REPORT_ISSUE_COMMAND_NAME),
+			toolNames,
 			// The persisted enabled set includes tool commands: keep them as commands,
 			// or they come back as top-level tools and change the replayed tool list.
-			mountedToolNames: init.mountedTools?.filter(name => name !== REPORT_ISSUE_COMMAND_NAME),
+			mountedToolNames: init.mountedTools?.filter(name => toolNames.includes(name)),
 			outputSchema: init.outputSchema,
 			outputSchemaMode: init.outputSchemaMode,
 			restrictToolNames: restrictToolNames || undefined,
 			piMode: spec.piMode,
-			allowRestrictedExtensionTools: spec.allowRestrictedExtensionTools,
+			piShortPrompt: spec.piMode && configuredAgent?.tools === undefined,
+			allowRestrictedExtensionTools: !solutionReview && spec.allowRestrictedExtensionTools,
 			requireYieldTool: usesYield(init.outputSchema),
 			// The narrowed skill list is fixed; rules and context files are rediscovered here.
 			inheritContext: parent => ({
 				skills: init.skills && parent.skills && selectNarrowedSkills(parent.skills, init.skills, init.hiddenSkills),
 			}),
-			systemPrompt: () => systemPrompt,
+			systemPrompt,
 			skills,
 			// Inherit current owner policy, never extension authority from a transcript.
 			extensionRoots: spec.extensionRoots,
 			preloadedPreparedExtensions: spec.preparedExtensions,
 			// Old files predate persisted spawns: deny re-spawning rather than let
 			// createAgentSession default to wildcard ("*").
-			spawns: init.spawns ?? "",
+			spawns: solutionReview ? "" : (init.spawns ?? ""),
 			hasUI: false,
 			enableLsp: restrictToolNames ? false : spec.enableLsp,
 			mcpServers,
@@ -614,8 +647,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 					}
 				: {
 						// Own discovery only runs when both mcpManager and mcpServers are unset (sdk.ts: ownsMCPDiscovery);
-						// keeping enableMCP enabled lets the session expose the reused process manager to mcp:// and skill://.
-						enableMCP: mcpServers?.length !== 0,
+						// Only unrestricted MCP exposes the raw manager to mcp:// and skill://.
+						enableMCP: !allowReadOnlyMCP && mcpServers?.length !== 0,
 						mcpManager,
 					}),
 		});
@@ -665,7 +698,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		? mcpProxyTools.filter(tool => tool.hidden !== true).map(tool => tool.name)
 		: [];
 	await session.setActiveToolsByName([
-		...init.tools,
+		...toolNames,
 		...currentReadOnlyMcpNames,
 		...session.getMountedToolCommandNames(),
 	]);

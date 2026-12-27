@@ -316,7 +316,7 @@ describe("wait and todo displacement", () => {
 					},
 		);
 
-		expect(shown(fixture, first)).toBe(!success);
+		expect(renderTranscript(fixture.ctx).some(row => row.includes("plan"))).toBe(!success);
 		expect(displaceableBy(first)).toBe(success ? undefined : "todo");
 		expect(shown(fixture, second)).toBe(true);
 		expect(shown(fixture, bash)).toBe(true);
@@ -808,7 +808,7 @@ describe("UiHelpers.renderSessionContext collapses repeated todo snapshots", () 
 		resetSettingsForTest();
 	});
 
-	it("removes the earlier todo snapshot when an assistant message replays two todo calls", async () => {
+	it("hides the earlier todo snapshot when an assistant message replays two todo calls", async () => {
 		const { ctx, helpers } = replayContext();
 		helpers.renderSessionContext({
 			messages: [

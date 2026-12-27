@@ -30,6 +30,8 @@ export const agentTranscriptSource: AgentTranscriptSource = {
 			if (entry.type === "message") {
 				if (entry.message.role === "assistant") normalizeAssistantMessage(entry.message);
 				entries.push(entry);
+			} else if (entry.type === "session_init") {
+				entries.push({ type: entry.type, id: entry.id, context: entry.context });
 			} else if (
 				entry.type === "compaction" ||
 				entry.type === "model_change" ||

@@ -55,7 +55,7 @@ import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime"
 import type { AgentCostSnapshot } from "../modes/view-model/overlays/agent-hub-projection";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
-import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
+import type { AgentSessionEvent, AgentSessionEventListener, WakeSources } from "../session/agent-session-events";
 import {
 	type AgentModelChange,
 	type AgentModelSelectionState,
@@ -456,6 +456,14 @@ export class RemoteAgentSession implements AgentViewSession {
 		return typeof pending === "boolean"
 			? pending
 			: hasOwnerWake(computeOwnerWake(this.#asyncJobs, this.#agentRegistry, this.agentId), pending);
+	}
+
+	get wakeSources(): WakeSources | undefined {
+		const pending = this.#state.pendingWake;
+		if (typeof pending === "boolean") return undefined;
+		const wake = computeOwnerWake(this.#asyncJobs, this.#agentRegistry, this.agentId);
+		const agents = pending === "jobs-or-agents" ? wake.agents : [];
+		return wake.jobs.length || agents.length ? { jobs: wake.jobs, agents, queued: false } : undefined;
 	}
 
 	get messages(): AgentMessage[] {

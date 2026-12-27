@@ -106,6 +106,30 @@ export function hasUnsettledJobsInTree(
 	return unsettled.some(job => !excludeBranch?.(job) && inJobTree(job, rootId, parents, excludedAgents));
 }
 
+/** The current round's job state, excluding pre-existing work and independent `/tan` branches. */
+export function roundAsyncWork(
+	manager: AsyncJobManagerApi,
+	rootId: string | undefined,
+	afterGeneration: number,
+): "pending" | "failed" | undefined {
+	if (manager.latestGeneration <= afterGeneration) return undefined;
+	const all = manager.getAllJobs();
+	const unsettled = manager.getUnsettledJobs();
+	const parents = jobTreeParents(manager, all, unsettled);
+	const excludedAgents = new Set<string>();
+	// Rows are in registration order, so a worker called again in this round can rejoin the tree.
+	for (const job of all) {
+		if (!job.agentId) continue;
+		if (job.request !== undefined || job.generation <= afterGeneration) excludedAgents.add(job.agentId);
+		else excludedAgents.delete(job.agentId);
+	}
+	const belongsToRound = (job: AsyncJob): boolean =>
+		job.generation > afterGeneration && job.request === undefined && inJobTree(job, rootId, parents, excludedAgents);
+	if (all.some(job => job.status === "failed" && belongsToRound(job))) return "failed";
+	if (unsettled.some(belongsToRound)) return "pending";
+	return undefined;
+}
+
 /** Whether `job`'s owner is `rootId` or descends from it; every job when `rootId` is undefined. */
 function inJobTree(
 	job: AsyncJob,

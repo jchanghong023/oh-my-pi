@@ -225,6 +225,8 @@ export interface AgentProgress extends WireAgentProgress {
 	 * until it starts running ({@link currentTool}); reasoning and prose clear when the response ends.
 	 */
 	streaming?: AgentStreaming;
+	/** Per-message output speed while the assistant is streaming, when known. */
+	outputTokensPerSecond?: number;
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;

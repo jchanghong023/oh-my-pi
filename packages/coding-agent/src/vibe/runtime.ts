@@ -37,7 +37,7 @@ import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } f
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { SessionManager, SessionPersistenceIndeterminateError } from "../session/session-manager";
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
-import { getBundledAgent } from "../task/agents";
+import { getBundledAgent, getBundledSolutionReviewer } from "../task/agents";
 import { isCompletionProbeEnabled } from "../task/completion-probe";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess, softRequestBudgetFor } from "../task/executor";
 import { type AgentLaunch, AgentOutputManager, allocateLaunch } from "../task/output-manager";
@@ -61,7 +61,12 @@ import {
 } from "./lifecycle";
 import { type VibeCli } from "../tools/details/vibe";
 
-import { cfgTaskAgentAccountPools, cfgTaskAgentIdleTtlMs, cfgTaskAgentModelOverrides } from "../task/settings";
+import {
+	cfgTaskAgentAccountPools,
+	cfgTaskAgentIdleTtlMs,
+	cfgTaskAgentModelOverrides,
+	cfgTaskMaxRuntimeMs,
+} from "../task/settings";
 /**
  * CLI flavor → bundled agent type. This IS the model-tier mapping: `sonic`
  * carries `model: "@smol"` (the configured fast/low-latency role) and `task`
@@ -164,8 +169,8 @@ interface VibeTurn {
 interface VibeRecord {
 	id: string;
 	cli: VibeCli;
-	/** Whether the first turn uses the restricted document research toolset. Revival uses the persisted tool policy. */
-	documentResearch?: boolean;
+	/** First-turn tool policy; revival uses the tool policy recorded by the executor. */
+	documentWorker?: "research" | "review";
 	ownerId: string;
 	parentSessionId: string;
 	parentSessionFile: string | null;
@@ -194,8 +199,13 @@ interface VibeRecord {
 	};
 	/** Job id of the most recently settled turn (wait snapshots after settle). */
 	lastJobId?: string;
-	/** Messages queued while a turn was in flight; drained into the next turn. */
+	/** Messages awaiting the next turn, in arrival order. */
 	queue: string[];
+	queuedTurn?: {
+		tryStart: () => void;
+		unsubscribe: () => void;
+		waiters?: Set<(jobId?: string) => void>;
+	};
 	turnCount: number;
 	killed: boolean;
 	/** True while a parent switch is detaching this process-local record without terminating it. */
@@ -342,6 +352,7 @@ export class VibeSessionRegistry {
 	readonly #blockingWaits = new WeakMap<AgentSessionHandle, Map<string, () => boolean>>();
 	readonly #terminationTails = new Map<string, Promise<void>>();
 	readonly #terminatedScopes = new Set<string>();
+	readonly #exitHolds = new Map<string, number>();
 	readonly #pendingWorkerTeardown = new Map<string, Set<Promise<void>>>();
 	readonly #pendingSpawns = new Map<string, number>();
 	#teardownGraceMs = VIBE_TEARDOWN_GRACE_MS;
@@ -371,6 +382,35 @@ export class VibeSessionRegistry {
 	/** Re-open spawn admission after an explicit Vibe-mode entry. */
 	activateScope(scope: VibeOwnerScope): void {
 		this.#terminatedScopes.delete(scopeKey(scope, ""));
+	}
+
+	/** Fence new work as soon as Team exit is confirmed, before aborting the parent or awaiting persistence. */
+	holdTurnAdmissionForExit(scope: VibeOwnerScope): Disposable {
+		const key = scopeKey(scope, "");
+		this.#exitHolds.set(key, (this.#exitHolds.get(key) ?? 0) + 1);
+		return {
+			[Symbol.dispose]: () => {
+				const remaining = this.#exitHolds.get(key)! - 1;
+				if (remaining > 0) {
+					this.#exitHolds.set(key, remaining);
+					return;
+				}
+				this.#exitHolds.delete(key);
+				if (this.#terminatedScopes.has(key)) return;
+				// A recoverable exit error leaves the mode active, including its queued work.
+				for (const record of this.#records.values()) {
+					if (matchesScope(record, scope)) record.queuedTurn?.tryStart();
+				}
+			},
+		};
+	}
+
+	#assertTurnAdmission(scope: VibeOwnerScope): void {
+		const key = scopeKey(scope, "");
+		if (this.#exitHolds.has(key)) throw new ToolError("Team mode is exiting; no new worker turns can start.");
+		if (this.#terminatedScopes.has(key)) {
+			throw new ToolError("Vibe mode has exited; enter Vibe mode again before starting a worker turn.");
+		}
 	}
 
 	async #withTerminationLock<T>(scope: VibeOwnerScope, operation: () => Promise<T>): Promise<T> {
@@ -620,7 +660,7 @@ export class VibeSessionRegistry {
 						.map(entry => firstLine(`${entry.tool}${entry.args ? `(${entry.args})` : ""}`, TRACE_LINE_MAX))
 				: [],
 			outputTail: (record.live?.outputTail ?? []).map(line => firstLine(line, 100)),
-			lastActivity: record.lastActivity,
+			lastActivity: record.queuedTurn ? "queued for the next available background slot" : record.lastActivity,
 			lastActivityAt: record.lastActivityAt,
 		}));
 	}
@@ -957,14 +997,17 @@ export class VibeSessionRegistry {
 		scope: VibeOwnerScope,
 		args: { cli: VibeCli; name?: string; prompt: string },
 	): Promise<VibeSpawnOutcome> {
-		if (this.#terminatedScopes.has(scopeKey(scope, ""))) {
-			throw new ToolError("Vibe mode has exited; enter Vibe mode again before spawning a worker.");
-		}
+		this.#assertTurnAdmission(scope);
 		const manager = this.#manager(session);
 		const { agent, modelOverride, modelRole } = this.#resolveWorker(session, args.cli);
 		const mode = session.getVibeModeState?.();
-		const documentResearch =
-			args.cli === "scan" || (args.cli === "scout" && mode?.enabled === true && mode.workModeId === "solution");
+		const solution = mode?.enabled === true && mode.workModeId === "solution";
+		const documentWorker =
+			args.cli === "scan" || (solution && args.cli === "scout")
+				? "research"
+				: solution && args.cli === "reviewer"
+					? "review"
+					: undefined;
 		if (!session.agentOutputManager) {
 			session.agentOutputManager = new AgentOutputManager(session.getArtifactsDir ?? (() => null), {
 				sessionStorage: session.sessionManager?.getStorage?.(),
@@ -985,6 +1028,7 @@ export class VibeSessionRegistry {
 		let record: VibeRecord | undefined;
 		let handedOff = false;
 		try {
+			this.#assertTurnAdmission(scope);
 			const parentSessionFile = scope.parentSessionFile;
 			const childSessionName = `${id}.jsonl`;
 			const childSessionFile = parentSessionFile
@@ -994,7 +1038,7 @@ export class VibeSessionRegistry {
 			record = {
 				id,
 				cli: args.cli,
-				documentResearch,
+				documentWorker,
 				ownerId: scope.ownerId,
 				parentSessionId: scope.parentSessionId,
 				parentSessionFile,
@@ -1053,12 +1097,12 @@ export class VibeSessionRegistry {
 	}
 
 	/**
-	 * Send a message to a worker. Mid-turn and streaming → steering; mid-turn
-	 * otherwise → queued for the next turn; idle/parked → starts a new
-	 * background turn immediately.
+	 * Steer a streaming worker, queue behind an in-flight or waiting turn,
+	 * or start a new turn on an idle worker.
 	 */
 	async send(session: ToolSession, args: { session: string; message: string }): Promise<VibeSendOutcome> {
 		const scope = this.ownerScope(session);
+		this.#assertTurnAdmission(scope);
 		const record = this.#record(scope, args.session);
 		if (record.state === "dead") {
 			throw new ToolError(`Vibe session "${record.id}" is dead. Spawn a new one with vibe_spawn.`);
@@ -1070,16 +1114,17 @@ export class VibeSessionRegistry {
 			throw new ToolError(`Vibe session "${record.id}" no longer resolves to this parent session.`);
 		}
 
-		if (record.turn) {
+		if (record.turn || record.queuedTurn) {
 			const live = registered?.session;
-			// Steer only into the run this turn drives; a settling turn is waiting out a continuation.
-			if (live?.isStreaming && !record.turn.settling) {
+			// Steer only into the run this turn drives; never jump ahead of a queued follow-up.
+			if (record.turn && live?.isStreaming && !record.turn.settling) {
 				await live.steer(message, undefined, { attribution: "agent" });
 				record.lastActivityAt = Date.now();
 				return { id: record.id, mode: "steered" };
 			}
 			record.queue.push(message);
 			record.lastActivityAt = Date.now();
+			record.queuedTurn?.tryStart();
 			return { id: record.id, mode: "queued" };
 		}
 
@@ -1121,20 +1166,24 @@ export class VibeSessionRegistry {
 	): Promise<VibeWaitOutcome> {
 		const scope = this.ownerScope(session);
 		const manager = this.#manager(session);
-		// Named sessions are watched regardless of state (a just-settled turn is
-		// reported from its retained job); the no-args form watches every
-		// session with a turn actually in flight.
+		// Named sessions can report a retained result when idle; the no-args
+		// form watches only sessions with active or queued work.
 		const watched = args.sessions?.length
 			? args.sessions.map(id => this.#record(scope, id))
-			: [...this.#records.values()].filter(record => matchesScope(record, scope) && record.turn !== undefined);
+			: [...this.#records.values()].filter(
+					record => matchesScope(record, scope) && (record.turn || record.queuedTurn),
+				);
 
-		// Snapshot each watched turn's job at entry: #finishTurn installs a
-		// queued follow-up turn inside the settling job's callback (before that
-		// job's promise resolves), so re-reading record.turn after the race
-		// would inspect the *next* running job and silently drop the settled
-		// result — whose async delivery watchJobs is suppressing on our behalf.
+		// Snapshot each watched job at entry: a queued follow-up may start as
+		// soon as this job settles. Re-reading record.turn after the race would
+		// drop the watched result whose async delivery we temporarily suppressed.
 		const snapshots: Array<{ record: VibeRecord; jobId: string }> = [];
+		const queuedTurns: Array<{ record: VibeRecord; turn: NonNullable<VibeRecord["queuedTurn"]> }> = [];
 		for (const record of watched) {
+			if (!record.turn && record.queuedTurn) {
+				queuedTurns.push({ record, turn: record.queuedTurn });
+				continue;
+			}
 			const jobId = record.turn?.jobId ?? record.lastJobId;
 			if (jobId) snapshots.push({ record, jobId });
 		}
@@ -1161,7 +1210,7 @@ export class VibeSessionRegistry {
 		}
 
 		let waitEndedByTimeout = false;
-		if (runningTurns.length > 0 && collectSettled().length === 0) {
+		if ((runningTurns.length > 0 || queuedTurns.length > 0) && collectSettled().length === 0) {
 			let timeoutMs = args.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
 			if (args.timeoutMs === undefined && args.sessions?.length) {
 				const maxTimeoutSeconds = cfgToolsMaxTimeout.get(session.settings);
@@ -1178,6 +1227,27 @@ export class VibeSessionRegistry {
 				...runningTurns.map(({ job }) => job.promise.then(() => "settled" as const)),
 				timeoutPromise,
 			];
+			let awaitingAdmission = queuedTurns.length;
+			const queuedCleanups = queuedTurns.map(({ record, turn }) => {
+				const settled = Promise.withResolvers<"settled">();
+				const listener = (jobId?: string) => {
+					awaitingAdmission--;
+					const job = jobId ? manager.getJob(jobId) : undefined;
+					if (!job) {
+						settled.resolve("settled");
+						return;
+					}
+					snapshots.push({ record, jobId: job.id });
+					runningTurns.push({ record, job });
+					watchedJobIds.push(job.id);
+					manager.watchJobs([job.id]);
+					settled.resolve(job.promise.then(() => "settled" as const));
+				};
+				const waiters = (turn.waiters ??= new Set());
+				waiters.add(listener);
+				racePromises.push(settled.promise);
+				return () => waiters.delete(listener);
+			});
 			let abortCleanup: (() => void) | undefined;
 			if (args.signal) {
 				const { promise: abortPromise, resolve: abortResolve } = Promise.withResolvers<"aborted">();
@@ -1201,6 +1271,8 @@ export class VibeSessionRegistry {
 						toolCallId,
 						() =>
 							!args.signal?.aborted &&
+							awaitingAdmission === 0 &&
+							runningTurns.length > 0 &&
 							runningTurns.every(
 								({ record, job }) =>
 									record.turn?.jobId === job.id &&
@@ -1212,6 +1284,7 @@ export class VibeSessionRegistry {
 				waitEndedByTimeout = (await Promise.race(racePromises)) === "timeout";
 			} finally {
 				if (toolCallId !== undefined) waits?.delete(toolCallId);
+				for (const cleanup of queuedCleanups) cleanup();
 				manager.unwatchJobs(watchedJobIds);
 				clearTimeout(timeoutHandle);
 				abortCleanup?.();
@@ -1222,7 +1295,7 @@ export class VibeSessionRegistry {
 		manager.consumeJobResults(settled.map(entry => entry.jobId));
 		// Current in-flight state, independent of the snapshot: a session whose
 		// watched turn settled may already be mid queued follow-up.
-		const stillRunning = watched.filter(record => record.turn !== undefined).map(record => record.id);
+		const stillRunning = watched.filter(record => record.turn || record.queuedTurn).map(record => record.id);
 		return { settled, stillRunning, timedOut: waitEndedByTimeout && settled.length === 0 };
 	}
 
@@ -1236,7 +1309,7 @@ export class VibeSessionRegistry {
 		}));
 		for (const { record } of teardown) {
 			record.suspended = true;
-			record.queue.length = 0;
+			this.#clearQueuedTurn(record);
 			record.state = "dead";
 			record.lastActivityAt = Date.now();
 			record.lastActivity = "suspended for parent-session switch";
@@ -1432,7 +1505,7 @@ export class VibeSessionRegistry {
 			}
 		}
 		record.killed = true;
-		record.queue.length = 0;
+		this.#clearQueuedTurn(record);
 		let cancelledTurn = false;
 		if (record.turn && manager) {
 			const job = manager.getJob(record.turn.jobId);
@@ -1558,13 +1631,15 @@ export class VibeSessionRegistry {
 		// Same exact-name pool task dispatch and persisted revival apply, so a
 		// worker is restricted from its first turn, not only after a revive.
 		const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(session.settings));
-		const { documentResearch } = record;
+		const { documentWorker } = record;
+		const documentResearch = documentWorker === "research";
+		const documentReview = documentWorker === "review";
 		const researchMCP = documentResearch ? await session.researchMCP?.() : undefined;
 		return {
 			cwd: session.cwd,
 			piMode: session.piMode,
 			costGate: session.costGate,
-			agent: record.agent,
+			agent: documentReview ? getBundledSolutionReviewer() : record.agent,
 			task: message,
 			assignment: message,
 			description: `vibe ${record.cli} session`,
@@ -1581,10 +1656,12 @@ export class VibeSessionRegistry {
 			sessionStorage: record.sessionStorage,
 			persistArtifacts: Boolean(sessionFile),
 			artifactsDir,
-			enableLsp: !documentResearch && (session.enableLsp ?? true),
+			enableLsp: documentWorker === undefined && (session.enableLsp ?? true),
 			...(documentResearch
 				? { restrictToolNames: true, allowReadOnlyMCP: true, enableMCP: researchMCP ? true : session.enableMCP }
-				: undefined),
+				: documentReview
+					? { restrictToolNames: true, enableMCP: false }
+					: undefined),
 			signal,
 			eventBus: session.eventBus,
 			subagentEventBus: session.subagentEventBus,
@@ -1635,6 +1712,7 @@ export class VibeSessionRegistry {
 		message: string,
 		launch?: AgentLaunch,
 	): string {
+		this.#assertTurnAdmission(record);
 		const turnIndex = record.turnCount + 1;
 		const turn: VibeTurn = {
 			jobId: "",
@@ -1685,29 +1763,39 @@ export class VibeSessionRegistry {
 					if (record.childSessionFile && !turnStartedPersisted) {
 						throw new ToolError(`Vibe session "${record.id}" changed parent scope before its turn started.`);
 					}
-					const result = launch
-						? await runSubprocess({
-								...(await this.#buildSpawnOptions(session, record, message, signal, onProgress)),
-								launchReservation: launch.token,
-								onCleanupDeferred: completion => {
-									pendingCleanup = completion;
-									this.#trackWorkerTeardown(record, completion);
-								},
-							})
-						: await runSubagentFollowUpTurn({
-								id: record.id,
-								agent: record.agent,
-								message,
-								description: `vibe ${record.cli} session`,
-								...reviewerOutput(record),
-								...softRequestBudgetFor(record.agent, session.settings),
-								signal,
-								onProgress,
-								eventBus: session.eventBus,
-								subagentEventBus: session.subagentEventBus,
-								artifactsDir: session.getSessionFile()?.slice(0, -6),
-								completionProbe: isCompletionProbeEnabled(session.settings, session.taskDepth ?? 0),
-							});
+					const spawnOptions = launch
+						? await this.#buildSpawnOptions(session, record, message, signal, onProgress)
+						: undefined;
+					signal.throwIfAborted();
+					this.#assertTurnAdmission(record);
+					if (!launch && !this.#registeredAgent(record)) {
+						throw new ToolError(`Vibe session "${record.id}" no longer resolves to this parent session.`);
+					}
+					const result =
+						launch && spawnOptions
+							? await runSubprocess({
+									...spawnOptions,
+									launchReservation: launch.token,
+									onCleanupDeferred: completion => {
+										pendingCleanup = completion;
+										this.#trackWorkerTeardown(record, completion);
+									},
+								})
+							: await runSubagentFollowUpTurn({
+									id: record.id,
+									agent: record.agent,
+									message,
+									description: `vibe ${record.cli} session`,
+									...reviewerOutput(record),
+									...softRequestBudgetFor(record.agent, session.settings),
+									maxRuntimeMs: cfgTaskMaxRuntimeMs.get(session.settings),
+									signal,
+									onProgress,
+									eventBus: session.eventBus,
+									subagentEventBus: session.subagentEventBus,
+									artifactsDir: session.getSessionFile()?.slice(0, -6),
+									completionProbe: isCompletionProbeEnabled(session.settings, session.taskDepth ?? 0),
+								});
 					return await this.#settleTurn(session, manager, record, turn, ownJobId, turnIndex, result, signal);
 				} catch (error) {
 					if (error instanceof VibeTurnError) throw error;
@@ -1736,6 +1824,7 @@ export class VibeSessionRegistry {
 		settledJobId: string,
 		signal: AbortSignal,
 	): Promise<void> {
+		if (record.turn) record.turn.settling = true;
 		// A message injected as the run ended (a peer message, an advisor note) can leave the worker
 		// streaming a continuation; judged mid-stream, its `running` ref reads as unrecoverable (#16490).
 		const continuing = record.killed || record.suspended ? undefined : this.#registeredAgent(record);
@@ -1751,7 +1840,6 @@ export class VibeSessionRegistry {
 			});
 			try {
 				if (live.isStreaming) {
-					if (record.turn) record.turn.settling = true;
 					// Cancelled (kill, shutdown): judge the worker as it stands.
 					await untilAborted(signal, () => idle.promise).catch(() => undefined);
 				}
@@ -1760,46 +1848,75 @@ export class VibeSessionRegistry {
 				unwatch();
 			}
 		}
-		record.lastJobId = settledJobId;
-		record.turn = undefined;
-		record.live = undefined;
-		record.lastActivityAt = Date.now();
-		if (record.killed || record.suspended) {
-			record.state = "dead";
-			return;
-		}
-		// Only an idle/parked ref with this parent's exact child file is resumable.
-		const registered = this.#registeredAgent(record);
-		record.state = registered && (registered.status === "idle" || registered.status === "parked") ? "idle" : "dead";
-		if (record.state === "dead") {
-			record.terminalPersisted = await this.#appendTombstone(session, record, "unrecoverable");
-			return;
-		}
-		const settledPersisted = await this.#appendLifecycleEvent(
-			session,
-			{
-				...this.#eventBase(record),
-				action: "turn-settled",
-				turn: record.turnCount,
-			},
-			record.parentSessionFile,
-		);
-		if (record.childSessionFile && !settledPersisted) {
-			record.state = "dead";
-			return;
-		}
-		if (record.queue.length === 0) return;
-		const nextMessage = record.queue.splice(0, record.queue.length).join("\n\n");
 		try {
-			this.#registerTurnJob(session, manager, record, nextMessage);
-		} catch (error) {
-			// Leave the messages recoverable: a later vibe_send flushes again.
-			record.queue.unshift(nextMessage);
-			logger.warn("vibe: failed to start queued follow-up turn", {
-				id: record.id,
-				error: error instanceof Error ? error.message : String(error),
-			});
+			if (record.killed || record.suspended) return;
+			// Only an idle/parked ref with this parent's exact child file is resumable.
+			const registered = this.#registeredAgent(record);
+			if (!registered || (registered.status !== "idle" && registered.status !== "parked")) {
+				record.state = "dead";
+				record.terminalPersisted = await this.#appendTombstone(session, record, "unrecoverable");
+				return;
+			}
+			const settledPersisted = await this.#appendLifecycleEvent(
+				session,
+				{
+					...this.#eventBase(record),
+					action: "turn-settled",
+					turn: record.turnCount,
+				},
+				record.parentSessionFile,
+			);
+			if (record.childSessionFile && !settledPersisted) record.state = "dead";
+		} finally {
+			record.lastJobId = settledJobId;
+			record.turn = undefined;
+			record.live = undefined;
+			record.lastActivityAt = Date.now();
+			if (record.killed || record.suspended || record.state === "dead") {
+				record.state = "dead";
+				this.#clearQueuedTurn(record);
+			} else {
+				record.state = "idle";
+			}
 		}
+		if (record.queue.length > 0) this.#scheduleQueuedTurn(session, manager, record, settledJobId);
+	}
+
+	#scheduleQueuedTurn(
+		session: ToolSession,
+		manager: AsyncJobManagerApi,
+		record: VibeRecord,
+		previousJobId: string,
+	): void {
+		const key = scopeKey(record, "");
+		let starting = false;
+		const tryStart = () => {
+			if (starting || this.#exitHolds.has(key) || this.#terminatedScopes.has(key)) return;
+			// The old turn owns its slot until the job manager sets its terminal status.
+			if (manager.getJob(previousJobId)?.status === "running" || manager.atCapacity) return;
+			starting = true;
+			try {
+				const jobId = this.#registerTurnJob(session, manager, record, record.queue.join("\n\n"));
+				this.#clearQueuedTurn(record, jobId);
+			} catch (error) {
+				logger.warn("vibe: failed to start queued follow-up turn", {
+					id: record.id,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			} finally {
+				starting = false;
+			}
+		};
+		record.queuedTurn = { tryStart, unsubscribe: manager.onJobsChanged(tryStart) };
+		tryStart();
+	}
+
+	#clearQueuedTurn(record: VibeRecord, jobId?: string): void {
+		const queued = record.queuedTurn;
+		queued?.unsubscribe();
+		record.queuedTurn = undefined;
+		record.queue.length = 0;
+		for (const notify of queued?.waiters ?? []) notify(jobId);
 	}
 
 	/** Format a settled turn into the self-delivering result text (activity trace + response). */

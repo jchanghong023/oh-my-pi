@@ -68,7 +68,7 @@ export interface VibeSendOutcome {
 	/**
 	 * - `turn`: a new background turn was started (`jobId` set).
 	 * - `steered`: worker was mid-turn and streaming; delivered as steering.
-	 * - `queued`: worker was mid-turn but not steerable; drained into the next turn.
+	 * - `queued`: delivered in the next turn once the worker and a background slot are available.
 	 */
 	mode: "turn" | "steered" | "queued";
 	jobId?: string;
