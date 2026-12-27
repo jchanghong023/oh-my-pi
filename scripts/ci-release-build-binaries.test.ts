@@ -1,9 +1,12 @@
 import { expect, it } from "bun:test";
+import * as syncFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { cnbBinaryBuildArgs } from "./cnb-build";
+import { resolveLocalHostAddon } from "./host-detect";
+import { hasVersionStampSlot, stampNativeVersion } from "./stamp-native-version";
 
 const root = path.resolve(import.meta.dir, "..");
 const builder = "scripts/ci-release-build-binaries.ts";
@@ -19,7 +22,7 @@ async function dryRun(args: string[], releaseTargets = "") {
 	const plans = Array.from(stdout.matchAll(/^DRY RUN Bun\.build target=(\S+) outfile=(\S+) native=(\S+) /gm), match =>
 		match.slice(1),
 	);
-	return { exitCode, plans, stderr };
+	return { exitCode, plans, stderr, stdout };
 }
 
 const matrix = [
@@ -51,11 +54,13 @@ for (const [platform, target, binary, native] of [
 	["linux", "bun-linux-x64-baseline", "omp-linux-x64", "linux-x64:baseline"],
 	["win32", "bun-windows-x64", "omp-windows-x64.exe", "win32-x64:modern"],
 ] as const) {
-	it(`plans only the CNB ${platform} binary with its release addon ISA`, async () => {
-		expect(await dryRun(cnbBinaryBuildArgs(platform), "linux-arm64,win32-arm64")).toMatchObject({
+	it(`plans the CNB ${platform} binary with its release addon ISA and embedded viewer`, async () => {
+		const result = await dryRun(cnbBinaryBuildArgs(platform), "linux-arm64,win32-arm64");
+		expect(result).toMatchObject({
 			exitCode: 0,
 			plans: [[target, `packages/coding-agent/binaries/${binary}`, native]],
 		});
+		expect(result.stdout).toContain("export-viewer=embedded");
 	});
 }
 
@@ -123,6 +128,8 @@ it.skipIf(!supportsSdk)(
 		for (const source of [
 			"scripts/pack-sdk.ts",
 			"scripts/host-detect.ts",
+			"scripts/bazel-natives.ts",
+			"scripts/stamp-native-version.ts",
 			"scripts/compile-sdk-host.ts",
 			"packages/natives/native/version-sentinel.js",
 		]) {
@@ -142,6 +149,8 @@ it.skipIf(!supportsSdk)(
 			"packages/natives/native/version-sentinel.js": null,
 			"packages/coding-agent/src/sdk-entry.ts": "export const answer = 42;\n",
 			"packages/coding-agent/test/private-fixture.txt": "tracked test fixture\n",
+			"packages/typescript-edit-benchmark/package.json": '{"name":"sdk-benchmark-fixture"}',
+			"packages/typescript-edit-benchmark/fixtures.tar.gz": "benchmark inputs\n",
 		};
 		for (const [name, content] of Object.entries(tracked)) {
 			if (content !== null) await Bun.write(work.join(name), content);
@@ -162,12 +171,28 @@ it.skipIf(!supportsSdk)(
 		);
 		const commit = await run("git", "rev-parse", "HEAD");
 
-		const canonical = `pi_natives.${process.platform}-x64.node`;
+		const canonical = resolveLocalHostAddon(process).filename;
 		const variant = process.platform === "win32" ? "modern" : "baseline";
-		const addon = "PI_NATIVES_VERSION_STAMP:3.4.5".padEnd(64, "\0");
-		await Bun.write(work.join("release-native", `pi_natives.${process.platform}-x64-${variant}.node`), addon);
+		const addonPath = work.join("release-native", `pi_natives.${process.platform}-x64-${variant}.node`);
+		await Bun.write(addonPath, "PI_NATIVES_VERSION_STAMP:3.4.5".padEnd(64, "\0"));
 		const zip = work.join("output", "sdk.zip");
-		const stdout = await run(process.execPath, "--no-install", "scripts/pack-sdk.ts", zip);
+		const pack = () => run(process.execPath, "--no-install", "scripts/pack-sdk.ts", zip);
+
+		const source = "packages/coding-agent/src/sdk-entry.ts";
+		await Bun.write(work.join(source), "export const answer = 99;\n");
+		await expect(pack()).rejects.toThrow("SDK source has staged or unstaged changes");
+		await run("git", "add", "--", source);
+		await expect(pack()).rejects.toThrow("SDK source has staged or unstaged changes");
+		await Bun.write(work.join(source), tracked[source]);
+		await run("git", "add", "--", source);
+		await expect(pack()).rejects.toThrow("cannot be loaded on this host");
+		expect(await Bun.file(zip).exists()).toBe(false);
+
+		const hostPath = path.join(root, "packages/natives/native", canonical);
+		if (!syncFs.existsSync(hostPath) || !hasVersionStampSlot(await Bun.file(hostPath).bytes())) return;
+		await fs.copyFile(hostPath, addonPath);
+		await stampNativeVersion(addonPath, "3.4.5");
+		const stdout = await pack();
 		expect(stdout).toContain(`SHA-256: ${Bun.SHA256.hash(await Bun.file(zip).bytes(), "hex")}`);
 
 		const unpacked = work.join("unpacked");
@@ -188,7 +213,14 @@ it.skipIf(!supportsSdk)(
 			arch: "x64",
 			addons: [canonical],
 		});
-		expect(await Bun.file(path.join(unpacked, "packages/natives/native", canonical)).text()).toBe(addon);
+		expect(await Bun.file(path.join(unpacked, "packages/natives/native", canonical)).exists()).toBe(true);
+		expect(await Bun.file(path.join(unpacked, "scripts/compile-sdk-host.ts")).exists()).toBe(false);
+		expect(await Bun.file(path.join(unpacked, "packages/typescript-edit-benchmark/fixtures.tar.gz")).exists()).toBe(
+			false,
+		);
+		expect(await Bun.file(path.join(unpacked, "packages/typescript-edit-benchmark/package.json")).exists()).toBe(
+			true,
+		);
 		expect(await Bun.file(path.join(unpacked, "packages/coding-agent/src/sdk-entry.ts")).text()).toBe(
 			"export const answer = 42;\n",
 		);
@@ -197,6 +229,7 @@ it.skipIf(!supportsSdk)(
 			false,
 		);
 	},
+	12_000,
 );
 
 for (const [label, wrongVersion, diagnostic] of [

@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- 本地重建原生组件时，只有新文件通过加载和版本检查后才清理原恢复副本。
 - Windows 启动不再额外创建一组按逻辑处理器数量分配的异步调度线程，降低多开时的内存提交压力。
 - On Linux intranet, grammar installation and loading agree on the persistent fallback when either native or grammar cache directories in shared memory are unavailable.
 - On Windows, direnv preserves separate PATH entries and drive letters when adding or removing directories.

@@ -468,12 +468,14 @@ async function buildLocalHostAddon(host: HostInfo, destDir: string): Promise<voi
 
 	const filename = resolveLocalHostAddon(host).filename;
 	const builtPath = path.join(repoRoot, "packages/natives/native", filename);
-	if (path.dirname(builtPath) !== destDir) {
+	const destPath = path.join(destDir, filename);
+	if (builtPath !== destPath) {
+		const version = await nativesPackageVersion();
 		await fs.mkdir(destDir, { recursive: true });
-		await installAddon(builtPath, path.join(destDir, filename), await nativesPackageVersion(), false);
+		await installAddon(builtPath, destPath, version, false);
+		await verifyHostAddonLoads(destPath, undefined, version);
 	}
-	console.log(`installed ${filename} → ${path.join(destDir, filename)}`);
-	await verifyHostAddonLoads(path.join(destDir, filename), undefined, await nativesPackageVersion());
+	console.log(`installed ${filename} → ${destPath}`);
 }
 
 async function main(): Promise<void> {

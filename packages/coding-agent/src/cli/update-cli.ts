@@ -31,6 +31,7 @@ import {
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { acquireFileLock, type FileLockHandle, tryAcquireFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { interceptSigint } from "@oh-my-pi/pi-utils/postmortem";
+import { windowsSystemProgram } from "@oh-my-pi/pi-utils/windows-system-program";
 import { $ } from "bun";
 import { Settings, settings } from "../config/settings";
 import {
@@ -39,7 +40,6 @@ import {
 	unsupportedProxyMessage,
 	withTimeoutSignal,
 } from "../utils/fetch-timeout";
-import { windowsSystemProgram } from "../utils/windows-system-program";
 import {
 	BUILD_DOWNLOAD_TIMEOUT_MS,
 	type BuildAnswer,
@@ -53,10 +53,11 @@ import {
 import {
 	type CnbReleaseInfo,
 	cnbBinaryNameForHost,
+	cnbBuildDownload,
 	fetchCnbReleaseInfo,
 	formatCnbPublishedTime,
-	resolveCnbBuild,
 } from "./cnb-release";
+import { CNB_RELEASE_PLATFORMS } from "./cnb-release-contract";
 import { managedInstallName } from "./managed-install";
 import {
 	DEFAULT_NPM_REGISTRY,
@@ -1552,8 +1553,7 @@ function isBackupImage(name: string, launcher: string): boolean {
 
 /**
  * A downloaded standalone target may have a different name from `omp.exe`.
- * Include both launchers, their backups, and the installer's aside and
- * retained candidate images.
+ * Also include the published launcher name and the installer's recovery images.
  */
 function isInstallOmpImage(executablePath: string, targetName: string): boolean {
 	const name = path.basename(executablePath).toLowerCase();
@@ -1561,6 +1561,7 @@ function isInstallOmpImage(executablePath: string, targetName: string): boolean 
 	return (
 		name === target ||
 		name === "omp.exe" ||
+		name === CNB_RELEASE_PLATFORMS.win32.binary ||
 		/^\.omp\.(?:old|tmp\.\d+)\.[0-9a-f]{32}\.exe$/.test(name) ||
 		isBackupImage(name, target) ||
 		(target !== "omp.exe" && isBackupImage(name, "omp.exe"))
@@ -1839,13 +1840,13 @@ function replacementProcessChecks(targetPath: string, steps = defaultForceTermin
 			console.log(chalk.yellow(`Could not move ${source} to ${destination}: ${detail}`));
 			if (windows) {
 				logger.warn("Binary replacement failed before retry", { source, destination, error: detail });
+				await reportBlockedMove(error, source, destination, signal);
 				const processes = await list();
 				if (processes.length > 0) {
 					await close(processes);
 					return;
 				}
 				logger.warn("No omp processes found for update retry", { targetDir });
-				await reportBlockedMove(error, source, destination, signal);
 			}
 			// Just as in the installer, retrying a move without a process to
 			// close needs manual intervention, not force-close authorization.
@@ -1935,6 +1936,7 @@ async function waitForInstallOmpExit(
 	signal?: AbortSignal,
 ): Promise<void> {
 	let stalled = false;
+	let lowestCount = processes.length;
 	for (;;) {
 		signal?.throwIfAborted();
 		try {
@@ -1947,20 +1949,24 @@ async function waitForInstallOmpExit(
 		}
 		const remaining = await list();
 		if (remaining.length === 0) return;
-		const madeProgress = processes.some(
-			proc => !remaining.some(other => other.pid === proc.pid && other.executablePath === proc.executablePath),
-		);
-		// Give a stalled stop one automatic retry, but let the user resolve a
-		// persistent failure rather than repeatedly stopping the same images.
-		if (stalled && !madeProgress) {
+		// A watchdog can restart OMP with a different PID every time. Give
+		// one automatic retry when the number of processes does not fall.
+		if (remaining.length < lowestCount) {
+			lowestCount = remaining.length;
+			stalled = false;
+		} else if (stalled) {
 			const images = remaining.map(proc => `${proc.pid}: ${proc.executablePath}`).join(", ");
 			const reason = `${APP_NAME} processes are still running in ${targetDir} (${images})`;
 			console.log(chalk.yellow(reason));
 			logger.warn("Omp processes still running after termination retries", { targetDir, processes: remaining });
 			if (!(await confirmUpdateRetry(REPLACEMENT_RETRY_QUESTION, signal))) throw new Error(reason);
+			processes = await list();
+			if (processes.length === 0) return;
+			lowestCount = processes.length;
 			stalled = false;
+			continue;
 		} else {
-			stalled = !madeProgress;
+			stalled = true;
 		}
 		processes = remaining;
 	}
@@ -3148,16 +3154,16 @@ async function checkStandaloneBuild(
 	return { source: "cnb", release: await fetchCnbReleaseInfo(binaryName) };
 }
 
-/** Resolve a candidate's asset and the fetch wrapper that keeps its signed URL private. */
-async function resolveStandaloneAnswer(
+/** Prepare the candidate's download; CNB resolves the signed URL only when fetching. */
+function standaloneBuildDownload(
 	candidate: StandaloneCandidate,
 	validateVersion?: (version: string) => void,
-): Promise<{ build: BuildAnswer; downloadOptions: BuildDownloadOptions }> {
+): { build: BuildAnswer; downloadOptions: BuildDownloadOptions } {
 	if (candidate.source === "build") {
 		validateVersion?.(candidate.build.version);
 		return { build: candidate.build, downloadOptions: {} };
 	}
-	const { build, fetchImpl } = await resolveCnbBuild(candidate.release);
+	const { build, fetchImpl } = cnbBuildDownload(candidate.release);
 	return {
 		build,
 		downloadOptions: {
@@ -3177,7 +3183,7 @@ async function installStandaloneBuild(
 	},
 	validateVersion?: (version: string) => void,
 ): Promise<string> {
-	const { build, downloadOptions } = await resolveStandaloneAnswer(candidate, validateVersion);
+	const { build, downloadOptions } = standaloneBuildDownload(candidate, validateVersion);
 	return await updateViaBinaryAt(targetPath, build, { ...options, ...downloadOptions });
 }
 
@@ -3197,8 +3203,10 @@ async function runBinaryUpdate(
 		candidate = await checkStandaloneBuild(request.channel, target?.path, request.persistChannel);
 		if (target && isCompiledBinary()) warnOnPathConflict(target.path);
 		if (candidate.source === "cnb") {
+			console.log(chalk.dim("Update source: CNB (stable releases)"));
 			offered = await announceCnbOffer(candidate.release.updatedAt, target?.path, request);
 		} else {
+			if (request.channel === "canary") console.log(chalk.dim("Current channel: canary"));
 			const currentVersion = target ? ((await reportedVersionAtPath(target.path)) ?? VERSION) : VERSION;
 			offered = announceOffer(candidate.build.version, request, currentVersion);
 		}
@@ -3283,7 +3291,7 @@ async function updateToStandaloneBinary(
 	// to a manager (the bun/npm bin-dir probes are skipped), so its path is known.
 	if (target.method !== "npm" || !target.path) throw new Error(`Could not resolve ${APP_NAME} launcher path in PATH`);
 	console.log(chalk.dim("This release ships as a standalone binary; replacing the script launcher."));
-	const { build, downloadOptions } = await resolveStandaloneAnswer(candidate, validateVersion);
+	const { build, downloadOptions } = standaloneBuildDownload(candidate, validateVersion);
 	const version = await updateViaShimTakeover(target.path, build, { onProgress, ...downloadOptions });
 	console.log(chalk.yellow(unmanaged));
 	return version;
@@ -3298,6 +3306,7 @@ async function runManagedUpdate(
 	targetError: unknown,
 	request: UpdateRequest,
 ): Promise<UpdateOutcome> {
+	if (request.channel === "canary") console.log(chalk.dim("Current channel: canary"));
 	let release: ReleaseInfo;
 	try {
 		release = await getLatestRelease({ channel: request.channel });
@@ -3379,7 +3388,6 @@ export async function runUpdateCommand(opts: UpdateOptions): Promise<UpdateOutco
 	console.log(chalk.dim(`Current version: ${VERSION}`));
 	const persistedChannel = readPersistedChannel() ?? "stable";
 	const channel = opts.channel ?? persistedChannel;
-	if (channel === "canary") console.log(chalk.dim("Current channel: canary"));
 	const request: UpdateRequest = {
 		force: opts.force,
 		check: opts.check,

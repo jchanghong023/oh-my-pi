@@ -4,14 +4,28 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { containsLegacyVersionSentinel, containsVersionStamp } from "../packages/natives/native/version-sentinel.js";
+import { verifyHostAddonLoads } from "./bazel-natives";
 import { resolveLocalHostAddon } from "./host-detect";
 
 const root = path.resolve(import.meta.dir, "..");
 const nativePath = "packages/natives/native";
 const runtimeBenchPrompts = "packages/coding-agent/src/prompts/bench/";
-
-const version = (await Bun.file(path.join(root, "packages/coding-agent/package.json")).json()) as { version: string };
-const natives = (await Bun.file(path.join(root, "packages/natives/package.json")).json()) as { version: string };
+const benchmarkWorkspace = "packages/typescript-edit-benchmark/";
+const sdkInputs = [
+	"LICENSE",
+	"README.md",
+	"bun.lock",
+	"bunfig.toml",
+	"package.json",
+	"tsconfig*.json",
+	"types",
+	"patches",
+	"packages",
+	"docs",
+	"python/robomp/web/package.json",
+	"scripts/compile-sdk-host.ts",
+	"vendor/openspec",
+];
 
 async function git(...args: string[]): Promise<string> {
 	const child = Bun.spawn(["git", ...args], { cwd: root, stdout: "pipe", stderr: "inherit" });
@@ -20,11 +34,52 @@ async function git(...args: string[]): Promise<string> {
 	return result;
 }
 
-async function pack(out: string): Promise<void> {
+function isSdkInput(name: string): boolean {
+	return (
+		!!name &&
+		// Keep the workspace manifest for frozen-lockfile installs, not its benchmark sources or fixtures.
+		(!name.startsWith(benchmarkWorkspace) || name === `${benchmarkWorkspace}package.json`) &&
+		// The CLI imports these templates at runtime; they are not repository benchmark fixtures.
+		(name.startsWith(runtimeBenchPrompts) || !/(?:^|\/)(?:bench|test|examples)\//.test(name)) &&
+		!/\.(?:test|bench|examples)\.[^/]+$/.test(name) &&
+		!name.startsWith("packages/coding-agent/scripts/bench-") &&
+		!(name.startsWith(`${nativePath}/pi_natives.`) && name.endsWith(".node"))
+	);
+}
+
+async function verifySdkSource(commit: string): Promise<void> {
+	const changed = await git(
+		"status",
+		"--porcelain=v1",
+		"-z",
+		"--untracked-files=no",
+		"--no-renames",
+		"--",
+		...sdkInputs,
+	);
+	const dirty = changed.split("\0").find(entry => isSdkInput(entry.slice(3)));
+	if (dirty || (await git("rev-parse", "HEAD")).trim() !== commit) {
+		throw new Error(
+			"SDK source has staged or unstaged changes, or HEAD changed; commit or restore SDK changes before packing.",
+		);
+	}
+}
+
+async function pack(output: string | undefined): Promise<void> {
 	const { platform, arch } = process;
-	if ((platform !== "win32" && platform !== "linux") || arch !== "x64" || !out.toLowerCase().endsWith(".zip")) {
+	if (
+		(platform !== "win32" && platform !== "linux") ||
+		arch !== "x64" ||
+		(output !== undefined && !output.toLowerCase().endsWith(".zip"))
+	) {
 		throw new Error("Usage on Windows or Linux x64: bun run pack:sdk [output.zip]");
 	}
+	const commit = (await git("rev-parse", "HEAD")).trim();
+	const [version, natives] = (await Promise.all([
+		Bun.file(path.join(root, "packages/coding-agent/package.json")).json(),
+		Bun.file(path.join(root, "packages/natives/package.json")).json(),
+	])) as [{ version: string }, { version: string }];
+	const out = path.resolve(output ?? path.join(root, "dist", `omp-sdk-${version.version}-${platform}-${arch}.zip`));
 	const releaseNativeDir = process.env.OMP_RELEASE_NATIVE_DIR;
 	const addonDir = path.resolve(root, releaseNativeDir || nativePath);
 	const local = releaseNativeDir === undefined;
@@ -38,11 +93,13 @@ async function pack(out: string): Promise<void> {
 		return [];
 	});
 	let addonBytes: Uint8Array | undefined;
+	let stamped = false;
 	let mismatched: string | undefined;
 	for (const name of expected) {
 		if (!present.includes(name)) continue;
 		const bytes = await Bun.file(path.join(addonDir, name)).bytes();
-		if (containsVersionStamp(bytes, natives.version) || containsLegacyVersionSentinel(bytes, natives.version)) {
+		stamped = containsVersionStamp(bytes, natives.version);
+		if (stamped || containsLegacyVersionSentinel(bytes, natives.version)) {
 			addonBytes = bytes;
 			break;
 		}
@@ -61,38 +118,8 @@ async function pack(out: string): Promise<void> {
 	}
 
 	// The build graph includes workspace-relative imports (browser relay and virtual modules).
-	// Use tracked source paths, not git history, ignored caches, personal settings, or installed dependencies.
-	const paths = (
-		await git(
-			"ls-files",
-			"--cached",
-			"-z",
-			"--",
-			"LICENSE",
-			"README.md",
-			"bun.lock",
-			"bunfig.toml",
-			"package.json",
-			"tsconfig*.json",
-			"types",
-			"patches",
-			"packages",
-			"docs",
-			"python/robomp/web/package.json",
-			"vendor/openspec",
-		)
-	)
-		.split("\0")
-		.filter(
-			name =>
-				name &&
-				// The CLI imports these templates at runtime; they are not repository benchmark fixtures.
-				(name.startsWith(runtimeBenchPrompts) || !/(?:^|\/)(?:bench|test|examples)\//.test(name)) &&
-				!/\.(?:test|bench|examples)\.[^/]+$/.test(name) &&
-				!name.startsWith("packages/coding-agent/scripts/bench-") &&
-				!(name.startsWith(`${nativePath}/pi_natives.`) && name.endsWith(".node")),
-		);
-	const files = [...new Set([...paths, "scripts/compile-sdk-host.ts"])];
+	await verifySdkSource(commit);
+	const files = (await git("ls-files", "--cached", "-z", "--", ...sdkInputs)).split("\0").filter(isSdkInput);
 	const stage = await fs.mkdtemp(path.join(os.tmpdir(), "omp-sdk-"));
 	const temporary = path.join(path.dirname(out), `.omp-sdk-${randomUUID()}.zip`);
 	try {
@@ -107,12 +134,15 @@ async function pack(out: string): Promise<void> {
 				files.slice(index, index + 64).map(name => fs.copyFile(path.join(root, name), path.join(stage, name))),
 			);
 		}
-		// The SDK's source loader only probes the canonical filename.
-		await Bun.write(path.join(stage, nativePath, canonical), addonBytes);
+		await verifySdkSource(commit);
+		// Verify the exact addon bytes that will ship, under the filename the SDK loader probes.
+		const stagedAddon = path.join(stage, nativePath, canonical);
+		await Bun.write(stagedAddon, addonBytes);
+		await verifyHostAddonLoads(stagedAddon, undefined, stamped ? natives.version : undefined);
 		const manifest = {
 			format: 1,
 			version: version.version,
-			commit: (await git("rev-parse", "HEAD")).trim(),
+			commit,
 			bun: Bun.version,
 			platform,
 			arch,
@@ -142,8 +172,4 @@ async function pack(out: string): Promise<void> {
 }
 
 if (process.argv.length > 3) throw new Error("Usage: bun run pack:sdk [output.zip]");
-await pack(
-	path.resolve(
-		process.argv[2] ?? path.join(root, "dist", `omp-sdk-${version.version}-${process.platform}-${process.arch}.zip`),
-	),
-);
+await pack(process.argv[2]);

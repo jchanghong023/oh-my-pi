@@ -25,13 +25,8 @@ function linuxPublishedPath(launchDir: string): string {
 	return process.execPath;
 }
 
-export function watchBinaryUpdate(signal: AbortSignal, warn: (message: string) => void): void {
+export function watchBinaryUpdate(launchDir: string, signal: AbortSignal, warn: (message: string) => void): void {
 	if (process.platform !== "linux" || !isCompanyOffline() || !isCompiledBinary() || signal.aborted) return;
-
-	// OMP can change directories on resume; the shell's PWD still names the
-	// launch directory for a relative executable or PATH entry.
-	const shellCwd = process.env.PWD;
-	const launchDir = shellCwd?.startsWith("/") ? shellCwd : process.cwd();
 	let publishedPath: string | undefined;
 	let checking = false;
 	const timer = setInterval(async () => {

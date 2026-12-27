@@ -101,17 +101,15 @@ async function runTask(taskName: RustTaskName): Promise<number> {
 		testArgs.length === 0 &&
 		Bun.env.GITHUB_ACTIONS !== "true" &&
 		Bun.env.OMP_TEST_CI !== "1";
+	const decision = taskName === "fmt:rs" ? undefined : await decideWhetherToRun();
+	const message = decision ? `${decision.run ? "Running" : "Skipping"} ${taskName}: ${decision.reason}` : undefined;
+	if (message) console.log(message);
+	if (decision?.run === false) return 0;
+
 	const log = localFullTest ? openTestLog(repoRoot, "rs") : undefined;
 	try {
+		if (log && message) log.write(`${message}\n`);
 		const cargoBinary = await resolveCargoBinary();
-		if (taskName !== "fmt:rs") {
-			const decision = await decideWhetherToRun();
-			const message = `${decision.run ? "Running" : "Skipping"} ${taskName}: ${decision.reason}`;
-			console.log(message);
-			log?.write(`${message}\n`);
-			if (!decision.run) return 0;
-		}
-
 		if (log) return await runLocalTests(cargoBinary, log);
 
 		const commands = testArgs.length > 0 ? [[...TASK_COMMANDS["test:rs"][0], ...testArgs]] : TASK_COMMANDS[taskName];

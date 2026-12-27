@@ -60,6 +60,7 @@ $bodyParseErrors = $null
 $bodyAst = [System.Management.Automation.Language.Parser]::ParseInput($hereStrings[0].Value, [ref]$tokens, [ref]$bodyParseErrors).EndBlock
 if ($bodyParseErrors.Count) { throw "install.ps1 body does not parse: $($bodyParseErrors[0].Message)" }
 $requiredFunctions = @(
+    'Clear-InstallAsides'
     'Wait-InstallTargetProcessesExit'
     'Request-InstallForceKill'
     'Invoke-InstallStepWithConfirmation'
@@ -68,6 +69,7 @@ $requiredFunctions = @(
     'Complete-InstallEnvironment'
     'Get-ExplicitConfigRoot'
     'Get-InstallFileSha256'
+    'Get-InstallTargetProcesses'
     'Install-Binary'
     'Move-InstallFile'
     'Move-InstallFileWithRetry'
@@ -96,6 +98,25 @@ $unexpected = @($loadBlock.Ast.EndBlock.Statements | Where-Object {
 })
 if ($unexpected.Count) { throw "Refusing to load non-function statements from install.ps1" }
 . $loadBlock
+
+function Test-FindsOnlyOmpImagesInInstallDirectory {
+    $BinaryName = 'omp-windows-x64.exe'
+    function Get-CimInstance {
+        param($ClassName, $Property, $ErrorAction)
+        @(
+            [pscustomobject]@{ ProcessId = 1; ExecutablePath = 'C:\omp\omp.exe' }
+            [pscustomobject]@{ ProcessId = 2; ExecutablePath = "C:\omp\$BinaryName" }
+            [pscustomobject]@{ ProcessId = 3; ExecutablePath = 'C:\omp\omp.exe.42.bak' }
+            [pscustomobject]@{ ProcessId = 4; ExecutablePath = 'C:\omp\.omp.old.0123456789abcdef0123456789abcdef.exe' }
+            [pscustomobject]@{ ProcessId = 5; ExecutablePath = 'C:\omp\.omp.tmp.123.0123456789abcdef0123456789abcdef.exe' }
+            [pscustomobject]@{ ProcessId = 6; ExecutablePath = 'C:\omp\.omp.old.notes.exe' }
+            [pscustomobject]@{ ProcessId = 7; ExecutablePath = "C:\other\$BinaryName" }
+        )
+    }
+
+    $targets = @(Get-InstallTargetProcesses -InstallDirectory 'C:\omp')
+    Assert-Equal '1,2,3,4,5' ($targets.ProcessId -join ',') 'only target-directory OMP launchers and generated artifacts are eligible to be stopped'
+}
 
 function Test-WaitExitsWhenProcessesAreGone {
     $initial = @([pscustomobject]@{ ProcessId = 10; ExecutablePath = 'C:\omp\omp.exe' })
@@ -280,14 +301,26 @@ function Test-RelativeUninstallUsesPowerShellLocation {
     function Remove-OmpPath { param($Path) Remove-Item -LiteralPath $Path }
     function Remove-UpdateLeftovers {}
     function Test-InstallPathOwnership { return $false }
-    function Clear-InstallAsides {}
+    function Uninstall-BunPackage { throw 'Standalone uninstall must not touch Bun packages' }
+    function Uninstall-NpmPackage { throw 'Standalone uninstall must not touch npm packages' }
+    function Get-Command { param($Name, $CommandType, $ErrorAction) }
+    function Remove-OmpState {}
     $oldDotNetRoot = [Environment]::CurrentDirectory
     Push-Location -LiteralPath $shellRoot
     try {
         [Environment]::CurrentDirectory = $dotNetRoot
-        Assert-True (Uninstall-Binary) 'uninstall finds the executable relative to PowerShell location'
+        $output = & { Uninstall-Omp } 6>&1 | Out-String
+        Assert-True ($output.Contains('[OK] Uninstalled omp')) 'uninstall finds the executable relative to PowerShell location'
         Assert-True (-not [IO.Directory]::Exists($shellInstall)) 'uninstall removes the now-empty target directory'
         Assert-True ([IO.Directory]::Exists($dotNetInstall)) 'uninstall leaves the .NET current directory counterpart alone'
+
+        $null = [IO.Directory]::CreateDirectory($shellInstall)
+        $recovery = Join-Path $shellInstall ('.omp.old.' + ('a' * 32) + '.exe')
+        [IO.File]::WriteAllText($recovery, 'old OMP')
+        [IO.File]::WriteAllText("$recovery.rollback", '')
+        $output = (& { Uninstall-Omp } 6>&1) -join "`n"
+        Assert-True ($output.Contains($recovery) -and -not $output.Contains('No omp install found')) 'uninstall identifies the surviving recovery executable even with no omp.exe'
+        Assert-Equal 'old OMP' ([IO.File]::ReadAllText($recovery)) 'uninstall keeps the recovery executable intact'
     } finally {
         [Environment]::CurrentDirectory = $oldDotNetRoot
         Pop-Location
@@ -314,9 +347,7 @@ function Test-UninstallKeepsLinkedState {
     $savedConfigRoot = $env:OMP_CONFIG_ROOT
     $Purge = $false
     # Load only the orchestration and state decision; no real uninstall, PATH or process calls.
-    function Uninstall-Binary { return $true }
-    function Uninstall-BunPackage { return $false }
-    function Uninstall-NpmPackage { return $false }
+    function Uninstall-Binary { return @{ Removed = $true; RecoveryImages = @() } }
     function Get-Command { param($Name, $CommandType, $ErrorAction) }
     function Test-InstallPromptAvailable { return [bool]$LinkedProfile }
     function Read-Host { param($Prompt) return 'n' }
@@ -334,10 +365,19 @@ function Test-UninstallKeepsLinkedState {
         Assert-True ($output.Contains("Kept omp's state") -and $output -notmatch 'Refusing to delete') "uninstall reports kept linked state without a deletion error ($junction)"
 
         $Purge = $true
-        $failure = ''
-        try { Remove-OmpState } catch { $failure = $_.Exception.Message }
-        Assert-True ($failure.Contains('through the linked directory')) "explicit purge rejects linked state ($junction)"
+        $output = & {
+            try { Uninstall-Omp }
+            catch { Write-Host $_.Exception.Message }
+        } 6>&1 | Out-String
+        Assert-True ($output.Contains('[OK] Uninstalled omp') -and $output.Contains('through the linked directory') -and $output.Contains('was kept')) "purge reports the binary removed and linked state kept ($junction)"
         Assert-Equal 'saved session' ([IO.File]::ReadAllText($state)) "linked state contents remain unchanged ($junction)"
+        if ($LinkedProfile) {
+            $env:USERPROFILE = $stored
+            $nested = [IO.Directory]::CreateDirectory((Join-Path $data 'work')).FullName
+            $env:OMP_CONFIG_ROOT = [string][char]0xFEFF + $nested + [char]0x00A0
+            $output = (& { Uninstall-Omp } 6>&1) -join "`n"
+            Assert-True ($output.Contains("Keeping state for custom OMP_CONFIG_ROOT: $nested")) 'purge protects an explicit nested root with JavaScript trim whitespace'
+        }
     } finally {
         $env:USERPROFILE = $savedProfile
         $env:PI_CONFIG_DIR = $savedConfigDir
@@ -361,6 +401,7 @@ function Test-MoveFailureReportsLockingProcess {
     } finally { $stream.Dispose() }
 }
 
+Test-FindsOnlyOmpImagesInInstallDirectory
 Test-WaitExitsWhenProcessesAreGone
 Test-WaitStopsOnWatchdogRestart
 Test-WaitKeepsRetryingWhileProgressIsMade

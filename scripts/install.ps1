@@ -1,14 +1,15 @@
 # OMP Coding Agent Installer for Windows
-# Requires Windows PowerShell 5.1 or PowerShell 7+ (x64 for the standalone binary).
+# Requires Windows PowerShell 5.1 or PowerShell 7+ (x64 with x86-64-v3 for the standalone binary).
 # Usage: .\scripts\install.ps1 [-Binary [-Ref <release-tag>]]
 #        .\scripts\install.ps1 -Source [-Ref <tag|commit|branch>]
 #
 # Uninstall: .\scripts\install.ps1 -Uninstall [-Purge]
-# Explicit OMP_CONFIG_ROOT directories are preserved.
+# Explicit OMP_CONFIG_ROOT directories are preserved when set in this shell.
+# -Purge deletes the entire selected state directory, including nested directories.
 #
 # -Binary installs this fork's prebuilt standalone binary from its public CNB
-# release repository `jchanghong/bin`, release `omp`; only Windows x64 is
-# supported. Set $env:PI_UPDATE_REPOSITORY = "owner/repository[@tag]" to install
+# release repository `jchanghong/bin`, release `omp`. Set
+# $env:PI_UPDATE_REPOSITORY = "owner/repository[@tag]" to install
 # from another public CNB source. The binary is verified against the SHA-256 in
 # the release metadata and must report a stable OMP version before replacement.
 # The asset's update time is preserved on disk. CNB requests use HTTPS without
@@ -51,16 +52,16 @@ function Set-InstallStage {
     $script:InstallStage = $Stage
 }
 
-# IsPathRooted alone accepts drive-relative C:foo and root-relative \foo.
-$script:InstallAbsoluteRootPattern = '^(?:[A-Za-z]:[/\\]|[/\\]{2}[^/\\]+[/\\][^/\\]+)'
-
 function Get-ExplicitConfigRoot {
     param([string]$HomeDir)
     $root = $env:OMP_CONFIG_ROOT
-    if ($root) { $root = $root.Trim() }
+    # Protect paths wrapped in JavaScript trim() whitespace, including U+FEFF,
+    # without narrowing the installer's existing whitespace protection.
+    if ($root) { $root = $root -replace '\A[\s\uFEFF]+|[\s\uFEFF]+\z', '' }
     if ($root -eq "~") { $root = $HomeDir }
     elseif ($root -match '^~[/\\]') { $root = $HomeDir + $root.Substring(1) }
-    if ($root -match $script:InstallAbsoluteRootPattern) { return $root }
+    # IsPathRooted alone accepts drive-relative C:foo and root-relative \foo.
+    if ($root -match '^(?:[A-Za-z]:[/\\]|[/\\]{2}[^/\\]+[/\\][^/\\]+)') { return $root }
 }
 
 function Get-InstallFailureFields {
@@ -881,9 +882,8 @@ function Request-InstallForceKill {
     return $approved
 }
 
-# Only processes whose actual executable image is inside the target directory
-# and named omp.exe, a retained verified download the recovery text tells users
-# to run, or a backup from either installer are in scope.
+# Match launchers (including the published asset name), retained candidates,
+# and generated backup names in the target directory.
 function Get-InstallTargetProcesses {
     param([Parameter(Mandatory = $true)][string]$InstallDirectory)
     $directory = [IO.Path]::GetFullPath($InstallDirectory)
@@ -895,7 +895,8 @@ function Get-InstallTargetProcesses {
         try { $fullImage = [IO.Path]::GetFullPath($image) } catch { continue }
         if (-not [string]::Equals([IO.Path]::GetDirectoryName($fullImage), $directory, [StringComparison]::OrdinalIgnoreCase)) { continue }
         $fileName = [IO.Path]::GetFileName($fullImage)
-        if ($fileName -ine 'omp.exe' -and $fileName -notmatch '^\.omp\.old\..+\.exe$|^omp\.exe(?:\.\d+)*\.bak$|^\.omp\.tmp\.\d+\.[0-9a-f]{32}\.exe$') { continue }
+        if ($fileName -ine 'omp.exe' -and $fileName -ine $BinaryName -and
+            $fileName -notmatch '^omp\.exe(?:\.\d+)*\.bak$|^\.omp\.(?:old|tmp\.\d+)\.[0-9a-f]{32}\.exe$') { continue }
         try {
             $found += [pscustomobject]@{
                 ProcessId = [int]$info.ProcessId
@@ -1095,7 +1096,7 @@ function Move-InstallFileWithRetry {
 }
 
 function Clear-InstallAsides {
-    param([string]$CommittedGuard)
+    param([string]$CommittedGuard, [switch]$ReportRecovery)
 
     Set-InstallStage "aside_cleanup"
     $cleanupErrors = @()
@@ -1114,6 +1115,8 @@ function Clear-InstallAsides {
             try {
                 if (-not (Test-Path -LiteralPath "$($_.FullName).rollback" -ErrorAction Stop)) {
                     Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue -ErrorVariable +cleanupErrors
+                } elseif ($ReportRecovery) {
+                    $_.FullName
                 }
             } catch { $cleanupErrors += $_ }
         }
@@ -1161,6 +1164,7 @@ function Install-Binary {
     }
     $refPath = [Uri]::EscapeDataString($ReleaseTag)
     $releaseIdentity = "$ReleaseBase/tags/$refPath"
+    Write-Host "The Windows standalone build requires x86-64-v3 (including AVX2). If your CPU or VM does not support it, cancel and use -Source instead."
     Set-InstallStage "release_metadata"
     Write-Host "Fetching CNB release $ReleaseTag..."
     try {
@@ -1532,7 +1536,7 @@ function Remove-EmptyInstallDirectory {
 
 # Remove the binary this script installs. The installer also creates
 # $InstallDir and adds it to the user PATH; undo both only when the current
-# Windows account recorded ownership. Returns whether omp.exe was there.
+# Windows account recorded ownership. Report removed and recoverable files separately.
 function Uninstall-Binary {
     $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
     $exe = Join-Path $InstallDir "omp.exe"
@@ -1543,6 +1547,7 @@ function Uninstall-Binary {
     $lockPath = Join-Path $InstallDir ".omp.install.lock"
     $lockHandle = Enter-UninstallLock $InstallDir
     $lockRemoved = $true
+    $recoveryImages = @()
     try {
         $found = Test-Path -LiteralPath $exe
         if ($found) {
@@ -1553,7 +1558,7 @@ function Uninstall-Binary {
         # No credential (legacy install or PATH added by hand) means keep PATH.
         $pathOwned = Test-InstallPathOwnership $InstallDir
         if (Test-Path -LiteralPath $InstallDir -PathType Container) {
-            Clear-InstallAsides
+            $recoveryImages = @(Clear-InstallAsides -ReportRecovery)
         }
         if ($lockHandle) {
             if ($lockHandle.Length -ne 0) {
@@ -1587,7 +1592,7 @@ function Uninstall-Binary {
             Exit-InstallPathGuard $guard
         }
     }
-    return $found
+    return @{ Removed = $found; RecoveryImages = $recoveryImages }
 }
 
 # Remove the bun global package (what -Source installs). Returns whether it
@@ -1666,6 +1671,7 @@ function Remove-OmpState {
             Write-Host "omp's state is stored in $stateRoot"
             Write-Host "It holds your sessions, settings, credentials, caches and the git"
             Write-Host "worktrees omp created, which may contain uncommitted work."
+            Write-Host "This deletes the entire directory, including nested directories such as custom OMP_CONFIG_ROOTs."
             $answer = Read-Host "Delete it too? [y/N]"
             $confirmed = $answer -match '^(y|yes)$'
         }
@@ -1679,27 +1685,38 @@ function Remove-OmpState {
 
     for ($dir = Get-Item -LiteralPath $stateRoot -Force; $dir; $dir = $dir.Parent) {
         if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw "Refusing to delete omp's state through the linked directory $($dir.FullName)"
+            throw "Refusing to delete omp's state through the linked directory $($dir.FullName). Your state at $stateRoot was kept."
         }
     }
 
+    if ($Purge) {
+        Write-Host "Purging the entire state directory, including nested directories such as custom OMP_CONFIG_ROOTs."
+    }
     Remove-OmpPath $stateRoot
     Write-Host "[OK] Deleted omp's state" -ForegroundColor Green
 }
 
 function Uninstall-Omp {
-    $removed = Uninstall-Binary
-    if (Uninstall-BunPackage) {
-        $removed = $true
-    }
-    if (Uninstall-NpmPackage) {
-        $removed = $true
+    $binary = Uninstall-Binary
+    $removed = $binary.Removed
+    if ($removed -or $binary.RecoveryImages.Count) {
+        Write-Host "Bun and npm global packages were left untouched."
+        foreach ($image in $binary.RecoveryImages) {
+            Write-Host "[WARN] Kept a standalone OMP recovery executable and its rollback marker: $image" -ForegroundColor Yellow
+        }
+    } else {
+        if (Uninstall-BunPackage) {
+            $removed = $true
+        }
+        if (Uninstall-NpmPackage) {
+            $removed = $true
+        }
     }
 
     if ($removed) {
         Write-Host ""
         Write-Host "[OK] Uninstalled omp" -ForegroundColor Green
-    } else {
+    } elseif (-not $binary.RecoveryImages.Count) {
         Write-Host "No omp install found in $InstallDir or in bun's or npm's global packages."
     }
 

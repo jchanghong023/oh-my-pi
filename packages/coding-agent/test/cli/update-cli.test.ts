@@ -326,7 +326,6 @@ describe("runUpdateCommand version source", () => {
 		"checks only CNB metadata despite a saved Canary preference, and rejects explicit Canary",
 		async () => {
 			const ompPath = path.join(await isolatePath(), process.platform === "win32" ? "omp.exe" : "omp");
-			vi.spyOn(cfgUpdateChannel, "get").mockReturnValue("canary");
 			await Bun.write(ompPath, "#!/bin/sh\necho omp/1.0.0\n");
 			await fs.chmod(ompPath, 0o755);
 			const publishedAt = new Date("2026-10-02T00:00:00Z");
@@ -351,6 +350,7 @@ describe("runUpdateCommand version source", () => {
 					: NOT_FOUND(),
 			);
 			const logs = quiet();
+			vi.spyOn(cfgUpdateChannel, "get").mockReturnValue("canary");
 
 			const outcome = await runUpdateCommand({ force: true, check: true });
 			expect(outcome).toEqual({
@@ -358,6 +358,8 @@ describe("runUpdateCommand version source", () => {
 				updatedAt: publishedAt.toISOString(),
 			});
 			expect(urlsOf(requests)).toEqual([metadataUrl]);
+			expect(logs.join("\n")).toContain("Update source: CNB (stable releases)");
+			expect(logs.join("\n")).not.toContain("Current channel: canary");
 			expect(logs.some(line => line.includes("New binary available") || line.includes("Forcing reinstall"))).toBe(
 				true,
 			);
@@ -367,6 +369,57 @@ describe("runUpdateCommand version source", () => {
 			expect(urlsOf(requests)).toEqual([metadataUrl]);
 		},
 	);
+
+	it.skipIf(cnbHostBinary === undefined)("cancels an update while resolving the CNB download URL", async () => {
+		const dir = await isolatePath();
+		const name = process.platform === "win32" ? "omp.exe" : "omp";
+		const ompPath = path.join(dir, name);
+		const installed = exeFor("1.0.0");
+		const installedAt = new Date("2026-10-01T00:00:00Z");
+		await Bun.write(ompPath, installed);
+		await fs.chmod(ompPath, 0o755);
+		await fs.utimes(ompPath, installedAt, installedAt);
+		const logs = quiet();
+		const base = "https://cnb.cool/jchanghong/bin/-/releases";
+		const metadata = `${base}/tags/omp`;
+		const redirect = `${base}/download/omp/${cnbHostBinary}`;
+		const originalInterruptListeners = process.listeners("SIGINT");
+		const requests = stubFetch((url, init) => {
+			if (url === metadata) {
+				return Response.json({
+					tag_name: "omp",
+					assets: [
+						{
+							name: cnbHostBinary,
+							updated_at: "2026-10-02T00:00:00Z",
+							size: 10,
+							hash_algo: "sha256",
+							hash_value: "a".repeat(64),
+						},
+					],
+				});
+			}
+			if (url !== redirect) return NOT_FOUND();
+			const interrupt = process.listeners("SIGINT").find(listener => !originalInterruptListeners.includes(listener));
+			interrupt?.("SIGINT");
+			init?.signal?.throwIfAborted();
+			return new Response(null, { status: 302, headers: { Location: "https://r2.test/omp?signature=1" } });
+		});
+
+		await withEnv(
+			{
+				JCHTOOLS_UPDATE_SOURCE: "CNB",
+				PI_UPDATE_REPOSITORY: "jchanghong/bin@omp",
+				PI_PROXY: "http://proxy.test:8080",
+			},
+			() => expect(runUpdateCommand({ force: false, check: false })).rejects.toThrow("Update cancelled by Ctrl+C"),
+		);
+		expect(logs.join("\n")).toContain("New binary available");
+		expect(urlsOf(requests)).toEqual([metadata, redirect]);
+		expect(await Bun.file(ompPath).text()).toBe(installed);
+		expect((await fs.stat(ompPath)).mtime).toEqual(installedAt);
+		expect(await fs.readdir(dir)).toEqual([name]);
+	});
 
 	it.skipIf(process.platform !== "win32" || cnbHostBinary === undefined).each([
 		{ status: 200, body: "not the published file", error: "Download digest mismatch" },

@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { expect, it } from "bun:test";
+import { verifyHostAddonLoads } from "../../../scripts/bazel-natives";
 import { cleanupStaleTemps, installBinary } from "../scripts/addon-install";
 import { failureOf, useTempDirs } from "./helpers/tnatives1";
 
@@ -64,7 +65,12 @@ it("preserves recovery copies through failure and only sweeps the reinstalled va
 	await expect(fs.readFile(recoveryPath, "utf8")).resolves.toBe("previous modern addon");
 
 	await installBinary(src, dest);
+	await expect(verifyHostAddonLoads(dest)).rejects.toThrow("cannot be loaded");
+	await expect(fs.readFile(recoveryPath, "utf8")).resolves.toBe("previous modern addon");
+
+	const cleanupBackups = await installBinary(src, dest);
 	await expect(fs.readFile(dest, "utf8")).resolves.toBe("new modern addon");
+	await cleanupBackups();
 	await expect(fs.stat(recoveryPath)).rejects.toMatchObject({ code: "ENOENT" });
 	await expect(fs.readFile(otherBackup, "utf8")).resolves.toBe("baseline recovery addon");
 }, 10_000);
@@ -78,7 +84,7 @@ it("leaves recovery copies created by another build during publication", async (
 	await fs.writeFile(src, "new addon");
 	await fs.writeFile(previousBackup, "previous build's recovery addon");
 
-	await installBinary(src, dest, {
+	const cleanupBackups = await installBinary(src, dest, {
 		platform: "win32",
 		async rename(from, to) {
 			await fs.writeFile(concurrentBackup, "another build's recovery addon");
@@ -86,6 +92,7 @@ it("leaves recovery copies created by another build during publication", async (
 		},
 	});
 
+	await cleanupBackups();
 	await expect(fs.readFile(dest, "utf8")).resolves.toBe("new addon");
 	await expect(fs.stat(previousBackup)).rejects.toMatchObject({ code: "ENOENT" });
 	await expect(fs.readFile(concurrentBackup, "utf8")).resolves.toBe("another build's recovery addon");

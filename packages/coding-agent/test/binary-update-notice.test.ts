@@ -11,7 +11,7 @@ function start(signal: AbortSignal, messages: string[]) {
 	vi.spyOn(dirs, "isCompanyOffline").mockReturnValue(true);
 	vi.spyOn(env, "isCompiledBinary").mockReturnValue(true);
 	const interval = vi.spyOn(globalThis, "setInterval");
-	watchBinaryUpdate(signal, message => messages.push(message));
+	watchBinaryUpdate(process.cwd(), signal, message => messages.push(message));
 	const [tick, delay] = interval.mock.calls[0]!;
 	expect(delay).toBe(300_000);
 	return tick;
@@ -80,7 +80,7 @@ it.skipIf(process.platform !== "linux")(
 	},
 );
 
-it.skipIf(process.platform !== "linux")("detects a PATH launcher changed before the first check", async () => {
+it.skipIf(process.platform !== "linux")("checks a relative PATH launcher after chdir without PWD", async () => {
 	await using dir = await TempDir.create("omp-notice-path-");
 	const launcher = dir.join("bin", "omp");
 	const probe = dir.join("probe.ts");
@@ -97,9 +97,12 @@ globalThis.setInterval = callback => {
 	return { unref() { return this; } };
 };
 const launcher = process.argv[2];
+if (process.env.PWD !== undefined) throw new Error("Fixture inherited PWD");
 const controller = new AbortController();
+const launchDir = process.cwd();
 process.chdir("/");
-watchBinaryUpdate(controller.signal, message => console.log(message));
+watchBinaryUpdate(launchDir, controller.signal, message => console.log(message));
+await tick();
 await fs.unlink(launcher);
 await fs.symlink("/bin/sh", launcher);
 await tick();
@@ -108,16 +111,16 @@ await tick();
 controller.abort();
 `,
 	);
-	const child = Bun.spawn(["/bin/sh", "-c", 'exec omp "$@"', "sh", probe, launcher], {
+	const child = Bun.spawn(["/usr/bin/env", "-u", "PWD", "omp", probe, launcher], {
 		cwd: dir.path(),
-		env: { ...process.env, PATH: "bin", PWD: dir.path(), OMP_OFFLINE: "1", PI_COMPILED: "true" },
+		env: { ...process.env, PATH: "bin", PWD: undefined, OMP_OFFLINE: "1", PI_COMPILED: "true" },
 		stdout: "pipe",
 		stderr: "inherit",
 	});
 	const stdout = await new Response(child.stdout).text();
 	expect(await child.exited).toBe(0);
-	expect(stdout).toContain("请尽快重启");
-	expect(stdout).toContain("请暂勿退出");
+	expect(stdout.match(/请尽快重启/g)).toHaveLength(1);
+	expect(stdout.match(/请暂勿退出/g)).toHaveLength(1);
 });
 
 it.skipIf(process.platform !== "linux")("skips overlapping checks and ignores late results after exit", async () => {

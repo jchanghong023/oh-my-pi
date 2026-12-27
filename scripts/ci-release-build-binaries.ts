@@ -20,6 +20,7 @@ const entrypoint = path.join(repoRoot, "packages", "coding-agent", "src", "cli.t
 const { values: args } = parseArgs({
 	options: {
 		"dry-run": { type: "boolean" },
+		"embed-export-viewer": { type: "boolean" },
 		targets: { type: "string" },
 		"x64-variant": { type: "string" },
 	},
@@ -138,7 +139,7 @@ async function buildBinary(target: BinaryTarget): Promise<void> {
 		// Report the intended ISA; only an explicit override selects by filename suffix.
 		const variant = target.x64Variant ?? (target.arch === "x64" ? "baseline" : "default");
 		console.log(
-			`DRY RUN Bun.build target=${target.target} outfile=${target.outfile} native=${target.platform}-${target.arch}:${variant} external=${COMPILED_EXTERNAL_DEPENDENCIES.join(",")}`,
+			`DRY RUN Bun.build target=${target.target} outfile=${target.outfile} native=${target.platform}-${target.arch}:${variant} external=${COMPILED_EXTERNAL_DEPENDENCIES.join(",")} export-viewer=${args["embed-export-viewer"] ? "embedded" : "hosted"}`,
 		);
 		return;
 	}
@@ -151,6 +152,7 @@ async function buildBinary(target: BinaryTarget): Promise<void> {
 		target: target.target,
 		aot,
 		minifyIdentifiers: true,
+		embedExportViewer: args["embed-export-viewer"],
 		skipBuiltinCodesign: shouldAdhocSignDarwinBinary(target),
 	});
 	// Bun 1.3.12 emits a truncated Mach-O signature on darwin builds.

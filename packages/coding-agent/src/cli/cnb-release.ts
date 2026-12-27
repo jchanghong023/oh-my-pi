@@ -15,8 +15,8 @@ import {
 	shouldBypassProxy,
 } from "@oh-my-pi/pi-ai/utils/proxy";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { windowsSystemProgram } from "@oh-my-pi/pi-utils/windows-system-program";
 import { isTimeoutError, withTimeoutSignal } from "../utils/fetch-timeout";
-import { windowsSystemProgram } from "../utils/windows-system-program";
 import { type BuildAnswer, type Fetch, currentBuildHost, withReleaseTls } from "./build-service";
 import { CNB_DEFAULT_RELEASE, CNB_RELEASE_ARCH, CNB_RELEASE_PLATFORMS, CNB_WEB_ORIGIN } from "./cnb-release-contract";
 
@@ -40,7 +40,7 @@ export function formatCnbPublishedTime(date: Date): string {
 }
 
 /** Ask Windows for automatic proxy settings that Bun's static registry reader cannot resolve. */
-async function windowsCnbProxy(url: URL): Promise<string | undefined> {
+async function windowsCnbProxy(url: URL, signal?: AbortSignal): Promise<string | undefined> {
 	const env = Bun.env;
 	if (
 		process.platform !== "win32" ||
@@ -64,7 +64,7 @@ async function windowsCnbProxy(url: URL): Promise<string | undefined> {
 				"-Command",
 				"$url = [Uri][Console]::In.ReadToEnd(); $proxy = [Net.WebRequest]::GetSystemWebProxy(); if ($proxy -and -not $proxy.IsBypassed($url)) { $proxy.GetProxy($url).AbsoluteUri }",
 			],
-			{ stdin: Buffer.from(url.href), stdout: "pipe", stderr: "ignore", signal: AbortSignal.timeout(3000) },
+			{ stdin: Buffer.from(url.href), stdout: "pipe", stderr: "ignore", signal: withTimeoutSignal(3000, signal) },
 		);
 		const [output, exit] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
 		const route = exit === 0 ? URL.parse(output.trim()) : null;
@@ -79,7 +79,9 @@ async function windowsCnbProxy(url: URL): Promise<string | undefined> {
 async function fetchCnb(input: string | URL | Request, init?: RequestInit): Promise<Response> {
 	if (hasExplicitRequestRoute(init)) return fetch(input, init);
 	const url = input instanceof URL ? input : URL.parse(input instanceof Request ? input.url : input);
-	const proxy = url ? await windowsCnbProxy(url) : undefined;
+	const signal = init?.signal ?? undefined;
+	const proxy = url ? await windowsCnbProxy(url, signal) : undefined;
+	signal?.throwIfAborted();
 	const options = proxy ? { ...init, proxy } : init;
 	return fetch(input, options);
 }
@@ -159,14 +161,14 @@ export async function cnbBinaryNameForHost(): Promise<string | undefined> {
 	return undefined;
 }
 
-function fetchCnbEndpoint(url: string): Promise<Response> {
+function fetchCnbEndpoint(url: string, signal?: AbortSignal): Promise<Response> {
 	return fetchCnb(
 		url,
 		withReleaseTls(
 			{
 				headers: { Accept: CNB_MEDIA_TYPE },
 				redirect: "manual",
-				signal: withTimeoutSignal(METADATA_TIMEOUT_MS),
+				signal: withTimeoutSignal(METADATA_TIMEOUT_MS, signal),
 			},
 			false,
 		),
@@ -184,9 +186,10 @@ export async function fetchCnbReleaseInfo(binaryName: string): Promise<CnbReleas
 }
 
 /** Resolve the verified asset's short-lived HTTPS download URL. */
-async function resolveCnbDownloadUrl(info: CnbReleaseInfo): Promise<string> {
+async function resolveCnbDownloadUrl(info: CnbReleaseInfo, signal?: AbortSignal): Promise<string> {
 	const response = await fetchCnbEndpoint(
 		`${info.releaseUrl}/download/${encodeURIComponent(info.tag)}/${info.binaryName}`,
+		signal,
 	);
 	if (response.status !== 302) {
 		throw new Error(`CNB asset request did not return a download redirect (HTTP ${response.status}).`);
@@ -201,12 +204,12 @@ async function resolveCnbDownloadUrl(info: CnbReleaseInfo): Promise<string> {
 }
 
 /**
- * Fetch the signed asset URL for a checked build while keeping it out of
- * download errors and diagnostics; the shared downloader sees the public
- * release URL, never the short-lived signature.
+ * Resolve and fetch the signed asset under the same update cancellation scope.
+ * The shared downloader sees the public release URL, never the signature.
  */
-function cnbDownloadFetch(downloadUrl: string): Fetch {
+function cnbDownloadFetch(info: CnbReleaseInfo): Fetch {
 	return async (_input, init) => {
+		const downloadUrl = await resolveCnbDownloadUrl(info, init?.signal ?? undefined);
 		try {
 			return await fetchCnb(downloadUrl, { ...init, redirect: "error" });
 		} catch (error) {
@@ -236,7 +239,7 @@ const intranetDownloadFetch: Fetch = async (input, init) => {
 };
 
 /** Change only the payload transport; size and SHA-256 always come from CNB. */
-export async function resolveCnbBuild(info: CnbReleaseInfo): Promise<{ build: BuildAnswer; fetchImpl: Fetch }> {
+export function cnbBuildDownload(info: CnbReleaseInfo): { build: BuildAnswer; fetchImpl: Fetch } {
 	const intranet = process.platform === "win32" && process.env.JCHTOOLS_UPDATE_SOURCE !== "CNB";
 	return {
 		build: {
@@ -245,6 +248,6 @@ export async function resolveCnbBuild(info: CnbReleaseInfo): Promise<{ build: Bu
 			file: { name: info.binaryName, size: info.size, sha256: info.sha256 },
 			download: intranet ? INTRANET_BINARY_URL : info.releaseUrl,
 		},
-		fetchImpl: intranet ? intranetDownloadFetch : cnbDownloadFetch(await resolveCnbDownloadUrl(info)),
+		fetchImpl: intranet ? intranetDownloadFetch : cnbDownloadFetch(info),
 	};
 }

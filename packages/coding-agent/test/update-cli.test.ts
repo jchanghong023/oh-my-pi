@@ -13,10 +13,10 @@ import * as updateCli from "@oh-my-pi/pi-coding-agent/cli/update-cli";
 import Update from "@oh-my-pi/pi-coding-agent/commands/update";
 import { cfgUpdateChannel } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import * as windowsProgram from "@oh-my-pi/pi-coding-agent/utils/windows-system-program";
 import { $which, ptree, removeWithRetries, setAgentDir, setProjectDir } from "@oh-my-pi/pi-utils";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { type CliConfig, run as runCliCommand } from "@oh-my-pi/pi-utils/cli";
+import * as windowsProgram from "@oh-my-pi/pi-utils/windows-system-program";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import { fakeProcess, spySpawn } from "./helpers/ucodingagen14";
@@ -1574,11 +1574,11 @@ describe("update-cli binary replacement", () => {
 		expect(await Bun.file(targetPath).text()).toBe("old");
 	});
 
-	it("does not spin when the same Windows process cannot be closed", async () => {
+	it.each([false, true])("stops automatic Windows close retries (watchdog restarts: %s)", async restarts => {
 		const targetPath = path.join(await makeTempDir(), "omp.exe");
 		const processInfo = { pid: 4242, executablePath: targetPath };
 		const terminate = vi.fn(async () => {
-			throw new Error("access denied");
+			if (!restarts) throw new Error("access denied");
 		});
 		const questions = answerReplacementPrompts("n");
 		const confirm = vi.fn(async () => true);
@@ -1586,7 +1586,11 @@ describe("update-cli binary replacement", () => {
 		await withPlatform("win32", () =>
 			withUpdateTty(true, true, async () => {
 				const { result } = await swap(targetPath, "old", true, "", {
-					list: async () => (terminate.mock.calls.length < 3 ? [processInfo] : []),
+					list: async () => {
+						const attempts = terminate.mock.calls.length;
+						if (attempts >= 3) return [];
+						return [restarts ? { ...processInfo, pid: processInfo.pid + attempts } : processInfo];
+					},
 					confirm,
 					terminate,
 				});
@@ -1600,10 +1604,16 @@ describe("update-cli binary replacement", () => {
 		expect(await Bun.file(targetPath).text()).toBe("old");
 	});
 
-	it("does not close processes when the user declines after a Windows move failure", async () => {
+	it("diagnoses Windows move blockers before asking to close newly started OMP processes", async () => {
 		const targetPath = path.join(await makeTempDir(), "omp.exe");
 		const processInfo = { pid: 4242, executablePath: targetPath };
-		const confirm = vi.fn(async () => false);
+		const reportFileUsers = vi.fn(async () => {
+			console.log("Blocking program: editor.exe");
+		});
+		const confirm = vi.fn(async () => {
+			expect(logSpy).toHaveBeenCalledWith("Blocking program: editor.exe");
+			return false;
+		});
 		const terminate = vi.fn(async () => {});
 
 		await withPlatform("win32", async () => {
@@ -1613,6 +1623,7 @@ describe("update-cli binary replacement", () => {
 			});
 			const { result } = await swap(targetPath, "old", true, "", {
 				list: async () => (running ? [processInfo] : []),
+				reportFileUsers,
 				confirm,
 				terminate,
 			});
@@ -1626,6 +1637,7 @@ describe("update-cli binary replacement", () => {
 
 	it.each([
 		["omp.exe", "omp.exe", false, true],
+		["omp.exe", "omp-windows-x64.exe", true, true],
 		["omp-windows-x64.exe", "omp-windows-x64.exe", false, true],
 		["omp-windows-x64.exe", "omp-windows-x64.exe.42.bak", false, true],
 		["omp-windows-x64.exe", "OMP.EXE", true, true],

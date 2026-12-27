@@ -19,8 +19,9 @@ set -e
 #                  Source mode: a tag, commit or branch.
 #   -r <tag>       Shorthand for --ref
 #   --uninstall    Remove omp; keep state unless confirmed interactively
-#   --purge        Uninstall and delete omp's state without asking
-#                  State is preserved when OMP_CONFIG_ROOT names a directory.
+#   --purge        Uninstall and delete entire state directories, including
+#                  nested directories, without asking. State is preserved
+#                  when OMP_CONFIG_ROOT is set to a valid path in this shell.
 #
 # The standalone binary is verified against the SHA-256 in the release
 # metadata and must report a stable OMP version before replacement. The
@@ -68,7 +69,15 @@ normalize_absolute_path() (
 )
 
 explicit_config_root() {
-    configured_root="$(printf '%s' "${OMP_CONFIG_ROOT:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    # Match JavaScript's String.trim() in every locale. The octal escapes
+    # encode its non-ASCII whitespace in UTF-8, matched bytewise.
+    configured_root="$(LC_ALL=C awk 'BEGIN {
+        root = ENVIRON["OMP_CONFIG_ROOT"]
+        ws = "([\011-\015 ]|\302\240|\341\232\200|\342\200[\200-\212\250\251\257]|\342\201\237|\343\200\200|\357\273\277)"
+        sub("^" ws "+", "", root)
+        sub(ws "+$", "", root)
+        printf "%s", root
+    }')"
     case "${HOME:-}" in
         /*)
             case "$configured_root" in
@@ -568,7 +577,7 @@ installed_binary_identity() {
 }
 
 record_install_source() {
-    # A missing or stale record only costs a digest comparison on the next run.
+    # For a custom source, a missing or stale record costs a digest comparison.
     if SOURCE_RECORD_TMP="$(mktemp "${INSTALL_DIR}/.omp.source.XXXXXX")" &&
         printf '%s\n%s\n' "$RELEASE_URL" "$1" >"$SOURCE_RECORD_TMP" &&
         mv -fT -- "$SOURCE_RECORD_TMP" "${INSTALL_DIR}/.omp.install-source"; then
@@ -651,16 +660,26 @@ install_binary() {
     echo "Published binary time: ${BEIJING_TIME%T*} ${BEIJING_TIME#*T} (Beijing time, UTC+08:00)"
     already_installed=false
     if [ -f "${INSTALL_DIR}/omp" ] && [ -x "${INSTALL_DIR}/omp" ]; then
-        # Time alone cannot compare releases from an unrelated source. For
-        # an explicit ref, always match the exact attachment instead.
-        if [ -n "$REF" ] ||
-            { INSTALLED_ID="$(installed_binary_identity "${INSTALL_DIR}/omp" 2>/dev/null)" &&
-                [ "$UPDATED_EPOCH" -le "${INSTALLED_ID##*:}" ]; }; then
-            if [ -z "$REF" ] && [ -f "${INSTALL_DIR}/.omp.install-source" ] &&
-                INSTALLED_SOURCE="$(cat "${INSTALL_DIR}/.omp.install-source" 2>/dev/null)" &&
-                [ "$INSTALLED_SOURCE" = "$(printf '%s\n%s' "$RELEASE_URL" "$INSTALLED_ID")" ]; then
+        if [ -n "$REF" ]; then
+            # Selecting a release explicitly requests its exact attachment.
+            if CHECKSUM="$(file_sha256 "${INSTALL_DIR}/omp" 2>/dev/null)" && [ "$CHECKSUM" = "$EXPECTED_DIGEST" ]; then
                 already_installed=true
-            elif CHECKSUM="$(file_sha256 "${INSTALL_DIR}/omp" 2>/dev/null)" && [ "$CHECKSUM" = "$EXPECTED_DIGEST" ]; then
+            fi
+        elif INSTALLED_ID="$(installed_binary_identity "${INSTALL_DIR}/omp" 2>/dev/null)" &&
+            [ "$UPDATED_EPOCH" -le "${INSTALLED_ID##*:}" ]; then
+            # Ordinary installation never replaces a newer or same-age file.
+            # The timestamp alone does not show that the local file works.
+            if [ -z "$source_spec" ]; then
+                echo "Skipped download: the CNB attachment is not newer than ${INSTALL_DIR}/omp."
+                echo "To reinstall the selected release, run the installer with --binary --ref $RELEASE_TAG."
+                report_path_hint
+                return
+            fi
+            # For an explicitly selected source, only skip when it matches.
+            if { [ -f "${INSTALL_DIR}/.omp.install-source" ] &&
+                INSTALLED_SOURCE="$(cat "${INSTALL_DIR}/.omp.install-source" 2>/dev/null)" &&
+                [ "$INSTALLED_SOURCE" = "$(printf '%s\n%s' "$RELEASE_URL" "$INSTALLED_ID")" ]; } ||
+                { CHECKSUM="$(file_sha256 "${INSTALL_DIR}/omp" 2>/dev/null)" && [ "$CHECKSUM" = "$EXPECTED_DIGEST" ]; }; then
                 already_installed=true
             fi
         fi
@@ -1062,6 +1081,7 @@ remove_state() {
             printf '  %s\n' "$@"
             echo "It holds your sessions, settings, credentials, caches and the git"
             echo "worktrees omp created, which may contain uncommitted work."
+            echo "This deletes the entire listed directories, including nested directories such as custom OMP_CONFIG_ROOTs."
             printf 'Delete it too? [y/N] '
             read -r answer || answer=""
             case "$answer" in
@@ -1077,19 +1097,23 @@ remove_state() {
         fi
     fi
 
+    if [ -n "$PURGE" ]; then
+        echo "Purging entire state directories, including nested directories such as custom OMP_CONFIG_ROOTs."
+    fi
     for state_dir in "$@"; do
         remove_path "$state_dir"
     done
     echo "✓ Deleted omp's state"
 }
 
-# Remove what this script installs (the binary in INSTALL_DIR or the bun global
-# package), an npm global install, and, when confirmed, omp's state. Homebrew
-# installs are left to brew.
+# Remove the standalone binary in INSTALL_DIR, if present. Keep separately
+# installed packages on that path; otherwise retain package-only cleanup.
+# Homebrew installs are left to brew.
 uninstall_omp() {
     removed=""
     brewed=""
-    if [ -f "${INSTALL_DIR}/omp" ] || [ -L "${INSTALL_DIR}/omp" ]; then
+    # Package manager launchers are symlinks; let their uninstaller remove them.
+    if [ -f "${INSTALL_DIR}/omp" ] && [ ! -L "${INSTALL_DIR}/omp" ]; then
         echo "Removing ${INSTALL_DIR}/omp"
         rm -f -- "${INSTALL_DIR}/omp"
         removed=1
@@ -1098,11 +1122,15 @@ uninstall_omp() {
     if [ -f "${INSTALL_DIR}/.omp.install-source" ] || [ -L "${INSTALL_DIR}/.omp.install-source" ]; then
         rm -f -- "${INSTALL_DIR}/.omp.install-source"
     fi
-    if uninstall_bun_package; then
-        removed=1
-    fi
-    if uninstall_npm_package; then
-        removed=1
+    if [ -n "$removed" ]; then
+        echo "Bun and npm global packages were left untouched."
+    else
+        if uninstall_bun_package; then
+            removed=1
+        fi
+        if uninstall_npm_package; then
+            removed=1
+        fi
     fi
     if command -v brew >/dev/null 2>&1 && brew list --formula omp >/dev/null 2>&1; then
         brewed=1

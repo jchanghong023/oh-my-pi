@@ -1150,6 +1150,20 @@ async function runTestCommandsInParallel(
 			`--parallel=${fileWidths.join("/") || "n/a"} per chunk.`,
 	);
 
+	let logFailed = false;
+	function writeTsLog(text: string): boolean {
+		if (logFailed) return false;
+		try {
+			log?.write(text);
+			return true;
+		} catch (error) {
+			logFailed = true;
+			process.exitCode = 1;
+			console.error(`Cannot write .tmp/test-ts.log; skipping remaining TypeScript batches: ${error}`);
+			return false;
+		}
+	}
+
 	// Incremental, cancellable drain into a mutable sink, so a watchdog-killed
 	// chunk still reports whatever the child managed to print before it wedged.
 	function drainInto(
@@ -1245,8 +1259,8 @@ async function runTestCommandsInParallel(
 				return;
 			}
 			const renderedCommand = testCommand.command.map(shellQuote).join(" ");
-			const chunkLog = testCommand.rust ? undefined : log;
-			chunkLog?.write(`\n==> ${testCommand.label}\n$ ${renderedCommand}\n`);
+			const logTypeScript = !testCommand.rust && log;
+			if (logTypeScript && !writeTsLog(`\n==> ${testCommand.label}\n$ ${renderedCommand}\n`)) continue;
 			const junitPath = path.join(junitDir, `${dispatched++}.xml`);
 			const startedAt = performance.now();
 			let attempt = 1;
@@ -1254,9 +1268,9 @@ async function runTestCommandsInParallel(
 			// Bun-crash retry: a 128+signal exit means the runtime died (GC
 			// segfault/abort), not that tests failed — rerun in a fresh heap.
 			while (!result.timedOut && BUN_CRASH_EXITS[result.exitCode] && attempt < MAX_CHUNK_ATTEMPTS) {
+				const retry = `↻ ${testCommand.label} — bun crashed (exit ${result.exitCode}); retrying (attempt ${attempt + 1}/${MAX_CHUNK_ATTEMPTS})\n`;
+				if (logTypeScript && !writeTsLog(retry)) break;
 				attempt += 1;
-				const retry = `↻ ${testCommand.label} — bun crashed (exit ${result.exitCode}); retrying (attempt ${attempt}/${MAX_CHUNK_ATTEMPTS})\n`;
-				chunkLog?.write(retry);
 				process.stdout.write(style.dim(retry));
 				result = await runAttempt(testCommand, junitPath);
 			}
@@ -1275,11 +1289,13 @@ async function runTestCommandsInParallel(
 			};
 			const failed = result.exitCode !== 0 || result.timedOut;
 			if (result.timedOut) {
-				if (chunkLog) chunkLog.write(outcome.output);
+				if (logTypeScript) writeTsLog(outcome.output);
 				// Rust owns a separate log; the parent watchdog cannot write through the killed child.
 				else if (log) process.stderr.write(outcome.output);
 			}
-			chunkLog?.write(`[${testCommand.label}] ${failed ? `FAILED (exit ${result.exitCode})` : "passed"}\n`);
+			if (logTypeScript) {
+				writeTsLog(`[${testCommand.label}] ${failed ? `FAILED (exit ${result.exitCode})` : "passed"}\n`);
+			}
 			if (quiet || log) {
 				let msg = `${formatProgressLine(outcome)}\n`;
 				if (failed && !log) {
@@ -1306,7 +1322,7 @@ async function runTestCommandsInParallel(
 		// including when another worker could not start its child.
 		const failed = (await Promise.allSettled(workers)).find(result => result.status === "rejected");
 		if (failed) {
-			log.write(`${failed.reason}\n`);
+			writeTsLog(`${failed.reason}\n`);
 			throw failed.reason;
 		}
 	} else {
@@ -1319,7 +1335,7 @@ async function runTestCommandsInParallel(
 	if (log) {
 		const tsCount = commands.length - Number(commands.some(command => command.rust));
 		const tsFailures = failures - Number(rustFailed);
-		log.write(
+		writeTsLog(
 			stripVTControlCharacters(
 				`${slowTests}${formatSummaryFooter(tsCount - tsFailures, tsFailures, totalSeconds)}\n`,
 			),
@@ -1327,7 +1343,7 @@ async function runTestCommandsInParallel(
 	}
 
 	if (quiet || log) {
-		process.stdout.write(`${formatSummaryFooter(commands.length - failures, failures, totalSeconds)}\n`);
+		process.stdout.write(`${formatSummaryFooter(completed - failures, failures, totalSeconds)}\n`);
 	} else if (failures > 0) {
 		process.stdout.write(style.bold(style.red(`\n${failures} of ${commands.length} test chunk(s) FAILED\n`)));
 	}

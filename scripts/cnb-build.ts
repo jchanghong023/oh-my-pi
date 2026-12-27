@@ -16,6 +16,7 @@ export function cnbBinaryBuildArgs(platform: keyof typeof CNB_RELEASE_PLATFORMS)
 		"scripts/ci-release-build-binaries.ts",
 		"--targets",
 		CNB_RELEASE_PLATFORMS[platform].target,
+		"--embed-export-viewer",
 		"--x64-variant",
 		platform === "linux" ? "baseline" : "modern",
 	];

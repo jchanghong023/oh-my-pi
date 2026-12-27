@@ -101,7 +101,12 @@ async function findOldBackups(dest: string): Promise<string[]> {
 	return backups;
 }
 
-export async function installBinary(src: string, dest: string, host: AddonInstallHost = localHost): Promise<void> {
+/** Returns cleanup for this replacement. Invoke it only after the installed addon passes verification. */
+export async function installBinary(
+	src: string,
+	dest: string,
+	host: AddonInstallHost = localHost,
+): Promise<() => Promise<void>> {
 	const tempPath = `${dest}.tmp.${process.pid}`;
 	await fs.copyFile(src, tempPath);
 
@@ -118,13 +123,15 @@ export async function installBinary(src: string, dest: string, host: AddonInstal
 		throw err;
 	}
 
-	for (const backupPath of backups) {
-		await removeWithRetries(backupPath).catch(() => {});
-		// Bun may report successful removal of a mapped addon without deleting it.
-		if (await pathExists(backupPath).catch(() => true)) {
-			console.warn(
-				`Could not remove the previous addon at ${backupPath}; cleanup will retry after a successful replacement of ${dest}.`,
-			);
+	return async () => {
+		for (const backupPath of backups) {
+			await removeWithRetries(backupPath).catch(() => {});
+			// Bun may report successful removal of a mapped addon without deleting it.
+			if (await pathExists(backupPath).catch(() => true)) {
+				console.warn(
+					`Could not remove the previous addon at ${backupPath}; cleanup will retry after a successful replacement of ${dest}.`,
+				);
+			}
 		}
-	}
+	};
 }

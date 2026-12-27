@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "bun:test";
-import { fetchCnbReleaseInfo, resolveCnbBuild } from "../../src/cli/cnb-release";
+import { cnbBuildDownload, fetchCnbReleaseInfo } from "../../src/cli/cnb-release";
 import { withEnv } from "../helpers/Ucodingagen4";
 import { asGlobalFetch } from "../helpers/fetch-mock";
 
@@ -64,8 +64,8 @@ it("refuses a CNB asset redirect to unencrypted HTTP before fetching it", async 
 			if (url !== assetUrl) throw new Error(`Unexpected CNB request: ${url}`);
 			return new Response(null, { status: 302, headers: { location: "http://storage.example.test/omp" } });
 		});
-		const info = await fetchCnbReleaseInfo(binaryName);
-		await expect(resolveCnbBuild(info)).rejects.toThrow("unsafe download URL");
+		const { build, fetchImpl } = cnbBuildDownload(await fetchCnbReleaseInfo(binaryName));
+		await expect(fetchImpl(build.download)).rejects.toThrow("unsafe download URL");
 		expect(fetch.mock.calls.map(([url]) => url)).toEqual([metadataUrl, assetUrl]);
 	});
 });
@@ -79,8 +79,7 @@ it("keeps the signed CNB URL out of the build and download error", async () => {
 			if (url === signedUrl) throw new Error(`Connect failed: ${signedUrl}`);
 			throw new Error(`Unexpected CNB request: ${url}`);
 		});
-		const info = await fetchCnbReleaseInfo(binaryName);
-		const { build, fetchImpl } = await resolveCnbBuild(info);
+		const { build, fetchImpl } = cnbBuildDownload(await fetchCnbReleaseInfo(binaryName));
 		expect(build).toEqual({
 			version: "2026-12-05 05:05:06 (Beijing time, UTC+08:00)",
 			file: { name: binaryName, size: 64, sha256: "ab".repeat(32) },

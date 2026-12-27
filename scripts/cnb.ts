@@ -15,6 +15,8 @@ import {
 const root = path.resolve(import.meta.dir, "..");
 const distro = "Ubuntu-26.04";
 const wslSource = "/root/oh-my-pi";
+const UPLOAD_TIMEOUT_SECONDS = 1_800;
+const CNB_REQUEST_TIMEOUT_MS = 60_000;
 
 type Host = "Windows" | "Linux";
 type BunIdentity = { version: string; revision: string };
@@ -45,12 +47,21 @@ async function safeGit(wsl: string | undefined, host: Host, args: string[]): Pro
 	return out.trim();
 }
 
+function sourceStatus(wsl: string | undefined, host: Host): Promise<string> {
+	return safeGit(wsl, host, ["status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"]);
+}
+
+async function verifySource(wsl: string | undefined, host: Host, commit: string): Promise<void> {
+	if ((await safeGit(wsl, host, ["rev-parse", "HEAD"])) !== commit || (await sourceStatus(wsl, host)))
+		throw new Error(`${host} worktree changed during the build; refusing to publish.`);
+}
+
 async function pullHost(wsl: string | undefined, host: Host): Promise<string> {
 	const git = (...args: string[]) => safeGit(wsl, host, args);
-	const status = () => git("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none");
-	if (await status()) throw new Error(`${host} working tree is dirty; preserve local changes before publishing.`);
+	if (await sourceStatus(wsl, host))
+		throw new Error(`${host} working tree is dirty; preserve local changes before publishing.`);
 	await git("pull", "--ff-only");
-	if (await status()) throw new Error(`${host} source is not clean after Git synchronization.`);
+	if (await sourceStatus(wsl, host)) throw new Error(`${host} source is not clean after Git synchronization.`);
 	const commit = await git("rev-parse", "HEAD");
 	if (!commit) throw new Error(`${host} Git source identity is incomplete.`);
 	console.log(`${host} git pull --ff-only completed.`);
@@ -170,10 +181,19 @@ async function cnb(args: string[]): Promise<unknown> {
 	}
 	const bootstrap =
 		"const fs=require('fs');const a=JSON.parse(fs.readFileSync(0,'utf8'));process.argv=[process.execPath,a.entry,...a.args];require(a.entry)";
-	const proc = Bun.spawn([node, "-e", bootstrap], { cwd: root, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+	const proc = Bun.spawn([node, "-e", bootstrap], {
+		cwd: root,
+		stdin: "pipe",
+		stdout: "pipe",
+		stderr: "ignore",
+		timeout: CNB_REQUEST_TIMEOUT_MS,
+		killSignal: "SIGKILL",
+	});
 	proc.stdin.write(JSON.stringify({ entry, args }));
 	proc.stdin.end();
 	const [out, code] = await Promise.all([proc.stdout.text(), proc.exited]);
+	if (proc.signalCode === "SIGKILL")
+		throw new Error(`CNB ${args[1]} did not complete within ${CNB_REQUEST_TIMEOUT_MS / 1_000}s; response withheld.`);
 	return cnbResponse(args[1] ?? "command", code, out);
 }
 
@@ -196,8 +216,10 @@ async function getRelease(repo: string, tag: string, assets: readonly CnbAssetNa
 	return release;
 }
 
-async function upload(repo: string, release: Release, file: string, name: CnbAssetName, size: number): Promise<void> {
-	const started = performance.now();
+type Artifact = { file: string; name: CnbAssetName; size: number };
+type Upload = { url: URL; token: string; assetPath: string };
+
+async function prepareUpload(repo: string, release: Release, { name, size }: Artifact): Promise<Upload> {
 	const result = await cnb([
 		"releases",
 		"post-release-asset-upload-url",
@@ -224,28 +246,43 @@ async function upload(repo: string, release: Release, file: string, name: CnbAss
 		throw new Error("CNB returned invalid upload URLs.");
 	}
 	if (url.protocol !== "https:" || verify.protocol !== "https:" || verify.hostname !== "api.cnb.cool")
-		throw new Error("CNB returned unsafe upload URLs.");
+		throw new Error(`CNB returned unsafe upload URLs for ${name}.`);
 	const prefix = `/${repo}/-/releases/${release.id}/asset-upload-confirmation/`;
 	if (!verify.pathname.startsWith(prefix)) throw new Error("CNB returned an unexpected confirmation path.");
 	const remainder = verify.pathname.slice(prefix.length);
 	const split = remainder.indexOf("/");
 	if (split <= 0 || split === remainder.length - 1) throw new Error("CNB returned an incomplete confirmation path.");
-	const token = decodeURIComponent(remainder.slice(0, split));
-	const assetPath = remainder
-		.slice(split + 1)
-		.split("/")
-		.map(decodeURIComponent)
-		.join("/");
+	try {
+		const token = decodeURIComponent(remainder.slice(0, split));
+		const assetPath = remainder
+			.slice(split + 1)
+			.split("/")
+			.map(decodeURIComponent)
+			.join("/");
+		return { url, token, assetPath };
+	} catch {
+		throw new Error(`CNB returned an invalid confirmation path for ${name}.`);
+	}
+}
+
+async function upload(
+	repo: string,
+	release: Release,
+	{ file, name }: Artifact,
+	{ url, token, assetPath }: Upload,
+): Promise<void> {
+	const started = performance.now();
 	// curl reads its configuration over stdin; signed URLs never appear in argv.
 	const escape = (value: string) => `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
 	const curl = Bun.which("curl.exe");
 	if (!curl) throw new Error("curl.exe is required.");
 	const proc = Bun.spawn([curl, "--config", "-"], { stdin: "pipe", stdout: "ignore", stderr: "ignore" });
 	proc.stdin.write(
-		`silent\nshow-error\nfail\nproto = "=https"\nurl = ${escape(url.href)}\nupload-file = ${escape(file)}\n`,
+		`silent\nshow-error\nfail\nproto = "=https"\nmax-time = ${UPLOAD_TIMEOUT_SECONDS}\nurl = ${escape(url.href)}\nupload-file = ${escape(file)}\n`,
 	);
 	proc.stdin.end();
 	const code = await proc.exited;
+	if (code === 28) throw new Error(`Upload timed out for ${name} after ${UPLOAD_TIMEOUT_SECONDS}s.`);
 	if (code !== 0) throw new Error(`curl upload failed for ${name} (${code}); response withheld.`);
 	await cnb([
 		"releases",
@@ -317,7 +354,8 @@ async function main(): Promise<void> {
 		createHash("sha256").update(worktree.toLowerCase()).digest("hex").slice(0, 16),
 	);
 	await fs.mkdir(cache, { recursive: true });
-	const releasePublicationLock = acquirePublicationLock(path.join(cache, "publish.lock"));
+	const gitDir = await safeGit(wsl, "Windows", ["rev-parse", "--absolute-git-dir"]);
+	const releasePublicationLock = acquirePublicationLock(path.join(gitDir, "omp-cnb-publish.lock"));
 	let releaseLegacyLock: (() => void) | undefined;
 	let temp: string | undefined;
 	try {
@@ -383,9 +421,18 @@ async function main(): Promise<void> {
 				return { file, name, size: stat.size };
 			}),
 		);
+		const prepared = await Promise.allSettled(artifacts.map(artifact => prepareUpload(repo, release, artifact)));
+		const ready = prepared.map(result => {
+			if (result.status === "rejected") throw result.reason;
+			return result.value;
+		});
+		await Promise.all([
+			windows.value ? verifySource(wsl, "Windows", commit) : undefined,
+			wsl ? verifySource(wsl, "Linux", commit) : undefined,
+		]);
 		console.log(`Publishing ${repo} tag ${tag}, source commit ${commit}; overwriting selected attachments.`);
 		const uploads = await Promise.allSettled(
-			artifacts.map(({ file, name, size }) => upload(repo, release, file, name, size)),
+			artifacts.map((artifact, index) => upload(repo, release, artifact, ready[index]!)),
 		);
 		const confirmed = assets.filter((_, index) => uploads[index]!.status === "fulfilled");
 		const unconfirmed = assets.filter((_, index) => uploads[index]!.status === "rejected");

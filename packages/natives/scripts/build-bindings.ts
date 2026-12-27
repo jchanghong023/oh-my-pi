@@ -13,6 +13,7 @@ import * as fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import { $ } from "bun";
+import { verifyHostAddonLoads } from "../../../scripts/bazel-natives";
 import { resolveLocalHostAddon } from "../../../scripts/host-detect";
 import { stampNativeVersion } from "../../../scripts/stamp-native-version";
 import { ensureWindowsBuildTools } from "../../../scripts/windows-build-tools";
@@ -164,6 +165,7 @@ function tailSection(label: string, text: string): string {
 	return `\n--- ${label}${capped ? ` (last ${BUILD_LOG_TAIL_LINES} lines)` : ""} ---\n${shown.join("\n")}`;
 }
 
+let cleanupBackups: (() => Promise<void>) | undefined;
 try {
 	// The package declares Bun as its build runtime. Invoke napi's JavaScript
 	// entry through this Bun process instead of its `#!/usr/bin/env node` shim so
@@ -183,14 +185,15 @@ try {
 	await stampNativeVersion(builtAddonPath, version);
 	if (builtAddonPath !== canonicalAddonPath) {
 		console.log(`Normalizing native addon filename: ${path.basename(builtAddonPath)} → ${canonicalAddonFilename}`);
-		await installBinary(builtAddonPath, canonicalAddonPath);
+		cleanupBackups = await installBinary(builtAddonPath, canonicalAddonPath);
 	}
 
 	await installGeneratedBindings(buildOutputDir);
-
 	await generateEnumExports();
-
-	console.log("Bindings build complete.");
+	await verifyHostAddonLoads(canonicalAddonPath, undefined, version);
 } finally {
 	await fs.rm(buildOutputDir, { recursive: true, force: true });
 }
+
+await cleanupBackups?.();
+console.log("Bindings build complete.");
