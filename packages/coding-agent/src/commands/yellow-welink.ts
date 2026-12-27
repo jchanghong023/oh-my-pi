@@ -1,15 +1,16 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { Subprocess } from "bun";
 import { Command } from "@oh-my-pi/pi-utils/cli";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import { isFileLockHeld, tryAcquireFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { windowsSystemDirectory } from "@oh-my-pi/pi-utils/windows-system-program";
 import { yellowWeLinkHelp } from "../cli/command-help";
 import { spawnDetached } from "../subprocess/detached";
 import { resolveCliEntryCmd, workerEnvFromParent } from "../subprocess/worker-client";
 import { writeFileAtomically } from "../utils/atomic-file";
-import { windowsSystemDirectory } from "../utils/windows-system-program";
 import { parseBatchName } from "../welink/batch-name";
 import { clientPid, openHistory, TransferError, tryAcquireWeLinkLock, weLinkToolEnv } from "../welink/yellow-history";
 import { type Message, messageZip, upload } from "../welink/yellow-transfer";
@@ -56,7 +57,7 @@ export async function prepareWeLinkZip(file: string, batch: Pending, pack: () =>
 		batch.filename = filename;
 	}
 	const parsed = parseBatchName(batch.filename);
-	if (!parsed || parsed.first !== ids[0] || parsed.last !== ids[ids.length - 1])
+	if (!parsed || parsed.first !== String(ids[0]) || parsed.last !== String(ids[ids.length - 1]))
 		throw new TransferError("待发文件名与记录号不匹配");
 	const zip = path.join(path.dirname(file), batch.filename);
 	if (!(await Bun.file(zip).exists())) await writeFileAtomically(zip, await pack());
@@ -79,6 +80,29 @@ export async function readServiceStatus(file = statusFile) {
 	// A running instance holds its own lease, not the lease for a previous status file.
 	const owned = !!state && isFileLockHeld(stopFile(state.token, path.dirname(file)));
 	return { state, owned };
+}
+
+export async function withWeLinkStartup(stateDir: string, token: string, start: () => Promise<void>) {
+	const status = path.join(stateDir, "status.json");
+	const prior = await load<Status>(status);
+	await writeFileAtomically(
+		status,
+		JSON.stringify({
+			...prior,
+			token,
+			pid: process.pid,
+			phase: "正在启动",
+			pending: prior?.pending ?? 0,
+			error: undefined,
+		} satisfies Status),
+	);
+	try {
+		await start();
+	} catch (e) {
+		const state = await load<Status>(status);
+		await writeFileAtomically(status, JSON.stringify({ ...state, phase: "已停止", error: detail(e) }));
+		throw e;
+	}
 }
 
 interface ForwardHistory {
@@ -118,12 +142,17 @@ export async function runWeLinkForwarder({
 		throw new TransferError("待发消息属于其他账号或群，请恢复原账号");
 	let cursor = initialHistory.tail;
 	let quietAt = 0;
+	// New records stay durable in nextIds, but must not delay or join the recovered prefix.
+	let recovered = batch.nextIds?.length ?? 0;
+	const prior = await load<Status>(status);
 	const state: Status = {
 		token,
 		pid: process.pid,
 		phase: "运行中",
 		groupName: initialHistory.groupName,
 		pending: pendingCount(batch),
+		lastMessage: prior?.lastMessage,
+		lastUpload: prior?.lastUpload,
 	};
 	let previous = "";
 	let localError: string | undefined;
@@ -181,9 +210,12 @@ export async function runWeLinkForwarder({
 					state.lastMessage = new Date().toLocaleString();
 				}
 				if (!inFlight && !failed) {
-					if (!batch.ids.length && batch.nextIds?.length && now() >= quietAt) {
-						const ids = batch.nextIds;
-						await save({ account, group, ids, filename: batchFilename(ids) });
+					if (!batch.ids.length && batch.nextIds?.length && (recovered > 0 || now() >= quietAt)) {
+						const split = recovered > 0 && recovered < batch.nextIds.length;
+						const ids = split ? batch.nextIds.slice(0, recovered) : batch.nextIds;
+						const nextIds = split ? batch.nextIds.slice(recovered) : undefined;
+						await save({ account, group, ids, nextIds, filename: batchFilename(ids) });
+						recovered = 0;
 					}
 					if (batch.ids.length) {
 						const zip = await prepareWeLinkZip(pending, batch, () =>
@@ -275,6 +307,22 @@ async function serve(token: string, ready: string) {
 	}
 }
 
+async function waitForWeLinkStartup(proc: Subprocess, ready: string) {
+	const file = Bun.file(ready);
+	for (let i = 0; i <= 200; i++) {
+		if (await file.exists()) return file.text();
+		if (proc.exitCode !== null) {
+			if (await file.exists()) return file.text();
+			throw new TransferError("后台启动失败，请检查服务日志");
+		}
+		if (i < 200) await Bun.sleep(100);
+	}
+	proc.ref();
+	proc.kill("SIGKILL");
+	await proc.exited;
+	throw new TransferError("后台启动超时，请检查 WeLink 和 GreeneTrans");
+}
+
 async function manage(action: string | undefined) {
 	// pi-utils hashes this absolute path into a Global Windows mutex; no system file is written.
 	const machine = path.join(windowsSystemDirectory(), "omp-yellow-welink");
@@ -291,9 +339,7 @@ async function manage(action: string | undefined) {
 				const owner = tryAcquireFileLock(stopFile(worker));
 				if (!owner) throw new TransferError(busy);
 				try {
-					const state: Status = { token: worker, pid: process.pid, phase: "正在启动", pending: 0 };
-					await writeFileAtomically(statusFile, JSON.stringify(state));
-					await serve(worker, ready);
+					await withWeLinkStartup(dir, worker, () => serve(worker, ready));
 				} finally {
 					owner.release();
 				}
@@ -322,24 +368,32 @@ async function manage(action: string | undefined) {
 			workerEnvFromParent({ OMP_YELLOW_INSTANCE: token }),
 			path.join(dir, "service.log"),
 		);
-		for (let i = 0; i < 200; i++) {
-			if (await Bun.file(ready).exists()) {
-				const error = await Bun.file(ready).text();
-				await fs.rm(ready, { force: true });
-				if (error === busy) {
-					console.log(busy);
-					return;
+		let error: string;
+		try {
+			error = await waitForWeLinkStartup(proc, ready);
+		} catch (e) {
+			// Update only our failed worker's state, never a replacement's.
+			const lock = tryAcquireWeLinkLock(machine);
+			if (lock) {
+				try {
+					const state = await load<Status>(statusFile);
+					if (state?.token === token)
+						await writeFileAtomically(
+							statusFile,
+							JSON.stringify({ ...state, phase: "已停止", error: detail(e) }),
+						);
+				} finally {
+					lock.release();
 				}
-				if (error) throw new TransferError(error);
-				console.log(`已启动 PID ${proc.pid}，监听 redomp 群聊。群内所有成员的消息均会转发。\n${usage}`);
-				return;
 			}
-			if (proc.exitCode !== null && !(await Bun.file(ready).exists()))
-				throw new TransferError("后台启动失败，请检查服务日志");
-			await Bun.sleep(100);
+			throw e;
+		} finally {
+			await fs.rm(ready, { force: true });
 		}
-		await Bun.write(stopFile(token), "");
-		throw new TransferError("后台启动失败或超时，请检查 WeLink 和 GreeneTrans");
+		if (error === busy) console.log(busy);
+		else if (error) throw new TransferError(error);
+		else console.log(`已启动 PID ${proc.pid}，监听 redomp 群聊。群内所有成员的消息均会转发。\n${usage}`);
+		return;
 	}
 	if (action === "stop") {
 		if (!owned || !state) {

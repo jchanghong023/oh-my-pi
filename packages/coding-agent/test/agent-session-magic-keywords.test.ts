@@ -62,6 +62,24 @@ describe("AgentSession magic keyword settings", () => {
 		expect(noticeTypes(await promptMessages(text, toolNames))).toEqual([...expected]);
 	});
 
+	it("preserves WeLink attachment text without appending magic keyword notices", async () => {
+		const { session, promptSpy } = create(["task"], "claude-sonnet-5-5");
+		const classifier = vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.High);
+		session.setThinkingLevel(AUTO_THINKING);
+		const text = "The documentation describes the orchestrate, chillax and ultrathink shortcuts.";
+		await session.prompt(text, {
+			inputSource: "welink",
+			expandPromptTemplates: false,
+			runCommands: false,
+		});
+		const [messages] = promptSpy.mock.calls[0]!;
+		if (!Array.isArray(messages)) throw new Error("Expected the queued turn messages");
+		expect(JSON.stringify(messages.find(message => message.role === "user"))).toContain(text);
+		expect(noticeTypes(messages)).toEqual([]);
+		expect(classifier).toHaveBeenCalledTimes(1);
+		expect(session.thinkingLevel).toBe(Effort.High);
+	});
+
 	it("appends no notices when magic keywords or the matching per-keyword toggles are off", async () => {
 		const disabled = await promptMessages("please workflowz this and ultrathink through it", undefined, s =>
 			cfgMagicKeywordsEnabled.set(s, false),
@@ -152,12 +170,13 @@ describe("AgentSession magic keyword settings", () => {
 	});
 
 	it.each([
-		["takes per-message effort", "anthropic", "claude-sonnet-5-5", Effort.Low],
-		["takes configuration updates", "openai-codex", "gpt-6-astra", Effort.Low],
-		["needs a stable effort", "anthropic", "claude-sonnet-4-5", Effort.High],
+		["takes per-message effort", "anthropic", "claude-sonnet-5-5", Effort.Low, undefined],
+		["takes configuration updates", "openai-codex", "gpt-6-astra", Effort.Low, undefined],
+		["needs a stable effort", "anthropic", "claude-sonnet-4-5", Effort.High, undefined],
+		["receives literal WeLink attachments", "anthropic", "claude-sonnet-5-5", Effort.High, "welink"],
 	] as const)(
 		"a chillax steer mid-turn on a model that %s sets the next request's effort",
-		async (_label, provider, id, next) => {
+		async (_label, provider, id, next, source) => {
 			const { session, mock } = harness.create({
 				mock: { responses: [{ content: ["working"] }, { content: ["relaxed"] }] },
 				model: getBundledModel(provider, id),
@@ -168,7 +187,14 @@ describe("AgentSession magic keyword settings", () => {
 			session.agent.setOnBeforeYield(async () => {
 				if (steered) return;
 				steered = true;
-				await session.prompt("chillax, just wrap it up", { streamingBehavior: "steer" });
+				if (source) {
+					await session.sendUserMessage("The documentation describes the chillax shortcut.", {
+						deliverAs: "steer",
+						inputSource: source,
+					});
+				} else {
+					await session.prompt("chillax, just wrap it up", { streamingBehavior: "steer" });
+				}
 			});
 
 			await session.prompt("refactor the parser");

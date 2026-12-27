@@ -65,6 +65,27 @@ it("halts when takeover ends after the first reply segment", async () => {
 	expect(segments).toEqual([expect.stringMatching(/^【OMP】\nfirst /)]);
 });
 
+it("keeps a standalone command intact and skips blank segments", async () => {
+	await using tmp = await TempDir.create();
+	const received = tmp.join("received.txt");
+	const script = `
+		require("node:fs").appendFileSync(process.argv[1], JSON.stringify(process.argv.at(-1)) + "\\n");
+		console.log('{"resultCode":0}');
+	`;
+	const send = (text: string) => sendReply([process.execPath, "-e", script, received], {}, "123", text, () => true);
+	const header = "【OMP】\n";
+	const full = "a".repeat(2000 - Buffer.byteLength(header));
+	const beforeCommand = full.slice(0, -4) + "\n";
+	const command = "bun test example.test.ts";
+	await send(beforeCommand + command);
+	await send(full + "\n");
+	const segments = (await Bun.file(received).text())
+		.trimEnd()
+		.split("\n")
+		.map(line => JSON.parse(line));
+	expect(segments).toEqual([header + beforeCommand, header + command, header + full]);
+});
+
 it("accepts long WeLink successes but stops on a long rejection despite exit zero, without logging receipt data", async () => {
 	const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 	const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});

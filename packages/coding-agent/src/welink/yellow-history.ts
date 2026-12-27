@@ -2,9 +2,9 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import { isFileLockHeld, tryAcquireFileLock } from "@oh-my-pi/pi-utils/file-lock";
+import { windowsSystemProgram } from "@oh-my-pi/pi-utils/windows-system-program";
 import { CString, dlopen, JSCallback, type Pointer, ptr, read } from "bun:ffi";
 import { workerEnvFromParent } from "../subprocess/worker-client";
-import { windowsSystemProgram } from "../utils/windows-system-program";
 
 export class TransferError extends Error {}
 
@@ -120,14 +120,12 @@ export function historyReader(
 	account: string,
 	close: () => void,
 ) {
-	// In chat mode match only the latest name per group. Keep the redomp lookup unchanged.
-	const groups = query(
-		target === "redomp"
-			? "SELECT GROUPID,GROUPNAME FROM RecordTab GROUP BY GROUPID,GROUPNAME ORDER BY max(RECORD_ID) DESC"
-			: "SELECT GROUPID,GROUPNAME,max(RECORD_ID) FROM RecordTab GROUP BY GROUPID",
-	);
+	// SQLite takes GROUPNAME from the row supplying max(RECORD_ID) for each group.
+	const groups = query("SELECT GROUPID,GROUPNAME,max(RECORD_ID) FROM RecordTab GROUP BY GROUPID ORDER BY 3 DESC");
 	const matches = groups.filter(
-		([id, name]) => /^\d+$/.test(id) && name.replace(/[\s_-]/g, "").toLowerCase() === target,
+		([id, name]) =>
+			/^\d+$/.test(id) &&
+			(target === "yellowomp" ? name === target : name.replace(/[\s_-]/g, "").toLowerCase() === target),
 	);
 	if (target === "yellowomp" && matches.length > 1) throw new TransferError("找到多个 yellowomp 群，无法确定回复目标");
 	const group = matches[0]?.[0];

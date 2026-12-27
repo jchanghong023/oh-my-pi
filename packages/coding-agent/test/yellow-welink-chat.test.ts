@@ -1,4 +1,5 @@
 import { expect, it } from "bun:test";
+import type { AgentOptions } from "@oh-my-pi/pi-agent-core";
 import type { AgentSessionEventListener } from "../src/session/agent-session-events";
 import { ChatBatch, watchReplies } from "../src/welink/yellow-chat";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -22,7 +23,13 @@ it("filters reply fragments before timing the quiet window", () => {
 
 it("sends only visible progress and complete replies, never drafts or late messages from a previous session", () => {
 	let event!: AgentSessionEventListener;
+	let observe: AgentOptions["onAssistantMessageEvent"];
 	const session = {
+		agent: {
+			setAssistantMessageEventInterceptor(listener: AgentOptions["onAssistantMessageEvent"]) {
+				observe = listener;
+			},
+		},
 		committedTranscriptGeneration: 0,
 		isSessionTransitioning: false,
 		sessionManager: { getSessionId: () => "same-session" },
@@ -40,17 +47,26 @@ it("sends only visible progress and complete replies, never drafts or late messa
 		{ type: "toolCall", id: "1", name: "read", arguments: { path: "private" } },
 		{ type: "text", text: "继续验证。" },
 	);
-	event({ type: "message_end", message: progress });
+	observe!(progress, { type: "text_end", contentIndex: 0, content: "已检查。", partial: progress });
+	expect(sent).toEqual([]);
+	observe!(progress, { type: "done", reason: "toolUse", message: progress });
 	expect(sent).toEqual(["已检查。继续验证。"]);
-	event({ type: "message_end", message: { ...progress, content: progress.content.slice(1, 3) } });
-	for (const stopReason of ["error", "aborted", "length"] as const) {
-		event({ type: "message_end", message: { ...progress, stopReason } });
+	const toolOnly = { ...progress, content: progress.content.slice(1, 3) };
+	observe!(toolOnly, { type: "done", reason: "toolUse", message: toolOnly });
+	for (const reason of ["error", "aborted"] as const) {
+		const draft = { ...progress, stopReason: reason };
+		observe!(draft, { type: "error", reason, error: draft });
 	}
-	event({ type: "message_end", message: createAssistantMessage("  ") });
+	const truncated = { ...progress, stopReason: "length" as const };
+	observe!(truncated, { type: "done", reason: "length", message: truncated });
+	const blank = createAssistantMessage("  ");
+	observe!(blank, { type: "done", reason: "stop", message: blank });
 	session.committedTranscriptGeneration++;
-	event({ type: "message_end", message: createAssistantMessage("旧会话") });
+	const stale = createAssistantMessage("旧会话");
+	observe!(stale, { type: "done", reason: "stop", message: stale });
 	event({ type: "agent_start" });
 	const final = createAssistantMessage("已完成");
+	observe!(final, { type: "done", reason: "stop", message: final });
 	event({ type: "message_end", message: final });
 	event({ type: "agent_end", messages: [final] });
 	expect(sent).toEqual(["已检查。继续验证。", "已完成"]);

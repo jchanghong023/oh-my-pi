@@ -2,13 +2,13 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { type PdfMarkdownResult, pdfToMarkdown, renderPdfPage } from "@oh-my-pi/pi-natives";
 import { IMAGE_METADATA_HEADER_BYTES, parseHeifImageMimeType } from "@oh-my-pi/pi-utils";
 import { ArchiveError, openArchive } from "@oh-my-pi/pi-utils/ar";
 import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import { getAgentCacheDir, isCompanyOffline, isIntranetStorageError } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
-import type { PdfConverter } from "../markit/converters/pdf";
 import { ImageInputTooLargeError, InvalidImageDataError } from "../utils/image-input";
 import { loadHeifImageInput, loadTranscodedImageInput, parseTranscodedImageMimeType } from "../utils/image-loading";
 import { createCollector, WeLinkInboxError } from "./green-trans";
@@ -30,6 +30,7 @@ export const imageMime = new Map([
 ]);
 
 const MAX_ARCHIVE_MEMBER_BYTES = 128 * 1024 * 1024;
+const PDF_PAGE_LONG_SIDE = 874;
 
 async function loadArchiveImage(content: Uint8Array, ext: string, filename: string, dir: string, signal: AbortSignal) {
 	const detectedMimeType =
@@ -50,6 +51,41 @@ async function loadArchiveImage(content: Uint8Array, ext: string, filename: stri
 		if (error instanceof Error && /^Could not decode HEI[CF] image\./.test(error.message)) return;
 		throw error;
 	}
+}
+
+async function loadArchivePdf(
+	content: Buffer,
+	filename: string,
+	texts: string[],
+	images: ImageContent[],
+	warn: WeLinkHost["warn"],
+	signal: AbortSignal,
+) {
+	let pdf: PdfMarkdownResult;
+	try {
+		pdf = await pdfToMarkdown(content);
+	} catch (error) {
+		if (!(error instanceof Error && error.message.startsWith("PDF conversion failed:"))) throw error;
+		logger.warn("WeLink inbox skipped PDF", { stage: "pdf", code: weLinkErrorCode(error) });
+		warn("WeLink 已跳过无法解析的 PDF");
+		return;
+	}
+
+	if (pdf.markdown) texts.push(pdf.markdown);
+	let failed = false;
+	for (const page of pdf.pagesNeedingOcr) {
+		signal.throwIfAborted();
+		try {
+			const { png } = await renderPdfPage(filename, page, PDF_PAGE_LONG_SIDE);
+			images.push({ type: "image", mimeType: "image/png", data: png.toBase64() });
+		} catch (error) {
+			const code = weLinkErrorCode(error);
+			if (code !== "ERR_PDF_LOAD" && code !== "ERR_PDF_RENDER" && code !== "ERR_PDF_PAGE_RANGE") throw error;
+			logger.warn("WeLink inbox skipped PDF page", { stage: "pdf", code, page });
+			failed = true;
+		}
+	}
+	if (failed) warn("WeLink 已跳过无法转换为图片的 PDF 页面");
 }
 
 async function unpack(bytes: Uint8Array, host: WeLinkHost, signal: AbortSignal) {
@@ -84,6 +120,7 @@ async function unpack(bytes: Uint8Array, host: WeLinkHost, signal: AbortSignal) 
 			if ((await Bun.write(filename, content)) !== content.length)
 				throw Object.assign(new Error("Incomplete WeLink extraction"), { code: "EIO" });
 			if (transcode) return loadArchiveImage(content, ext, filename, temp.path(), signal);
+			if (ext === ".pdf") await loadArchivePdf(content, filename, texts, images, host.warn, signal);
 		};
 		const converted = cache ? await withCacheFallback(cache, writeEntry) : await writeEntry("");
 		signal.throwIfAborted();
@@ -94,22 +131,12 @@ async function unpack(bytes: Uint8Array, host: WeLinkHost, signal: AbortSignal) 
 				logger.warn("WeLink inbox skipped image", { stage: "image", format: ext });
 				host.warn("WeLink 已跳过无法解析的图片");
 			}
-		} else if (ext === ".pdf") {
-			try {
-				const result = await host.pdf.convert(content, { filename: entry.path });
-				texts.push(result.markdown);
-			} catch (error) {
-				if (!(error instanceof Error && error.message.startsWith("PDF conversion failed:"))) throw error;
-				logger.warn("WeLink inbox skipped PDF", { stage: "pdf", code: weLinkErrorCode(error) });
-				host.warn("WeLink 已跳过无法解析的 PDF");
-			}
-		} else texts.push(new TextDecoder().decode(content));
+		} else if (ext !== ".pdf") texts.push(new TextDecoder().decode(content));
 	}
 	return { text: texts.join("\n\n"), images };
 }
 
 export type WeLinkHost = {
-	pdf: Pick<PdfConverter, "convert">;
 	send: (message: { text: string; images: ImageContent[] }, delivered: () => void) => Promise<void>;
 	ready: () => boolean;
 	received: () => void;
@@ -121,9 +148,22 @@ export class WeLinkInbox {
 	readonly #host: WeLinkHost;
 	readonly #abort = new AbortController();
 	#downloadStage = "download";
-	readonly #collect = createCollector(stage => {
-		this.#downloadStage = stage;
-	});
+	readonly #collect = createCollector(
+		stage => {
+			this.#downloadStage = stage;
+		},
+		{
+			deleted: name => {
+				if (!this.#abort.signal.aborted) this.#db.query("DELETE FROM pending_deletes WHERE name=?").run(name);
+			},
+			listed: present => {
+				const pending = this.#db.query<{ name: string }, []>("SELECT name FROM pending_deletes").all();
+				for (const { name } of pending) {
+					if (!present.has(name)) this.#db.query("DELETE FROM pending_deletes WHERE name=?").run(name);
+				}
+			},
+		},
+	);
 	#sending = false;
 	#pendingAck?: number;
 	#receiving = false;
@@ -136,17 +176,31 @@ export class WeLinkInbox {
 		this.#db.exec(`
 			CREATE TABLE IF NOT EXISTS inbox(id INTEGER PRIMARY KEY, md5 TEXT UNIQUE, zip BLOB NOT NULL);
 			CREATE TABLE IF NOT EXISTS last_sent(id INTEGER PRIMARY KEY, md5 TEXT NOT NULL);
+			CREATE TABLE IF NOT EXISTS pending_deletes(name TEXT PRIMARY KEY, md5 TEXT NOT NULL);
 		`);
 	}
 
-	enqueue(bytes: Buffer) {
+	enqueue(bytes: Buffer, remoteName?: string) {
 		const hash = Bun.MD5.hash(bytes, "hex");
-		const result = this.#db
-			.query(
-				"INSERT OR IGNORE INTO inbox(md5,zip) SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM last_sent WHERE md5=?)",
-			)
-			.run(hash, bytes, hash);
-		if (result.changes) {
+		const insert = () =>
+			this.#db
+				.query(
+					"INSERT OR IGNORE INTO inbox(md5,zip) SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM last_sent WHERE md5=?)",
+				)
+				.run(hash, bytes, hash).changes;
+		// Commit the receipt together with the ZIP, before delivery or remote deletion can run.
+		const changes = remoteName
+			? this.#db.transaction(() => {
+					const pending = this.#db
+						.query("SELECT 1 FROM pending_deletes WHERE name=? AND md5=?")
+						.get(remoteName, hash);
+					if (pending) return 0;
+					const inserted = insert();
+					this.#db.query("INSERT OR REPLACE INTO pending_deletes VALUES (?,?)").run(remoteName, hash);
+					return inserted;
+				})()
+			: insert();
+		if (changes) {
 			this.#host.received();
 			if (this.#timer) void this.deliver();
 		}
@@ -181,7 +235,7 @@ export class WeLinkInbox {
 		if (this.#receiving || this.#abort.signal.aborted) return;
 		this.#receiving = true;
 		try {
-			await download(this.#abort.signal, bytes => this.enqueue(bytes));
+			await download(this.#abort.signal, (bytes, name) => this.enqueue(bytes, name));
 			this.#recovered("download");
 		} catch (error) {
 			this.#warnOnce("download", this.#downloadStage, error);

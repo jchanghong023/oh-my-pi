@@ -1,25 +1,43 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import * as tls from "node:tls";
-import { parseBatchName } from "./batch-name";
+import { compareRecordIds, parseBatchName } from "./batch-name";
 
 const IDLE_TIMEOUT_MS = 30_000;
 
-function batches(listing: Buffer) {
-	const files: { name: string; first: number; size: number }[] = [];
-	for (const line of listing.toString("latin1").split(/\r?\n/)) {
+function batches(listing: Buffer, present?: Set<string>) {
+	const files: { name: string; first: string; size: number }[] = [];
+	entries: for (const line of listing.toString("latin1").split(/\r?\n/)) {
 		const split = line.indexOf(" ");
 		if (split < 0) continue;
 		const name = line.slice(split + 1);
 		const batch = parseBatchName(name);
 		if (!batch) continue;
-		const facts = line.slice(0, split);
-		if (!/(?:^|;)type=file;/i.test(facts)) continue;
-		const size = Number(/(?:^|;)size=([0-9]+);/i.exec(facts)?.[1]);
-		if (!Number.isSafeInteger(size)) continue;
-		files.push({ name, first: batch.first, size });
+		// Unusable size/type facts make the entry ineligible, not absent.
+		present?.add(name);
+		if (split < 1 || line[split - 1] !== ";") continue;
+		let isFile = false;
+		let size: number | undefined;
+		for (const fact of line.slice(0, split - 1).split(";")) {
+			const separator = fact.indexOf("=");
+			switch (fact.slice(0, separator < 0 ? fact.length : separator).toLowerCase()) {
+				case "type":
+					if (separator < 0 || fact.slice(separator + 1).toLowerCase() !== "file") continue entries;
+					isFile = true;
+					break;
+				case "size": {
+					const value = fact.slice(separator + 1);
+					if (!/^[0-9]+$/.test(value)) continue entries;
+					const number = Number(value);
+					if (!Number.isSafeInteger(number) || (size !== undefined && size !== number)) continue entries;
+					size = number;
+					break;
+				}
+			}
+		}
+		if (isFile && size !== undefined) files.push({ name, first: batch.first, size });
 	}
-	return files.sort((a, b) => a.first - b.first);
+	return files.sort((a, b) => compareRecordIds(a.first, b.first));
 }
 
 export class WeLinkInboxError extends Error {
@@ -127,13 +145,16 @@ async function login(signal: AbortSignal, report: ReportStage): Promise<Session>
 }
 
 /** One collector per inbox. Its abort signal owns both the idle control socket and any active transfer. */
-export function createCollector(report: ReportStage = () => {}) {
+export function createCollector(
+	report: ReportStage = () => {},
+	cleanup?: { deleted: (name: string) => void; listed: (present: ReadonlySet<string>) => void },
+) {
 	let session: Session | undefined;
-	let previousEmpty: string | undefined;
-	return async (signal: AbortSignal, save: (bytes: Buffer) => void | Promise<void>) => {
+	let previousEmpty = new Set<string>();
+	return async (signal: AbortSignal, save: (bytes: Buffer, name?: string) => void | Promise<void>) => {
 		signal.throwIfAborted();
 		const empty = previousEmpty;
-		previousEmpty = undefined;
+		previousEmpty = new Set<string>();
 		if (!session?.control.readable || !session.control.writable) {
 			session?.control.destroy();
 			session = await login(signal, report);
@@ -169,27 +190,42 @@ export function createCollector(report: ReportStage = () => {}) {
 				data.destroy();
 			}
 		}
+		let refusedDelete: string | undefined;
 		try {
 			const listing = await transfer("MLSD");
 			if (!listing) return;
-			for (const { name, size } of batches(listing)) {
+			signal.throwIfAborted();
+			const present = cleanup && new Set<string>();
+			const files = batches(listing, present);
+			if (present) cleanup?.listed(present);
+			for (const { name, size } of files) {
 				const bytes = await transfer("RETR " + name);
-				if (!bytes) return;
+				if (!bytes) break;
 				if (bytes.length !== size) throw new WeLinkInboxError("size-mismatch", "GreenTrans file size changed");
-				if (!bytes.length && empty !== name) {
-					previousEmpty = name;
-					return;
+				if (!bytes.length) {
+					previousEmpty.add(name);
+					if (!empty.has(name)) continue;
 				}
 				report("persist");
-				await save(bytes);
+				await save(bytes, name);
 				signal.throwIfAborted();
-				await command("DELE " + name, 250);
+				const reply = await command("DELE " + name, 250, 450, 550);
+				if (reply.startsWith("250")) {
+					previousEmpty.delete(name);
+					cleanup?.deleted(name);
+				} else {
+					refusedDelete ??= reply.slice(0, 3);
+				}
 			}
 		} catch (error) {
 			// Failed transfers can leave unread replies on the control connection.
 			session.control.destroy();
 			session = undefined;
 			throw error;
+		}
+		if (refusedDelete) {
+			report("DELE");
+			throw new WeLinkInboxError(`FTP_${refusedDelete}`, `GreenTrans DELE failed (${refusedDelete})`);
 		}
 	};
 }

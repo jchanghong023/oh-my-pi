@@ -2,26 +2,29 @@ import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { decodeSixelToPng } from "@oh-my-pi/pi-natives";
-import { postmortem } from "@oh-my-pi/pi-utils";
+import { getProjectDir, postmortem, setProjectDir } from "@oh-my-pi/pi-utils";
 import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
+import { isFileLockHeld } from "@oh-my-pi/pi-utils/file-lock";
+import * as windows from "@oh-my-pi/pi-utils/windows-system-program";
 import { AsyncJobManager } from "../src/async/job-manager";
 import { parseArgs } from "../src/cli/args";
 import { Settings } from "../src/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "../src/extensibility/extensions/loader";
 import { ExtensionRunner } from "../src/extensibility/extensions/runner";
 import type { Extension } from "../src/extensibility/extensions/types";
+import { CommandController } from "../src/modes/controllers/command-controller";
 import { cfgBareSlashCommands } from "../src/modes/settings";
 import { buildSampleImage } from "../src/modes/view-model/apps/debug/protocol-probe";
 import { convertToLlm, wrapSteeringForModel } from "../src/session/messages";
 import * as listing from "../src/session/session-listing";
 import { EventBus } from "../src/utils/event-bus";
-import * as windows from "../src/utils/windows-system-program";
 import { YellowCommands } from "../src/welink/yellow-commands";
 import * as history from "../src/welink/yellow-history";
 import * as replies from "../src/welink/yellow-reply";
 import * as transfer from "../src/welink/green-trans";
 import { mainChatSender, startWeLink } from "../src/welink";
 import { ChatBatch, installReplyFormat, startYellowChat } from "../src/welink/yellow-chat";
+import { stubTool } from "./helpers/agent-session-setup";
 import { useModeHarness } from "./helpers/tcodingagen19";
 import { withEnv } from "./helpers/Ucodingagen4";
 
@@ -84,9 +87,10 @@ describe("WeLink session boundaries", () => {
 		await h.term.waitFor(() => sent.length === 3, 3000);
 		expect(sent[2][3]).toContain("已新建会话");
 		online = false;
-		texts.push("/pwd");
-		await h.term.waitFor(() => warnings.mock.calls.some(([text]) => text.includes("暂停收发")), 4000);
+		// Switch while the old history is still readable, before the listener detects the exit.
+		expect(warnings.mock.calls.some(([text]) => text.includes("暂停收发"))).toBe(false);
 		await h.mode.handleNewCommand();
+		await h.term.waitFor(() => warnings.mock.calls.some(([text]) => text.includes("暂停收发")), 4000);
 		texts.push("/help");
 		online = true;
 		await h.term.waitFor(() => warnings.mock.calls.some(([text]) => text.includes("请重新发送")), 7000);
@@ -94,6 +98,75 @@ describe("WeLink session boundaries", () => {
 		await h.term.waitFor(() => sent.length > 3, 3000);
 		expect(sent.slice(3).map(call => call[3])).toEqual([h.dir]);
 	}, 20000);
+
+	it("skips ambiguous messages when reconnect polling straddles a session switch", async () => {
+		const probeStarted = Promise.withResolvers<void>();
+		const probe = Promise.withResolvers<string>();
+		vi.spyOn(history, "clientPid")
+			.mockResolvedValueOnce("123")
+			.mockImplementationOnce(() => {
+				probeStarted.resolve();
+				return probe.promise;
+			})
+			.mockResolvedValue("456");
+		const texts: string[] = [];
+		const send = mockChatHistory(h.dir, texts);
+		await h.mode.init({ suppressWelcomeIntro: true });
+		const warn = vi.spyOn(h.mode, "showWarning");
+		await withEnv({ WELINK_DB_KEY: "test" }, () => startYellowChat(h.mode));
+		h.mode.yellowChat!.command("on");
+		try {
+			await probeStarted.promise;
+			await h.mode.handleNewCommand();
+			texts.push("/help"); // Sent to the old session, only synced to local history after the switch.
+		} finally {
+			probe.resolve("456");
+		}
+		await h.term.waitFor(() => warn.mock.calls.some(([text]) => text.includes("请重新发送")), 3000);
+		texts.push("/pwd");
+		await h.term.waitFor(() => send.mock.calls.some(call => call[3] === h.dir), 3000);
+		expect(send.mock.calls.map(call => call[3])).toEqual([h.dir]);
+	}, 15000);
+
+	it("receives a post-fork message before the next poll in receive-only mode", async () => {
+		const texts: string[] = [];
+		const model = createMockModel({ responses: [{ content: ["ready"] }, { content: ["received"] }] });
+		h.session.agent.streamFn = model.stream;
+		vi.spyOn(history, "clientPid").mockResolvedValue("123");
+		mockChatHistory(h.dir, texts);
+		await h.mode.init({ suppressWelcomeIntro: true });
+		await h.session.prompt("persist this session");
+		await h.session.waitForRunEnd();
+		await withEnv({ WELINK_DB_KEY: "test" }, () => startYellowChat(h.mode));
+
+		const original = h.mode.sessionManager.getSessionId();
+		await new CommandController(h.mode, { environment: () => ({}) }).handleForkCommand();
+		expect(h.mode.sessionManager.getSessionId()).not.toBe(original);
+		texts.push("sent right after fork");
+		await h.term.waitFor(() => model.calls.length === 2, 6000);
+		expect(JSON.stringify(model.calls[1].context.messages)).toContain("sent right after fork");
+	}, 10000);
+
+	it("does not send a phone directory list completed after a local session switch", async () => {
+		const pendingList = Promise.withResolvers<listing.ProjectSummary[]>();
+		const list = vi.spyOn(listing, "listRecentProjects").mockReturnValue(pendingList.promise);
+		const texts: string[] = [];
+		vi.spyOn(history, "clientPid").mockResolvedValue("123");
+		const send = mockChatHistory(h.dir, texts);
+		await h.mode.init({ suppressWelcomeIntro: true });
+		await withEnv({ WELINK_DB_KEY: "test" }, () => startYellowChat(h.mode));
+		h.mode.yellowChat!.command("on");
+		texts.push("/list");
+		try {
+			await h.term.waitFor(() => list.mock.calls.length > 0, 3000);
+			await h.mode.handleNewCommand();
+		} finally {
+			pendingList.resolve([]);
+		}
+		texts.push("/pwd");
+		await h.term.waitFor(() => send.mock.calls.some(call => call[3] === h.dir), 4000);
+		expect(send.mock.calls.map(call => call[3])).toEqual([h.dir]);
+	}, 8000);
 
 	it.each([true, false])("waits to send remaining segments during a switch (commit=%s)", async commit => {
 		const continuing = Promise.withResolvers<void>();
@@ -194,62 +267,82 @@ describe("WeLink model input", () => {
 		},
 	});
 
-	it.each(["idle", "steer"])("preserves yellow group text and image order at the model (%s)", async mode => {
-		const entered = Promise.withResolvers<void>();
-		const finish = Promise.withResolvers<void>();
-		const mock = createMockModel({
-			responses:
-				mode === "idle"
-					? [{ content: ["Done"] }]
-					: [
-							async () => {
-								entered.resolve();
-								await finish.promise;
-								return { content: ["Initial reply"] };
-							},
-							{ content: ["Done"] },
-						],
-		});
-		h.session.agent.streamFn = mock.stream;
-		await h.mode.init({ suppressWelcomeIntro: true });
+	it.each(["idle", "steer", "settles before admission"])(
+		"preserves yellow group text and image order at the model (%s)",
+		async mode => {
+			const entered = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
+			const mock = createMockModel({
+				responses:
+					mode === "idle"
+						? [{ content: ["Done"] }]
+						: [
+								async () => {
+									entered.resolve();
+									await finish.promise;
+									return { content: ["Initial reply"] };
+								},
+								{ content: ["Done"] },
+							],
+			});
+			h.session.agent.streamFn = mock.stream;
+			await h.mode.init({ suppressWelcomeIntro: true });
 
-		const imageFile = path.join(h.dir, "originalImgfiles", "example.png");
-		await Bun.write(imageFile, Buffer.from(buildSampleImage().base64, "base64"));
-		const files = Buffer.from(JSON.stringify([{ file_name: "example.png", file_path: imageFile }])).toString(
-			"base64",
-		);
-		const batch = new ChatBatch();
-		batch.append(
-			[
-				{ id: 1, time: 0, text: "before image", files: "" },
-				{ id: 2, time: 0, text: "example.png", files },
-				{ id: 3, time: 0, text: "after image", files: "" },
-			],
-			0,
-		);
+			const imageFile = path.join(h.dir, "originalImgfiles", "example.png");
+			await Bun.write(imageFile, Buffer.from(buildSampleImage().base64, "base64"));
+			const files = Buffer.from(JSON.stringify([{ file_name: "example.png", file_path: imageFile }])).toString(
+				"base64",
+			);
+			const batch = new ChatBatch();
+			batch.append(
+				[
+					{ id: 1, time: 0, text: "before image", files: "" },
+					{ id: 2, time: 0, text: "example.png", files },
+					{ id: 3, time: 0, text: "after image", files: "" },
+				],
+				0,
+			);
 
-		const run = mode === "steer" ? h.session.prompt("Initial task") : undefined;
-		try {
-			if (run) await entered.promise;
-			await batch.submit(h.mode, h.dir, () => true);
-			finish.resolve();
-			await run;
-			await h.session.waitForRunEnd();
-			const call = mock.calls[mode === "idle" ? 0 : 1];
-			const input = call?.context.messages.findLast(message => message.role === "user")?.content;
-			const order = Array.isArray(input)
-				? input.flatMap(part => {
-						if (part.type === "image") return ["image"];
-						if (part.type === "text") return part.text.match(/before image|after image/g) ?? [];
-						return [];
-					})
-				: input;
-			expect(order).toEqual(["before image", "image", "after image"]);
-		} finally {
-			finish.resolve();
-			await run;
-		}
-	});
+			const run = mode === "idle" ? undefined : h.session.prompt("Initial task");
+			let queued = false;
+			const stopWatching = h.session.subscribe(event => {
+				if (event.type === "queue_update" && event.steering.some(text => text.includes("before image")))
+					queued = true;
+			});
+			try {
+				if (run) await entered.promise;
+				if (mode === "settles before admission") {
+					const send = h.session.sendUserMessage.bind(h.session);
+					vi.spyOn(h.session, "sendUserMessage").mockImplementationOnce(async (...args) => {
+						finish.resolve();
+						await run;
+						await h.session.waitForRunEnd();
+						await send(...args);
+					});
+				}
+				await batch.submit(h.mode, h.dir, () => true);
+				finish.resolve();
+				await run;
+				await h.session.waitForRunEnd();
+				const call = mock.calls[mode === "idle" ? 0 : 1];
+				const input = call?.context.messages.findLast(message => message.role === "user")?.content;
+				const order = Array.isArray(input)
+					? input.flatMap(part => {
+							if (part.type === "image") return ["image"];
+							if (part.type === "text") return part.text.match(/before image|after image/g) ?? [];
+							return [];
+						})
+					: input;
+				expect(order).toEqual(["before image", "image", "after image"]);
+				expect(queued).toBe(mode === "steer");
+				expect(mock.calls).toHaveLength(mode === "idle" ? 1 : 2);
+			} finally {
+				stopWatching();
+				finish.resolve();
+				await run;
+			}
+		},
+	);
 });
 
 describe("WeLink main chat", () => {
@@ -258,14 +351,102 @@ describe("WeLink main chat", () => {
 			authStorage.keys.setRuntime("anthropic", "test-key");
 		},
 	});
-	it("pauses while a close awaits confirmation, resumes on refusal, and stops on confirmation", async () => {
-		const mock = createMockModel({ responses: [{ content: ["still listening"] }] });
+	it("keeps the chat connection until an in-flight send exits", async () => {
+		const sendFinished = Promise.withResolvers<void>();
+		const texts: string[] = [];
+		vi.spyOn(history, "clientPid").mockResolvedValue("123");
+		const send = mockChatHistory(h.dir, texts).mockImplementation(async () => {
+			await sendFinished.promise;
+			return undefined;
+		});
+		const lockPath = path.join(h.dir, "omp-yellow-welink-chat");
+		await h.mode.init({ suppressWelcomeIntro: true });
+		await withEnv({ WELINK_DB_KEY: "test" }, () => startYellowChat(h.mode));
+		h.mode.yellowChat!.command("on");
+		texts.push("/pwd");
+		try {
+			await h.term.waitFor(() => send.mock.calls.length > 0, 3000);
+			h.mode.stop();
+			// Let the real Bun.sleep-based polling loop reach its cleanup while the sender is still blocked.
+			await Bun.sleep(1100);
+			expect(isFileLockHeld(lockPath)).toBe(true);
+		} finally {
+			sendFinished.resolve();
+		}
+		await h.term.waitFor(() => !isFileLockHeld(lockPath), 3000);
+	}, 8000);
+
+	it("retries already seen IDs when a later poll omits an unread record", async () => {
+		const texts: string[] = [];
+		vi.spyOn(history, "clientPid").mockResolvedValue("123");
+		const send = mockChatHistory(h.dir, texts);
+		const reader = await history.openHistory("test", "yellowomp");
+		const list = reader.after;
+		let failed = false;
+		vi.spyOn(reader, "after").mockImplementation(cursor => list(cursor).filter(id => !failed || id !== 2));
+		const messages = reader.messages;
+		vi.spyOn(reader, "messages").mockImplementation(ids => {
+			if (!failed && ids.includes(2)) {
+				failed = true;
+				throw new history.TransferError("待发记录缺失，已保留待发编号");
+			}
+			return messages(ids);
+		});
+		await h.mode.init({ suppressWelcomeIntro: true });
+		await withEnv({ WELINK_DB_KEY: "test" }, () => startYellowChat(h.mode));
+		h.mode.yellowChat!.command("on");
+		texts.push("/pwd");
+		await h.term.waitFor(() => send.mock.calls.length === 1, 3000);
+		texts.push("/help", "/status");
+		await h.term.waitFor(() => send.mock.calls.some(call => call[3].startsWith("模型：")), 4000);
+		expect(send.mock.calls.map(call => call[3])).toEqual([
+			h.dir,
+			expect.stringContaining("/list 历史项目目录"),
+			expect.stringContaining("模型："),
+		]);
+	}, 8000);
+
+	it("reports a changed identity even after a history read failure during reconnect", async () => {
+		const texts: string[] = [];
+		const pid = vi.spyOn(history, "clientPid").mockResolvedValue("123");
+		const send = mockChatHistory(h.dir, texts);
+		const reader = await history.openHistory("test", "yellowomp");
+		await h.mode.init({ suppressWelcomeIntro: true });
+		const warnings = vi.spyOn(h.mode, "showWarning");
+		await withEnv({ WELINK_DB_KEY: "test" }, () => startYellowChat(h.mode));
+		h.mode.yellowChat!.command("on");
+		pid.mockResolvedValue("456");
+		vi.spyOn(history, "openHistory")
+			.mockRejectedValueOnce(new history.TransferError("读取 WeLink 历史库失败"))
+			.mockResolvedValue({ ...reader, group: "5678" });
+		texts.push("/pwd");
+		await h.term.waitFor(() => warnings.mock.calls.some(([text]) => text.includes("读取 WeLink 历史库失败")), 7000);
+		await h.term.waitFor(() => warnings.mock.calls.some(([text]) => text.includes("账号或群已变更")), 7000);
+		expect(send).not.toHaveBeenCalled();
+	}, 15000);
+
+	it("keeps replies while a close awaits confirmation, resumes intake on refusal, and stops on confirmation", async () => {
+		const generating = Promise.withResolvers<void>();
+		const finishReply = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			responses: [
+				async () => {
+					generating.resolve();
+					await finishReply.promise;
+					return { content: ["finished during close"] };
+				},
+				{ content: ["still listening"] },
+			],
+		});
 		h.session.agent.streamFn = mock.stream;
 		const texts: string[] = [];
 		vi.spyOn(history, "clientPid").mockResolvedValue("123");
-		mockChatHistory(h.dir, texts);
+		const send = mockChatHistory(h.dir, texts);
 		await h.mode.init({ suppressWelcomeIntro: true });
 		await withEnv({ WELINK_DB_KEY: "test" }, () => startYellowChat(h.mode));
+		h.mode.yellowChat!.command("on");
+		const run = h.session.prompt("in progress");
+		await generating.promise;
 		const entered = Promise.withResolvers<void>();
 		const close = Promise.withResolvers<boolean>();
 		vi.spyOn(h.session, "confirmClose")
@@ -281,14 +462,20 @@ describe("WeLink main chat", () => {
 			texts.push("still listening");
 			// Let a real Bun.sleep-based poll tick observe the pending close before refusal.
 			await Bun.sleep(1500);
-			expect(mock.calls).toHaveLength(0);
+			expect(mock.calls).toHaveLength(1);
+			finishReply.resolve();
+			await run;
+			await h.session.waitForRunEnd();
 			close.resolve(false);
 			await closing;
-			await h.term.waitFor(() => mock.calls.length === 1, 6000);
-			expect(JSON.stringify(mock.calls[0].context.messages)).toContain("still listening");
+			await h.term.waitFor(() => send.mock.calls.length === 2, 6000);
+			expect(send.mock.calls.map(call => call[3])).toEqual(["finished during close", "still listening"]);
+			expect(JSON.stringify(mock.calls[1].context.messages)).toContain("still listening");
 			await h.session.waitForRunEnd();
 		} finally {
+			finishReply.resolve();
 			close.resolve(false);
+			await run;
 			await closing;
 		}
 
@@ -360,21 +547,70 @@ describe("WeLink main chat", () => {
 		}
 	});
 
-	it("resumes intake without replaying a failed reply", async () => {
+	it("sends complete progress before a tool-call approval resolves", async () => {
+		const approving = Promise.withResolvers<void>();
+		const confirm = Promise.withResolvers<void>();
+		const execute = vi.fn(async () => ({ content: [{ type: "text" as const, text: "tool result" }] }));
+		h.session.agent.setTools([stubTool("verify", execute)]);
+		h.session.agent.beforeToolCall = async () => {
+			approving.resolve();
+			await confirm.promise;
+		};
+		h.session.agent.streamFn = createMockModel({
+			responses: [
+				{ content: ["Checking now.", { type: "toolCall", name: "verify", arguments: {} }] },
+				{ content: ["Done."] },
+			],
+		}).stream;
+		vi.spyOn(history, "clientPid").mockResolvedValue("123");
+		const send = mockChatHistory(h.dir, []);
+		await h.mode.init({ suppressWelcomeIntro: true });
+		await withEnv({ WELINK_DB_KEY: "test" }, () => startYellowChat(h.mode));
+		h.mode.yellowChat!.command("on");
+		const run = h.session.prompt("verify");
+		try {
+			await approving.promise;
+			await h.term.waitFor(() => send.mock.calls.length === 1);
+			expect(send.mock.calls[0][3]).toBe("Checking now.");
+			expect(execute).not.toHaveBeenCalled();
+		} finally {
+			confirm.resolve();
+			await run;
+		}
+		await h.term.waitFor(() => send.mock.calls.length === 2);
+		expect(send.mock.calls.map(call => call[3])).toEqual(["Checking now.", "Done."]);
+		expect(execute).toHaveBeenCalledTimes(1);
+	});
+
+	it("reports an in-flight failure after takeover restarts without replaying the reply", async () => {
 		const mock = createMockModel({
 			responses: [{ content: ["First answer"] }, { content: ["Next answer"] }],
 		});
 		h.session.agent.streamFn = mock.stream;
 		const texts: string[] = [];
 		vi.spyOn(history, "clientPid").mockResolvedValue("123");
-		const send = mockChatHistory(h.dir, texts).mockResolvedValueOnce("timeout");
+		const sending = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const send = mockChatHistory(h.dir, texts).mockImplementationOnce(async (_cli, _env, _group, _text, current) => {
+			sending.resolve();
+			await finish.promise;
+			expect(current()).toBe(false);
+			return "timeout";
+		});
 		await h.mode.init({ suppressWelcomeIntro: true });
 		const warnings = vi.spyOn(h.mode, "showWarning");
 		await withEnv({ WELINK_DB_KEY: "test" }, () => startYellowChat(h.mode));
 		h.mode.yellowChat!.command("on");
 
-		await h.session.prompt("First question");
-		await h.session.waitForRunEnd();
+		try {
+			await h.session.prompt("First question");
+			await h.session.waitForRunEnd();
+			await sending.promise;
+			h.mode.yellowChat!.command("off");
+			h.mode.yellowChat!.command("on");
+		} finally {
+			finish.resolve();
+		}
 		await h.term.waitFor(() => warnings.mock.calls.some(([text]) => text.includes("回复超时")));
 
 		texts.push("Next question, from WeLink");
@@ -486,10 +722,11 @@ describe("WeLink main chat", () => {
 		},
 	);
 
-	it("moves only to a valid number from this takeover's directory list while idle", async () => {
+	it("moves to the exact numbered directory and keeps commands sent after the move", async () => {
 		await h.mode.init({ suppressWelcomeIntro: true });
-		const dir = path.join(h.dir, "project");
+		const dir = path.join(h.dir, "my　project");
 		await Bun.write(path.join(dir, "file"), "");
+		await Bun.write(path.join(h.dir, "my project", "file"), "");
 		const sessionsRoot = path.join(h.dir, "history");
 		await Bun.write(
 			path.join(sessionsRoot, "bucket", "history.jsonl"),
@@ -501,9 +738,9 @@ describe("WeLink main chat", () => {
 		const projects = await listing.listRecentProjects(Infinity, { sessionsRoot });
 		vi.spyOn(listing, "listRecentProjects")
 			.mockResolvedValueOnce(projects)
-			.mockResolvedValueOnce([{ ...projects[0], cwd: h.dir }])
+			.mockResolvedValueOnce(projects)
 			.mockResolvedValue([]);
-		const move = vi.spyOn(h.mode, "handleMoveCommand").mockResolvedValue(undefined);
+		const move = vi.spyOn(h.mode, "moveToExistingDirectory");
 		const commands = new YellowCommands(["test"]);
 		const run = (text: string, pending = false, files = "") =>
 			commands.run(h.mode, { id: 1, time: 0, text, files }, pending, () => true);
@@ -513,40 +750,106 @@ describe("WeLink main chat", () => {
 		expect(await run("/move 1", false, Buffer.from('[{"file_name":"a.png"}]').toString("base64"))).toBeUndefined();
 		expect(await run("/welink off")).toBeUndefined();
 		expect(move).not.toHaveBeenCalled();
-		await run("/move 1");
-		expect(move).toHaveBeenCalledWith(dir);
-		await run("/list");
-		expect(await run("/move 1", true)).toContain("忙碌");
-		expect(await run("/move 1")).toContain("已在当前目录");
-		await run("/list");
-		await run("/move 1");
-		expect(move).toHaveBeenCalledTimes(1);
-	});
 
-	it("backs off rejected chat inputs, warns once and resumes after admission", async () => {
+		const texts: string[] = [];
+		vi.spyOn(history, "clientPid").mockResolvedValue("123");
+		const replies = mockChatHistory(h.dir, texts).mockImplementation(async (_cli, _env, _group, text) => {
+			if (text.startsWith("已切换目录")) texts.push("/pwd");
+			return undefined;
+		});
+		const original = getProjectDir();
+		try {
+			await withEnv({ WELINK_DB_KEY: "test" }, () => startYellowChat(h.mode));
+			h.mode.yellowChat!.command("on");
+			texts.push("/list");
+			await h.term.waitFor(() => replies.mock.calls.length >= 1, 3000);
+			texts.push("/move 1");
+			await h.term.waitFor(() => replies.mock.calls.length >= 3, 4500);
+			expect(replies.mock.calls.slice(1).map(call => call[3])).toEqual(["已切换目录\n" + dir, dir]);
+			expect(h.mode.sessionManager.getCwd()).toBe(dir);
+			expect(await run("/move 1", true)).toContain("忙碌");
+			expect(await run("/move 1")).toContain("已在当前目录");
+			await run("/list");
+			expect(await run("/move 1")).toContain("编号无效");
+			expect(move).toHaveBeenCalledTimes(1);
+		} finally {
+			setProjectDir(original);
+		}
+	}, 10000);
+
+	it("backs off only the failed batch and sends newly quiet text independently", async () => {
 		await h.mode.init({ suppressWelcomeIntro: true });
 		const warn = vi.spyOn(h.mode, "showWarning");
 		const prompt = vi
 			.spyOn(h.session, "prompt")
 			.mockRejectedValueOnce(new Error("offline"))
 			.mockRejectedValueOnce(new Error("offline"))
-			.mockImplementationOnce(async (_, options) => {
+			.mockImplementation(async (_, options) => {
 				options?.onGoalQueueDelivered?.();
 				return true;
 			});
-		const batch = new ChatBatch();
-		batch.append([{ id: 1, time: 0, files: "", text: "retry" }], 0);
-		const submit = () => batch.submit(h.mode, h.dir, () => true);
-		await submit();
-		expect(batch.ready(Date.now() + 1000)).toBe(false);
-		expect(batch.ready(Date.now() + 10000)).toBe(true);
-		await submit();
-		expect(warn).toHaveBeenCalledTimes(1);
-		await submit();
-		expect(prompt).toHaveBeenCalledTimes(3);
-		expect(batch.messages).toHaveLength(0);
-		batch.append([{ id: 2, time: 0, files: "", text: "new" }], 0);
-		expect(batch.ready(2000)).toBe(true);
+		let now = Date.now();
+		const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+		try {
+			const batch = new ChatBatch();
+			batch.append([{ id: 1, time: 0, files: "", text: "retry" }], now);
+			const submit = () => batch.submit(h.mode, h.dir, () => true);
+			now += 2000;
+			await submit();
+			expect(batch.ready(now + 9999)).toBe(false);
+			now += 10000;
+			await submit();
+			expect(warn).toHaveBeenCalledTimes(1);
+
+			batch.append([{ id: 2, time: 0, files: "", text: "new" }], now);
+			now += 2000;
+			await submit();
+			expect(prompt.mock.calls.map(([text]) => text)).toEqual(["retry", "retry", "new"]);
+			expect(batch.pending).toBe(true);
+			now += 8000;
+			await submit();
+			expect(prompt.mock.calls.map(([text]) => text)).toEqual(["retry", "retry", "new", "retry"]);
+			expect(batch.pending).toBe(false);
+		} finally {
+			clock.mockRestore();
+		}
+	});
+
+	it("rejects phone /new while a foreground command runs, and /stop cancels it", async () => {
+		await h.mode.init({ suppressWelcomeIntro: true });
+		const commands = new YellowCommands(["test"]);
+		const run = (text: string) => commands.run(h.mode, { id: 1, time: 0, text, files: "" }, false, () => true);
+		const previous = h.mode.sessionManager.getSessionId();
+		const controller = new AbortController();
+		const execution = Promise.withResolvers<void>();
+		controller.signal.addEventListener("abort", () => execution.resolve());
+		const running = h.session.trackEvalExecution(execution.promise, controller);
+		try {
+			expect(await run("/new")).toContain("忙碌");
+			expect(h.mode.sessionManager.getSessionId()).toBe(previous);
+			expect(controller.signal.aborted).toBe(false);
+			expect(await run("/stop")).toContain("已中断");
+			expect(controller.signal.aborted).toBe(true);
+		} finally {
+			execution.resolve();
+			await running;
+		}
+	});
+
+	it("reports a committed phone /new even if later initialization fails", async () => {
+		await h.mode.init({ suppressWelcomeIntro: true });
+		const oldId = h.mode.sessionManager.getSessionId();
+		vi.spyOn(h.session.scheduledPrompts, "reload").mockImplementationOnce(() => {
+			throw new Error("scheduled prompts reload failed");
+		});
+		const result = await new YellowCommands(["test"]).run(
+			h.mode,
+			{ id: 1, time: 0, text: "/new", files: "" },
+			false,
+			() => true,
+		);
+		expect(result).toContain("已新建会话");
+		expect(h.mode.sessionManager.getSessionId()).not.toBe(oldId);
 	});
 
 	it("adds a single request-only developer message while WeLink takeover is on", async () => {
@@ -857,12 +1160,12 @@ it("rejects --welink without the company environment, even alongside --offline",
 	expect(diagnostic).toContain("OMP_OFFLINE=1");
 });
 
-it("rejects inline WeLink values without consuming normal prompts", () => {
+it("rejects inline WeLink values even when an extension declares a flag of the same name", () => {
+	const extensionFlags = new Map([["welink", { type: "string" } as const]]);
 	for (const flag of ["--welink=false", "--welink=0", "--welink=", "--welink=true"]) {
-		const parsed = parseArgs([flag]);
-		expect(parsed.welink).toBeUndefined();
-		expect(parsed.invalidFlagValues[0]).toContain("--welink");
+		expect(() => parseArgs([flag])).toThrow("--welink does not accept a value");
+		expect(() => parseArgs(["--welink", flag], extensionFlags)).toThrow("--welink does not accept a value");
 	}
-	expect(parseArgs(["--welink", "task"])).toMatchObject({ welink: true, messages: ["task"] });
-	expect(parseArgs(["--", "--welink=false"]).messages).toEqual(["--welink=false"]);
+	expect(parseArgs(["--welink", "task"], extensionFlags)).toMatchObject({ welink: true, messages: ["task"] });
+	expect(parseArgs(["--", "--welink=false"], extensionFlags).messages).toEqual(["--welink=false"]);
 });

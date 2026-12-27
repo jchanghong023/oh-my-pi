@@ -2,8 +2,8 @@ import * as path from "node:path";
 import { type FileLockHandle, tryAcquireFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
-import { PdfConverter } from "../markit/converters/pdf";
 import type { InteractiveMode } from "../modes/interactive-mode";
+import { PromptDroppedError } from "../session/agent-session";
 import type { PromptInputSource } from "../session/agent-session-types";
 import { weLinkErrorCode, type WeLinkHost, WeLinkInbox } from "./inbox";
 
@@ -17,6 +17,7 @@ export function startWeLink(mode: InteractiveMode): void {
 	const stop = () => {
 		inbox?.stop();
 		lock?.release();
+		mode.statusLine.setWeLinkActive(false);
 	};
 	try {
 		const filename = path.join(session.settings.getAgentDir(), "welink.sqlite");
@@ -29,15 +30,14 @@ export function startWeLink(mode: InteractiveMode): void {
 		const active = () => !signal.aborted && !mode.isShuttingDown && !session.isSessionTransitioning;
 		stage = "queue-open";
 		inbox = new WeLinkInbox(filename, {
-			pdf: new PdfConverter(),
 			ready: () => active() && (session.isStreaming || !mode.hasPendingSubmission()),
 			send: mainChatSender(mode, active),
 			received: () => mode.showStatus("WeLink 收到新消息"),
 			warn: message => mode.showWarning(message),
 		});
 		stage = "start";
-		mode.setHookStatus("welink", "WeLink");
 		inbox.start();
+		mode.statusLine.setWeLinkActive(true);
 		signal.addEventListener("abort", stop, { once: true });
 	} catch (error) {
 		logger.warn("WeLink inbox startup failed", { stage, code: weLinkErrorCode(error) });
@@ -59,14 +59,27 @@ export function mainChatSender(
 		// A paused run has no stream to interrupt. An explicit steer also wakes
 		// the native queue in that gap, without interpreting slash commands.
 		if (!session.isGoalQueueIdle()) {
-			await session.sendUserMessage(images.length ? [{ type: "text", text }, ...images] : text, {
-				deliverAs: "steer",
-				richText,
-				inputSource,
-				isStillCurrent: active,
-			});
-			delivered();
-			return;
+			let becameIdle = false;
+			try {
+				await session.sendUserMessage(images.length ? [{ type: "text", text }, ...images] : text, {
+					deliverAs: "steer",
+					richText,
+					inputSource,
+					isStillCurrent: () => {
+						if (!active()) return false;
+						becameIdle = session.isGoalQueueIdle();
+						return !becameIdle;
+					},
+				});
+			} catch (error) {
+				// The native queue checks this guard after image preparation and before enqueueing.
+				// Only an unadmitted steer that found the session idle may start a new turn instead.
+				if (!(error instanceof PromptDroppedError) || !becameIdle || !active()) throw error;
+			}
+			if (!becameIdle) {
+				delivered();
+				return;
+			}
 		}
 		await session.prompt(text, {
 			images,

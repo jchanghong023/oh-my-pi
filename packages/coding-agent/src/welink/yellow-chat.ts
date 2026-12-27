@@ -1,8 +1,10 @@
 import * as path from "node:path";
 import type { DeveloperMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { logger, parseHeifImageMimeType } from "@oh-my-pi/pi-utils";
+import { logger, parseHeifImageMimeType, postmortem } from "@oh-my-pi/pi-utils";
+import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { $env } from "@oh-my-pi/pi-utils/env";
+import { windowsSystemDirectory } from "@oh-my-pi/pi-utils/windows-system-program";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { richTextToPlainCopy } from "../atoms/format";
 import { PdfConverter } from "../markit/converters/pdf";
@@ -11,7 +13,6 @@ import { assistantText } from "../modes/view-model/overlays/copy-targets";
 import replyFormat from "../prompts/session/yellow-welink-reply.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import { loadHeifImageInput, loadTranscodedImageInput } from "../utils/image-loading";
-import { windowsSystemDirectory } from "../utils/windows-system-program";
 import { imageMime } from "./inbox";
 import { mainChatSender } from "./index";
 import { YellowCommands } from "./yellow-commands";
@@ -23,7 +24,12 @@ export class ChatBatch {
 	readonly messages: Message[] = [];
 	#submitting = false;
 	#last = 0;
-	#retryAt = 0;
+	#retries: { at: number; records: Message[] }[] = [];
+	#warned = false;
+
+	get pending() {
+		return this.#submitting || this.messages.length > 0 || this.#retries.length > 0;
+	}
 
 	append(records: Message[], now: number) {
 		for (const record of records) {
@@ -33,18 +39,24 @@ export class ChatBatch {
 		}
 	}
 	ready(now: number) {
-		return !this.#submitting && this.messages.length > 0 && now >= this.#retryAt && now - this.#last >= 2000;
+		return (
+			!this.#submitting &&
+			((this.#retries.length > 0 && this.#retries[0].at <= now) ||
+				(this.messages.length > 0 && now - this.#last >= 2000))
+		);
 	}
-	async submit(mode: InteractiveMode, account: string, valid: () => boolean) {
+	async submit(mode: InteractiveMode, account: string, valid: () => boolean, now = Date.now()) {
+		if (!this.ready(now)) return;
 		this.#submitting = true;
-		const records = this.messages.slice();
+		const retry = this.#retries[0];
+		const records = retry && retry.at <= now ? this.#retries.shift()!.records : this.messages.splice(0);
 		let admitted = false;
-		// The prompt promise may live for the entire run. Release on admission so
-		// later batches can steer it, and never release a newer batch on settlement.
+		let retryAt = 0;
+		// Freeze this group before preparation. A newly quiet batch can submit
+		// independently even while this one backs off.
 		const delivered = () => {
 			admitted = true;
-			this.#retryAt = 0;
-			this.messages.splice(0, records.length);
+			this.#warned = false;
 			this.#submitting = false;
 		};
 		try {
@@ -64,11 +76,17 @@ export class ChatBatch {
 			});
 		} catch {
 			if (!admitted && valid()) {
-				if (!this.#retryAt) mode.showWarning("WeLink 输入暂未接纳，稍后重试");
-				this.#retryAt = Date.now() + 10000;
+				if (!this.#warned) mode.showWarning("WeLink 输入暂未接纳，稍后重试");
+				this.#warned = true;
+				retryAt = Date.now() + 10000;
 			}
 		} finally {
-			if (!admitted) this.#submitting = false;
+			// Admission releases the slot immediately even if the turn keeps running.
+			if (!admitted) {
+				if (retryAt) this.#retries.push({ at: retryAt, records });
+				else this.#retries.unshift({ at: 0, records });
+				this.#submitting = false;
+			}
 		}
 	}
 }
@@ -155,19 +173,23 @@ function replyBelongsToSession(session: ReplySession, origin: ReplyOrigin): bool
 }
 
 export function watchReplies(
-	session: ReplySession & Pick<AgentSession, "subscribe">,
+	session: ReplySession &
+		Pick<AgentSession, "subscribe"> & { agent: Pick<AgentSession["agent"], "setAssistantMessageEventInterceptor"> },
 	send: (text: string, origin: ReplyOrigin) => void,
 ) {
 	let origin = replyOrigin(session);
-	return session.subscribe(event => {
+	const unsubscribe = session.subscribe(event => {
 		if (event.type === "agent_start") origin = replyOrigin(session);
-		if (event.type !== "message_end" || !replyBelongsToSession(session, origin)) return;
-		const { message } = event;
-		// Tool turns can include a complete user-facing update before the calls.
-		if (message.role !== "assistant" || (message.stopReason !== "stop" && message.stopReason !== "toolUse")) return;
+	});
+	session.agent.setAssistantMessageEventInterceptor((message, event) => {
+		if (event.type !== "done" || event.reason === "length" || !replyBelongsToSession(session, origin)) return;
 		const text = assistantText(message);
 		if (text) send(text, origin);
 	});
+	return () => {
+		unsubscribe();
+		session.agent.setAssistantMessageEventInterceptor(undefined);
+	};
 }
 
 /** Keep the mobile format instruction out of the session and the reusable request prefix. */
@@ -182,7 +204,9 @@ export function installReplyFormat(agent: AgentSession["agent"], isOn: () => boo
 
 export async function startYellowChat(mode: InteractiveMode) {
 	// Stop only on a committed exit: a refused or cancelled close leaves the session running.
-	const { exitSignal: signal, session } = mode;
+	const { session } = mode;
+	const processExit = new AbortController();
+	const signal = AbortSignal.any([mode.exitSignal, processExit.signal]);
 	if (signal.aborted) return;
 	using cleanup = new DisposableStack();
 	try {
@@ -192,13 +216,16 @@ export async function startYellowChat(mode: InteractiveMode) {
 		if (!lock) throw new TransferError("本机已有 yellowomp 会话正在运行");
 		cleanup.defer(() => lock.release());
 		const env = weLinkToolEnv();
-		let client = await clientPid(env);
-		if (!client) throw new TransferError("请先启动并登录 WeLink");
+		const initialClient = await clientPid(env);
+		if (!initialClient) throw new TransferError("请先启动并登录 WeLink");
+		let client = initialClient;
 		let history = await openHistory(key, "yellowomp");
 		cleanup.defer(() => history.close());
 		if (signal.aborted) return;
 		const { account, group } = history;
 		let cursor: number | undefined = history.tail;
+		let unreadIds: number[] | undefined;
+		let boundaryCheck: { client: string; pid: Promise<string | undefined> } | undefined;
 		let sessionId = mode.sessionManager.getSessionId();
 		let cwd = mode.sessionManager.getCwd();
 		let batch = new ChatBatch();
@@ -206,6 +233,16 @@ export async function startYellowChat(mode: InteractiveMode) {
 		let takeover: YellowCommands | null = null;
 		cleanup.defer(installReplyFormat(session.agent, () => !!takeover));
 		let outgoing = Promise.resolve();
+		cleanup.defer(
+			postmortem.register(
+				"yellow-welink-send",
+				() => {
+					processExit.abort();
+					return outgoing;
+				},
+				{ exitOnly: true, deadlineMs: 36000 },
+			),
+		);
 		let epoch = 0;
 		const status = () => (takeover ? "WeLink 接管中" : "WeLink 仅接收");
 		const refresh = () => mode.setHookStatus("welink", status());
@@ -215,6 +252,7 @@ export async function startYellowChat(mode: InteractiveMode) {
 			!session.isSessionTransitioning &&
 			origin === session.sessionTransitionGeneration;
 		mode.yellowChat = {
+			onFork: resetBoundary,
 			get on() {
 				return !!takeover;
 			},
@@ -254,11 +292,10 @@ export async function startYellowChat(mode: InteractiveMode) {
 		}
 		function reply(text: string, origin = replyOrigin(session)) {
 			const cli = takeover?.cli;
-			if (!cli || !connected || signal.aborted || mode.isShuttingDown) return;
+			if (!cli || !connected || signal.aborted) return;
 			const version = epoch;
 			const current = () =>
 				!signal.aborted &&
-				!mode.isShuttingDown &&
 				!session.isDisposed &&
 				connected &&
 				version === epoch &&
@@ -279,14 +316,18 @@ export async function startYellowChat(mode: InteractiveMode) {
 						env,
 						group,
 						text,
-						() => current() && (session.isSessionTransitioning ? session.waitForSessionTransition() : true),
+						() =>
+							current() &&
+							(session.isSessionTransitioning ? untilAborted(signal, session.waitForSessionTransition()) : true),
 					);
-					if (!reason || !current()) return;
-					mode.showWarning("WeLink " + replyFailures[reason] + "，未自动重发");
+					// Ending takeover stops later segments, not the local result of a started send.
+					if (reason && !signal.aborted && !session.isDisposed)
+						mode.showWarning("WeLink " + replyFailures[reason] + "，未自动重发");
 				})
 				.catch(() => {
+					if (!current()) return;
 					logger.warn("WeLink reply preparation failed");
-					if (current()) mode.showWarning("WeLink 回复准备失败，未自动重发");
+					mode.showWarning("WeLink 回复准备失败，未自动重发");
 				});
 		}
 		cleanup.defer(watchReplies(session, reply));
@@ -294,32 +335,46 @@ export async function startYellowChat(mode: InteractiveMode) {
 			sessionId = mode.sessionManager.getSessionId();
 			cwd = mode.sessionManager.getCwd();
 			batch = new ChatBatch();
+			unreadIds = undefined;
 			cursor = undefined;
-			if (connected) cursor = history.tail;
+			boundaryCheck = undefined;
+			if (connected) {
+				cursor = history.tail;
+				boundaryCheck = { client, pid: clientPid(env).catch(() => undefined) };
+			}
 			refresh();
 		}
+		function resetBoundary() {
+			try {
+				resetInput();
+			} catch {
+				pause();
+			}
+		}
 		// Capture the new baseline at the switch, before the next polling tick.
-		cleanup.defer(
-			session.onBeforeSessionSwitchHooks(() => ({
-				commit() {
-					try {
-						resetInput();
-					} catch {
-						pause();
-					}
-				},
-				rollback() {},
-			})),
-		);
+		cleanup.defer(session.onBeforeSessionSwitchHooks(() => ({ commit: resetBoundary, rollback() {} })));
 		const poll = async () => {
 			let nextCheck = performance.now() + 5000;
-			let warned = false;
+			let warning: string | undefined;
+			const warn = (message: string) => {
+				if (warning !== message) mode.showWarning(message);
+				warning = message;
+			};
 			while (!signal.aborted) {
 				await Bun.sleep(1000);
 				if (signal.aborted) break;
 				// A close awaiting confirmation may still be refused: pause without consuming the cursor.
 				if (mode.isShuttingDown) continue;
 				try {
+					const check = boundaryCheck;
+					if (check) {
+						const pid = await check.pid;
+						if (signal.aborted || mode.isShuttingDown || check !== boundaryCheck) continue;
+						boundaryCheck = undefined;
+						// A poll already in flight may have reopened the history since we captured its old tail.
+						if (!connected || pid !== check.client || check.client !== client) cursor = undefined;
+						if (pid !== client) pause();
+					}
 					if (performance.now() >= nextCheck) {
 						nextCheck = performance.now() + 5000;
 						const pid = await clientPid(env);
@@ -329,7 +384,8 @@ export async function startYellowChat(mode: InteractiveMode) {
 							const reopened = await openHistory(key, "yellowomp");
 							if (reopened.account !== account || reopened.group !== group) {
 								reopened.close();
-								throw new TransferError("WeLink 账号或群已变更，未自动切换");
+								warn("WeLink 账号或群已变更，未自动切换");
+								continue;
 							}
 							history.close();
 							history = reopened;
@@ -340,48 +396,60 @@ export async function startYellowChat(mode: InteractiveMode) {
 					}
 					if (signal.aborted || mode.isShuttingDown || session.isSessionTransitioning) continue;
 					// A rejected switch also increments the transition counter. Only a committed
-					// switch (above), fork or project move can invalidate the input baseline.
+					// switch (above) or project move can invalidate the input baseline.
 					if (sessionId !== mode.sessionManager.getSessionId() || cwd !== mode.sessionManager.getCwd())
 						resetInput();
-					if (!connected) continue;
+					if (!connected || boundaryCheck) continue;
 					if (cursor === undefined) {
 						cursor = history.tail;
 						mode.showWarning("WeLink 切换会话时无法确定收件位置，可能跳过了群消息，请重新发送");
 					}
 					const origin = session.sessionTransitionGeneration;
-					const ids = history.after(cursor);
+					const ids = unreadIds ?? history.after(cursor);
 					if (ids.length) {
-						for (const record of history.messages(ids)) {
+						unreadIds = ids;
+						const records = history.messages(ids);
+						unreadIds = undefined;
+						for (const record of records) {
 							if (!active(origin) || !connected) break;
 							cursor = record.id;
 							if (takeover && record.text.trimStart().startsWith("/")) {
 								const control = takeover;
-								const current = () => active(origin) && control === takeover && connected;
+								const current = () =>
+									active(origin) && control === takeover && connected && cwd === mode.sessionManager.getCwd();
 								const result = await control
-									.run(mode, record, batch.messages.length > 0, current)
-									.catch(() => "命令执行失败，请检查本机状态");
+									.run(mode, record, batch.pending, current, resetBoundary)
+									.catch(() => (current() ? "命令执行失败，请检查本机状态" : null));
 								if (result !== undefined) {
-									if (control === takeover) reply(result);
+									if (result !== null && control === takeover) reply(result);
+									// A committed move or switch baselined at the group tail.
+									if (cursor !== record.id) break;
 									continue;
 								}
+								if (!active(origin)) break;
 							}
 							batch.append([record], Date.now());
 						}
 					}
-					warned = false;
-					if (!batch.ready(Date.now()) || (!session.isStreaming && mode.hasPendingSubmission())) continue;
+					warning = undefined;
+					const now = Date.now();
+					if (!batch.ready(now) || (!session.isStreaming && mode.hasPendingSubmission())) continue;
 					const pending = batch;
 					const valid = () => active(origin) && connected && pending === batch;
-					void pending.submit(mode, account, valid);
+					void pending.submit(mode, account, valid, now);
 				} catch (error) {
-					if (!warned)
-						mode.showWarning(error instanceof TransferError ? error.message : "WeLink 读取失败，稍后重试");
-					warned = true;
+					warn(error instanceof TransferError ? error.message : "WeLink 读取失败，稍后重试");
 				}
 			}
 		};
 		const lifetime = cleanup.move();
-		void poll().finally(() => lifetime.dispose());
+		void poll().finally(async () => {
+			try {
+				await outgoing;
+			} finally {
+				lifetime.dispose();
+			}
+		});
 	} catch (error) {
 		if (signal.aborted) return;
 		const reason = error instanceof TransferError ? error.message : "WeLink 启动失败，请检查客户端和 wxsqlite.dll";

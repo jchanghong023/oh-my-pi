@@ -6,7 +6,12 @@ import * as path from "node:path";
 import { openArchive } from "@oh-my-pi/pi-utils/ar";
 import * as locks from "@oh-my-pi/pi-utils/file-lock";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
-import YellowWeLink, { prepareWeLinkZip, readServiceStatus, runWeLinkForwarder } from "../src/commands/yellow-welink";
+import YellowWeLink, {
+	prepareWeLinkZip,
+	readServiceStatus,
+	runWeLinkForwarder,
+	withWeLinkStartup,
+} from "../src/commands/yellow-welink";
 import { historyReader, TransferError, tryAcquireWeLinkLock } from "../src/welink/yellow-history";
 import { attachment, messageZip, resolveAttachment, UploadConfirmation } from "../src/welink/yellow-transfer";
 import samples from "./fixtures/welink-filelists.json";
@@ -240,25 +245,31 @@ it("rejects an unknown forwarding action with usage and a nonzero exit status", 
 	}
 });
 
-it("does not recognize the previous status as owned while the next service initializes", async () => {
+it("keeps recent activity and reports a failed restart after its lease is released", async () => {
 	await using tmp = await TempDir.create();
-	const file = path.join(tmp.path(), "status.json");
-	await Bun.write(file, JSON.stringify({ token: "previous", pid: 11, phase: "已停止", pending: 0 }));
-	const lock = locks.tryAcquireFileLock(path.join(tmp.path(), "next.stop"));
+	const file = tmp.join("status.json");
+	const activity = { groupName: "Red_OMP", lastMessage: "10:00", lastUpload: "10:01 上传成功" };
+	await Bun.write(file, JSON.stringify({ token: "previous", pid: 11, phase: "已停止", pending: 0, ...activity }));
+	const lock = locks.tryAcquireFileLock(tmp.join("next.stop"));
 	if (!lock) throw new Error("Could not acquire a new service lease");
 	try {
 		expect((await readServiceStatus(file)).owned).toBe(false);
-		await Bun.write(
-			file,
-			JSON.stringify({ token: "next", pid: 12, groupName: "Red_OMP", phase: "正在启动", pending: 0 }),
-		);
-		expect(await readServiceStatus(file)).toMatchObject({
-			owned: true,
-			state: { token: "next", pid: 12, groupName: "Red_OMP" },
-		});
+		await expect(
+			withWeLinkStartup(tmp.path(), "next", async () => {
+				expect(await readServiceStatus(file)).toMatchObject({
+					owned: true,
+					state: { phase: "正在启动", ...activity },
+				});
+				throw new TransferError("请配置 WELINK_DB_KEY 后重新打开终端");
+			}),
+		).rejects.toThrow("请配置 WELINK_DB_KEY 后重新打开终端");
 	} finally {
 		lock.release();
 	}
+	expect(await readServiceStatus(file)).toMatchObject({
+		owned: false,
+		state: { phase: "已停止", error: "请配置 WELINK_DB_KEY 后重新打开终端", ...activity },
+	});
 });
 
 const batchName = "omp_welink_1797327076176_101_103.zip";
@@ -366,7 +377,14 @@ it("persists later messages during upload and retries, then confirms restored ba
 		}
 	});
 	await live.done;
-	expect(await Bun.file(status).json()).toMatchObject({ pending: 4, phase: "已停止", error: "测试上传失败" });
+	const previous = await Bun.file(status).json();
+	expect(previous).toMatchObject({
+		pending: 4,
+		phase: "已停止",
+		error: "测试上传失败",
+		lastUpload: expect.stringContaining("上传失败"),
+		lastMessage: expect.any(String),
+	});
 	const original = live.sent[0];
 	expect(await Bun.file(original).exists()).toBe(true);
 
@@ -377,31 +395,41 @@ it("persists later messages during upload and retries, then confirms restored ba
 		switch (now) {
 			case 0:
 				expect(resumed.sent).toEqual([original]);
-				expect(await Bun.file(status).json()).toMatchObject({ pending: 4, phase: "上传中" });
-				restored.resolve(true);
+				expect(await Bun.file(status).json()).toMatchObject({
+					pending: 4,
+					phase: "上传中",
+					lastUpload: previous.lastUpload,
+					lastMessage: previous.lastMessage,
+				});
+				visible = 106;
 				break;
 			case 1000:
-				expect(resumed.sent).toHaveLength(2);
-				expect(await Bun.file(original).exists()).toBe(false);
-				expect(await Bun.file(pending).json()).toMatchObject({ ids: [102, 103, 104] });
-				expect(path.basename(resumed.sent[1])).toMatch(/_102_104\.zip$/);
-				visible = 106;
+				expect(resumed.sent).toEqual([original]);
+				expect(await Bun.file(pending).json()).toMatchObject({ ids: [101], nextIds: [102, 103, 104, 106] });
+				restored.resolve(true);
+				visible = 107;
 				break;
 			case 2000:
 				expect(resumed.sent).toHaveLength(2);
-				expect(await Bun.file(status).json()).toMatchObject({ pending: 4, phase: "上传中" });
-				await Bun.write(stop, "");
+				expect(await Bun.file(original).exists()).toBe(false);
+				expect(await Bun.file(pending).json()).toMatchObject({ ids: [102, 103, 104], nextIds: [106, 107] });
+				expect(path.basename(resumed.sent[1])).toMatch(/_102_104\.zip$/);
+				expect(await Bun.file(status).json()).toMatchObject({ pending: 5, phase: "上传中" });
 				later.resolve(true);
+				break;
+			case 3000:
+				expect(resumed.sent).toHaveLength(2);
+				await Bun.write(stop, "");
 				break;
 			default:
 				throw new Error(`Service did not stop at tick ${now}`);
 		}
 	});
 	await resumed.done;
-	expect(await Bun.file(pending).json()).toMatchObject({ ids: [], nextIds: [106] });
+	expect(await Bun.file(pending).json()).toMatchObject({ ids: [], nextIds: [106, 107] });
 	expect(await Bun.file(resumed.sent[1]).exists()).toBe(false);
 	expect(await Bun.file(status).json()).toMatchObject({
-		pending: 1,
+		pending: 2,
 		phase: "已停止",
 		lastUpload: expect.stringContaining("上传成功"),
 	});
@@ -533,14 +561,14 @@ function chatHistoryFixture(db: Database) {
 	const insert = db.prepare("INSERT INTO RecordTab VALUES (?, ?, ?)");
 	return {
 		insert,
-		open: () =>
+		open: (target: "yellowomp" | "redomp" = "yellowomp") =>
 			historyReader(
 				sql =>
 					db
 						.query(sql)
 						.values()
 						.map(row => row.map(value => String(value ?? ""))),
-				"yellowomp",
+				target,
 				"mock-account",
 				() => {},
 			),
@@ -552,22 +580,35 @@ it("uses the latest group names and preserves the matching group's full ID", () 
 	const { insert, open } = chatHistoryFixture(db);
 	insert.run(101, "123", "yellowomp");
 	insert.run(102, "912345678912345678", "old");
-	insert.run(103, "123", "renamed");
-	insert.run(104, "912345678912345678", "Yellow_OMP");
-	insert.run(105, "123", "renamed");
+	insert.run(103, "123", "Yellow-OMP");
+	expect(open).toThrow("当前账号找不到 yellowomp 群聊记录");
+	insert.run(104, "912345678912345678", "yellowomp");
+	insert.run(105, "123", "Yellow-OMP");
 
 	const history = open();
 	expect(history.group).toBe("912345678912345678");
-	expect(history.groupName).toBe("Yellow_OMP");
+	expect(history.groupName).toBe("yellowomp");
 	expect(history.tail).toBe(104);
 	expect(history.after(102)).toEqual([104]);
+});
+
+it("does not forward a group whose latest locally visible name is not redomp", () => {
+	using db = new Database(":memory:");
+	const { insert, open } = chatHistoryFixture(db);
+	insert.run(101, "123", "redomp");
+	insert.run(102, "123", "renamed");
+	expect(() => open("redomp")).toThrow("当前账号找不到 redomp 群聊记录");
+
+	insert.run(103, "456", "Red_OMP");
+	insert.run(104, "123", "renamed");
+	expect(open("redomp").after(102)).toEqual([103]);
 });
 
 it("rejects ambiguous latest group names instead of choosing a reply target", () => {
 	using db = new Database(":memory:");
 	const { insert, open } = chatHistoryFixture(db);
 	insert.run(101, "123", "yellowomp");
-	insert.run(102, "456", "Yellow-OMP");
+	insert.run(102, "456", "yellowomp");
 	expect(open).toThrow("找到多个 yellowomp 群");
 });
 

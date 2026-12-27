@@ -33,21 +33,35 @@ export function findReplyCli(searchPath = process.env.PATH): string[] | null {
 export const replyPrefix = "【OMP】";
 
 function* segments(text: string) {
-	// Conservative UTF-8 byte budget including the marker. Never split a code point.
 	const header = replyPrefix + "\n";
-	let part = header;
-	let size = Buffer.byteLength(header);
-	for (const ch of text) {
-		const bytes = Buffer.byteLength(ch);
-		if (size + bytes > 2000) {
-			yield part;
-			part = header;
-			size = Buffer.byteLength(header);
+	const budget = 2000 - Buffer.byteLength(header);
+	let part = "";
+	let size = 0;
+	for (const [line] of text.matchAll(/[^\n]*\n|[^\n]+$/g)) {
+		const bytes = Buffer.byteLength(line);
+		if (size + bytes > budget) {
+			if (part.trim()) yield header + part;
+			part = "";
+			size = 0;
 		}
-		part += ch;
-		size += bytes;
+		if (bytes <= budget) {
+			part += line;
+			size += bytes;
+			continue;
+		}
+		// An oversized line cannot stay intact, but UTF-8 code points can.
+		for (const ch of line) {
+			const width = Buffer.byteLength(ch);
+			if (size + width > budget) {
+				if (part.trim()) yield header + part;
+				part = "";
+				size = 0;
+			}
+			part += ch;
+			size += width;
+		}
 	}
-	if (part !== header) yield part;
+	if (part.trim()) yield header + part;
 }
 
 const diagnosticBytes = 4096;

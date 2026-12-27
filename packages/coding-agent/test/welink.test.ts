@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { Duplex } from "node:stream";
 import { scheduler } from "node:timers/promises";
 import * as tls from "node:tls";
+import * as piNatives from "@oh-my-pi/pi-natives";
 import { parseImageMetadata } from "@oh-my-pi/pi-utils";
 import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
 import * as dirs from "@oh-my-pi/pi-utils/dirs";
@@ -33,13 +34,39 @@ function bmp(width: number, height: number): Buffer {
 	return data;
 }
 
+function attachmentPdf(scanned: boolean) {
+	const content = scanned
+		? "q 200 0 0 200 0 0 cm /Scan Do Q"
+		: `BT /F1 8 Tf 12 TL 12 180 Td (PDF text) Tj ${"T* (The report contains a full line of text.) Tj ".repeat(6)}ET`;
+	const resources = scanned ? "/XObject << /Scan 5 0 R >>" : "/Font << /F1 5 0 R >>";
+	const pixels = scanned ? `${"FF0000".repeat(64 * 64)}>` : "";
+	const objects = [
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+		`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << ${resources} >> /Contents 4 0 R >>`,
+		`<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+		scanned
+			? `<< /Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length ${pixels.length} >>\nstream\n${pixels}\nendstream`
+			: "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+	];
+	let pdf = "%PDF-1.4\n";
+	const offsets = objects.map((object, index) => {
+		const offset = pdf.length;
+		pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
+		return `${String(offset).padStart(10, "0")} 00000 n \n`;
+	});
+	const start = pdf.length;
+	return Buffer.from(
+		`${pdf}xref\n0 6\n0000000000 65535 f \n${offsets.join("")}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${start}\n%%EOF\n`,
+	);
+}
+
 function host(send: WeLinkHost["send"]): WeLinkHost {
 	return {
 		send,
 		ready: () => true,
 		received: () => {},
 		warn: (_message: string) => {},
-		pdf: { convert: async (data: Buffer) => ({ markdown: data.toString() }) },
 	};
 }
 
@@ -264,9 +291,9 @@ it.skipIf(process.platform !== "linux")(
 			}
 			return result;
 		});
-		const convert = vi.spyOn(receiver.pdf, "convert").mockImplementation(async () => {
+		const convert = vi.spyOn(piNatives, "pdfToMarkdown").mockImplementation(async () => {
 			write.mockRejectedValueOnce(Object.assign(new Error("disk full"), { code: "ENOSPC" }));
-			return { markdown: "first" };
+			return { markdown: "first", pageCount: 1, pagesNeedingOcr: [], hasEncodingIssues: false };
 		});
 		try {
 			await inbox.deliver();
@@ -332,7 +359,7 @@ it("discards broken and unsupported ZIPs and sends nested supported files in one
 			await encodeArchive("zip", [
 				["x.md", "question"],
 				["sub/y.TXT", "context"],
-				["x.pdf", "converted"],
+				["x.pdf", attachmentPdf(false)],
 				["sub/image.PNG", "png"],
 				["other.bin", "ignore"],
 			]),
@@ -342,7 +369,9 @@ it("discards broken and unsupported ZIPs and sends nested supported files in one
 	await inbox.deliver();
 	inbox.stop();
 	expect(sent).toHaveLength(1);
-	expect(sent[0].text.split("\n\n").sort()).toEqual(["context", "converted", "question"]);
+	expect(sent[0].text).toContain("question");
+	expect(sent[0].text).toContain("context");
+	expect(sent[0].text).toContain("PDF text");
 	expect(sent[0]).toMatchObject({
 		images: [{ type: "image", mimeType: "image/png", data: "cG5n" }],
 	});
@@ -387,6 +416,29 @@ it("delivers BMP attachments over 20 MiB and reports an unrecognizable HEIF with
 	}
 });
 
+it("delivers a scanned-only PDF as a page image without needing a local read path", async () => {
+	const sent: Parameters<WeLinkHost["send"]>[0][] = [];
+	const inbox = new WeLinkInbox(
+		":memory:",
+		host(async (message, delivered) => {
+			sent.push(message);
+			delivered();
+		}),
+	);
+	try {
+		inbox.enqueue(Buffer.from(await encodeArchive("zip", [["scan.pdf", attachmentPdf(true)]])));
+		await inbox.deliver();
+		await inbox.deliver();
+		expect(sent).toHaveLength(1);
+		expect(sent[0].images).toHaveLength(1);
+		const [image] = sent[0].images;
+		expect(parseImageMetadata(Buffer.from(image.data, "base64"))).toMatchObject({ mimeType: "image/png" });
+		expect(sent[0].text).not.toContain(":page");
+	} finally {
+		inbox.stop();
+	}
+});
+
 it("skips unreadable PDFs without losing adjacent files or blocking later tasks", async () => {
 	const sent: string[] = [];
 	const warnings: string[] = [];
@@ -395,9 +447,6 @@ it("skips unreadable PDFs without losing adjacent files or blocking later tasks"
 		delivered();
 	});
 	ui.warn = message => warnings.push(message);
-	ui.pdf.convert = async () => {
-		throw new Error("PDF conversion failed: invalid document");
-	};
 	const inbox = new WeLinkInbox(":memory:", ui);
 	inbox.enqueue(Buffer.from(await encodeArchive("zip", [["bad.pdf", "bad"]])));
 	inbox.enqueue(
@@ -472,6 +521,10 @@ it("reuses healthy FTPS sessions and protects slow transfers, timeouts and shutd
 	const list = (name: string, size: number) => `Size=${size};Modify=20261215173100;Type=file; ${name}\r\n`;
 	let listing = "";
 	let payload = "";
+	const payloads = new Map<string, string | Buffer>([[b, "second"]]);
+	let refusedName: string | undefined;
+	let refusedCode = "550";
+	let listReply = "150\r\n226";
 	let reply = "150\r\n226";
 	let data: Duplex;
 	let receiving = Promise.withResolvers<Duplex>();
@@ -490,12 +543,13 @@ it("reuses healthy FTPS sessions and protects slow transfers, timeouts and shutd
 			read() {},
 			write(chunk, _encoding, done) {
 				activity = now;
-				const verb = chunk.toString().split(/[ \r]/)[0];
-				commands.push(verb === "RETR" || verb === "DELE" ? chunk.toString().trim() : verb);
+				const request = chunk.toString().trim();
+				const [verb, name] = request.split(" ");
+				commands.push(verb === "RETR" || verb === "DELE" ? request : verb);
 				if (verb === "MLSD" || verb === "RETR") {
-					const result = verb === "MLSD" ? "150\r\n226" : reply;
+					const result = verb === "MLSD" ? listReply : reply;
 					if (result !== "150") {
-						data.push(verb === "MLSD" ? listing : chunk.toString().includes(b) ? "second" : payload);
+						data.push(verb === "MLSD" ? listing : (payloads.get(name) ?? payload));
 						data.push(null);
 					}
 					this.push(result + "\r\n");
@@ -506,7 +560,7 @@ it("reuses healthy FTPS sessions and protects slow transfers, timeouts and shutd
 					USER: "331",
 					PASS: "230",
 					PASV: "227 (10,0,0,1,4,1)",
-					DELE: "250",
+					DELE: name === refusedName ? refusedCode : "250",
 				};
 				this.push((response[verb] ?? "200") + "\r\n");
 				done();
@@ -660,6 +714,144 @@ it("reuses healthy FTPS sessions and protects slow transfers, timeouts and shutd
 		expect(await quitting.outcome).toBeInstanceOf(Error);
 		expect(saved).toEqual(["", "zip", "second", "zip", "zip"]);
 		expect(deletes()).toBe(previousDeletes + 1);
+
+		const lower = "omp_welink_1797327076177_9007199254740992_9007199254740992.zip";
+		const higher = "omp_welink_1797327076177_9007199254740993_9007199254740993.zip";
+		const anotherEmpty = "omp_welink_1797327076177_101_101.zip";
+		const conflict = "omp_welink_1797327076177_102_102.zip";
+		const invalidType = "omp_welink_1797327076177_103_103.zip";
+		const reversed = "omp_welink_1797327076177_9007199254740993_9007199254740992.zip";
+		payloads.set(a, "");
+		payloads.set(anotherEmpty, "");
+		payloads.set(lower, "low");
+		payloads.set(higher, "high");
+		const emptyBatches = list(anotherEmpty, 0) + list(a, 0);
+		listing =
+			list(higher, 4) +
+			`Size=3;sIZE=4;Type=file; ${conflict}\r\n` +
+			`Size=3;Type=file;TYPE=dir; ${invalidType}\r\n` +
+			`Size=003;SIZE=3;Type=File;TYPE=file; ${lower}\r\n` +
+			list(reversed, 3) +
+			emptyBatches;
+		reply = "150\r\n226";
+		refusedName = lower;
+		const retrying = new AbortController();
+		const collectAgain = createCollector();
+		const persistedBatches: string[] = [];
+		const round = () =>
+			collectAgain(retrying.signal, bytes => {
+				persistedBatches.push(bytes.toString());
+			});
+		const transferCommands = () => commands.filter(c => /^(?:RETR|DELE) /.test(c));
+		try {
+			const first = transferCommands().length;
+			await expect(round()).rejects.toMatchObject({ diagnostic: "FTP_550" });
+			expect(transferCommands().slice(first)).toEqual([
+				`RETR ${a}`,
+				`RETR ${anotherEmpty}`,
+				`RETR ${lower}`,
+				`DELE ${lower}`,
+				`RETR ${higher}`,
+				`DELE ${higher}`,
+			]);
+			expect(persistedBatches).toEqual(["low", "high"]);
+			const connectionCount = controls.length;
+			listing = emptyBatches + list(lower, 3);
+			await expect(round()).rejects.toMatchObject({ diagnostic: "FTP_550" });
+			expect(transferCommands().slice(first + 6)).toEqual([
+				`RETR ${a}`,
+				`DELE ${a}`,
+				`RETR ${anotherEmpty}`,
+				`DELE ${anotherEmpty}`,
+				`RETR ${lower}`,
+				`DELE ${lower}`,
+			]);
+			expect(controls).toHaveLength(connectionCount);
+			expect(persistedBatches).toEqual(["low", "high", "", "", "low"]);
+
+			listing = emptyBatches;
+			const reposted = transferCommands().length;
+			await round();
+			expect(transferCommands().slice(reposted)).toEqual([`RETR ${a}`, `RETR ${anotherEmpty}`]);
+
+			listing = "";
+			await round();
+			listing = emptyBatches;
+			const afterAbsence = transferCommands().length;
+			await round();
+			expect(transferCommands().slice(afterAbsence)).toEqual([`RETR ${a}`, `RETR ${anotherEmpty}`]);
+		} finally {
+			retrying.abort();
+		}
+
+		const firstZip = await zip("A");
+		const secondZip = await zip("B");
+		payloads.set(a, firstZip);
+		payloads.set(b, secondZip);
+		refusedName = a;
+		listing = list(a, firstZip.length) + list(b, secondZip.length);
+		const deliveredBatches: string[] = [];
+		const receiver = host(async ({ text }, delivered) => {
+			deliveredBatches.push(text);
+			delivered();
+		});
+		const database = home.join("inbox.sqlite");
+		const inbox = new WeLinkInbox(database, receiver);
+		try {
+			await inbox.poll();
+			await inbox.deliver();
+			await inbox.deliver();
+			expect(deliveredBatches).toEqual(["A", "B"]);
+			listing = list(a, firstZip.length);
+			await inbox.poll();
+			await inbox.deliver();
+			expect(deliveredBatches).toEqual(["A", "B"]);
+		} finally {
+			inbox.stop();
+		}
+
+		const restarted = new WeLinkInbox(database, receiver);
+		try {
+			await restarted.poll();
+			await restarted.deliver();
+			expect(deliveredBatches).toEqual(["A", "B"]);
+			refusedName = undefined;
+			await restarted.poll();
+			await restarted.deliver();
+			expect(deliveredBatches).toEqual(["A", "B"]);
+			// An actual re-upload after successful cleanup is no longer pending.
+			await restarted.poll();
+			await restarted.deliver();
+			expect(deliveredBatches).toEqual(["A", "B", "A"]);
+
+			refusedName = a;
+			await restarted.poll();
+			restarted.enqueue(secondZip);
+			await restarted.deliver();
+			// Neither a failed listing nor a listed entry with no Size proves absence.
+			listing = "";
+			listReply = "150\r\n426";
+			await restarted.poll();
+			listReply = "150\r\n226";
+			listing = `Type=file; ${a}\r\n`;
+			await restarted.poll();
+			listing = list(a, firstZip.length);
+			// Simulate a lost deletion acknowledgment followed by a complete listing without A.
+			refusedCode = "421";
+			await restarted.poll();
+			await restarted.deliver();
+			expect(deliveredBatches).toEqual(["A", "B", "A", "B"]);
+
+			listing = "";
+			await restarted.poll();
+			listing = list(a, firstZip.length);
+			refusedName = undefined;
+			await restarted.poll();
+			await restarted.deliver();
+			expect(deliveredBatches).toEqual(["A", "B", "A", "B", "A"]);
+		} finally {
+			restarted.stop();
+		}
 	} finally {
 		abort.abort();
 		dial.mockRestore();

@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import { logger } from "@oh-my-pi/pi-utils";
 import { directoryExists } from "@oh-my-pi/pi-utils/dirs";
 import type { InteractiveMode } from "../modes/interactive-mode";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
@@ -26,14 +27,16 @@ export class YellowCommands {
 		record: Message,
 		pending: boolean,
 		current: () => boolean,
-	): Promise<string | undefined> {
+		onMoved: () => void = () => {},
+	): Promise<string | null | undefined> {
 		const text = record.text.trim();
 		const command = /^\/(help|pwd|list|move|status|stop|new)(?=\s|$)/.exec(text)?.[0];
 		if (!command || attachment(record.files) !== undefined) return;
 		if (command !== "/move" && text !== command) return command + " 不接受参数，用法：" + command;
 		const { session, sessionManager } = mode;
 		const cwd = sessionManager.getCwd();
-		const busy = () => pending || mode.hasPendingSubmission() || !session.isGoalQueueIdle();
+		const foregroundRunning = () => session.isBashRunning || session.isEvalRunning;
+		const busy = () => pending || mode.hasPendingSubmission() || foregroundRunning() || !session.isGoalQueueIdle();
 		switch (command) {
 			case "/help":
 				return help;
@@ -41,6 +44,7 @@ export class YellowCommands {
 				return cwd;
 			case "/list": {
 				const projects = await listRecentProjects(Infinity);
+				if (!current()) return null;
 				this.#directories = projects.map(p => p.cwd);
 				return (
 					this.#directories.map((dir, i) => i + 1 + ". " + dir + (dir === cwd ? "（当前）" : "")).join("\n") ||
@@ -60,16 +64,26 @@ export class YellowCommands {
 					await mode.eventController.stopAwaitingAsyncWork();
 					return "已停止等待，后台任务继续运行";
 				}
-				if (!session.isRunActive && !session.isStreaming) {
+				if (session.isRunActive || session.isStreaming) {
+					await session.abort({ reason: USER_INTERRUPT_LABEL });
+				} else if (foregroundRunning()) {
+					session.abortBash();
+					session.abortEval();
+				} else {
 					return pending || withdrewSteer ? "已取消待提交的群消息" : "当前没有运行中的主任务";
 				}
-				await session.abort({ reason: USER_INTERRUPT_LABEL });
 				return "已中断当前任务";
 			}
 			case "/new": {
 				if (busy()) return "当前忙碌，请先停止任务或等待完成";
 				const id = sessionManager.getSessionId();
-				await mode.handleNewCommand();
+				try {
+					await mode.handleNewCommand();
+				} catch (error) {
+					if (sessionManager.getSessionId() === id) throw error;
+					logger.warn("WeLink session initialization failed after creating a new session", { error });
+					mode.showWarning("WeLink 已新建会话，但后续初始化失败，请检查本机状态");
+				}
 				return sessionManager.getSessionId() === id ? "未新建会话" : "已新建会话\n" + sessionManager.getCwd();
 			}
 			case "/move": {
@@ -80,8 +94,7 @@ export class YellowCommands {
 				if (busy()) return "当前忙碌，请先停止任务或等待完成";
 				if (dir === cwd) return "已在当前目录\n" + cwd;
 				if (!(await directoryExists(dir))) return "目录不存在或不可访问";
-				if (!current() || busy()) return "未切换目录";
-				await mode.handleMoveCommand(dir);
+				await mode.moveToExistingDirectory(dir, () => current() && !busy(), onMoved);
 				return path.relative(dir, sessionManager.getCwd()) === ""
 					? "已切换目录\n" + sessionManager.getCwd()
 					: "未切换目录";
