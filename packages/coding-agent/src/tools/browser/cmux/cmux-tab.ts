@@ -30,7 +30,6 @@ import {
 import {
 	type AriaSnapshotOptions,
 	type AriaSnapshotPayload,
-	ARIA_SNAPSHOT_ID_KEY,
 	assertSelectorString,
 	buildAriaSnapshotPayloadScript,
 } from "../aria/aria-snapshot";
@@ -145,7 +144,6 @@ interface SelectorSpec {
 	value: string;
 	raw: string;
 	ref?: string;
-	snapshotId?: string;
 	name?: string;
 	role?: string;
 	exact?: boolean;
@@ -321,11 +319,11 @@ const findElement = spec => {
 	if (spec.kind === "css") return document.querySelector(spec.value);
 	if (spec.kind === "pierce") return pierceQuery(document, spec.value);
 	if (spec.kind === "aria-ref") {
-		if (spec.snapshotId !== undefined && document[${JSON.stringify(ARIA_SNAPSHOT_ID_KEY)}] !== spec.snapshotId) return null;
 		const wanted = spec.value;
 		const scan = root => {
 			for (const el of Array.from(root.querySelectorAll("*"))) {
-				if (el._ariaRef && el._ariaRef.ref === wanted) return el;
+				const issued = el[Symbol.for("omp.ariaRef")];
+				if (issued && issued.ref === wanted && issued.document === document) return el;
 				if (el.shadowRoot) {
 					const found = scan(el.shadowRoot);
 					if (found) return found;
@@ -887,19 +885,17 @@ export class CmuxTab implements InProcessRunTab {
 	}
 
 	/** Handle for ARIA snapshot ref `eN`; its methods work before it is awaited. */
-	ref(id: string, snapshotId?: string): PendingElement<CmuxElementHandle> {
-		return pendingElement(this.#ref(id, snapshotId));
+	ref(id: string): PendingElement<CmuxElementHandle> {
+		return pendingElement(this.#ref(id));
 	}
 
-	async #ref(id: string, snapshotId?: string): Promise<CmuxElementHandle> {
+	async #ref(id: string): Promise<CmuxElementHandle> {
 		const refId = /^e\d+$/.test(id.trim()) ? id.trim() : id.trim().replace(/^(?:aria-ref=|aria-ref\/|ariaref\/)/, "");
-		const selector = `aria-ref=${refId}${snapshotId === undefined ? "" : `@${snapshotId}`}`;
-		if (snapshotId !== undefined) {
-			if (!(await this.elementExists(selector))) {
-				throw new ToolError(`Stale ARIA ref ${JSON.stringify(refId)}. Run tab.ariaSnapshot() again.`);
-			}
-		} else {
-			await this.#waitForSelector(selector, this.#runContext?.timeoutMs ?? 30_000);
+		const selector = `aria-ref=${refId}`;
+		if (!(await this.elementExists(selector))) {
+			throw new ToolError(
+				`Unknown ARIA ref ${JSON.stringify(refId)}: no element on the page has it now. Run tab.ariaSnapshot() for current refs.`,
+			);
 		}
 		return new CmuxElementHandle(this, selector);
 	}
@@ -2146,8 +2142,8 @@ export class CmuxTab implements InProcessRunTab {
 		else if (normalized.startsWith("p-aria/")) normalized = `aria/${normalized.slice("p-aria/".length)}`;
 		else if (normalized.startsWith("p-xpath/")) normalized = `xpath/${normalized.slice("p-xpath/".length)}`;
 		else if (normalized.startsWith("p-pierce/")) normalized = `pierce/${normalized.slice("p-pierce/".length)}`;
-		const ariaRef = /^(?:aria-ref=|aria-ref\/|ariaref\/)(e\d+)(?:@([a-f0-9-]+))?$/.exec(normalized);
-		if (ariaRef) return { kind: "aria-ref", value: ariaRef[1]!, raw, snapshotId: ariaRef[2] };
+		const ariaRef = /^(?:aria-ref=|aria-ref\/|ariaref\/)(e\d+)$/.exec(normalized);
+		if (ariaRef) return { kind: "aria-ref", value: ariaRef[1]!, raw };
 		const ref = /^@?e(\d+)$/.exec(normalized);
 		if (ref) return { kind: "ref", value: ref[1]!, raw, ref: `@e${ref[1]}` };
 		const slash = normalized.indexOf("/");

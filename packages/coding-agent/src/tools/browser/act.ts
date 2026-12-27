@@ -44,8 +44,8 @@ export function snapshotCandidates(snapshot: string): ActCandidate[] {
 const REVEAL_MS = 1500;
 
 /** Scope a menu tag to the scan that issued it, so another scan cannot retarget an in-flight decision. */
-const taggedSelector = (snapshotId: string, tag: string): string =>
-	`[${MENU_TAG_ATTRIBUTE}=${JSON.stringify(`${snapshotId}:${tag}`)}]`;
+const taggedSelector = (scanId: string, tag: string): string =>
+	`[${MENU_TAG_ATTRIBUTE}=${JSON.stringify(`${scanId}:${tag}`)}]`;
 
 function readOpener(value: unknown): MenuOpener | undefined {
 	if (!isRecord(value)) return undefined;
@@ -97,19 +97,19 @@ export function hiddenMenuCandidate(item: HiddenMenuItem): ActCandidate {
 async function revealMenuItem(
 	call: (callChain: TabCallStep[]) => Promise<unknown>,
 	item: HiddenMenuItem,
-	snapshotId: string,
+	scanId: string,
 	intent: string,
 ): Promise<void> {
 	const shows = async (tag: string): Promise<boolean> =>
 		(await call([
 			{
 				method: "evaluate",
-				args: [`(${pageWaitShown})(${JSON.stringify(taggedSelector(snapshotId, tag))}, ${REVEAL_MS})`],
+				args: [`(${pageWaitShown})(${JSON.stringify(taggedSelector(scanId, tag))}, ${REVEAL_MS})`],
 			},
 		])) === true;
 	for (const [index, opener] of item.reveal.entries()) {
 		const next = item.reveal[index + 1]?.tag ?? item.tag;
-		const selector = taggedSelector(snapshotId, opener.tag);
+		const selector = taggedSelector(scanId, opener.tag);
 		await call([{ method: "hover", args: [selector] }]);
 		if (await shows(next)) continue;
 		await call([{ method: "focus", args: [selector] }]);
@@ -137,13 +137,19 @@ export interface TabActOptions {
 }
 
 /** Budget-sharing runner for the tab calls one helper makes. */
-function tabCaller(session: ToolSession, name: string, timeoutMs: number, signal: AbortSignal | undefined) {
+function tabCaller(
+	session: ToolSession,
+	name: string,
+	timeoutMs: number,
+	signal: AbortSignal | undefined,
+	onNotice?: (text: string) => void,
+) {
 	const deadline = Date.now() + timeoutMs;
-	return async (callChain: TabCallStep[]): Promise<unknown> => {
+	return async (callChain: TabCallStep[], settle?: boolean): Promise<unknown> => {
 		const remaining = deadline - Date.now();
 		if (remaining <= 0) throw new ToolError(`Tab helper timed out after ${timeoutMs}ms`);
-		const { returnValue } = await runInTab(name, { callChain, timeoutMs: remaining, signal, session });
-		return returnValue;
+		const run = await runInTab(name, { callChain, timeoutMs: remaining, signal, session, settle, onNotice });
+		return run.returnValue;
 	};
 }
 
@@ -154,7 +160,6 @@ function tabCaller(session: ToolSession, name: string, timeoutMs: number, signal
 async function tabScreen(
 	session: ToolSession,
 	call: (callChain: TabCallStep[]) => Promise<unknown>,
-	snapshotId: string,
 	viewport: { width: number; height: number },
 ): Promise<PickScreen | undefined> {
 	const shot = await call([{ method: "screenshot", args: [{ silent: true }] }]);
@@ -166,7 +171,7 @@ async function tabScreen(
 		rectOf: async ({ ref, box }) => {
 			if (!box) return undefined;
 			const live = await call([
-				{ method: "ref", args: [ref, snapshotId] },
+				{ method: "ref", args: [ref] },
 				{ method: "boundingBox", args: [] },
 			]);
 			if (!live || typeof live !== "object" || !("x" in live && "y" in live && "width" in live && "height" in live))
@@ -205,8 +210,7 @@ export async function actInTab(
 	signal?: AbortSignal,
 ): Promise<ActDecision> {
 	const call = tabCaller(session, name, timeoutMs, signal);
-	const snapshotId = crypto.randomUUID();
-	const snapshot = await call([{ method: "ariaSnapshot", args: [{ boxes: true, snapshotId }] }]);
+	const snapshot = await call([{ method: "ariaSnapshot", args: [{ boxes: true }] }]);
 	if (typeof snapshot !== "string") throw new ToolError("tab.act() needs a text ARIA snapshot of the tab");
 	const page = await call([
 		{
@@ -221,6 +225,7 @@ export async function actInTab(
 	) {
 		throw new ToolError("tab.act() could not read the tab's URL and viewport");
 	}
+	const scanId = crypto.randomUUID();
 	const hidden = readHiddenMenuItems(
 		await call([
 			{
@@ -232,7 +237,7 @@ export async function actInTab(
 							node.setAttribute(attribute, id + ":" + node.getAttribute(attribute));
 						}
 						return scan;
-					})(${JSON.stringify(MENU_TAG_ATTRIBUTE)}, ${JSON.stringify(snapshotId)})`,
+					})(${JSON.stringify(MENU_TAG_ATTRIBUTE)}, ${JSON.stringify(scanId)})`,
 				],
 			},
 		]),
@@ -240,7 +245,7 @@ export async function actInTab(
 	const { url, title, width, height } = page;
 	const screen =
 		typeof width === "number" && width > 0 && typeof height === "number" && height > 0 && seesScreens(session)
-			? () => tabScreen(session, call, snapshotId, { width, height })
+			? () => tabScreen(session, call, { width, height })
 			: undefined;
 	const decision = await pickTarget(
 		session,
@@ -259,8 +264,8 @@ export async function actInTab(
 	if (options.dryRun) return decision;
 	const menuItem = hidden.find(item => item.tag === decision.ref);
 	if (menuItem) {
-		await revealMenuItem(call, menuItem, snapshotId, intent);
-		const selector = taggedSelector(snapshotId, menuItem.tag);
+		await revealMenuItem(call, menuItem, scanId, intent);
+		const selector = taggedSelector(scanId, menuItem.tag);
 		if (options.fill !== undefined) {
 			await call([{ method: "fill", args: [selector, options.fill] }]);
 			return { ...decision, acted: "fill" };
@@ -272,7 +277,7 @@ export async function actInTab(
 		await call([{ method: "click", args: [selector] }]);
 		return { ...decision, acted: "click" };
 	}
-	const handle: TabCallStep = { method: "ref", args: [decision.ref, snapshotId] };
+	const handle: TabCallStep = { method: "ref", args: [decision.ref] };
 	if (options.fill !== undefined) {
 		await call([handle, { method: "fill", args: [options.fill] }]);
 		return { ...decision, acted: "fill" };
@@ -286,7 +291,8 @@ export async function actInTab(
 }
 
 /**
- * Judge whether tab `name` satisfies `condition`, from its URL, title and a viewport screenshot.
+ * Judge whether tab `name` satisfies `condition`, from its URL, title and a viewport screenshot. `onNotice` hears what
+ * the tab raised meanwhile, such as a dialog the step before opened.
  * @throws {ToolError} when the screenshot cannot be taken or loaded.
  */
 export async function expectInTab(
@@ -296,11 +302,23 @@ export async function expectInTab(
 	options: { threshold?: number },
 	timeoutMs: number,
 	signal?: AbortSignal,
+	onNotice?: (text: string) => void,
 ): Promise<ExpectVerdict> {
-	const call = tabCaller(session, name, timeoutMs, signal);
-	const url = String(await call([{ method: "url", args: [] }]));
-	const title = String(await call([{ method: "title", args: [] }]));
-	const shot = await call([{ method: "screenshot", args: [{ silent: true }] }]);
+	const call = tabCaller(session, name, timeoutMs, signal, onNotice);
+	// The title first: it waits for a navigation the step asked for, which `url()` does not.
+	const readPage = async (settle?: boolean) => ({
+		title: String(await call([{ method: "title", args: [] }], settle)),
+		url: String(await call([{ method: "url", args: [] }])),
+	});
+	const shoot = () => call([{ method: "screenshot", args: [{ silent: true }] }]);
+	let page = await readPage(true);
+	let shot = await shoot();
+	const after = await readPage();
+	// A page that changed meanwhile may be the one in the screenshot.
+	if (after.url !== page.url || after.title !== page.title) {
+		page = after;
+		shot = await shoot();
+	}
 	if (typeof shot !== "string") throw new ToolError("tab.expect() could not take a screenshot of the tab");
 	const loaded = await loadImageInput({ path: shot, cwd: session.cwd, autoResize: false });
 	if (!loaded) throw new ToolError(`tab.expect() could not load its screenshot ${shot}`);
@@ -308,7 +326,7 @@ export async function expectInTab(
 		session,
 		{
 			condition,
-			page: { url, title },
+			page,
 			image: { type: "image", data: loaded.data, mimeType: loaded.mimeType },
 			...(options.threshold === undefined ? {} : { threshold: options.threshold }),
 		},
