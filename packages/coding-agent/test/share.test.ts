@@ -1,17 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { Settings } from "../src/config/settings";
 import type { SessionData } from "../src/export/html";
 import {
 	buildShareSnapshot,
 	normalizeShareServerUrl,
 	SERVER_MAX_SEALED_BYTES,
 	sealToFit,
-	shareConfiguredSession,
 	shareSession,
 } from "../src/export/share";
-import { buildSecretObfuscator } from "../src/secrets";
 import { SecretObfuscator } from "../src/secrets/obfuscator";
 import type { SessionEntry, SessionHeader } from "../src/session/session-entries";
 import { SessionManager } from "../src/session/session-manager";
@@ -59,7 +56,6 @@ function manager(data: SessionData): SessionManager {
 		getHeader: () => data.header,
 		getEntries: () => data.entries,
 		getLeafId: () => data.leafId,
-		getCwd: () => data.header!.cwd,
 	} as SessionManager;
 }
 
@@ -373,7 +369,6 @@ describe("normalizeShareServerUrl", () => {
 function shareServer() {
 	const uploads: Uint8Array<ArrayBuffer>[] = [];
 	const server = Bun.serve({
-		hostname: "127.0.0.1",
 		port: 0,
 		async fetch(request) {
 			if (request.method !== "POST") return new Response(null, { status: 405 });
@@ -381,7 +376,7 @@ function shareServer() {
 			return Response.json({ id: "blobshareid01" });
 		},
 	});
-	return { server, uploads, base: `http://127.0.0.1:${server.port}` };
+	return { server, uploads, base: `http://localhost:${server.port}` };
 }
 
 async function decodeUpload(url: string, uploaded: Uint8Array<ArrayBuffer>): Promise<SessionData> {
@@ -440,249 +435,7 @@ describe("shareSession", () => {
 	});
 });
 
-const SYNTHETIC_ENV_SECRET = "synthetic.env.password";
-
-async function runSavedShare(
-	tempDir: TempDir,
-	base: string,
-	entries: SessionEntry[],
-	{ redact = true, xdg = false }: { redact?: boolean; xdg?: boolean } = {},
-) {
-	const data = sessionData(entries, entries.at(-1)!.id, { cwd: tempDir.path() });
-	const sessionFile = tempDir.join("session.jsonl");
-	await Bun.write(sessionFile, `${[data.header, ...entries].map(entry => JSON.stringify(entry)).join("\n")}\n`);
-	await Bun.write(
-		xdg ? tempDir.join(".omp", "agent", "config.yml") : tempDir.join("agent", "config.yml"),
-		`share:\n  serverUrl: ${base}\n  store: blob\n${redact ? "" : "  redactSecrets: false\n"}${xdg ? "secrets:\n  enabled: 'on'\n" : ""}`,
-	);
-	const proc = Bun.spawn([process.execPath, CLI_ENTRY, "share", sessionFile], {
-		cwd: tempDir.path(),
-		env: {
-			SystemRoot: process.env.SystemRoot,
-			TEMP: process.env.TEMP,
-			TMP: process.env.TMP,
-			TMPDIR: process.env.TMPDIR,
-			HOME: tempDir.path(),
-			XDG_STATE_HOME: xdg ? tempDir.join("state") : undefined,
-			OMP_CONFIG_ROOT: xdg ? undefined : tempDir.path(),
-			PI_CODING_AGENT_DIR: xdg ? undefined : tempDir.join("agent"),
-			NO_COLOR: "1",
-			NO_PROXY: "127.0.0.1",
-			SHARE_TEST_PASSWORD: SYNTHETIC_ENV_SECRET,
-		},
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	const [exitCode, stdout, stderr] = await Promise.all([
-		proc.exited,
-		new Response(proc.stdout).text(),
-		new Response(proc.stderr).text(),
-	]);
-	return { exitCode, stdout, stderr };
-}
-
-describe("shareConfiguredSession", () => {
-	test("redacts saved command output using both the live session's rules and the updated rules", async () => {
-		using tempDir = TempDir.createSync("omp-share-edited-rules-");
-		const cwd = tempDir.path();
-		const agentDir = tempDir.join("agent");
-		const rulesPath = tempDir.join(".omp", "secrets.yml");
-		const oldSecret = "synthetic.previous.password";
-		const newSecret = "synthetic.current.password";
-		const currentPassword = "blueviolet123456";
-		const previousPassword = "redviolet1234567";
-		const passwordSuffix = "private-suffix";
-		const regexOnlyPassword = "greenviolet12345";
-		await Bun.write(
-			rulesPath,
-			`- type: plain\n  content: ${oldSecret}\n- type: plain\n  content: 'db_pass='\n  mode: replace\n  replacement: '[field]='\n- type: plain\n  content: '${currentPassword}:${passwordSuffix}'\n- type: regex\n  content: '(?<=old_pass=)[a-z0-9]{16}'\n- type: regex\n  content: '(?<=db_other=)[a-z0-9]{16}'\n`,
-		);
-		const obfuscator = await buildSecretObfuscator({ cwd, agentDir, keyDir: agentDir, includeScanner: true });
-		await Bun.write(
-			rulesPath,
-			`- type: plain\n  content: ${newSecret}\n- type: plain\n  content: 'old_pass='\n  mode: replace\n  replacement: '[field]='\n- type: regex\n  content: '(?<=db_pass=)[a-z0-9]{16}'\n- type: regex\n  content: 'db_other[a-z]*='\n  mode: replace\n  replacement: '[field]='\n`,
-		);
-		const data = sessionData(
-			[
-				bashMessage({
-					command: `public command: db_other=${regexOnlyPassword}`,
-					output: `public output: ${oldSecret} ${newSecret} db_pass=${currentPassword} db_pass=${currentPassword}:${passwordSuffix} old_pass=${previousPassword}`,
-				}),
-			],
-			"bash",
-			{ cwd },
-		);
-		const { server, uploads, base } = shareServer();
-		try {
-			const settings = await Settings.loadReadOnly({
-				cwd,
-				agentDir,
-				overrides: { "share.serverUrl": base, "share.redactSecrets": true, "share.store": "blob" },
-			});
-			const result = await shareConfiguredSession(manager(data), settings, { obfuscator });
-			const opened = JSON.stringify(await decodeUpload(result.url, uploads[0]!));
-			expect(opened).toContain("public output:");
-			expect(opened).toContain("[field]=");
-			expect(opened).not.toContain(oldSecret);
-			expect(opened).not.toContain(newSecret);
-			expect(opened).not.toContain(currentPassword);
-			expect(opened).not.toContain(previousPassword);
-			expect(opened).not.toContain(passwordSuffix);
-			expect(opened).toContain("public command: [field]=");
-			expect(opened).not.toContain(regexOnlyPassword);
-			expect(obfuscator?.obfuscate(newSecret)).toBe(newSecret);
-		} finally {
-			server.stop(true);
-		}
-	});
-
-	test("captures the current snapshot before loading redaction rules and does not upload if cancelled", async () => {
-		using tempDir = TempDir.createSync("omp-share-snapshot-");
-		const cwd = tempDir.path();
-		const secret = "synthetic.snapshot.password";
-		await Bun.write(tempDir.join(".omp", "secrets.yml"), `- type: plain\n  content: ${secret}\n`);
-		const data = sessionData([messageEntry("before", null, `before redaction: ${secret}`)], "before", { cwd });
-		const { server, uploads, base } = shareServer();
-		try {
-			const settings = await Settings.loadReadOnly({
-				cwd,
-				agentDir: tempDir.join("agent"),
-				overrides: { "share.serverUrl": base, "share.redactSecrets": true, "share.store": "blob" },
-			});
-			const share = shareConfiguredSession(manager(data), settings);
-			data.entries = [...data.entries, messageEntry("after", "before", "added during redactor setup")];
-			data.leafId = "after";
-			const result = await share;
-			expect(uploads).toHaveLength(1);
-			const opened = await decodeUpload(result.url, uploads[0]!);
-			expect(opened.leafId).toBe("before");
-			expect(opened.entries.map(entry => entry.id)).toEqual(["before"]);
-			expect(JSON.stringify(opened)).toContain("before redaction:");
-			expect(JSON.stringify(opened)).not.toContain(secret);
-
-			const controller = new AbortController();
-			const cancelled = shareConfiguredSession(manager(data), settings, { signal: controller.signal });
-			controller.abort();
-			await expect(cancelled).rejects.toBe(controller.signal.reason);
-			expect(uploads).toHaveLength(1);
-		} finally {
-			server.stop(true);
-		}
-	});
-});
-
 describe("share command", () => {
-	test.each([true, false])("redacts saved snapshots independently of paste protection: %s", async redact => {
-		using tempDir = TempDir.createSync("omp-share-redaction-");
-		const token = `ghp_${"notarealtoken12345".repeat(2)}`;
-		const projectSecret = "synthetic.project.password";
-		const ircToken = `ghp_${"otherfaketoken1234".repeat(2)}`;
-		const userText = `keep this public context: ${token}`;
-		const entries = [
-			message("user", {
-				role: "user",
-				content: [{ type: "text", text: userText }],
-				richText: ["keep this public context: ", { type: "paste", n: 1, content: token }],
-			}),
-			message(
-				"irc",
-				{ role: "user", content: "parent message", parentIrc: { from: "parent", body: ircToken } },
-				"user",
-			),
-			bashMessage({ output: `command output: ${projectSecret}` }, "irc"),
-			message(
-				"tool",
-				{
-					role: "toolResult",
-					toolCallId: "call1",
-					toolName: "read",
-					content: [{ type: "text", text: `tool output: ${SYNTHETIC_ENV_SECRET}` }],
-				},
-				"bash",
-			),
-		];
-		await Bun.write(tempDir.join(".omp", "secrets.yml"), `- type: plain\n  content: ${projectSecret}\n`);
-		const { server, uploads, base } = shareServer();
-		try {
-			const { exitCode, stdout, stderr } = await runSavedShare(tempDir, base, entries, { redact });
-
-			expect(exitCode, stderr).toBe(0);
-			expect(uploads).toHaveLength(1);
-			const url = stdout.match(/^Share URL: (\S+)/m)?.[1];
-			expect(url?.split("#")[0]).toBe(`${base}/blobshareid01`);
-			const opened = JSON.stringify(await decodeUpload(url!, uploads[0]!));
-			expect(opened).toContain("keep this public context");
-			expect(opened).toContain("command output");
-			expect(opened).toContain("tool output");
-			for (const value of [token, ircToken, projectSecret, SYNTHETIC_ENV_SECRET]) {
-				if (redact) expect(opened).not.toContain(value);
-				else expect(opened).toContain(value);
-			}
-			if (redact) expect(stdout).not.toMatch(/redaction was disabled/i);
-			else {
-				expect(opened).toContain(`"content":"${token}"`); // The saved paste atom is separate from display text.
-				expect(stdout).toMatch(/redaction was disabled/i);
-			}
-			expect(stdout).not.toMatch(/trimmed/i);
-		} finally {
-			server.stop(true);
-		}
-	});
-
-	test.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
-		"redacts both the XDG state and agent configuration key from a saved share",
-		async () => {
-			using tempDir = TempDir.createSync("omp-share-xdg-key-");
-			const stateKey = "S".repeat(43);
-			const configKey = "C".repeat(43);
-			await Bun.write(tempDir.join("state", "omp", "secret-placeholder.key"), stateKey);
-			await Bun.write(tempDir.join(".omp", "agent", "secret-placeholder.key"), configKey);
-			const { server, uploads, base } = shareServer();
-			try {
-				const { exitCode, stdout, stderr } = await runSavedShare(
-					tempDir,
-					base,
-					[bashMessage({ output: `public output: ${stateKey} and ${configKey}` })],
-					{ xdg: true },
-				);
-				expect(exitCode, stderr).toBe(0);
-				const url = stdout.match(/^Share URL: (\S+)/m)?.[1];
-				expect(url).toBeDefined();
-				const opened = JSON.stringify(await decodeUpload(url!, uploads[0]!));
-				expect(opened).toContain("public output:");
-				expect(opened).not.toContain(stateKey);
-				expect(opened).not.toContain(configKey);
-			} finally {
-				server.stop(true);
-			}
-		},
-	);
-
-	test.each(["unreadable file", "invalid YAML", "invalid rule"] as const)(
-		"does not upload when redaction rules cannot be loaded: %s",
-		async failure => {
-			using tempDir = TempDir.createSync("omp-share-invalid-rules-");
-			const secret = "synthetic.invalid.rule.secret";
-			const rulesPath = tempDir.join(".omp", "secrets.yml");
-			if (failure === "unreadable file") await Bun.write(path.join(rulesPath, "not-a-file"), secret);
-			else if (failure === "invalid YAML") await Bun.write(rulesPath, `- type: plain\n  content: "${secret}`);
-			else await Bun.write(rulesPath, `- type: regex\n  content: "${secret}("\n`);
-			const { server, uploads, base } = shareServer();
-			try {
-				const { exitCode, stdout, stderr } = await runSavedShare(tempDir, base, [
-					messageEntry("user", null, `private input: ${secret}`),
-				]);
-				expect(exitCode).not.toBe(0);
-				expect(uploads).toHaveLength(0);
-				expect(stdout).not.toContain("Share URL:");
-				expect(stderr).toContain("secrets.yml");
-				expect(stderr).not.toContain(secret);
-			} finally {
-				server.stop(true);
-			}
-		},
-	);
-
 	test("rejects a missing path without creating or uploading a session", async () => {
 		using tempDir = TempDir.createSync("omp-share-missing-");
 		const sessionArg = "./ghost.jsonl";

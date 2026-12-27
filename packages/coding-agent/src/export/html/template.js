@@ -935,14 +935,12 @@
 
       function renderToolCall(call, sctx, blockId) {
         const result = findToolResult(call.id, sctx.entries);
-        // An empty answer list would hide the result text in the exported card.
-        const unanswered = call.name === 'ask' && result?.details?.answers?.length === 0;
         const statusClass = result ? (result.isError ? 'error' : 'success') : 'pending';
         const key = 'tv' + (++toolViewSeq);
         TOOL_VIEW_DATA.set(key, {
           name: call.name,
           args: call.arguments || {},
-          result: unanswered ? { ...result, details: undefined } : result || undefined,
+          result: result || undefined,
           host: {
             hasAgent: (id) => !!lookupSubSession(sctx.prefix, id),
             openAgent: (id) => openSubSession(joinKey(sctx.prefix, id)),

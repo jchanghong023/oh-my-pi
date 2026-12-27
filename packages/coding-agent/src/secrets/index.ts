@@ -53,13 +53,8 @@ export async function getSecretPlaceholderKey(keyDir?: string): Promise<string> 
 }
 
 /** Return an existing placeholder key for redaction without creating a new key file. */
-export function getExistingSecretPlaceholderKey(keyDir?: string): Promise<string | undefined> {
-	return readExistingSecretPlaceholderKey(
-		keyDir ? path.join(keyDir, "secret-placeholder.key") : getSecretPlaceholderKeyPath(),
-	);
-}
-
-async function readExistingSecretPlaceholderKey(keyPath: string): Promise<string | undefined> {
+export async function getExistingSecretPlaceholderKey(keyDir?: string): Promise<string | undefined> {
+	const keyPath = keyDir ? path.join(keyDir, "secret-placeholder.key") : getSecretPlaceholderKeyPath();
 	const cached = cachedPlaceholderKeys.get(keyPath);
 	if (cached !== undefined) return cached;
 	// Redaction-only: this key is loaded solely to redact an existing key file from
@@ -174,12 +169,12 @@ export * from "./store";
  * Load secrets from project-local and global secrets.yml files.
  * Project-local entries override global entries with matching content.
  */
-export async function loadSecrets(cwd: string, agentDir: string, strict = false): Promise<SecretEntry[]> {
+export async function loadSecrets(cwd: string, agentDir: string): Promise<SecretEntry[]> {
 	const projectPath = path.join(cwd, ".omp", "secrets.yml");
 	const globalPath = path.join(agentDir, "secrets.yml");
 
-	const globalEntries = await loadSecretsFile(globalPath, strict);
-	const projectEntries = await loadSecretsFile(projectPath, strict);
+	const globalEntries = await loadSecretsFile(globalPath);
+	const projectEntries = await loadSecretsFile(projectPath);
 
 	if (globalEntries.length === 0) return projectEntries;
 	if (projectEntries.length === 0) return globalEntries;
@@ -260,8 +255,6 @@ export interface BuildSecretObfuscatorOptions {
 	includeScanner: boolean;
 	/** Only secrets the user has introduced in this session. */
 	namedSecrets?: readonly NamedSecretEntry[];
-	/** Validate current rules strictly and retain the live session's protection for an outgoing snapshot. */
-	forShare?: { obfuscator?: SecretObfuscator };
 }
 
 /**
@@ -274,87 +267,53 @@ export async function buildSecretObfuscator({
 	agentDir,
 	keyDir,
 	includeScanner,
-	forShare,
-	namedSecrets = forShare?.obfuscator?.getNamedSecrets(),
+	namedSecrets,
 }: BuildSecretObfuscatorOptions): Promise<SecretObfuscator | undefined> {
 	const entries = includeScanner ? collectEnvSecrets() : [];
-	if (includeScanner) entries.push(...(await logger.time("loadSecrets", loadSecrets, cwd, agentDir, !!forShare)));
-	const builtinEntries = includeScanner ? builtinCredentialSecretEntries() : [];
-	let combinedRules = false;
-	if (forShare?.obfuscator) {
-		// The same selector still protects the value. Keep the current replacement and label.
-		const ruleId = ({ type, content, flags, mode }: SecretEntry) =>
-			JSON.stringify([type, content, flags ?? "", mode ?? "obfuscate"]);
-		const currentRules = new Set(entries.map(ruleId));
-		for (const entry of builtinEntries) currentRules.add(ruleId(entry));
-		for (const entry of forShare.obfuscator.getRedactionEntries()) {
-			const id = ruleId(entry);
-			if (currentRules.has(id)) continue;
-			entries.push(entry);
-			currentRules.add(id);
-			combinedRules = true;
-		}
-	}
-	if (forShare) {
-		// Saved sessions may contain a key from the original XDG location. Read it without adopting or minting it.
-		const stateKeyPath = getSecretPlaceholderKeyPath(false);
-		if (stateKeyPath !== path.join(keyDir ?? agentDir, "secret-placeholder.key")) {
-			const stateKey = await readExistingSecretPlaceholderKey(stateKeyPath);
-			if (stateKey !== undefined) entries.push({ type: "plain", mode: "replace", content: stateKey });
-		}
-	}
+	if (includeScanner) entries.push(...(await logger.time("loadSecrets", loadSecrets, cwd, agentDir)));
 	const placeholderKey =
 		namedSecrets?.length || secretEntriesNeedPlaceholderKey(entries)
 			? await getSecretPlaceholderKey(keyDir)
 			: await getExistingSecretPlaceholderKey(keyDir);
-	if (includeScanner) entries.push(...builtinEntries);
+	if (includeScanner) entries.push(...builtinCredentialSecretEntries());
 	else if (entries.length === 0 && !namedSecrets?.length && placeholderKey !== undefined) {
 		entries.push({ type: "plain", mode: "replace", content: placeholderKey });
 	}
 
 	if (entries.length === 0 && !namedSecrets?.length) return undefined;
-	const obfuscator = new SecretObfuscator(
-		entries,
-		placeholderKey ?? (() => getSecretPlaceholderKeySync(keyDir)),
-		combinedRules,
-	);
+	const obfuscator = new SecretObfuscator(entries, placeholderKey ?? (() => getSecretPlaceholderKeySync(keyDir)));
 	for (const entry of namedSecrets ?? []) obfuscator.registerNamedSecret(entry.id, entry.value, entry);
 	return obfuscator;
 }
 
-async function loadSecretsFile(filePath: string, strict: boolean): Promise<SecretEntry[]> {
-	const reject = (reason: string, details?: Record<string, unknown>): false => {
-		if (strict) throw new Error(`${reason}: ${filePath}`);
-		logger.warn(reason, { path: filePath, ...details });
-		return false;
-	};
-
-	let raw: unknown;
+async function loadSecretsFile(filePath: string): Promise<SecretEntry[]> {
 	try {
-		raw = YAML.parse(await Bun.file(filePath).text());
+		const text = await Bun.file(filePath).text();
+		const raw = YAML.parse(text);
+		if (!Array.isArray(raw)) {
+			logger.warn("secrets.yml must be a YAML array", { path: filePath });
+			return [];
+		}
+		const entries: SecretEntry[] = [];
+		for (let i = 0; i < raw.length; i++) {
+			const entry = raw[i];
+			if (!validateEntry(entry, filePath, i)) continue;
+			const friendlyName = loadFriendlyName(entry, filePath, i);
+			entries.push({
+				type: entry.type,
+				content: entry.content,
+				mode: entry.mode ?? "obfuscate",
+				replacement: entry.replacement,
+				flags: entry.flags,
+				friendlyName,
+			});
+		}
+		return entries;
 	} catch (err) {
-		if (!isEnoent(err)) reject("Could not read or parse secrets.yml", { error: String(err) });
+		if (isEnoent(err)) return [];
+		logger.warn("Failed to load secrets.yml", { path: filePath, error: String(err) });
 		return [];
 	}
-	if (!Array.isArray(raw)) {
-		reject("secrets.yml must be a YAML array");
-		return [];
-	}
-	const entries: SecretEntry[] = [];
-	for (let i = 0; i < raw.length; i++) {
-		const entry: unknown = raw[i];
-		if (!validateEntry(entry, i, reject)) continue;
-		const friendlyName = loadFriendlyName(entry, filePath, i);
-		entries.push({
-			type: entry.type,
-			content: entry.content,
-			mode: entry.mode ?? "obfuscate",
-			replacement: entry.replacement,
-			flags: entry.flags,
-			friendlyName,
-		});
-	}
-	return entries;
 }
 
 // Validates the friendlyName but returns it UNSANITIZED: `SecretObfuscator`'s
@@ -377,37 +336,51 @@ function loadFriendlyName(entry: RawSecretEntry, filePath: string, index: number
 	return entry.friendlyName;
 }
 
-function validateEntry(
-	entry: unknown,
-	index: number,
-	reject: (reason: string, details?: Record<string, unknown>) => false,
-): entry is RawSecretEntry {
-	const label = `secrets.yml[${index}]`;
-	if (entry === null || typeof entry !== "object") return reject(`${label}: entry must be an object`);
+function validateEntry(entry: unknown, filePath: string, index: number): entry is RawSecretEntry {
+	if (entry === null || typeof entry !== "object") {
+		logger.warn(`secrets.yml[${index}]: entry must be an object`, { path: filePath });
+		return false;
+	}
 	const e = entry as Record<string, unknown>;
-	if (e.type !== "plain" && e.type !== "regex") return reject(`${label}: type must be "plain" or "regex"`);
+	if (e.type !== "plain" && e.type !== "regex") {
+		logger.warn(`secrets.yml[${index}]: type must be "plain" or "regex"`, { path: filePath });
+		return false;
+	}
 	if (typeof e.content !== "string" || e.content.length === 0) {
-		return reject(`${label}: content must be a non-empty string`);
+		logger.warn(`secrets.yml[${index}]: content must be a non-empty string`, { path: filePath });
+		return false;
 	}
 	if (e.mode !== undefined && e.mode !== "obfuscate" && e.mode !== "replace") {
-		return reject(`${label}: mode must be "obfuscate" or "replace"`);
+		logger.warn(`secrets.yml[${index}]: mode must be "obfuscate" or "replace"`, { path: filePath });
+		return false;
 	}
 	if (e.replacement !== undefined && typeof e.replacement !== "string") {
-		return reject(`${label}: replacement must be a string`);
+		logger.warn(`secrets.yml[${index}]: replacement must be a string`, { path: filePath });
+		return false;
 	}
-	if (e.flags !== undefined && typeof e.flags !== "string") return reject(`${label}: flags must be a string`);
+	if (e.flags !== undefined && typeof e.flags !== "string") {
+		logger.warn(`secrets.yml[${index}]: flags must be a string`, { path: filePath });
+		return false;
+	}
 	if (e.type === "regex") {
 		let regex: RegExp;
 		try {
-			regex = compileSecretRegex(e.content, e.flags);
+			regex = compileSecretRegex(e.content as string, e.flags as string | undefined);
 		} catch (error) {
-			return reject(`${label}: invalid regex pattern`, { pattern: e.content, error: String(error) });
+			logger.warn(`secrets.yml[${index}]: invalid regex pattern`, {
+				path: filePath,
+				pattern: e.content,
+				error: String(error),
+			});
+			return false;
 		}
-		if (e.mode === "replace" && e.replacement === undefined && regexHasUnresolvableShortMatchFallback(regex)) {
-			return reject(
-				`${label}: regex matches every 1-2 character candidate with no custom replacement, so a match can never be redacted distinctly from itself`,
-				{ pattern: e.content },
+		const mode = (e.mode as "obfuscate" | "replace" | undefined) ?? "obfuscate";
+		if (mode === "replace" && e.replacement === undefined && regexHasUnresolvableShortMatchFallback(regex)) {
+			logger.warn(
+				`secrets.yml[${index}]: regex matches every 1-2 character candidate with no custom replacement, so a match can never be redacted distinctly from itself`,
+				{ path: filePath, pattern: e.content },
 			);
+			return false;
 		}
 	}
 	return true;

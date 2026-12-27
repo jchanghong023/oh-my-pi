@@ -39,8 +39,6 @@ export interface CodingAgentCompileOptions {
 	readonly executablePath?: string;
 	/** Match release builds that minify identifiers while retaining names. */
 	readonly minifyIdentifiers?: boolean;
-	/** Include the exact generated HTML viewer instead of relying on a hosting channel. */
-	readonly embedExportViewer?: boolean;
 	/** Disable Bun's built-in Darwin signing before the caller re-signs. */
 	readonly skipBuiltinCodesign?: boolean;
 }
@@ -55,14 +53,6 @@ const OMP_WINDOWS_BRANDING: WindowsBranding = {
 	description: `${APP_NAME} coding agent`,
 	copyright: `Copyright (c) ${author.name}`,
 };
-
-/** Read the generated manifest after generation, then embed the matching script as text. */
-export async function embeddedExportViewerDefine(repoRoot: string): Promise<Record<string, string>> {
-	const agentDir = path.join(repoRoot, "packages/coding-agent");
-	const { file } = await Bun.file(path.join(agentDir, "src/export/html/viewer.generated.json")).json();
-	const viewer = await Bun.file(path.join(agentDir, "export-assets", file)).text();
-	return { __OMP_EMBEDDED_EXPORT_VIEWER__: JSON.stringify(viewer) };
-}
 
 /**
  * Compile the coding-agent executable with its legacy Pi compatibility module
@@ -92,7 +82,6 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			define: {
 				"process.env.PI_COMPILED": JSON.stringify("true"),
 				"process.env.PI_DOCS_EMBED": JSON.stringify((await buildDocsIndexPayload()).payload),
-				...(options.embedExportViewer ? await embeddedExportViewerDefine(options.repoRoot) : {}),
 			},
 			// The JIT build uses bytecode to avoid parsing the full bundle at startup.
 			format: "esm",
