@@ -32,7 +32,7 @@ describe("AgentSession tree navigation", () => {
 		expect(session.messages.at(-1)).toMatchObject(interrupted);
 	});
 
-	it("keeps the complete saved assistant reply when restoring with old partial-rewind options", async () => {
+	it("keeps the complete saved assistant reply when undoing a cut, reopening, or forking", async () => {
 		const sessionManager = SessionManager.create(harness.cwd, path.join(harness.cwd, "sessions"));
 		const { session } = harness.create({ sessionManager });
 		sessionManager.appendMessage(userMessage("First prompt"));
@@ -43,13 +43,27 @@ describe("AgentSession tree navigation", () => {
 		const savedLeaf = sessionManager.appendMessage(fullReply);
 		await session.navigateTree(savedLeaf, { keepPart: 0 });
 		expect(session.messages.at(-1)).toMatchObject({ role: "assistant", content: fullReply.content.slice(0, 1) });
-		const entriesBeforeUndo = sessionManager.getEntries();
+		const file = sessionManager.getSessionFile()!;
 
 		await session.navigateTree(savedLeaf, { exactLeaf: true, keepPart: 0 });
 
 		expect(sessionManager.getLeafId()).toBe(savedLeaf);
 		expect(session.messages.at(-1)).toEqual(fullReply);
-		expect(sessionManager.getEntries()).toEqual(entriesBeforeUndo);
+		await sessionManager.close();
+
+		const reopened = await SessionManager.open(file);
+		try {
+			expect(reopened.getLeafId()).toBe(savedLeaf);
+			expect(reopened.buildSessionContext().messages.at(-1)).toEqual(fullReply);
+		} finally {
+			await reopened.close();
+		}
+		const forked = await SessionManager.forkFrom(file, harness.cwd, path.join(harness.cwd, "sessions"));
+		try {
+			expect(forked.buildSessionContext().messages.at(-1)).toEqual(fullReply);
+		} finally {
+			await forked.close();
+		}
 	});
 });
 

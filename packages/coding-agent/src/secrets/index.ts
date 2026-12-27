@@ -53,8 +53,13 @@ export async function getSecretPlaceholderKey(keyDir?: string): Promise<string> 
 }
 
 /** Return an existing placeholder key for redaction without creating a new key file. */
-export async function getExistingSecretPlaceholderKey(keyDir?: string): Promise<string | undefined> {
-	const keyPath = keyDir ? path.join(keyDir, "secret-placeholder.key") : getSecretPlaceholderKeyPath();
+export function getExistingSecretPlaceholderKey(keyDir?: string): Promise<string | undefined> {
+	return readExistingSecretPlaceholderKey(
+		keyDir ? path.join(keyDir, "secret-placeholder.key") : getSecretPlaceholderKeyPath(),
+	);
+}
+
+async function readExistingSecretPlaceholderKey(keyPath: string): Promise<string | undefined> {
 	const cached = cachedPlaceholderKeys.get(keyPath);
 	if (cached !== undefined) return cached;
 	// Redaction-only: this key is loaded solely to redact an existing key file from
@@ -253,10 +258,10 @@ export interface BuildSecretObfuscatorOptions {
 	/** Explicit agent directory for the placeholder key; otherwise use the default state directory. */
 	keyDir?: string;
 	includeScanner: boolean;
-	/** Fail if configured scan rules cannot be read or validated. Missing files are allowed. */
-	strictConfig?: boolean;
 	/** Only secrets the user has introduced in this session. */
 	namedSecrets?: readonly NamedSecretEntry[];
+	/** Validate current rules strictly and retain the live session's protection for an outgoing snapshot. */
+	forShare?: { obfuscator?: SecretObfuscator };
 }
 
 /**
@@ -269,22 +274,50 @@ export async function buildSecretObfuscator({
 	agentDir,
 	keyDir,
 	includeScanner,
-	strictConfig,
-	namedSecrets,
+	forShare,
+	namedSecrets = forShare?.obfuscator?.getNamedSecrets(),
 }: BuildSecretObfuscatorOptions): Promise<SecretObfuscator | undefined> {
 	const entries = includeScanner ? collectEnvSecrets() : [];
-	if (includeScanner) entries.push(...(await logger.time("loadSecrets", loadSecrets, cwd, agentDir, strictConfig)));
+	if (includeScanner) entries.push(...(await logger.time("loadSecrets", loadSecrets, cwd, agentDir, !!forShare)));
+	const builtinEntries = includeScanner ? builtinCredentialSecretEntries() : [];
+	let combinedRules = false;
+	if (forShare?.obfuscator) {
+		// The same selector still protects the value. Keep the current replacement and label.
+		const ruleId = ({ type, content, flags, mode }: SecretEntry) =>
+			JSON.stringify([type, content, flags ?? "", mode ?? "obfuscate"]);
+		const currentRules = new Set(entries.map(ruleId));
+		for (const entry of builtinEntries) currentRules.add(ruleId(entry));
+		for (const entry of forShare.obfuscator.getRedactionEntries()) {
+			const id = ruleId(entry);
+			if (currentRules.has(id)) continue;
+			entries.push(entry);
+			currentRules.add(id);
+			combinedRules = true;
+		}
+	}
+	if (forShare) {
+		// Saved sessions may contain a key from the original XDG location. Read it without adopting or minting it.
+		const stateKeyPath = getSecretPlaceholderKeyPath(false);
+		if (stateKeyPath !== path.join(keyDir ?? agentDir, "secret-placeholder.key")) {
+			const stateKey = await readExistingSecretPlaceholderKey(stateKeyPath);
+			if (stateKey !== undefined) entries.push({ type: "plain", mode: "replace", content: stateKey });
+		}
+	}
 	const placeholderKey =
 		namedSecrets?.length || secretEntriesNeedPlaceholderKey(entries)
 			? await getSecretPlaceholderKey(keyDir)
 			: await getExistingSecretPlaceholderKey(keyDir);
-	if (includeScanner) entries.push(...builtinCredentialSecretEntries());
+	if (includeScanner) entries.push(...builtinEntries);
 	else if (entries.length === 0 && !namedSecrets?.length && placeholderKey !== undefined) {
 		entries.push({ type: "plain", mode: "replace", content: placeholderKey });
 	}
 
 	if (entries.length === 0 && !namedSecrets?.length) return undefined;
-	const obfuscator = new SecretObfuscator(entries, placeholderKey ?? (() => getSecretPlaceholderKeySync(keyDir)));
+	const obfuscator = new SecretObfuscator(
+		entries,
+		placeholderKey ?? (() => getSecretPlaceholderKeySync(keyDir)),
+		combinedRules,
+	);
 	for (const entry of namedSecrets ?? []) obfuscator.registerNamedSecret(entry.id, entry.value, entry);
 	return obfuscator;
 }

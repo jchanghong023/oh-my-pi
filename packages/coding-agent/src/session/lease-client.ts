@@ -99,8 +99,7 @@ class LeaseBridge {
 	 * Shut the connection, then the worker: ending the thread alone leaves its sockets open, and the
 	 * daemon refuses the next bridge a claim this one still holds. The daemon keeps this process's claims for it a while
 	 * (`SessionLeasesModule.disconnected`, or the next daemon image), so every lease held through
-	 * this bridge goes back to the offline queue, keeps writing, and is claimed again through the
-	 * next bridge.
+	 * this bridge goes back to the enrollment queue but stops writes until claimed again.
 	 */
 	close(): void {
 		if (this.#closed) return;
@@ -113,6 +112,7 @@ class LeaseBridge {
 		for (const lease of heldKeys.values()) {
 			if (lease.client !== this) continue;
 			lease.client = undefined;
+			blockWrites(lease);
 			watchOffline(lease, this.endpoint);
 		}
 		// Do not invent a thaw on transport loss: the coordinator might already
@@ -137,7 +137,7 @@ class LeaseBridge {
 		if (!this.#awaitReply()) {
 			const retryInMs = this.#stall();
 			if (request.method === "probe") throw new Error("Session lease probe timed out");
-			logger.warn("Session lease request timed out; continuing without the daemon", {
+			logger.warn("Session lease request timed out", {
 				method: request.method,
 				retryInMs,
 			});
@@ -193,7 +193,7 @@ class LeaseBridge {
 
 	#stallPosted(): void {
 		const retryInMs = this.#stall();
-		logger.warn("Session lease enrollment timed out; continuing without the daemon", { retryInMs });
+		logger.warn("Session lease enrollment timed out", { retryInMs });
 	}
 
 	/**
@@ -234,8 +234,10 @@ class LeaseBridge {
 			if (granted) this.#post({ method: "release", params: { profile: lease.profile, key: lease.key } });
 			return;
 		}
-		if (granted) lease.client = this;
-		else {
+		if (granted) {
+			lease.client = this;
+			unblockWrites(lease);
+		} else {
 			const refusal =
 				"error" in reply ? reply.error : `Another writer holds ${lease.key}; cannot enroll an offline session`;
 			failEnrollment(lease, new Error(refusal));
@@ -248,7 +250,7 @@ class LeaseBridge {
 	#offline(request: LeaseRequest): null {
 		this.close();
 		if (request.method === "probe") throw new Error("Session lease daemon connection was lost");
-		logger.warn("Session lease daemon connection was lost; continuing without the daemon", {
+		logger.warn("Session lease daemon connection was lost", {
 			method: request.method,
 		});
 		return null;
@@ -319,9 +321,9 @@ interface HeldLease {
 }
 const heldKeys = new Map<string, HeldLease>();
 const offline = new Map<HeldLease, string>();
-// A managed descriptor can outlive the session's initial offline registration.
-// A refused enrollment must also stop that descriptor from writing unlocked.
-const failedProfiles = new Map<string, Set<HeldLease>>();
+// Losing any protected claim fences writes in that storage profile, including
+// writes using a different key (e.g. publishing a draft for the first time).
+const blockedProfiles = new Map<string, Set<HeldLease>>();
 let retry: Timer | undefined;
 
 function stopEmptyRetry(): void {
@@ -331,11 +333,20 @@ function stopEmptyRetry(): void {
 	}
 }
 
+function blockWrites(lease: HeldLease): void {
+	let blocked = blockedProfiles.get(lease.profile);
+	if (!blocked) blockedProfiles.set(lease.profile, (blocked = new Set()));
+	blocked.add(lease);
+}
+
+function unblockWrites(lease: HeldLease): void {
+	const blocked = blockedProfiles.get(lease.profile);
+	if (blocked?.delete(lease) && !blocked.size) blockedProfiles.delete(lease.profile);
+}
+
 function failEnrollment(lease: HeldLease, error: unknown): void {
 	lease.error = error instanceof Error ? error : new Error(String(error));
-	let failed = failedProfiles.get(lease.profile);
-	if (!failed) failedProfiles.set(lease.profile, (failed = new Set()));
-	failed.add(lease);
+	blockWrites(lease);
 	logger.error("Could not enroll an offline session lease", { error: lease.error.message });
 }
 
@@ -377,8 +388,13 @@ function recoverLost(lease: HeldLease): void {
 }
 
 function assertProfile(profile: string): void {
-	const failed = failedProfiles.get(profile);
-	if (failed) throw failed.values().next().value!.error;
+	const blocked = blockedProfiles.get(profile);
+	if (blocked) {
+		throw (
+			blocked.values().next().value!.error ??
+			new Error("Session lease daemon connection was lost; writes are paused")
+		);
+	}
 }
 
 /** A held key can be shared by managers/writers in this realm, but never by a GC reservation. */
@@ -392,6 +408,7 @@ export function claimLease(
 	if (held) {
 		if (!share || !held.share || held.profile !== profile) return null;
 		recoverLost(held);
+		assertProfile(profile);
 		if (session && managed && held.refs === held.rawHolders) updateSessionOwner(profile, session);
 		held.refs++;
 		if (managed && !held.client && !offline.has(held)) watchOffline(held, daemonTarget().endpoint);
@@ -400,6 +417,7 @@ export function claimLease(
 		const client = enrolledBridge(target);
 		assertProfile(profile);
 		const granted = client?.request({ method: "claim", params: { profile, key, session } });
+		assertProfile(profile);
 		if (granted === false) return null;
 		held = { key, profile, session, client: granted === true ? client : undefined, refs: 1, rawHolders: 0, share };
 		heldKeys.set(key, held);
@@ -421,11 +439,7 @@ export function claimLease(
 			if (--claim.refs !== 0) return;
 			heldKeys.delete(key);
 			if (offline.delete(claim)) stopEmptyRetry();
-			if (claim.error) {
-				const failed = failedProfiles.get(profile)!;
-				failed.delete(claim);
-				if (!failed.size) failedProfiles.delete(profile);
-			}
+			unblockWrites(claim);
 			// A lost connection's claims expire in the daemon unless this process takes them back.
 			if (claim.client && !claim.client.lost) claim.client.request({ method: "release", params: { profile, key } });
 		},
@@ -444,6 +458,8 @@ export function updateSessionOwner(profile: string, session: SessionOwnerInfo): 
 		assertProfile(profile);
 	}
 	held.client?.request({ method: "updateOwner", params: { profile, key, session } });
+	recoverLost(held);
+	assertProfile(profile);
 	held.session = session;
 }
 

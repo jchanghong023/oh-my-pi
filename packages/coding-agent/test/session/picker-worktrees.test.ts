@@ -98,7 +98,7 @@ describe.skipIf(process.platform === "win32")("resume picker across git worktree
 		expect(await pickerIds(numericDir)).toEqual([numeric.getSessionId()]);
 	});
 
-	it("only lists and allows automatic relocation for the corresponding folder of a removed adjacent worktree", async () => {
+	it("only lists and allows automatic relocation for the corresponding folder of a missing but registered worktree", async () => {
 		delete process.env.OMP_WORKTREE_DIR;
 		const { worktree } = await sessionMovedByWt("wt/gone");
 		expect(path.dirname(worktree)).toBe(root);
@@ -109,7 +109,7 @@ describe.skipIf(process.platform === "win32")("resume picker across git worktree
 		const matching = await answeredSession(corresponding);
 		const colliding = await answeredSession(foreign);
 		expect(path.dirname(colliding.getSessionFile()!)).toBe(path.dirname(matching.getSessionFile()!));
-		await $`git worktree remove --force ${worktree} && git worktree prune`.cwd(repo).quiet();
+		fs.renameSync(worktree, path.join(root, "moved-worktree"));
 
 		expect(await pickerIds(target)).toEqual([matching.getSessionId()]);
 		expect(await SessionManager.isStrandedIn({ path: matching.getSessionFile()!, cwd: corresponding }, target)).toBe(

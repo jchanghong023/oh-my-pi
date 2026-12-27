@@ -448,7 +448,7 @@ async function relocateArtifactsDirectory(source: string, destination: string): 
 }
 
 /**
- * Resolve a breadcrumb's recorded session file to its interactive root. Subagent
+ * Resolve a saved session file to its interactive root. Subagent
  * (and other artifact) sessions live inside a parent session's artifacts dir —
  * `<parent>.jsonl` strips its suffix to `<parent>/`, and a child writes
  * `<parent>/<agentId>.jsonl`. A breadcrumb that points at such a child — a
@@ -456,7 +456,7 @@ async function relocateArtifactsDirectory(source: string, destination: string): 
  * any nested artifact — must resolve back up to the top-level session so
  * `--continue` resumes the real conversation instead of a subagent transcript.
  */
-function resolveBreadcrumbToInteractiveRoot(sessionFile: string): string {
+export function resolveInteractiveRootSessionFile(sessionFile: string): string {
 	let current = path.resolve(sessionFile);
 	// Walk up while the containing dir is itself a session's artifacts dir
 	// (`<dir>.jsonl` exists). Capped to defend against pathological layouts.
@@ -5403,12 +5403,22 @@ export class SessionManager {
 
 	/**
 	 * Move the leaf to an earlier entry so the next append forms a new branch.
-	 * Existing entries are never modified or deleted.
+	 * Existing entries are never modified or deleted. Persisting the selection
+	 * appends metadata off the active path, so the selected entry stays the leaf.
 	 */
-	branch(branchFromId: string): void {
+	branch(branchFromId: string, persistSelection = false): void {
 		if (!this.#index.has(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
 		this.#branchNavigationRevision++;
 		this.#setLeaf(branchFromId);
+		if (!persistSelection || !this.#persist) return;
+		const last = this.#entries.at(-1);
+		if (last && sessionEntryLeafId(last) === branchFromId) return;
+		this.#recordEntry({
+			type: "custom",
+			customType: "branch_selection",
+			...this.#freshEntryFields(),
+			activeLeafId: branchFromId,
+		});
 	}
 
 	/** Reset the leaf to null so the next append creates a new root entry. */
@@ -5920,7 +5930,7 @@ export class SessionManager {
 
 	/**
 	 * Whether `session` is filed under `cwd` (its cwd-derived session directory,
-	 * or a worktree sibling's) while the directory it recorded no longer exists:
+	 * or a worktree sibling's with recorded ownership) while the directory it recorded no longer exists:
 	 * a `/wt` worktree removed since, or the project folder moved or renamed.
 	 * Such a session belongs to `cwd`; resume it through {@link openRelocated},
 	 * its own directory cannot be entered. A custom `--session-dir` is shared
@@ -5928,7 +5938,7 @@ export class SessionManager {
 	 * @param sessionDir `cwd`'s session directory; defaults to the cwd-derived one.
 	 */
 	static async isStrandedIn(
-		session: Pick<SessionInfo, "path" | "cwd">,
+		session: Pick<SessionInfo, "path" | "cwd" | "previousSessionFiles">,
 		cwd: string,
 		sessionDir?: string,
 		settings?: Settings,
@@ -5939,7 +5949,8 @@ export class SessionManager {
 		if (home === dir) return resolveManagedSessionRoot(dir, cwd) !== undefined;
 		const listing = await worktreeSessionListing(cwd, dir, { settings, stranded: true });
 		return listing.dirs.some(
-			sibling => path.resolve(sibling) === home && listing.accept(session.path, session.cwd ?? ""),
+			sibling =>
+				path.resolve(sibling) === home && listing.accept(session.path, session.cwd, session.previousSessionFiles),
 		);
 	}
 
@@ -6054,7 +6065,7 @@ export class SessionManager {
 		} else if (breadcrumb) {
 			// Recover stale crumbs: a subagent open (pre-fix) may have pointed this
 			// terminal's breadcrumb at an artifact child; resume the parent instead.
-			breadcrumb.sessionFile = resolveBreadcrumbToInteractiveRoot(breadcrumb.sessionFile);
+			breadcrumb.sessionFile = resolveInteractiveRootSessionFile(breadcrumb.sessionFile);
 			const breadcrumbCwd = path.resolve(breadcrumb.cwd);
 			if (breadcrumbCwd === resolvedCwd) {
 				if (!sessionDir || pathIsWithin(dir, breadcrumb.sessionFile)) {

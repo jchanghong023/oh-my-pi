@@ -71,7 +71,7 @@ async function runAgenticCommitWithAuth(
 	process.stdout.write(`  └─ ${primaryModel.name}\n`);
 
 	if (stagedFiles.length === 0) {
-		if (args.push) {
+		if (args.push && !args.dryRun) {
 			process.stdout.write("No changes to commit; pushing existing commits...\n");
 			await pushOrAbort(cwd);
 			return { usedFallback: false };

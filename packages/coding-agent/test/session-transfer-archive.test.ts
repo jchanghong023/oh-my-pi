@@ -121,6 +121,27 @@ describe("omp session pack/unpack archive", () => {
 		}
 	});
 
+	it("restores the previous journal and artifacts when unpack cannot write a complete attachment", async () => {
+		const { source, archive, id } = await packLaptopSession();
+		setAgentDir(dirs.dir);
+		const attachment = path.join(source.slice(0, -".jsonl".length), "1.bash.log");
+		await Bun.write(attachment, "local output to keep");
+		const journal = await Bun.file(source).text();
+		const write = Bun.write.bind(Bun);
+		const disk = spyOn(Bun, "write").mockImplementation(async (target, contents) => {
+			if (target === attachment) return write(attachment, "par");
+			return Reflect.apply(write, Bun, [target, contents]);
+		});
+		try {
+			await expect(unpackSession(archive, { cwd: dirs.cwd })).rejects.toThrow(/Incomplete artifact 1\.bash\.log/);
+		} finally {
+			disk.mockRestore();
+		}
+		expect(await findSessionFiles(id)).toEqual([source]);
+		expect(await Bun.file(source).text()).toBe(journal);
+		expect(await Bun.file(attachment).text()).toBe("local output to keep");
+	});
+
 	it("rejects a tampered blob before writing anything", async () => {
 		const { archive, id } = await packLaptopSession();
 		let blobName = "";

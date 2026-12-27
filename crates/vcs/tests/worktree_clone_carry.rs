@@ -101,6 +101,34 @@ fn clone_works_on(root: &Path) -> bool {
 }
 
 #[test]
+fn worktree_add_rejects_branch_reserved_by_bisect() {
+	let (temp, source, repo) = fixture();
+	let bisect = temp.path().join("bisect");
+	git(&source, &["branch", "topic"]);
+	git(&source, &["worktree", "add", bisect.to_str().unwrap(), "topic"]);
+	let good = git(&bisect, &["rev-parse", "HEAD"]);
+	for n in 1..=2 {
+		write(&bisect, "a.txt", &format!("{n}\n"));
+		git(&bisect, &["commit", "-qam", &format!("step {n}")]);
+	}
+	git(&bisect, &["bisect", "start", "HEAD", &good]);
+	assert_eq!(git(&bisect, &["branch", "--show-current"]), "");
+
+	let target = temp.path().join("target");
+	let error = repo
+		.worktree_add(&target, "refs/heads/topic", WorktreeAddOptions {
+			detach:       false,
+			clone:        WorktreeClone::Off,
+			keep_changes: false,
+		})
+		.unwrap_err();
+	assert!(error.to_string().contains("reserved by a bisect"), "{error}");
+	assert!(!target.exists());
+	git(&bisect, &["bisect", "reset"]);
+	assert_eq!(git(&bisect, &["branch", "--show-current"]), "topic");
+}
+
+#[test]
 fn clone_excludes_self_ignored_environments_and_nested_cmake_caches() {
 	let (temp, source, repo) = fixture();
 	if !clone_works_on(temp.path()) {

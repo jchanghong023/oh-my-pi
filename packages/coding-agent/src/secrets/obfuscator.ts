@@ -412,8 +412,16 @@ export class SecretObfuscator {
 	 */
 	#key: string | undefined;
 	#keyProvider: (() => string) | undefined;
+	readonly #entries: readonly SecretEntry[];
+	readonly #preserveRegexContext: boolean;
 
-	constructor(entries: SecretEntry[], key: string | (() => string) = defaultPlaceholderKey()) {
+	constructor(
+		entries: readonly SecretEntry[],
+		key: string | (() => string) = defaultPlaceholderKey(),
+		preserveRegexContext = false,
+	) {
+		this.#entries = entries;
+		this.#preserveRegexContext = preserveRegexContext;
 		if (typeof key === "function") {
 			this.#keyProvider = key;
 		} else {
@@ -636,6 +644,12 @@ export class SecretObfuscator {
 			this.#placeholderToNamed.delete(placeholder);
 			if (this.#deobfuscateMap.get(placeholder)?.namedOnly) this.#deobfuscateMap.delete(placeholder);
 		}
+	}
+
+	/** Retain the live session rules and an already loaded key when building a share redactor. */
+	*getRedactionEntries(): Iterable<SecretEntry> {
+		yield* this.#entries;
+		if (this.#key !== undefined) yield { type: "plain", mode: "replace", content: this.#key };
 	}
 
 	getNamedSecrets(): NamedSecretEntry[] {
@@ -977,6 +991,10 @@ export class SecretObfuscator {
 			if (!hasLiteral && scan.hasPlaceholderCandidate && this.#isRedactionIdentity(text, scan.redactionEntries)) {
 				return text;
 			}
+			// Cover matches in the original field before either rule can erase the other's context.
+			if (this.#preserveRegexContext && scan.initialValues.size > 0) {
+				text = this.#redactOriginalMatches(text, hasLiteral);
+			}
 			return this.#obfuscateDirtyText(text, hasLiteral || scan.hasPlaceholderCandidate);
 		} finally {
 			this.#currentRegexSecretValues = previousCurrent;
@@ -1090,6 +1108,43 @@ export class SecretObfuscator {
 			scan,
 		};
 		return this.#lastRegexScan;
+	}
+
+	#redactOriginalMatches(text: string, hasLiteral: boolean): string {
+		const ranges = this.#regexMatches(text).filter(
+			({ entry, start, end }) =>
+				this.#regexEntries[entry].mode === "replace" || end - start >= MIN_OBFUSCATE_SECRET_LEN,
+		);
+		if (ranges.length === 0 || (!hasLiteral && ranges.length === 1)) return text;
+		if (hasLiteral) {
+			for (const rules of [this.#replaceEntries, this.#plainEntries]) {
+				for (const [literal] of rules) {
+					for (let start = text.indexOf(literal); start !== -1; start = text.indexOf(literal, start + 1)) {
+						ranges.push({ entry: -1, start, end: start + literal.length });
+					}
+				}
+			}
+		}
+		ranges.sort((a, b) => a.start - b.start);
+		let result = "";
+		let cursor = 0;
+		for (let i = 0; i < ranges.length;) {
+			const { entry, start, end: firstEnd } = ranges[i++];
+			const nextIndex = i;
+			let end = firstEnd;
+			let hasRegex = entry !== -1;
+			while (i < ranges.length && ranges[i].start < end) {
+				const next = ranges[i++];
+				end = Math.max(end, next.end);
+				hasRegex ||= next.entry !== -1;
+			}
+			if (!hasRegex) continue; // Literal-only matches retain their usual replacements.
+			const standaloneRule = i === nextIndex ? this.#regexEntries[entry] : undefined;
+			const replacement = standaloneRule?.mode === "replace" ? standaloneRule.replacement : undefined;
+			result += text.slice(cursor, start) + (replacement ?? this.#generateSecretReplacement(text.slice(start, end)));
+			cursor = end;
+		}
+		return result + text.slice(cursor);
 	}
 
 	#obfuscateDirtyText(text: string, needsLiteralPhases: boolean): string {

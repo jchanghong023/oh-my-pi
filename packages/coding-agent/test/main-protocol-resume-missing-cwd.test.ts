@@ -9,6 +9,7 @@ import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/o
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import * as rpcInputModule from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-input";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createSessionWorktree } from "@oh-my-pi/pi-coding-agent/session/session-worktree";
@@ -133,6 +134,7 @@ afterEach(async () => {
 	__resetDirsFromEnvForTests();
 	// Startup opens `<agent>/models.db` under the temp root; Windows cannot remove it while it is open.
 	closeModelCache();
+	closeSessionIndex();
 	await tempDir.remove();
 });
 
@@ -198,6 +200,7 @@ async function runCli(argv: string[], isTTY: boolean): Promise<CliRun> {
 		await runRootCommand(parsed, rawArgs, {
 			discoverAuthStorage: async () => authStorage,
 			settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
+			selectSession: async (_sessions, options) => (await options?.allSessions?.complete)?.[0] ?? null,
 			createAgentSession: async options => {
 				run.manager = options?.sessionManager;
 				if (run.manager) managers.add(run.manager);
@@ -263,6 +266,16 @@ describe("resume of a session whose directory is gone", () => {
 
 		await expectRelocation(run, launchDir, 1);
 	}, 15_000);
+
+	it("opens a selection from all projects in place when the user declines relocation", async () => {
+		const run = await runCli(["--resume"], true);
+
+		expect(run.error).toBeInstanceOf(StopSignal);
+		expect(createInterface).toHaveBeenCalledTimes(1);
+		expect(normalized(run.manager?.getSessionFile())).toBe(normalized(storedPath));
+		expect(normalized(await headerCwd(storedPath))).toBe(normalized(goneDir));
+		expect(await sessionFiles(SessionManager.getDefaultSessionDir(launchDir))).toEqual([]);
+	});
 });
 
 describe.skipIf(process.platform === "win32")("a removed worktree is still moved with no question under rpc", () => {

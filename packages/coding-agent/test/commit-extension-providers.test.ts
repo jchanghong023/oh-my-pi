@@ -81,15 +81,16 @@ afterEach(async () => {
 });
 
 describe.serial("commit extension provider resolution", () => {
-	const options = { push: false, dryRun: true, noChangelog: true };
+	const options = { push: true, dryRun: true, noChangelog: true };
 
-	test("agentic commit resolves the explicit extension model before checking for staged changes", async () => {
+	// The clean repository has no upstream: either pipeline would fail if it attempted a push.
+	test("agentic dry run resolves the model without pushing from a clean tree", async () => {
 		const writes = vi.spyOn(process.stdout, "write");
 		await expect(runCommitCommand({ ...options, model: SELECTOR })).resolves.toEqual({ usedFallback: false });
 		expect(writes.mock.calls.map(([chunk]) => String(chunk)).join("")).toContain("DeepSeek V4 Flash");
 	}, 15_000);
 
-	test("legacy commit exits without inference when nothing is staged", async () => {
+	test("legacy dry run exits without inference or pushing when nothing is staged", async () => {
 		await expect(runCommitCommand({ ...options, legacy: true })).resolves.toEqual({ usedFallback: false });
 	});
 });

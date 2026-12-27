@@ -70,6 +70,7 @@ function createResumeContext(opts: { flushFails?: boolean; sourceCwd?: string; p
 		reloadTodos: vi.fn(async () => {}),
 		showStatus: vi.fn(),
 		showError: vi.fn(),
+		showHookConfirm: vi.fn(async () => false),
 		statusLine: { refresh: vi.fn(), resetActiveTime: vi.fn() },
 		shell: {
 			native: () => false,
@@ -188,6 +189,25 @@ describe("SelectorController.handleResumeSession preflight flush", () => {
 			// The source session stays active, and so do its subagents in the tray.
 			expect(state.resets).toEqual([]);
 			expect(ctx.showStatus).not.toHaveBeenCalled();
+		});
+	});
+
+	it("asks before moving a session from another missing project, leaving it in place when declined", async () => {
+		await withDirs(async (sourceCwd, targetCwd) => {
+			const { ctx, switchSession, resume } = createResumeContext({ sourceCwd });
+			const missingCwd = path.join(targetCwd, "missing");
+			const transcript = path.join(targetCwd, "saved.jsonl");
+			await Bun.write(transcript, `${JSON.stringify({ type: "session", id: "saved", cwd: missingCwd })}\n`);
+
+			expect(await resume(transcript)).toBe(true);
+			expect(ctx.showHookConfirm).toHaveBeenCalledWith(
+				"Move Session",
+				expect.stringContaining("missing"),
+				undefined,
+				{ kind: "user" },
+			);
+			expect(switchSession).toHaveBeenCalledWith(transcript, expect.any(Object));
+			expect(await Bun.file(transcript).exists()).toBe(true);
 		});
 	});
 

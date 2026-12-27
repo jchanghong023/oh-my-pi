@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { VERSION } from "@oh-my-pi/pi-utils";
 import { parseHTML } from "@oh-my-pi/pi-utils/dom";
 import type { BunPlugin } from "bun";
+import { embeddedExportViewerDefine } from "../scripts/compile-binary";
 import { getTemplate } from "../src/export/html/index";
 import viewerAsset from "../src/export/html/viewer.generated.json" with { type: "json" };
 
@@ -142,6 +143,26 @@ describe("HTML export template", () => {
 		const expected = await runProbe([process.execPath, bundlePath]);
 		expect(await runProbe([compiledPath])).toBe(expected);
 		expect(await fs.readdir(bundleDir)).toEqual([path.basename(bundlePath)]);
+	});
+
+	test("CNB executable carries the matching viewer and inlines it outside the checkout", async () => {
+		const outfile = path.join(tempRoot, "cnb-template-probe");
+		const define = await embeddedExportViewerDefine(path.resolve(packageDir, "../.."));
+		const compiled = await Bun.build({
+			entrypoints: [probePath],
+			target: "bun",
+			plugins: [focusedBundlePlugin],
+			define: { ...bundledDefine, ...define },
+			compile: { outfile },
+		});
+		if (!compiled.success) throw new AggregateError(compiled.logs, "CNB template probe failed");
+		const { document } = parseHTML(await runProbe([outfile]));
+		expect(document.querySelectorAll("script[src]")).toHaveLength(2);
+		const script = document.querySelector("body script:not([src]):not([type])");
+		expect(script?.textContent).toBe(
+			parseHTML(getTemplate()).document.querySelector("body script:not([src]):not([type])")?.textContent,
+		);
+		expect(script?.textContent).toContain('window.addEventListener("DOMContentLoaded"');
 	});
 
 	test("npm packages keep the tiny loader and metadata but omit hosted viewer source assets", async () => {

@@ -2853,8 +2853,8 @@ fn worktree_admin_name(common: &Path, path: &Path) -> String {
 }
 
 impl GitRepo {
-	/// Why a worktree holds `full_ref`, including refs reserved by a rebase.
-	/// The bare repository itself does not hold a branch.
+	/// Why a worktree holds `full_ref`, including refs reserved by a rebase or
+	/// bisect. The bare repository itself does not hold a branch.
 	fn branch_checkout_reason(&self, full_ref: &str) -> Result<Option<&'static str>> {
 		let common = &self.info().common_dir;
 		let expected = format!("ref: {full_ref}");
@@ -2870,6 +2870,12 @@ impl GitRepo {
 						fs::read_to_string(dir.join(name)).is_ok_and(|name| name.trim() == full_ref)
 					}) {
 				return Some("is being rebased; finish or abort the rebase first");
+			}
+			if !head.starts_with("ref:")
+				&& let Some(branch) = full_ref.strip_prefix("refs/heads/")
+				&& fs::read_to_string(dir.join("BISECT_START")).is_ok_and(|name| name.trim() == branch)
+			{
+				return Some("is reserved by a bisect; finish it or run git bisect reset first");
 			}
 			// `rebase --update-refs` records each ref followed by its old and
 			// new object IDs. Finishing the rebase moves those refs too.

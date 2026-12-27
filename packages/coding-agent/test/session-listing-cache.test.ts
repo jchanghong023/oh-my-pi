@@ -72,6 +72,28 @@ describe("session listing scan cache", () => {
 		expect(readSpy).toHaveBeenCalledTimes(count + 1);
 	});
 
+	it("lists a taskless Team session, but hides drafts with no active supported work mode", async () => {
+		const storage = new MemorySessionStorage();
+		const team = { type: "mode_change", id: "team", parentId: null, mode: "vibe", data: { workModeId: "team" } };
+		const end = { type: "mode_change", id: "exit", parentId: "team", mode: "none" };
+		const longEntry = { type: "custom", id: "long", parentId: "team", data: "x".repeat(33_000) };
+		for (const [id, body] of [
+			["active", [team, longEntry]],
+			["exited", [team, end]],
+			["inactive-branch", [team, { ...longEntry, parentId: null }]],
+			["retired", [{ ...team, data: { workModeId: "retired" } }]],
+			["draft", []],
+		] as const) {
+			const header = { type: "session", id, cwd: "/repo", timestamp: "2026-06-27T00:00:00.000Z" };
+			storage.writeTextSync(
+				`${SESSION_DIR}/${id}.jsonl`,
+				[header, ...body].map(entry => JSON.stringify(entry)).join("\n") + "\n",
+			);
+		}
+		const listing = await listSessionsForPicker(SESSION_DIR, storage, new Set());
+		expect((await listing.complete).map(session => session.id)).toEqual(["active"]);
+	});
+
 	it("does not report an empty scope when recent files are all hidden", async () => {
 		const storage = new MemorySessionStorage();
 		const older = `${SESSION_DIR}/older.jsonl`;

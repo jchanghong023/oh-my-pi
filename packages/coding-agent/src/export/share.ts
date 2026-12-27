@@ -536,8 +536,7 @@ export async function shareConfiguredSession(
 			agentDir,
 			keyDir: agentDir,
 			includeScanner: true,
-			strictConfig: true,
-			namedSecrets: options?.obfuscator?.getNamedSecrets(),
+			forShare: { obfuscator: options?.obfuscator },
 		});
 		if (!obfuscator) throw new Error("Share secret redaction is unavailable.");
 		data = redactSessionDataForShare(obfuscator, data);

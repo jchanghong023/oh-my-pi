@@ -532,33 +532,44 @@ async function setAside(files: readonly string[]): Promise<AsidePath[]> {
 	return aside;
 }
 
-async function removeSessionFiles(sessionFile: string): Promise<void> {
-	await fs.promises.rm(sessionFile, { force: true });
-	await fs.promises.rm(sessionFile.slice(0, -".jsonl".length), { recursive: true, force: true });
-}
-
 /**
- * Open a session through `open`, record its arrival, and close it. A failure
- * after the session landed removes it again, so the caller can roll back.
+ * Land the journal and every archive artifact before recording arrival. A
+ * failure removes what we placed so the caller can restore its backups.
  */
 async function placeSession(
 	open: () => Promise<SessionManager>,
 	arrival: SessionTransferDetails,
+	artifacts: SessionArchiveContents["artifacts"],
 ): Promise<{ sessionFile: string; id: string }> {
 	let placed: string | undefined;
+	let createdArtifacts: string | undefined;
 	try {
 		const manager = await open();
 		placed = manager.getSessionFile();
 		const id = manager.getSessionId();
 		try {
+			if (!placed) throw new SessionTransferError("Unpacked session has no session file.");
+			if (artifacts.length > 0) {
+				const dir = placed.slice(0, -".jsonl".length);
+				await fs.promises.mkdir(dir);
+				createdArtifacts = dir;
+				for (const [relative, bytes] of artifacts) {
+					const written = await Bun.write(path.join(dir, ...relative.split("/")), bytes);
+					if (written !== bytes.byteLength) {
+						throw new SessionTransferError(
+							`Incomplete artifact ${relative}: wrote ${written} of ${bytes.byteLength} bytes.`,
+						);
+					}
+				}
+			}
 			await appendTransferNotice(manager, arrival);
 		} finally {
 			await manager.close();
 		}
-		if (!placed) throw new SessionTransferError("Unpacked session has no session file.");
 		return { sessionFile: placed, id };
 	} catch (error) {
-		if (placed) await removeSessionFiles(placed);
+		if (placed) await fs.promises.rm(placed, { force: true });
+		if (createdArtifacts) await fs.promises.rm(createdArtifacts, { recursive: true, force: true });
 		throw error;
 	}
 }
@@ -567,9 +578,9 @@ async function placeSession(
  * Unpack a {@link packSession} archive so the session continues in
  * `options.cwd`. The archive is validated in full (manifest version, member
  * layout, every blob's sha256) before anything is written. Blobs go into the
- * local blob store; the journal and artifacts are staged in a temp directory
- * and moved with {@link SessionManager.openRelocated}, which rewrites the
- * header `cwd`. An `arrived` marker is appended.
+ * local blob store. The journal is staged in a temp directory and moved with
+ * {@link SessionManager.openRelocated}, which rewrites the header `cwd`.
+ * Artifacts are written at the destination before appending an `arrived` marker.
  *
  * One live copy: local copies of the same session whose entries are a prefix
  * of the incoming ones are replaced (restored if placing fails); if any local
@@ -601,10 +612,6 @@ export async function unpackSession(archivePath: string, options: UnpackSessionO
 		try {
 			const stagedFile = staging.join(`${header.timestamp.replace(/[^\w-]/g, "-")}_${id}.jsonl`);
 			await Bun.write(stagedFile, contents.journal);
-			const stagedArtifacts = stagedFile.slice(0, -".jsonl".length);
-			for (const [relative, bytes] of contents.artifacts) {
-				await Bun.write(path.join(stagedArtifacts, ...relative.split("/")), bytes);
-			}
 			return { staging, stagedFile };
 		} catch (error) {
 			await staging.remove().catch(() => {});
@@ -627,8 +634,13 @@ export async function unpackSession(archivePath: string, options: UnpackSessionO
 
 		if (diverged) {
 			const placed = await placeSession(
-				() => SessionManager.forkFrom(stagedFile, cwd, sessionDir, undefined, { trigger: "transfer" }),
+				() =>
+					SessionManager.forkFrom(stagedFile, cwd, sessionDir, undefined, {
+						trigger: "transfer",
+						copyArtifacts: false,
+					}),
 				arrival,
+				contents.artifacts,
 			);
 			logger.info("Unpacked session as a fork of a diverged local copy", { parent: id, ...placed });
 			return { ...placed, mode: "forked" };
@@ -643,6 +655,7 @@ export async function unpackSession(archivePath: string, options: UnpackSessionO
 				placed = await placeSession(
 					() => SessionManager.openRelocated(stagedFile, recordedCwd, cwd, sessionDir),
 					arrival,
+					contents.artifacts,
 				);
 			} catch (error) {
 				await restoreAside(aside);

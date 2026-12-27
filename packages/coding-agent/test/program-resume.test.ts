@@ -280,8 +280,7 @@ describe("--resume-prefix", () => {
 	const prefix = ["tern-kata", "agent", "--"];
 	const json = JSON.stringify(prefix);
 	const base = ["/usr/local/bin/omp"];
-	const report = (launchArgs: string[]) =>
-		buildResumeArgv("/tmp/s.jsonl", "/tmp", { launchArgs, baseCmd: base, report: true });
+	const report = (launchArgs: string[]) => buildResumeArgv("/tmp/s.jsonl", "/tmp", { launchArgs, baseCmd: base });
 
 	it("leads the report with the prefix and drops the flag", () => {
 		expect(report(["--resume-prefix", json, "--model", "opus"])).toEqual([
@@ -292,12 +291,6 @@ describe("--resume-prefix", () => {
 			"--model",
 			"opus",
 		]);
-	});
-
-	it("keeps the flag in the /restart command", () => {
-		const launchArgs = ["--resume-prefix", json, "--model", "opus"];
-		const cmd = buildResumeArgv("/tmp/s.jsonl", "/tmp", { launchArgs, baseCmd: base });
-		expect(cmd).toEqual([...base, "--restore", path.resolve("/tmp/s.jsonl"), ...launchArgs]);
 	});
 
 	it.each([

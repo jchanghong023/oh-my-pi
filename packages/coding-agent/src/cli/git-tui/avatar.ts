@@ -9,11 +9,11 @@
  * to a deterministic half-block identicon supplied by the view.
  */
 
-import { selectedCachePath, withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { getAvatarCacheDir, logger } from "@oh-my-pi/pi-utils";
+import { findReadyCachePath, selectedCachePath, withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 
 const AVATAR_PX = 64;
 const FETCH_TIMEOUT_MS = 5_000;
@@ -98,15 +98,21 @@ export class AvatarLoader {
 		const pngPath = path.join(this.#dir, `${key}.png`);
 		const missPath = path.join(this.#dir, `${key}.miss`);
 		try {
-			const bytes = await Bun.file(selectedCachePath(pngPath)).bytes();
-			this.#memory.set(key, Buffer.from(bytes).toBase64());
-			return;
+			const cached = await findReadyCachePath(selectedCachePath(pngPath), async file => {
+				const bytes = await Bun.file(file).bytes();
+				this.#memory.set(key, bytes.toBase64());
+				return true;
+			});
+			if (cached) return;
 		} catch {
 			// Not cached on disk; fall through to the network.
 		}
 		try {
-			const stat = await fs.stat(selectedCachePath(missPath));
-			if (Date.now() - stat.mtimeMs < NEGATIVE_TTL_MS) {
+			const cachedMiss = await findReadyCachePath(
+				selectedCachePath(missPath),
+				async file => Date.now() - (await fs.stat(file)).mtimeMs < NEGATIVE_TTL_MS,
+			);
+			if (cachedMiss) {
 				this.#memory.set(key, null);
 				return;
 			}

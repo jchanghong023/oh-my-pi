@@ -19,8 +19,24 @@ export { type ExportThemeNames, parseExportArgs } from "./args";
 
 let cachedTemplate: string | undefined;
 const SESSION_DATA_MARKER = "{{SESSION_DATA}}";
+/** Set only by builds that ship the viewer inside the executable. */
+declare const __OMP_EMBEDDED_EXPORT_VIEWER__: string | undefined;
 
-/** Create an export document with a checkout viewer or an integrity-pinned release viewer. */
+function readCheckoutViewer(): string {
+	const viewerPath = path.resolve(import.meta.dir, "../../../export-assets", viewerAsset.file);
+	try {
+		return fs.readFileSync(viewerPath, "utf8");
+	} catch (err) {
+		if (isEnoent(err)) {
+			throw new Error(
+				`Development export viewer not found: ${viewerPath}. Run bun gen:export-viewer (packages/collab-web/scripts/build-export-viewer.ts).`,
+			);
+		}
+		throw err;
+	}
+}
+
+/** Create an export document with an inline or integrity-pinned hosted viewer. */
 export function getTemplate(): string {
 	if (cachedTemplate) return cachedTemplate;
 	const sourceCheckout =
@@ -28,20 +44,14 @@ export function getTemplate(): string {
 		!process.env.PI_BUNDLED &&
 		!import.meta.dir.split(/[\\/]/).includes("node_modules") &&
 		fs.existsSync(path.join(import.meta.dir, "shell.html"));
+	const viewer =
+		typeof __OMP_EMBEDDED_EXPORT_VIEWER__ !== "undefined"
+			? __OMP_EMBEDDED_EXPORT_VIEWER__
+			: sourceCheckout
+				? readCheckoutViewer()
+				: undefined;
 	let viewerScript: string;
-	if (sourceCheckout) {
-		const viewerPath = path.resolve(import.meta.dir, "../../../export-assets", viewerAsset.file);
-		let viewer: string;
-		try {
-			viewer = fs.readFileSync(viewerPath, "utf8");
-		} catch (err) {
-			if (isEnoent(err)) {
-				throw new Error(
-					`Development export viewer not found: ${viewerPath}. Run bun gen:export-viewer (packages/collab-web/scripts/build-export-viewer.ts).`,
-				);
-			}
-			throw err;
-		}
+	if (viewer !== undefined) {
 		// Inline classic scripts run before deferred external scripts. Wait for
 		// both shared libraries, and prevent embedded text from closing the tag.
 		const escaped = viewer.replace(/<\/script/gi, match => `<\\/${match.slice(2)}`);

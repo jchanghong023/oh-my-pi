@@ -103,13 +103,13 @@ export function parseResumePrefix(raw: string | undefined): string[] {
  * Build the argv to relaunch/resume omp with its current flags, active profile,
  * current working directory (when `--cwd` was supplied at launch), and optional
  * on-disk `sessionFile` (`--restore`) for OSC 7577 reporting.
- * With `report`, the launcher's `--resume-prefix` words lead the command and the flag is
- * left out of the kept flags; otherwise the flag stays in the argv.
+ * The launcher's `--resume-prefix` words lead the command and the flag is
+ * left out of the kept flags.
  */
 export function buildResumeArgv(
 	sessionFile: string | undefined,
 	cwd: string,
-	options?: { launchArgs?: string[]; baseCmd?: string[]; report?: boolean },
+	options?: { launchArgs?: string[]; baseCmd?: string[] },
 ): string[] {
 	const launchArgs = options?.launchArgs ?? process.argv.slice(2);
 	const activeProfile = getActiveProfile();
@@ -118,7 +118,7 @@ export function buildResumeArgv(
 		launchArgs,
 		{
 			"--cwd": true,
-			...(options?.report ? { "--resume-prefix": true } : undefined),
+			"--resume-prefix": true,
 			...(activeProfile ? { "--profile": true } : undefined),
 		},
 		dropped,
@@ -230,7 +230,6 @@ export function reportProgramResume(): void {
 	const argv = buildResumeArgv(sessionFile, cwd, {
 		launchArgs: runtime.source.launchArgs?.(),
 		baseCmd: runtime.source.baseCmd?.(),
-		report: true,
 	});
 	const key = JSON.stringify({ argv, cwd });
 	if (key === runtime.reportedKey) return;

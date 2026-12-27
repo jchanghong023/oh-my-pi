@@ -20,9 +20,11 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { parseJsonlLenient } from "@oh-my-pi/pi-utils/stream";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
+import { parseWorkModeId } from "../work-modes/definitions";
 import {
 	parseSessionForkTrigger,
 	parseSessionOrigin,
+	type RawFileEntry,
 	type SessionEntry,
 	type SessionForkTrigger,
 	type SessionOrigin,
@@ -61,6 +63,7 @@ export interface SessionInfo {
 	id: string;
 	/** Working directory where the session was started. Empty string for old sessions. */
 	cwd: string;
+	previousSessionFiles?: readonly string[];
 	title?: string;
 	/** Client other than the terminal that started the session (header `origin`); see {@link isForeignSession}. */
 	origin?: SessionOrigin;
@@ -81,6 +84,8 @@ export interface SessionInfo {
 	messageCount: number;
 	/** Persisted assistant turns; zero means the agent never replied (0-turn session). */
 	assistantTurns?: number;
+	/** An active saved specialist mode keeps an otherwise empty session resumable. */
+	hasSavedWorkMode?: true;
 	/** File size in bytes on disk; used for compact list rendering. */
 	size: number;
 	firstMessage: string;
@@ -532,6 +537,7 @@ interface SessionListHeader {
 	type: "session";
 	id: string;
 	cwd?: string;
+	previousSessionFiles?: readonly string[];
 	title?: string;
 	origin?: SessionOrigin;
 	parentSession?: string;
@@ -555,6 +561,9 @@ function sessionListHeaderFromRecord(
 		type: "session",
 		id: record.id,
 		cwd: typeof record.cwd === "string" ? record.cwd : undefined,
+		previousSessionFiles: Array.isArray(record.previousSessionFiles)
+			? record.previousSessionFiles.filter(file => typeof file === "string")
+			: undefined,
 		origin: parseSessionOrigin(record.origin),
 		title:
 			titleOverride === null
@@ -631,6 +640,26 @@ async function readSessionOrigin(file: string, storage: SessionStorage): Promise
 	}
 }
 
+function hasSavedWorkMode(records: readonly RawFileEntry[]): boolean {
+	if (!records.some(entry => entry.type === "mode_change")) return false;
+	const entries = records.filter(
+		(entry): entry is SessionEntry =>
+			entry.type !== "session" && entry.type !== "title" && typeof entry.id === "string",
+	);
+	const leaf = resolveSessionLeafId(entries);
+	if (leaf === null) return false;
+	const byId = new Map(entries.map(entry => [entry.id, entry]));
+	for (let id: string | null = leaf, remaining = byId.size; id !== null && remaining-- > 0;) {
+		const entry = byId.get(id);
+		if (!entry) break;
+		if (entry.type === "mode_change") {
+			return entry.mode === "vibe" && parseWorkModeId(entry.data?.workModeId) !== undefined;
+		}
+		id = entry.parentId;
+	}
+	return false;
+}
+
 /**
  * Scan a single session file into a {@link SessionInfo}. Reads the 4 KB
  * prefix, plus the 32 KB tail when `withStatus` is set; a record the windows
@@ -664,7 +693,7 @@ async function scanSessionFile(
 			withStatus ? SESSION_LIST_SUFFIX_BYTES : 0,
 		);
 		const { size, mtime } = stat;
-		const entries = parseJsonlLenient<Record<string, unknown>>(content);
+		const entries = parseJsonlLenient<Record<string, unknown> & RawFileEntry>(content);
 		const header = parseSessionListHeader(content, entries);
 		if (!header) {
 			// Cache the negative result too: an unparseable file stays unparseable
@@ -777,6 +806,7 @@ async function scanSessionFile(
 			path: file,
 			id: header.id,
 			cwd: header.cwd ?? "",
+			previousSessionFiles: header.previousSessionFiles,
 			origin: header.origin,
 			title: header.title ?? shortSummary,
 			parentSessionPath: header.parentSession,
@@ -792,6 +822,22 @@ async function scanSessionFile(
 			allMessagesText: allMessages.length > 0 ? allMessages.join(" ") : firstMessage,
 			...(withStatus ? deriveSessionTail(suffix) : { status: undefined }),
 		};
+		if (isEmptySession(info)) {
+			let records: RawFileEntry[];
+			if (size <= SESSION_LIST_PREFIX_BYTES) records = entries;
+			else if (withStatus && size <= SESSION_LIST_SUFFIX_BYTES) records = parseJsonlLenient<RawFileEntry>(suffix);
+			else {
+				records = [];
+				await visitEntriesFromFile(
+					file,
+					entry => {
+						records.push(entry);
+					},
+					storage,
+				);
+			}
+			if (hasSavedWorkMode(records)) info.hasSavedWorkMode = true;
+		}
 		// The cache keeps its own shallow copy; hits also hand out copies, so
 		// callers can never mutate the shared cached object.
 		cache.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, info: { ...info } });
@@ -902,7 +948,7 @@ export async function recoverOrphanedBackups(sessionDir: string, storage: Sessio
 /**
  * Session files of `sessionDir` plus `siblingDirs`, after promoting
  * `sessionDir`'s orphaned backups. The siblings belong to other working
- * directories (see `worktreeSessionDirs`), so their backups stay theirs.
+ * directories, so their backups stay theirs.
  */
 async function listSessionDirFiles(
 	sessionDir: string,
@@ -989,8 +1035,8 @@ export function isForeignSession(session: SessionInfo): boolean {
  * lifecycle shows no assistant activity (pending user-only or unscannable)
  * and neither a title nor a first prompt worth showing. Covers header-only
  * records (`newSession()` boundaries, `ensureOnDisk()` stubs, drafts) and
- * user-only sessions with no prompt text. A title or first prompt is user
- * intent worth resuming, so named 0-turn sessions stay discoverable. The
+ * user-only sessions with no prompt text. A title, first prompt or active
+ * saved work mode is user intent worth resuming. The
  * bounded windows plus the gap scan — not the 4 KB prefix alone — decide
  * answered-ness, so a transcript whose first assistant record starts past the
  * prefix is never elided. The picker and `--continue` skip these; every other
@@ -998,6 +1044,7 @@ export function isForeignSession(session: SessionInfo): boolean {
  * unfiltered scan; ACP `session/list` skips them too.
  */
 export function isEmptySession(session: SessionInfo): boolean {
+	if (session.hasSavedWorkMode) return false;
 	if (session.status !== undefined && session.status !== "pending" && session.status !== "unknown") return false;
 	if ((session.assistantTurns ?? 1) > 0) return false;
 	if (sanitizeSessionName(session.title)) return false;
@@ -1030,7 +1077,7 @@ export async function listSessionsForPicker(
 	storage: SessionStorage,
 	pinnedIds: ReadonlySet<string>,
 	siblingDirs: readonly string[] = [],
-	acceptFile?: (file: string, cwd: string | undefined) => boolean,
+	acceptFile?: (file: string, cwd: string | undefined, previousFiles?: readonly string[]) => boolean,
 ): Promise<PickerListing> {
 	let files: string[];
 	try {
@@ -1100,7 +1147,7 @@ async function pickerListing(
 	storage: SessionStorage,
 	pinnedIds: ReadonlySet<string>,
 	dedupeAliases = false,
-	acceptFile?: (file: string, cwd: string | undefined) => boolean,
+	acceptFile?: (file: string, cwd: string | undefined, previousFiles?: readonly string[]) => boolean,
 ): Promise<PickerListing> {
 	const useIndex = storage instanceof FileSessionStorage;
 	const titles = useIndex ? listSessionTitles() : new Map<string, string>();
@@ -1112,7 +1159,7 @@ async function pickerListing(
 		if (!cached) missing.push(entry);
 		else if (
 			cached.info &&
-			(!acceptFile || acceptFile(entry.file, cached.info.cwd)) &&
+			(!acceptFile || acceptFile(entry.file, cached.info.cwd, cached.info.previousSessionFiles)) &&
 			visibleInPicker(cached.info, pinnedIds)
 		) {
 			visible.push({ ...cached.info });
@@ -1132,7 +1179,11 @@ async function pickerListing(
 			end,
 		);
 		for (const row of rows) {
-			if (row && (!acceptFile || acceptFile(row.path, row.cwd)) && visibleInPicker(row, pinnedIds)) {
+			if (
+				row &&
+				(!acceptFile || acceptFile(row.path, row.cwd, row.previousSessionFiles)) &&
+				visibleInPicker(row, pinnedIds)
+			) {
 				visible.push(row);
 			}
 		}

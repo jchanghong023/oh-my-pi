@@ -7,9 +7,10 @@ import {
 	getSessionsDir,
 	getTerminalSessionsDir,
 	hashPath,
+	isCompanyOffline,
+	isTestOnRealAgentDir,
 	relativePathWithinNormalizedRoot,
 	resolveEquivalentPath,
-	isTestOnRealAgentDir,
 	stripWindowsExtendedLengthPrefix,
 } from "@oh-my-pi/pi-utils/dirs";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
@@ -276,12 +277,15 @@ export function sessionDirNamesForCwd(cwd: string): Set<string> {
 	return legacy;
 }
 
-/** Candidate sibling buckets with a required header check: bucket names lose path boundaries. */
+/** Sibling buckets backed by repository metadata or a recorded move from a known bucket. */
 export async function worktreeSessionListing(
 	cwd: string,
 	sessionDir: string,
 	options: { settings?: Settings; stranded?: boolean } = {},
-): Promise<{ dirs: string[]; accept: (file: string, sessionCwd: string | undefined) => boolean }> {
+): Promise<{
+	dirs: string[];
+	accept: (file: string, sessionCwd: string | undefined, previousFiles?: readonly string[]) => boolean;
+}> {
 	const sessionsRoot = resolveManagedSessionRoot(sessionDir, cwd);
 	const acceptAll = () => true;
 	if (!sessionsRoot) return { dirs: [], accept: acceptAll };
@@ -291,24 +295,22 @@ export async function worktreeSessionListing(
 		const { primary, prefix, locations } = family;
 		const equivalentPaths = new Map<string, string>();
 		const canonical = (dir: string) => resolveEquivalentPath(dir, { throughMissing: true, cache: equivalentPaths });
-		const knownRoots = new Set<string>();
-		const siblings = new Map<string, { dir: string; folders: Set<string>; checkRemoved: boolean }>();
-		const siblingFor = (dir: string) => {
+		const siblings = new Map<string, { dir: string; folders: Set<string> }>();
+		for (const location of locations) {
+			if (options.stranded && location.offline) continue;
+			const folder = path.resolve(canonical(location.root), prefix);
+			const dir = sessionDirForCwd(folder, sessionsRoot);
 			const key = sessionFolderKey(dir);
 			let sibling = siblings.get(key);
-			if (!sibling) siblings.set(key, (sibling = { dir, folders: new Set(), checkRemoved: false }));
-			return sibling;
-		};
-		for (const location of locations) {
-			const root = canonical(location.root);
-			knownRoots.add(sessionFolderKey(root));
-			if (options.stranded && location.offline) continue;
-			const folder = path.resolve(root, prefix);
-			siblingFor(sessionDirForCwd(folder, sessionsRoot)).folders.add(sessionFolderKey(folder));
+			if (!sibling) siblings.set(key, (sibling = { dir, folders: new Set() }));
+			sibling.folders.add(sessionFolderKey(folder));
 		}
 
-		// A removed worktree may have been beside a checkout or at a base no longer configured.
-		// The bucket name can shortlist candidates, but only the header recovers the actual path.
+		const ownerBuckets = new Set(siblings.keys());
+		const currentBucket = sessionFolderKey(sessionDir);
+		ownerBuckets.add(currentBucket);
+		// Names only shortlist files after Git has pruned the worktree. The
+		// transcript must also record that omp moved it from this family.
 		const hashes = new Set([hashPath(primary), hashPath(canonical(primary))]);
 		const nameEnd = `-(?:${[...hashes].join("|")})(?:-(?:[2-9]|[1-9]\\d|100))?`;
 		const flags = process.platform === "win32" ? "i" : "";
@@ -316,71 +318,73 @@ export async function worktreeSessionListing(
 		const relativePrefix = path.relative(primary, path.resolve(primary, prefix));
 		const suffix = relativePrefix ? `-${relativePrefix.replace(/[/\\:]/g, "-")}` : "";
 		const bucketName = new RegExp(`${nameEnd}${RegExp.escape(suffix)}(?:--)?$`, flags);
-		const entries = await fs.promises.readdir(sessionsRoot).catch(() => []);
-		for (const entry of entries) {
-			if (bucketName.test(entry)) siblingFor(path.join(sessionsRoot, entry)).checkRemoved = true;
-		}
 		const up = relativePrefix
 			? relativePrefix
 					.split(path.sep)
 					.map(() => "..")
 					.join(path.sep)
 			: "";
-		const missingRoots = new Map<string, boolean>();
-		siblings.delete(sessionFolderKey(sessionDir));
-		const accept = (file: string, sessionCwd: string | undefined): boolean => {
+		for (const entry of await fs.promises.readdir(sessionsRoot).catch(() => [])) {
+			if (!bucketName.test(entry)) continue;
+			const dir = path.join(sessionsRoot, entry);
+			const key = sessionFolderKey(dir);
+			if (!siblings.has(key)) siblings.set(key, { dir, folders: new Set() });
+		}
+		siblings.delete(currentBucket);
+		const accept = (file: string, sessionCwd: string | undefined, previousFiles?: readonly string[]): boolean => {
 			const bucket = sessionFolderKey(path.dirname(file));
 			const sibling = siblings.get(bucket);
 			if (!sibling) return true;
-			// Index-only rows and headers with no cwd cannot establish which folder owns the session.
+			// A real legacy header (empty cwd) can use its registered bucket. An
+			// index-only row (undefined cwd) still needs to be read before using it.
+			if (sessionCwd === "") return !options.stranded && sibling.folders.size === 1;
 			if (!sessionCwd || !path.isAbsolute(sessionCwd)) return false;
-			if (sibling.folders.has(sessionFolderKey(sessionCwd))) return true;
-			const folder = canonical(sessionCwd);
-			const folderKey = sessionFolderKey(folder);
-			if (sibling.folders.has(folderKey)) return true;
-			if (!sibling.checkRemoved) return false;
-
-			const root = path.resolve(folder, up);
-			if (!rootName.test(path.basename(root)) || sessionFolderKey(path.resolve(root, prefix)) !== folderKey) {
+			if (
+				sibling.folders.size > 0 &&
+				(sibling.folders.has(sessionFolderKey(sessionCwd)) ||
+					sibling.folders.has(sessionFolderKey(canonical(sessionCwd))))
+			) {
+				return true;
+			}
+			if (
+				!previousFiles?.some(
+					previous => path.isAbsolute(previous) && ownerBuckets.has(sessionFolderKey(path.dirname(previous))),
+				)
+			) {
 				return false;
 			}
-			const rootKey = sessionFolderKey(root);
-			if (knownRoots.has(rootKey)) return false;
-			let missing = missingRoots.get(rootKey);
-			if (missing === undefined) {
-				// A present, unregistered checkout can be an unrelated clone.
-				try {
-					missing = fs.lstatSync(root, { throwIfNoEntry: false }) === undefined;
-				} catch (error) {
-					missing = isEnoent(error);
-				}
-				missingRoots.set(rootKey, missing);
+			const folder = canonical(sessionCwd);
+			const root = path.resolve(folder, up);
+			if (
+				!rootName.test(path.basename(root)) ||
+				sessionFolderKey(path.resolve(root, prefix)) !== sessionFolderKey(folder)
+			) {
+				return false;
 			}
-			if (!missing) return false;
-
+			if (
+				options.stranded &&
+				locations.some(
+					location => location.offline && sessionFolderKey(canonical(location.root)) === sessionFolderKey(root),
+				)
+			) {
+				return false;
+			}
 			const { encodedDirName, shadowedHomeDirName } = getDefaultSessionDirName(folder);
-			for (const name of [encodedDirName, shadowedHomeDirName, encodeLegacyAbsoluteSessionDirName(folder)]) {
-				if (name !== undefined && sessionFolderKey(path.join(sessionsRoot, name)) === bucket) {
-					sibling.folders.add(folderKey);
-					return true;
-				}
+			const matchesBucket = [encodedDirName, shadowedHomeDirName, encodeLegacyAbsoluteSessionDirName(folder)].some(
+				name => name !== undefined && sessionFolderKey(path.join(sessionsRoot, name)) === bucket,
+			);
+			if (!matchesBucket) return false;
+			try {
+				return fs.lstatSync(root, { throwIfNoEntry: false }) === undefined;
+			} catch (error) {
+				return isEnoent(error);
 			}
-			return false;
 		};
 		return { dirs: Array.from(siblings.values(), sibling => sibling.dir), accept };
 	} catch (error) {
 		logger.debug("Worktree session directory lookup failed", { cwd, error: String(error) });
 		return { dirs: [], accept: acceptAll };
 	}
-}
-
-/** Candidate session buckets for both backends, including removed worktrees. */
-export async function worktreeSessionDirs(
-	cwd: string,
-	sessionDir: string,
-	options: { settings?: Settings; stranded?: boolean } = {},
-): Promise<string[]> {
-	return (await worktreeSessionListing(cwd, sessionDir, options)).dirs;
 }
 
 function sessionFolderKey(folder: string): string {
@@ -600,9 +604,33 @@ function isFoundByManagedScan(file: string): boolean {
 	}
 }
 
+/** Even a transcript covered by GC may live in a managed bucket mounted on another volume. */
+function needsExactLogDestination(file: string): boolean {
+	if (!isCompanyOffline()) return false;
+	const root = getSessionsDir();
+	try {
+		for (let dir = path.dirname(file); dir !== root; dir = path.dirname(dir)) {
+			const entry = fs.statSync(dir, { throwIfNoEntry: false });
+			if (entry) {
+				return (
+					entry.dev !== fs.statSync(root).dev ||
+					(process.platform === "win32" &&
+						path.parse(fs.realpathSync(dir)).root.toLowerCase() !==
+							path.parse(fs.realpathSync(root)).root.toLowerCase())
+				);
+			}
+			if (dir === path.dirname(dir)) return true;
+		}
+		return false;
+	} catch {
+		// Do not let unverifiable storage route errors to the profile's default disk.
+		return true;
+	}
+}
+
 /**
  * Record a session's exact file in the persistent custom-files registry when
- * the managed-root glob scan cannot fully account for it. Idempotent: the
+ * needed by GC or when the profile's session root does not identify the log volume. Idempotent: the
  * marker is keyed by a hash of the resolved file, and its content is the
  * absolute path. Best-effort — a failure here must never break session
  * creation.
@@ -622,7 +650,7 @@ function recordCustomSessionFile(
 	let customFile: string | undefined;
 	try {
 		const resolvedSessionFile = path.resolve(cwd, sessionFile);
-		if (isFoundByManagedScan(resolvedSessionFile)) return;
+		if (isFoundByManagedScan(resolvedSessionFile) && !needsExactLogDestination(resolvedSessionFile)) return;
 		customFile = resolvedSessionFile;
 		writeIfChangedSync(path.join(getCustomSessionFilesDir(), hashPath(resolvedSessionFile)), resolvedSessionFile);
 	} catch (err) {
@@ -659,9 +687,8 @@ export function writeTerminalBreadcrumb(
 	fresh = false,
 	scope?: CustomSessionFileScope,
 ): string | undefined {
-	// Persist session files the managed-root glob scan cannot fully account for,
-	// regardless of terminal identity. Storage GC needs the exact path after the
-	// per-terminal breadcrumb is overwritten by a later session.
+	// Record exact paths needed by GC or by session-volume log routing, even when
+	// this process has no terminal identity.
 	const customFile = recordCustomSessionFile(cwd, sessionFile, scope);
 
 	const terminalId = getTerminalId();
