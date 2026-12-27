@@ -12,6 +12,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import * as compressor from "@oh-my-pi/pi-coding-agent/session/compress-role";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryBaseDelayMs, cfgRetryEnabled, cfgRetryMaxRetries } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -229,7 +230,9 @@ describe("compaction candidate fallback after native and auth failures", () => {
 		});
 
 	/** OpenAI session whose smol role is a second native-capable OpenAI model and slow role an Anthropic one. */
-	async function createNativeSession(options: { sameProviderNativeEnabled?: boolean; softFallback?: boolean } = {}) {
+	async function createNativeSession(
+		options: { sameProviderNativeEnabled?: boolean; softFallback?: boolean; maxContext?: number } = {},
+	) {
 		const current = getTestModel(
 			"openai",
 			model =>
@@ -263,6 +266,7 @@ describe("compaction candidate fallback after native and auth failures", () => {
 			},
 			{ smol: same, slow: cross },
 		);
+		settings.maxContext = options.maxContext;
 		const created = await createSession(current, settings, { openai: "openai-token", anthropic: "anthropic-token" });
 		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([current, same, cross]);
 		const apiKeySpy = vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
@@ -362,6 +366,32 @@ describe("compaction candidate fallback after native and auth failures", () => {
 
 		expect(attempts).toEqual([key(current), key(current)]);
 		expect(waitSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("skips the failed compressor but still retries a transient native failure on the next candidate", async () => {
+		const { apiKeySpy, current, same, triggerAutoCompaction } = await createNativeSession({ maxContext: 30_000 });
+		apiKeySpy.mockImplementation(async model => (model.provider === current.provider ? "test-key" : undefined));
+		session!.settings.setModelRole("compress", key(current));
+		cfgRetryEnabled.set(session!.settings, true);
+		cfgRetryBaseDelayMs.set(session!.settings, 1);
+		cfgRetryMaxRetries.set(session!.settings, 1);
+		mockSchedulerWaitWithClock();
+		const summarize = vi.spyOn(compressor, "compressMessages").mockResolvedValue(undefined);
+		const attempts: string[] = [];
+		vi.spyOn(compactionModule, "compact").mockImplementation(async (prep, model, _apiKey, _focus, signal, opts) => {
+			attempts.push(key(model));
+			if (key(model) === key(same) && attempts.filter(attempt => attempt === key(same)).length === 2) {
+				return { summary: "Recovered.", firstKeptEntryId: prep.firstKeptEntryId, tokensBefore: prep.tokensBefore };
+			}
+			await opts!.compressMessages!(compactionModule.defaultConvertToLlm(prep.messagesToSummarize), signal);
+			throw new compactionModule.NativeCompactionError(
+				new AIError.ProviderHttpError("native compaction temporarily unavailable", 503),
+			);
+		});
+
+		expect(await triggerAutoCompaction()).toBeUndefined();
+		expect(attempts).toEqual([key(current), key(same), key(same)]);
+		expect(summarize).toHaveBeenCalledTimes(1);
 	});
 
 	it("stops auto-compaction before a same-provider candidate with native compaction disabled", async () => {

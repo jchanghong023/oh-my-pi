@@ -29,6 +29,7 @@ import {
 	traceGitLabDuoWorkflow,
 } from "@oh-my-pi/pi-ai/providers/gitlab-duo-workflow";
 import { configureCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AssistantMessage,
 	Context,
@@ -909,6 +910,31 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		expect(result.errorMessage).toContain(expected);
 		expect(result.errorMessage).toContain(`HTTP ${status}`);
 		expect(extractHttpStatusFromError({ message: result.errorMessage })).toBe(status);
+	});
+
+	it.each([stream, streamSimple])("%p notifies prompt dispatch only after GitLab setup", async send => {
+		const beforePromptDispatch = vi.fn();
+		const socket = socketFactory();
+		const denied = duoFetch(url =>
+			url.endsWith("/direct_access") ? json({ message: "Forbidden" }, 403) : undefined,
+		);
+		const options: GitLabDuoWorkflowOptions = {
+			apiKey: "[REDACTED]",
+			rootNamespaceId: ROOT,
+			webSocketFactory: socket.factory,
+			beforePromptDispatch,
+		};
+		const deniedResult = await send(model, context, { ...options, fetch: denied.fetch }).result();
+		expect(deniedResult.errorMessage).toContain("HTTP 403");
+		expect(beforePromptDispatch).not.toHaveBeenCalled();
+
+		const reply = send(model, context, { ...options, fetch: duoFetch().fetch });
+		const ws = await socket.at(0);
+		expect(beforePromptDispatch).not.toHaveBeenCalled();
+		settleTerminal(ws);
+		await reply.result();
+		expect(beforePromptDispatch).toHaveBeenCalledTimes(1);
+		expect(ws.sent[0]).toContain("Help me update the code.");
 	});
 
 	it("aborts stalled REST setup fetches when the caller cancels the request (#4227)", async () => {

@@ -2846,6 +2846,21 @@ async function streamAssistantResponse(
 							retainCompletedToolCalls(message, completedToolCallIds),
 							context.tools ?? [],
 						);
+			// The completed reply is observable before tool-call hooks ask for approval.
+			// message_end still carries the tool calls after validation and extension edits.
+			const observeCompletedReply = (message: AssistantMessage, source: AssistantMessage) => {
+				if (
+					reportOnly ||
+					requestSignal?.aborted ||
+					source.stopReason === "error" ||
+					source.stopReason === "aborted"
+				)
+					return;
+				const reason = message.stopReason;
+				if (reason !== "error" && reason !== "aborted") {
+					config.onAssistantMessageEvent?.(message, { type: "done", reason, message });
+				}
+			};
 
 			// Set up a single abort race: register the abort listener once for the whole
 			// stream and reuse the same race promise for every iterator.next() instead of
@@ -2934,6 +2949,7 @@ async function streamAssistantResponse(
 							if (requestSignal?.aborted) return await finishAbortedStream();
 							finalMessage = sanitizeReportMessage(finalMessage);
 						}
+						observeCompletedReply(finalMessage, result);
 						// A pre-dispatch hook may request approval or change external state, so
 						// do not run it until the outer loop has established this tool turn can
 						// actually dispatch. The same gate keeps stream sessions from reaching
@@ -3178,7 +3194,8 @@ async function streamAssistantResponse(
 			}
 
 			try {
-				let trailing = prepareModelResult(await response.result());
+				const result = await response.result();
+				let trailing = prepareModelResult(result);
 				if (!dispatched) openUndispatchedTurn();
 				if (reportOnly && requestSignal?.aborted) return await finishAbortedStream();
 				if (harmonyMitigationEnabled) {
@@ -3213,6 +3230,7 @@ async function streamAssistantResponse(
 					promptToolWireTools ?? llmContext.tools,
 				);
 				trailing = reportOnly ? sanitizeReportMessage(trailing) : snapshotAssistantMessage(trailing);
+				observeCompletedReply(trailing, result);
 				const finalToolCallsCanDispatch =
 					!reportOnly &&
 					!requestSignal?.aborted &&

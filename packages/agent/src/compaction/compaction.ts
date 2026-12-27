@@ -718,7 +718,7 @@ function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boole
 export interface SummaryOptions {
 	requestBudget?: RequestBudget;
 	/** Optional independent summary when the native route fails or its upload cannot fit. */
-	compressMessages?: (messages: Message[], signal?: AbortSignal) => Promise<string | undefined>;
+	compressMessages?: (messages: Message[], signal?: AbortSignal, focus?: string) => Promise<string | undefined>;
 	promptOverride?: string;
 	extraContext?: string[];
 	/** Additional summary context fetched only when a compaction request consumes it. */
@@ -2637,7 +2637,11 @@ export async function compact(
 		const history = previous
 			? [previous, ...messagesToSummarize, ...turnPrefixMessages]
 			: [...messagesToSummarize, ...turnPrefixMessages];
-		return summaryOptions.compressMessages((summaryOptions.convertToLlm ?? defaultConvertToLlm)(history), signal);
+		return summaryOptions.compressMessages(
+			(summaryOptions.convertToLlm ?? defaultConvertToLlm)(history),
+			signal,
+			customInstructions,
+		);
 	};
 	let fallbackSummary: string | undefined;
 	const recoverOversizedSummary = async (error: unknown) => {

@@ -10,6 +10,7 @@ import reminder from "../prompts/system/context-limit.md" with { type: "text" };
 import { textContent } from "./transcript/transcript-entry";
 
 export const NO_CONTEXT_ROOM = "--max-context: not enough room for instructions, tools and a reply";
+export const kStreamResumeReminder = Symbol("stream-resume-reminder");
 
 interface ReducedHistory {
 	source: Message[];
@@ -28,8 +29,8 @@ export class ContextLimit {
 
 	constructor(readonly ceiling: number) {}
 
-	clearHistory(): void {
-		this.httpOnly = false;
+	clearHistory(resetTransport = false): void {
+		if (resetTransport) this.httpOnly = false;
 		this.#accepted = this.#pending = undefined;
 	}
 
@@ -82,6 +83,10 @@ export class ContextLimit {
 					this.#accepted = undefined;
 				}
 			}
+		}
+		const latestReminder = messages.findLastIndex(message => kStreamResumeReminder in message);
+		if (latestReminder > 0 && messages.some((message, i) => i < latestReminder && kStreamResumeReminder in message)) {
+			messages = messages.filter((message, i) => i === latestReminder || !(kStreamResumeReminder in message));
 		}
 		const size = tokenizer.countMessages(messages) + messages.length * MESSAGE_FRAMING_TOKENS;
 		const level = main ? Math.max(this.failures, Number(this.compactionFailed)) : 0;
@@ -173,8 +178,9 @@ function project(
 		remaining -= cost(fitted);
 	}
 
-	// Honor a short answer's preceding question before spending the rest on tool logs.
-	for (const index of users) {
+	// Keep the latest question/decision pairs ahead of older replies and tool logs.
+	for (let n = users.length - 1; n >= 0; n--) {
+		const index = users[n]!;
 		const question = messages[index - 1];
 		if (!kept.has(index) || question?.role !== "assistant" || question.content.some(part => part.type === "toolCall"))
 			continue;

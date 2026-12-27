@@ -21,8 +21,16 @@ import {
 	resolveTelemetry,
 } from "@oh-my-pi/pi-agent-core";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
-import type { Api, Context, completeSimple, ImageContent, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
-import type { RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
+import type {
+	Api,
+	Context,
+	completeSimple,
+	ImageContent,
+	Message,
+	Model,
+	SimpleStreamOptions,
+	TextContent,
+} from "@oh-my-pi/pi-ai";
 import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { isEnoent, logger, prompt, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
@@ -196,19 +204,19 @@ async function describeImage(
 				},
 			],
 		};
-		const send = (outgoing: Context, requestBudget?: RequestBudget) =>
+		const send = (outgoing: Context, options?: SimpleStreamOptions) =>
 			instrumentedCompleteSimple(
 				visionModel,
 				outgoing,
 				{
 					apiKey: deps.modelRegistry.resolver(visionModel, deps.sessionId),
 					signal,
-					...(requestBudget && { requestBudget, codexSocketErrorFallback: true }),
+					...options,
 				},
 				{ telemetry, oneshotKind: ONESHOT_KIND, completeImpl: deps.completeImpl },
 			);
 		const response = await (deps.settings.maxContext
-			? completeBoundedImageRequest(visionModel, context, send)
+			? completeBoundedImageRequest(visionModel, context, deps.settings.maxContext, send)
 			: send(context));
 		deps.costGate?.record(response.usage.cost.total);
 		journal?.(response);

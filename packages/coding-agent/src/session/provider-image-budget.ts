@@ -1,3 +1,9 @@
+import {
+	countFramingTokens,
+	MESSAGE_FRAMING_TOKENS,
+	OUTPUT_FIT_HEADWAY_TOKENS,
+	Tokenizer,
+} from "@oh-my-pi/pi-agent-core";
 import type {
 	AssistantMessage,
 	Context,
@@ -6,6 +12,7 @@ import type {
 	Message,
 	Model,
 	ProviderPayload,
+	SimpleStreamOptions,
 	TextContent,
 	ToolResultMessage,
 	ToolResultProviderMetadata,
@@ -29,6 +36,7 @@ import { supportsRemoteImageUrls } from "../blob-broker/context-images";
 import { declaredTools } from "../utils/tool-declarations";
 import { imageDecodeFailureReason } from "../utils/image-input";
 import { fitBoundedImage, inlineImageWireBytes } from "../utils/image-loading";
+import { limitContextWindow } from "./context-settings";
 
 const IMAGE_OMISSION: TextContent = {
 	type: "text",
@@ -1000,20 +1008,38 @@ export function fitBoundedContextImages(context: Context, model: Model, totalByt
 	return prepareContextImages(context, model, { model, ratio: Math.max(0, totalBytes) / used });
 }
 
-/** One-shot vision calls have no session recovery loop. Refit only on a local size refusal. */
+/** One-shot vision calls have no session recovery loop. Refit once after a size refusal. */
 export async function completeBoundedImageRequest(
 	model: Model,
 	context: Context,
-	send: (context: Context, budget: RequestBudget) => Promise<AssistantMessage>,
+	maxContext: number,
+	send: (context: Context, options?: SimpleStreamOptions) => Promise<AssistantMessage>,
 ): Promise<AssistantMessage> {
+	const contextWindow = limitContextWindow(model.contextWindow, maxContext) ?? maxContext;
+	const tokenizer = new Tokenizer(model);
+	const request = (outgoing: Context, requestBudget: RequestBudget) => {
+		const input = countFramingTokens(outgoing, tokenizer) + tokenizer.countMessages(outgoing.messages);
+		const estimatedPromptTokens = Math.ceil(input * 1.1) + outgoing.messages.length * MESSAGE_FRAMING_TOKENS;
+		const room = contextWindow - estimatedPromptTokens - OUTPUT_FIT_HEADWAY_TOKENS;
+		if (room <= 0) throw new Error(`Image request does not fit the ${contextWindow}-token context window.`);
+		return send(outgoing, {
+			maxTokens: Math.min(model.maxTokens || room, room),
+			estimatedPromptTokens,
+			requestBudget,
+			codexSocketErrorFallback: true,
+		});
+	};
 	const budget: RequestBudget = { httpOnly: false };
-	const response = await send(context, budget);
+	const response = await request(context, budget);
 	if (response.stopReason !== "error" || !budget.rejected) return response;
 	const imageBytes = boundedImageBytes(context, model);
-	if (imageBytes === 0) return response;
-	const spare = Math.max(0, REQUEST_BODY_LIMIT - (budget.rejected.bytes - imageBytes));
-	const fitted = await fitBoundedContextImages(context, model, spare);
-	return send(fitted, { httpOnly: budget.httpOnly });
+	const { bytes, remote } = budget.rejected;
+	// The gateway can reject requests below our local upload cap.
+	const excess = remote ? Math.ceil(bytes / 4) : bytes - REQUEST_BODY_LIMIT;
+	if (imageBytes === 0 || excess <= 0) return response;
+	const fitted = await fitBoundedContextImages(context, model, imageBytes - excess);
+	if (fitted === context || boundedImageBytes(fitted, model) >= imageBytes) return response;
+	return request(fitted, { httpOnly: budget.httpOnly });
 }
 
 async function prepareContextImages(context: Context, model: Model, fit?: BoundedImageFit): Promise<Context> {

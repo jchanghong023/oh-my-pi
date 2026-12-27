@@ -8,7 +8,7 @@ export const CONNECT_COMPRESSED_FLAG = 0x01;
 /** Flag bit: payload is the end-of-stream JSON trailer. */
 export const CONNECT_END_STREAM_FLAG = 0x02;
 
-const CONNECT_HEADER_BYTES = 5;
+export const CONNECT_HEADER_BYTES = 5;
 
 /** Wrap one Connect-protocol message: 1 flag byte + 4-byte big-endian length + payload. */
 export function frameConnectMessage(data: Uint8Array, flags = 0): Buffer {

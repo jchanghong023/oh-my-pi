@@ -415,10 +415,19 @@ export function createWorkerSubprocess<Outbound>(options: {
 					const err = new Error(`${options.exitLabel}: stdout frame reader failed`, { cause: error });
 					for (const handler of errors) handler(err);
 				}
+				return;
 			} finally {
 				reader.releaseLock();
 				stdoutDrained.resolve();
 			}
+			// A real exit can close the pipe before Bun reports the exit status.
+			// Prefer that diagnostic, but don't wait indefinitely: native code
+			// can close or redirect stdout while the worker keeps running.
+			if (intentionalExit.value) return;
+			const exitCode = await Promise.race([proc.exited, Bun.sleep(100)]);
+			if (exitCode !== undefined || intentionalExit.value) return;
+			const err = new Error(`${options.exitLabel}: stdout frame stream closed`);
+			for (const handler of errors) handler(err);
 		})();
 	} else {
 		stdoutDrained.resolve();

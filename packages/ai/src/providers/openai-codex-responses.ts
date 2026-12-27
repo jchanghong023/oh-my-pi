@@ -1692,8 +1692,8 @@ async function openInitialCodexEventStream(
 	transport: CodexTransport;
 }> {
 	const { transformedBody, websocketState } = requestContext;
-	// In --max-context mode a failure selects HTTP for this request only. The next
-	// request tries the socket again, still respecting model and user preferences.
+	// Ordinary socket failures are per-request in bounded mode; a full
+	// oversized replay separately locks the session to HTTP.
 	if (options?.codexSocketErrorFallback && websocketState) websocketState.disableWebsocket = false;
 	if (
 		websocketState &&
@@ -1717,6 +1717,7 @@ async function openInitialCodexEventStream(
 			} catch (error) {
 				if (!(error instanceof CodexWebSocketTransportError)) throw error;
 				if (options?.codexSocketErrorFallback && requestSetup.requestSignal.aborted) throw error;
+				if (options?.requestBudget?.httpOnly) break;
 				// Another request owns the shared socket: send this one over SSE and
 				// leave the socket and session state to that request.
 				if (error instanceof CodexWebSocketBusyError) break;
@@ -1962,19 +1963,47 @@ async function openCodexWebSocketTransport(
 	const onOwned = () => {
 		if (websocketState.acceptedSteering === steered) websocketState.acceptedSteering = undefined;
 	};
-	const connectionOptions = {
-		signal: requestSetup.requestSignal,
-		captureResponseHeaders: options?.onResponse !== undefined,
-		trackUpgradePongs: !!requestBudget,
+	// Connection-scoped compatibility values also ride on every response.create.
+	const makeFrame = (body: RequestBody): RequestBody => {
+		const clientMetadata = { ...body.client_metadata };
+		if (requestContext.responsesLite) clientMetadata[CODEX_WS_RESPONSES_LITE_CLIENT_METADATA_KEY] = "true";
+		if (requestContext.turnState.value) clientMetadata[X_CODEX_TURN_STATE_HEADER] = requestContext.turnState.value;
+		return { type: "response.create", ...body, client_metadata: clientMetadata };
 	};
-	let websocketConnection = await getOrCreateCodexWebSocketConnection(
-		websocketState,
-		requestContext.turnState,
-		toWebSocketUrl(requestContext.url),
-		websocketHeaders,
-		model.provider,
-		connectionOptions,
-	);
+	const connect = async () => {
+		try {
+			return await getOrCreateCodexWebSocketConnection(
+				websocketState,
+				requestContext.turnState,
+				toWebSocketUrl(requestContext.url),
+				websocketHeaders,
+				model.provider,
+				{
+					signal: requestSetup.requestSignal,
+					captureResponseHeaders: options?.onResponse !== undefined,
+					trackUpgradePongs: !!requestBudget,
+				},
+			);
+		} catch (error) {
+			if (
+				requestBudget &&
+				!requestSetup.requestSignal.aborted &&
+				error instanceof CodexWebSocketTransportError &&
+				!(error instanceof CodexWebSocketBusyError)
+			) {
+				// The failed upgrade lost any append state. Even if HTTP works now,
+				// an oversized full replay must keep later turns off WebSockets.
+				serializeBoundedResponsesRequest(
+					makeFrame(requestContext.transformedBody),
+					requestBudget,
+					false,
+					"unknown",
+				);
+			}
+			throw error;
+		}
+	};
+	let websocketConnection = await connect();
 	let releaseReservation = websocketConnection.reserveForRequest();
 	try {
 		// Reconnecting (closed socket, idle eviction, token refresh, or route
@@ -2036,33 +2065,11 @@ async function openCodexWebSocketTransport(
 				resetCodexWebSocketAppendState(websocketState);
 				canAppendBeforeRequest = false;
 				chainedBody = requestContext.transformedBody;
-				websocketConnection = await getOrCreateCodexWebSocketConnection(
-					websocketState,
-					requestContext.turnState,
-					toWebSocketUrl(requestContext.url),
-					websocketHeaders,
-					model.provider,
-					connectionOptions,
-				);
+				websocketConnection = await connect();
 				releaseReservation = websocketConnection.reserveForRequest();
 			}
 		}
-		// WebSocket frames cannot carry per-request HTTP headers. Canonical Codex
-		// request identity is already in `client_metadata`; connection-scoped
-		// compatibility values that can change after the upgrade ride alongside it
-		// on every `response.create`.
-		const websocketClientMetadata = { ...chainedBody.client_metadata };
-		if (requestContext.responsesLite) {
-			websocketClientMetadata[CODEX_WS_RESPONSES_LITE_CLIENT_METADATA_KEY] = "true";
-		}
-		if (requestContext.turnState.value) {
-			websocketClientMetadata[X_CODEX_TURN_STATE_HEADER] = requestContext.turnState.value;
-		}
-		let websocketRequest: RequestBody = {
-			type: "response.create",
-			...chainedBody,
-			client_metadata: websocketClientMetadata,
-		};
+		let websocketRequest = makeFrame(chainedBody);
 		const replacementWebsocketRequest = await options?.onPayload?.(websocketRequest, model);
 		if (replacementWebsocketRequest !== undefined) {
 			websocketRequest = replacementWebsocketRequest as RequestBody;

@@ -23,6 +23,10 @@
 - Node and managed Git requests default to relaxed certificate checks unless explicit certificate authorities or verification settings are configured. Standalone release requests still skip certificate verification and retain applicable artifact checks.
 
 ### Fixed
+- 内网用量查询不再触发共享服务刷新公网凭据；Windows 系统代理支持带方括号的 IPv6 直连规则。
+- 上下文受限时，Anthropic 的思考不再挤占额外额度；Cursor 按实际上传首包检查大小，Codex 重连遇到超限后继续使用 HTTP。
+- 网关按允许的服务筛选共享账号与本机凭据，CodeAgent 登录只用于对应的模型和地址。
+- 红区请求诊断不再记录提示正文，登录失败不计作模型请求。
 - Codex HTTP requests again wait up to 15 minutes by default for a slow first response instead of repeatedly restarting the request.
 - With `--max-context`, an explicit WebSocket size rejection after response creation but before generation can still trigger compression.
 - With `--max-context`, Codex switches to HTTP streaming on WebSocket failures when safe to replay, then tries WebSocket again on the next request.

@@ -7,7 +7,7 @@ export interface RequestBudget {
 	httpOnly: boolean;
 	/** Armed after provider admission. Commit only when the selected body or frame fits. */
 	beforePromptDispatch?: () => void;
-	/** For an unread streaming tail, `bytes` is the minimum known size. */
+	/** Size of the smallest eligible body for a local refusal, or a lower bound for an unread streaming tail. */
 	rejected?: { bytes: number; incremental: boolean; remote?: boolean };
 }
 

@@ -35,6 +35,7 @@ export interface ProviderDetailsContext {
 	 */
 	credentialSource?: string;
 	preferWebsockets?: boolean;
+	maxContext?: number;
 	lastTransport?: "http" | "sse" | "websocket";
 	webSocketRequest?: WebSocketRequestInfo;
 	requestBody?: ProviderResponseMetadata["requestBody"];
@@ -53,9 +54,13 @@ export function getProviderDetails(context: ProviderDetailsContext): ProviderDet
 		fields.push({ label: "Source", value: context.credentialSource });
 	}
 
+	if (context.maxContext && (context.model.api === "openai-codex-responses" || context.model.api === "cursor-agent")) {
+		fields.push({ label: "Token window", value: "Input fitted locally; this API does not accept an output cap" });
+	}
 	let transport: string = context.lastTransport ?? "none";
 	let compression = transport === "websocket" ? "unknown" : (context.requestBody?.encoding ?? "none");
 	let webSocketRequest = context.webSocketRequest;
+	let codexIncremental: boolean | undefined;
 	let bodySize = "none";
 	if (context.model.api === "openai-codex-responses") {
 		const model = context.model as Model<"openai-codex-responses">;
@@ -69,7 +74,7 @@ export function getProviderDetails(context: ProviderDetailsContext): ProviderDet
 		const request = getOpenAICodexWebSocketDebugStats(model, context)?.lastTurn?.request;
 		if (request?.transport === "websocket") {
 			webSocketRequest ??= request.webSocketRequest;
-			fields.push({ label: "Last request", value: request.previousResponseIdPresent ? "incremental" : "full" });
+			codexIncremental = request.previousResponseIdPresent;
 		} else if (request?.compression !== undefined) {
 			const c = request.compression;
 			compression = c ? `${c.encoding}-${c.level}` : "uncompressed";
@@ -79,11 +84,19 @@ export function getProviderDetails(context: ProviderDetailsContext): ProviderDet
 	if (webSocketRequest) {
 		transport = "websocket";
 		compression = webSocketRequest.compression;
-		bodySize = formatBytes(webSocketRequest.bytes);
 	}
 	fields.push({ label: "Transport", value: transport }, { label: "Compression", value: compression });
-	const body = transport === "websocket" ? undefined : context.requestBody;
-	if (body) {
+	const body = context.requestBody;
+	if (transport === "websocket") {
+		const incremental = webSocketRequest?.incremental ?? codexIncremental;
+		if (incremental !== undefined) {
+			fields.push({ label: "Last request", value: incremental ? "incremental" : "full" });
+		}
+		fields.push(
+			{ label: "Original body", value: webSocketRequest ? formatBytes(webSocketRequest.bytes) : "unknown" },
+			{ label: "Uploaded body", value: "not observable" },
+		);
+	} else if (body) {
 		fields.push(
 			{
 				label: "Original body",

@@ -91,13 +91,24 @@ import {
 	getProxyForUrl,
 	wrapFetchForProxy,
 } from "../utils/proxy";
+import {
+	dispatchBudgetedPrompt,
+	rejectOversize,
+	REQUEST_BODY_LIMIT,
+	type RequestBudget,
+} from "../utils/request-budget";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
 import { notifyProviderRetry, waitForRetry } from "../utils/retry-wait";
 import { sanitizeSchemaForCursor, toolWireSchema } from "../utils/schema";
 import { applyFinalizeResult } from "./assistant-stream";
 import { formatConnectEndStreamError, hasRetryableCursorErrorDetail } from "./connect-error-detail";
 import cursorDynamicToolsRuleHeader from "./cursor-dynamic-tools-rule.md" with { type: "text" };
-import { CONNECT_END_STREAM_FLAG, ConnectFrameDecoder, frameConnectMessage } from "./connect-frame";
+import {
+	CONNECT_END_STREAM_FLAG,
+	CONNECT_HEADER_BYTES,
+	ConnectFrameDecoder,
+	frameConnectMessage,
+} from "./connect-frame";
 import mcpExternalHandoffMessage from "./cursor-external-tool-handoff.md" with { type: "text" };
 import {
 	buildMcpStateResult,
@@ -594,6 +605,8 @@ interface CursorHttp1RunTransportOptions {
 	headers: Record<string, string>;
 	requestId: string;
 	signal?: AbortSignal;
+	requestBudget?: RequestBudget;
+	initialMessage: Uint8Array;
 }
 
 interface CursorPendingAppend {
@@ -607,13 +620,13 @@ const CURSOR_HTTP1_APPEND_BYTES_PER_SECOND = 128 * 1024;
 
 function readConnectFrameMessage(frame: Uint8Array): Uint8Array {
 	if (
-		frame.length < 5 ||
-		new DataView(frame.buffer, frame.byteOffset).getUint32(1, false) !== frame.length - 5 ||
+		frame.length < CONNECT_HEADER_BYTES ||
+		new DataView(frame.buffer, frame.byteOffset).getUint32(1, false) !== frame.length - CONNECT_HEADER_BYTES ||
 		(frame[0] & CONNECT_END_STREAM_FLAG) !== 0
 	) {
 		throw new AIError.ProviderResponseError("Cursor emitted an invalid Connect request frame", { kind: "envelope" });
 	}
-	return frame.subarray(5);
+	return frame.subarray(CONNECT_HEADER_BYTES);
 }
 
 function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): CursorRunTransport {
@@ -621,6 +634,18 @@ function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): Curso
 	const signal = options.signal ? AbortSignal.any([options.signal, abortController.signal]) : abortController.signal;
 	const fetchImpl = wrapFetchForProxy(globalThis.fetch, "cursor");
 	const requestId = create(proto.BidiRequestIdSchema, { requestId: options.requestId });
+	const encodeAppend = (seqno: bigint, data: Uint8Array) =>
+		toBinary(
+			proto.BidiAppendRequestSchema,
+			create(proto.BidiAppendRequestSchema, { requestId, appendSeqno: seqno, dataBinary: data }),
+		);
+	const budget = options.requestBudget;
+	let initialBody: Uint8Array<ArrayBuffer> | undefined;
+	if (budget) {
+		signal.throwIfAborted();
+		initialBody = encodeAppend(0n, options.initialMessage);
+		if (initialBody.byteLength > REQUEST_BODY_LIMIT) rejectOversize(budget, initialBody.byteLength, false);
+	}
 	const pendingAppends: CursorPendingAppend[] = [];
 	let appendSeqno = 0n;
 	let activeAppends = 0;
@@ -639,18 +664,19 @@ function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): Curso
 	// BidiAppend is a unary RPC: the body is one unframed message and a failure is a non-2xx status carrying a Connect
 	// error JSON (the service answers 415 to the streaming `application/connect+proto` envelope RunSSE uses).
 	const sendAppend = async (append: CursorPendingAppend): Promise<void> => {
-		const body = create(proto.BidiAppendRequestSchema, {
-			requestId,
-			appendSeqno: append.seqno,
-			dataBinary: append.data,
-		});
+		const body = initialBody ?? encodeAppend(append.seqno, append.data);
+		if (initialBody && budget) {
+			initialBody = undefined;
+			signal.throwIfAborted();
+			dispatchBudgetedPrompt(budget);
+		}
 		const timeoutMs =
 			CURSOR_HTTP1_APPEND_BASE_TIMEOUT_MS +
 			Math.ceil(append.data.byteLength / CURSOR_HTTP1_APPEND_BYTES_PER_SECOND) * 1_000;
 		const response = await fetchImpl(new URL(CURSOR_BIDI_APPEND_PATH, options.baseUrl), {
 			method: "POST",
 			headers: { ...options.headers, "content-type": "application/proto" },
-			body: toBinary(proto.BidiAppendRequestSchema, body),
+			body,
 			signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
 		});
 		if (response.ok) {
@@ -1075,7 +1101,12 @@ function streamCursorWithWireMode(
 			// one's route.
 			turnRecords.wireRoute ??= builtRequest.wireRoute;
 			if (builtRequest.wireRoute !== turnRecords.wireRoute) turnRecords.mixedRoutes = true;
-			conversationEntry.state = conversationState;
+			const requestBudget = options?.requestBudget;
+			if (transportMode === "http2" && requestBudget) {
+				options?.signal?.throwIfAborted();
+				const bytes = CONNECT_HEADER_BYTES + requestBytes.byteLength;
+				if (bytes > REQUEST_BODY_LIMIT) rejectOversize(requestBudget, bytes, false);
+			}
 			const requestContextTools = buildMcpToolDefinitions(
 				context.tools,
 				model.requiresCursorToolSchemaProjection === true,
@@ -1167,6 +1198,8 @@ function streamCursorWithWireMode(
 					headers: requestHeaders,
 					requestId,
 					signal: options?.signal,
+					requestBudget,
+					initialMessage: requestBytes,
 				});
 			}
 
@@ -1388,6 +1421,8 @@ function streamCursorWithWireMode(
 			onTransportAbort = abortTransport;
 			options?.signal?.addEventListener("abort", abortTransport, { once: true });
 
+			if (requestBudget && transportMode === "http2") dispatchBudgetedPrompt(requestBudget);
+			conversationEntry.state = conversationState;
 			runTransport.write(frameConnectMessage(requestBytes));
 			heartbeatTimer = setInterval(sendHeartbeat, 5000);
 			if (relay) {

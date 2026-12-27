@@ -130,20 +130,28 @@ describe("describeAttachedImagesForTextModel", () => {
 		expect(await savedImage(block!.text)).toBe(TINY_PNG_BASE64);
 	});
 
-	it("fits an image only after the bounded request is refused and retains the saved original", async () => {
-		const original = image(encodeRawPng(new Uint8Array(200 * 200 * 3), 200, 200, 3, 0).toBase64());
+	it.each(["local", "remote"])("fits an image after a %s size refusal and retains the original", async refusal => {
+		const remote = refusal === "remote";
+		const side = remote ? 140 : 200;
+		const limit = remote ? 60_000 : REQUEST_BODY_LIMIT;
+		const original = image(encodeRawPng(new Uint8Array(side * side * 3), side, side, 3, 0).toBase64());
 		const settings = Settings.isolated();
 		settings.maxContext = 30_000;
-		const calls: { data: string; bytes: number; httpOnly?: boolean }[] = [];
+		const calls: { data: string; bytes: number; httpOnly?: boolean; maxTokens?: number }[] = [];
 		const complete = (async (_model, context, options) => {
 			const message = context.messages[0];
 			const input = message && Array.isArray(message.content) ? message.content[0] : undefined;
 			if (input?.type !== "image") throw new Error("expected an image in the vision request");
 			const bytes = Buffer.byteLength(JSON.stringify(context));
-			calls.push({ data: input.data, bytes, httpOnly: options?.requestBudget?.httpOnly });
-			if (bytes > REQUEST_BODY_LIMIT && options?.requestBudget) {
+			calls.push({
+				data: input.data,
+				bytes,
+				httpOnly: options?.requestBudget?.httpOnly,
+				maxTokens: options?.maxTokens,
+			});
+			if (bytes > limit && options?.requestBudget) {
 				options.requestBudget.httpOnly = true;
-				options.requestBudget.rejected = { bytes, incremental: false };
+				options.requestBudget.rejected = { bytes, incremental: false, remote };
 				return assistantMessage([], { stopReason: "error", errorMessage: REQUEST_SIZE_EXCEEDED });
 			}
 			return assistantMessage([{ type: "text", text: "A black square." }]);
@@ -151,13 +159,18 @@ describe("describeAttachedImagesForTextModel", () => {
 
 		const [block] = await describeAttachedImagesForTextModel(
 			[original],
-			makeDeps([textModel, visionModel], complete, settings),
+			makeDeps([textModel, { ...visionModel, maxTokens: 81_920 }], complete, settings),
 		);
 		expect(calls).toHaveLength(2);
+		for (const call of calls) {
+			expect(call.maxTokens).toBeGreaterThan(0);
+			expect(call.maxTokens).toBeLessThan(30_000);
+		}
 		expect(calls[0]!.data).toBe(original.data);
 		expect(calls[1]!.httpOnly).toBe(true);
-		expect(calls[1]!.bytes).toBeLessThanOrEqual(REQUEST_BODY_LIMIT);
-		expect((await new Bun.Image(Buffer.from(calls[1]!.data, "base64")).metadata()).width).toBe(200);
+		if (remote) expect(calls[0]!.bytes).toBeLessThan(REQUEST_BODY_LIMIT);
+		expect(calls[1]!.bytes).toBeLessThanOrEqual(limit);
+		expect((await new Bun.Image(Buffer.from(calls[1]!.data, "base64")).metadata()).width).toBe(side);
 		expect(block!.text).toContain("A black square.");
 		expect(await savedImage(block!.text)).toBe(original.data);
 	});

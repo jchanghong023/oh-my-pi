@@ -22,6 +22,7 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Context, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import type { RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { assignedHandoffSession } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { logger, ptree, Snowflake } from "@oh-my-pi/pi-utils";
@@ -29,6 +30,7 @@ import type { ModelRegistry } from "../../config/model-registry";
 import type { Settings } from "../../config/settings";
 import { obfuscateProviderContext } from "../../secrets/message-transform";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
+import { NO_CONTEXT_ROOM } from "../context-limit";
 import { cfgCompactionHandoffSaveToDisk, cfgCompactionHandoffTimeoutSeconds } from "../context-settings";
 import { journalCompletion } from "../model-usage-journal";
 import type { SessionManager } from "../session-manager";
@@ -124,6 +126,11 @@ export class SessionHandoff {
 		const timeoutSeconds = cfgCompactionHandoffTimeoutSeconds.get(this.#host.settings);
 		const deadline = timeoutSeconds > 0 ? AbortSignal.timeout(timeoutSeconds * 1000) : undefined;
 		const signal = ptree.combineSignals(cancelSignal, deadline) ?? cancelSignal;
+		// Focused handoffs must not silently proceed with history missing from the model's input.
+		const requestBudget: RequestBudget | undefined =
+			this.#host.settings.maxContext && !autoTriggered && customInstructions?.trim()
+				? { httpOnly: true }
+				: undefined;
 		try {
 			throwIfHandoffAborted(cancelSignal);
 
@@ -162,6 +169,7 @@ export class SessionHandoff {
 					preferWebsockets: false,
 					initiatorOverride: "agent",
 					signal,
+					requestBudget,
 				}),
 			);
 			throwIfHandoffAborted(cancelSignal);
@@ -231,6 +239,15 @@ export class SessionHandoff {
 		} catch (error) {
 			throwIfHandoffAborted(cancelSignal);
 			throwIfHandoffTimedOut(deadline, timeoutSeconds);
+			if (
+				requestBudget &&
+				(requestBudget.rejected || (error instanceof Error && error.message === NO_CONTEXT_ROOM))
+			) {
+				throw new Error(
+					"Focused handoff needs more room to include the conversation. No handoff was applied; try /compact soft with the same focus.",
+					{ cause: error },
+				);
+			}
 			throw error;
 		}
 	}

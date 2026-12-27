@@ -24,6 +24,7 @@ import {
 	disabledProviderIds,
 	filterAvailableModelsByEnabledPatterns,
 	findScopedModelIndex,
+	findUnavailableCompanyDefault,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	pickDefaultAvailableModel,
@@ -485,7 +486,8 @@ export class ModelControls {
 		const result: Array<{ model: Model; thinkingLevel?: ThinkingLevel }> = [];
 
 		for (const scoped of this.scopedModels) {
-			if (await modelRegistry.getApiKey(scoped.model, id)) result.push(scoped);
+			// A candidate can require another account without selecting it for this session.
+			if (await modelRegistry.getApiKey(scoped.model, id, { recordAffinity: false })) result.push(scoped);
 		}
 
 		return result;
@@ -570,7 +572,9 @@ export class ModelControls {
 			settings: this.#host.settings,
 			matchPreferences: getModelMatchPreferences(this.#host.settings),
 		});
-		if (role.model) return role;
+		const companyBlock = findUnavailableCompanyDefault(this.#host.settings, this.#host.modelRegistry, candidates);
+		if (role.model && (!companyBlock || (role.matchedPatternIndex ?? 0) < companyBlock.index)) return role;
+		if (companyBlock) return { model: undefined, explicitThinkingLevel: false, warning: companyBlock.error };
 		const scoped = preferred.scoped;
 		if (scoped && candidates.some(candidate => routedModelsAreEqual(candidate, scoped.model))) {
 			return {
@@ -605,7 +609,10 @@ export class ModelControls {
 		if (this.#model) return undefined;
 		const role = this.resolveDefaultSelection(this.getAvailableModels(), { provider: preferredProvider });
 		const pick = role.model;
-		if (!pick) return undefined;
+		if (!pick) {
+			if (role.warning) this.#host.emit({ type: "notice", level: "warning", message: role.warning });
+			return undefined;
+		}
 		try {
 			await this.setModel(pick, "default");
 			if (role.explicitThinkingLevel && role.thinkingLevel !== undefined) {
@@ -740,7 +747,12 @@ export class ModelControls {
 	 * level, or uses the provisional concrete level before the first resolution.
 	 * Never throws into the turn, and never clears `#autoThinking`.
 	 */
-	async applyAutoThinkingLevel(promptText: string, generation: number, solutionSpace?: string): Promise<void> {
+	async applyAutoThinkingLevel(
+		promptText: string,
+		generation: number,
+		forceMaximum: boolean,
+		solutionSpace?: string,
+	): Promise<void> {
 		const model = this.#model;
 		if (!model?.reasoning) return;
 		// Models with reasoning but no controllable effort surface (devin-agent
@@ -749,7 +761,7 @@ export class ModelControls {
 		if (minimumSupportedEffort(model) === undefined) return;
 
 		let resolved: Effort | undefined;
-		if (this.#host.magicKeywordEnabled("ultrathink") && containsMagicKeyword(promptText, "ultrathink")) {
+		if (forceMaximum) {
 			// The user explicitly asked for maximum thinking; bypass the classifier
 			// (and the `providers.autoThinkingMaxEffort` ceiling) and jump straight
 			// to the highest supported level for this model.

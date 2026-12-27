@@ -53,6 +53,7 @@ const CONTEXT: Context = {
 };
 
 type CapturedPayload = {
+	max_tokens?: number;
 	thinking?: {
 		type: string;
 		budget_tokens?: number;
@@ -290,6 +291,19 @@ describe("Anthropic forced tool_choice", () => {
 			expect(payload.context_management).toBeUndefined();
 		},
 	);
+});
+
+it("keeps high adaptive thinking inside the fitted output cap only for bounded requests", async () => {
+	const model = adaptiveModel("claude-sonnet-4-6");
+	const options = { maxTokens: 3_000, reasoning: Effort.High };
+	const ordinary = await simplePayload<CapturedPayload>(model, CONTEXT, options);
+	const bounded = await simplePayload<CapturedPayload>(model, CONTEXT, {
+		...options,
+		requestBudget: { httpOnly: false },
+	});
+	expect(ordinary.max_tokens).toBeGreaterThan(8_000);
+	expect(bounded.max_tokens).toBe(3_000);
+	expect(bounded.thinking?.type).toBe("adaptive");
 });
 
 describe("Anthropic adaptive minimal effort clamp", () => {

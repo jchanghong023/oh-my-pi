@@ -1,7 +1,7 @@
 import { type Api, IMAGE_GENERATION_APIS, type ImageGenerationApi, type Model } from "@oh-my-pi/pi-catalog/types";
 import * as AIError from "../error";
 import { getProviderHooks } from "../provider-hooks";
-import { assertProviderEnabled } from "../registry/oauth";
+import { assertModelProviderEnabled } from "../registry/oauth";
 import { generateAntigravityCliImage } from "./antigravity-cli";
 import { generateGoogleImage } from "./google-generative-ai";
 import { generateOpenAIImage } from "./openai-images";
@@ -30,7 +30,7 @@ export async function generateImage(
 	options: ImageGenerationOptions,
 ): Promise<ImageGenerationResult> {
 	// A provider turned off in its auth rules is never called, even with a key passed in directly.
-	assertProviderEnabled(model.provider);
+	assertModelProviderEnabled(model);
 	const hooks = getProviderHooks(model.provider);
 	if (hooks?.generateImage) return hooks.generateImage(model, request, options);
 	switch (model.api) {

@@ -7857,6 +7857,16 @@ export class SessionMaintenance {
 				);
 				const retrySettings = cfgRetry.get(this.#host.settings);
 				const telemetry = resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId());
+				const compressor = this.#host.settings.getModelRole("compress") ? this.#host.compressMessages : undefined;
+				let compressionFailed = false;
+				const compressMessages: SummaryOptions["compressMessages"] =
+					compressor &&
+					(async (...args) => {
+						if (compressionFailed) return undefined;
+						const summary = await compressor(...args);
+						compressionFailed = !summary;
+						return summary;
+					});
 				let compactResult: CompactionResult | undefined;
 				let lastError: unknown;
 				let nativeCompactionFailure: { error: NativeCompactionError; provider: string } | undefined;
@@ -7879,6 +7889,7 @@ export class SessionMaintenance {
 
 					let attempt = 0;
 					while (true) {
+						const compressorHadFailed = compressionFailed;
 						let summaryProviderRetried = false;
 						// Only the last candidate of the last method owns summary retries. Other
 						// candidates keep the outer loop's existing fallback behavior. The policy
@@ -7910,6 +7921,7 @@ export class SessionMaintenance {
 									loadExtraContext: compactionPrep.loadMemoryContext,
 									remoteSystemPrompt: this.#host.agent.state.systemPrompt,
 									...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
+									compressMessages,
 									initiatorOverride: "agent",
 									codexCompaction,
 									// On the final soft fallback, split summaries recover independently: a failed
@@ -7999,8 +8011,10 @@ export class SessionMaintenance {
 							// only move that can succeed. Overflow therefore vetoes the
 							// transient/usage-limit arms, which a provider blob can trip on
 							// coincidence alone.
+							// A newly failed independent summary ends this candidate's retries, not the next candidate's.
 							const shouldRetry =
 								!summaryProviderRetried &&
+								compressionFailed === compressorHadFailed &&
 								retrySettings.enabled &&
 								attempt < retrySettings.maxRetries &&
 								!AIError.is(id, AIError.Flag.ContextOverflow) &&

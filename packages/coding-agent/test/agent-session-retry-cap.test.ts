@@ -28,13 +28,15 @@ import { kCursorExecResolved, kStreamingPartialJson } from "@oh-my-pi/pi-ai/util
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -51,6 +53,7 @@ import {
 	sel,
 	turn,
 } from "./helpers/retry-fallback-harness";
+import { captureStdio } from "./helpers/ucodingagen17";
 
 const RETRY_CAP_MOCK_API_SOURCE = "agent-session-retry-cap-test";
 const GPT5 = "openai/gpt-5";
@@ -216,7 +219,7 @@ describe("AgentSession retry delay cap", () => {
 		// A live env var now overrides a stored static api_key; these tests rotate stored
 		// credentials, so neutralize env resolution (ignores every provider's ambient env key).
 		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
-		for (const provider of ["anthropic", "openai-codex", "opencode-go"]) {
+		for (const provider of ["anthropic", "openai", "openai-codex", "opencode-go"]) {
 			await authStorage.credentials.remove(provider);
 		}
 		for (const provider of [
@@ -2025,7 +2028,7 @@ describe("AgentSession retry delay cap", () => {
 		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "The next task is complete" }]);
 	});
 
-	it("finishes a bounded report after an outline-only stop and repeated length stops without repeating the lookup", async () => {
+	it("continues a bounded report after repeated length stops without repeating the lookup", async () => {
 		const outline = "## Changes\n\n### Overview";
 		const { session, requested, contexts } = await run(
 			{
@@ -2041,7 +2044,7 @@ describe("AgentSession retry delay cap", () => {
 				],
 				replies: [
 					{ content: [{ type: "toolCall", id: "read-once", name: "lookup", arguments: {} }] },
-					{ content: [outline] },
+					{ content: [outline], stopReason: "length" },
 					{ content: ["Invoice 73 was"], stopReason: "length" },
 					{ content: ["overcharged by"], stopReason: "length" },
 					{ content: ["three dollars."] },
@@ -2065,6 +2068,89 @@ describe("AgentSession retry delay cap", () => {
 		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "## Overview\n\n## Findings" }]);
 	});
 
+	it("does not continue a completed headings-only answer after a lookup", async () => {
+		const headings = "## Changes\n\n### Overview";
+		const { session, requested } = await run(
+			{
+				maxContext: 30_000,
+				tools: [
+					{
+						name: "lookup",
+						label: "Lookup",
+						description: "Read evidence",
+						parameters: type({}),
+						execute: async () => ({ content: [{ type: "text", text: "Invoice 73" }], details: {} }),
+					},
+				],
+				replies: [
+					{ content: [{ type: "toolCall", id: "read-once", name: "lookup", arguments: {} }] },
+					{ content: [headings] },
+					{ content: ["Unrequested report body"] },
+				],
+			},
+			"Look up the invoice, then return two Markdown headings only.",
+		);
+		expect(requested).toHaveLength(2);
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: headings }]);
+	});
+
+	it("lets a pending background result wake bounded recovery after a non-user abort", async () => {
+		const jobs = new AsyncJobManager({});
+		const job = Promise.withResolvers<string>();
+		const { session, requested, contexts } = retrySession({
+			maxContext: 30_000,
+			agent: { convertToLlm },
+			session: { agentId: "Main", asyncJobManager: jobs },
+			settings: { ...TRANSIENT, "retry.enabled": false },
+			replies: ({ model, n }) =>
+				n === 1
+					? scriptedStream(model, [], { stopReason: "aborted", errorMessage: "Request was aborted" })
+					: { content: ["Handled the result"] },
+		});
+		jobs.register("task", "Read the invoice", () => job.promise, { ownerId: "Main" });
+		try {
+			await turn(session, "Summarize the background result");
+			expect(requested).toHaveLength(1);
+			job.resolve("The invoice has two items");
+			await jobs.waitForOwnerJobs("Main");
+			await jobs.drainDeliveries({ filter: { ownerId: "Main" } });
+			await session.waitForIdle();
+			expect(requested).toHaveLength(2);
+			expect(JSON.stringify(contexts[1]?.messages)).toContain("The invoice has two items");
+		} finally {
+			job.resolve("The invoice has two items");
+		}
+	});
+
+	it("replaces stale stream-resume reminders while preserving developer rules during bounded recovery", async () => {
+		const contexts: Context[] = [];
+		const { session } = retrySession({
+			maxContext: 12_000,
+			settings: { ...TRANSIENT, "retry.modelFallback": false },
+			replies: ({ context, model, n }) => {
+				contexts.push(session.prepareConversationRequest(model, context, {}).context);
+				return n <= 6
+					? scriptedStream(
+							model,
+							[{ type: "text", text: `Visible sentence ${n}.` }],
+							{ errorMessage: "OpenAI completions stream stalled while waiting for the next event" },
+							{ open: [0] },
+						)
+					: { content: ["Completed the stream"] };
+			},
+		});
+		const rule = "Never change the source invoice.";
+		session.agent.appendMessage({ role: "developer", content: rule, timestamp: Date.now() });
+		await turn(session, "Explain the invoice");
+		expect(contexts).toHaveLength(7);
+		for (const context of contexts.slice(1)) {
+			const rules = JSON.stringify(context.messages.filter(message => message.role === "developer"));
+			expect(rules).toContain(rule);
+			expect(rules.match(/Continue exactly where it stopped/g)).toHaveLength(1);
+		}
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "Completed the stream" }]);
+	});
+
 	it("recovers a reasoning-only length stop even if compaction is unavailable", async () => {
 		const { session, requested, events } = await run({
 			maxContext: 30_000,
@@ -2077,6 +2163,34 @@ describe("AgentSession retry delay cap", () => {
 		expect(events("auto_retry_start")[0]?.errorMessage).toMatch(/output limit/i);
 		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "Complete answer" }]);
 	});
+
+	it.each(["text", "json"] as const)(
+		"fails a %s run when the deadline expires during output-limit recovery",
+		async mode => {
+			const stdio = captureStdio();
+			const deadline = Date.now() + 3_000;
+			const { session, requested } = retrySession({
+				maxContext: 30_000,
+				agent: { deadline },
+				settings: { "retry.baseDelayMs": 6_000, "async.printWake": false },
+				replies: [
+					{ content: [{ type: "thinking", thinking: "not delivered" }], stopReason: "length" },
+					{ content: ["Complete answer"] },
+				],
+			});
+
+			const code = await runPrintMode(session, { mode, deadline, initialMessage: "Finish the task" });
+			expect(requested).toHaveLength(1);
+			expect(code).toBe(1);
+			if (mode === "json") {
+				expect(stdio.out()).toContain('"source":"retry-deadline"');
+				expect(stdio.err()).toBe("");
+			} else {
+				expect(stdio.out()).toBe("");
+				expect(stdio.err()).toContain("--max-time reached while waiting to retry");
+			}
+		},
+	);
 
 	it("uses the configured quota fallback when a continuing 403 changes to a usage limit", async () => {
 		authStorage.keys.setRuntime("openai", "openai-test-key");
@@ -2100,6 +2214,37 @@ describe("AgentSession retry delay cap", () => {
 		});
 		expect(requested).toEqual([SONNET, SONNET, SONNET, MINI]);
 		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "Recovered" });
+	});
+
+	it("uses a newly logged-in quota fallback during bounded recovery without renewing primary retries", async () => {
+		const otherProfile = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
+		storages.push(otherProfile);
+		const { requested, session } = await run({
+			maxContext: 30_000,
+			settings: {
+				...CAP,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": true,
+				"retry.fallbackOn": "usage-limit",
+				"retry.usageAwareFallback": false,
+				"retry.fallbackChains": { [SONNET]: [MINI] },
+			},
+			replies: async ({ model, n }) => {
+				if (sel(model) === MINI || n > 3) return { content: [`Answered by ${sel(model)}`] };
+				if (n === 3)
+					await otherProfile.credentials.set("openai", {
+						type: "api_key",
+						key: "new-openai-login",
+						source: "login",
+					});
+				return scriptedStream(model, [], {
+					errorStatus: 429,
+					errorMessage: `${QUOTA_ERROR} retry-after-ms=60000`,
+				});
+			},
+		});
+		expect(requested).toEqual([SONNET, SONNET, SONNET, MINI]);
+		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: `Answered by ${MINI}` });
 	});
 
 	it("leaves a tool's HTTP 403 to the model without entering dispatch recovery", async () => {

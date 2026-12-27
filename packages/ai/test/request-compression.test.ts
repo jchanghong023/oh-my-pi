@@ -191,29 +191,47 @@ describe("bounded HTTP transport", () => {
 		expect(budget.rejected).toEqual({ bytes: body.size, incremental: false, remote: true });
 	});
 
-	it.each(["<html><title>Forbidden</title><body>Request blocked</body></html>", "Forbidden", null])(
-		"surfaces a large gateway 403 (%j) without retrying another encoding or Copilot identity",
-		async gateway => {
-			const { calls, fetch } = captureFetch([new Response(gateway, { status: 403 })]);
-			const budget: RequestBudget = { httpOnly: false };
-			const bounded = transportFetch(copilot, fetch, undefined, undefined, budget);
-			const send = wrapFetchForCopilotFallback(bounded, true);
+	it.each<[string, Response]>([
+		["plain text", new Response("Request body is too large", { status: 403 })],
+		[
+			"JSON",
+			Response.json({ error: { code: "request_body_too_large" } }, { status: 403, headers: { via: "1.1 edge" } }),
+		],
+	])("surfaces a %s size refusal without retrying another encoding or Copilot identity", async (_format, refusal) => {
+		const { calls, fetch } = captureFetch([refusal]);
+		const budget: RequestBudget = { httpOnly: false };
+		const bounded = transportFetch(copilot, fetch, undefined, undefined, budget);
+		const send = wrapFetchForCopilotFallback(bounded, true);
 
-			const response = await send(COPILOT_URL, {
-				...post({ "Content-Type": "application/json", "Copilot-Integration-Id": COPILOT_CHAT_INTEGRATION_ID }),
-				body: large,
-			});
+		const response = await send(COPILOT_URL, {
+			...post({ "Content-Type": "application/json", "Copilot-Integration-Id": COPILOT_CHAT_INTEGRATION_ID }),
+			body: large,
+		});
 
-			expect(calls.map(encoding)).toEqual(["zstd"]);
-			expect(response.status).toBe(403);
-			expect(isHttpSizeRefusal(response)).toBe(true);
-			expect(await response.text()).toBe(gateway ?? "");
-			expect(budget.rejected).toEqual({ bytes: Buffer.byteLength(large), incremental: false, remote: true });
-		},
-	);
+		expect(calls.map(encoding)).toEqual(["zstd"]);
+		expect(response.status).toBe(403);
+		expect(isHttpSizeRefusal(response)).toBe(true);
+		expect(response).toBe(refusal);
+		expect(budget.rejected).toEqual({ bytes: Buffer.byteLength(large), incremental: false, remote: true });
+	});
+
+	it("preserves a provider access error forwarded through a gateway near the wire limit", async () => {
+		const error = { error: { code: "model_access_blocked", message: "Forbidden" } };
+		const refusal = Response.json(error, { status: 403, headers: { via: "1.1 edge" } });
+		const { calls, fetch } = captureFetch([refusal]);
+		const budget: RequestBudget = { httpOnly: false };
+		const bounded = transportFetch(go, fetch, undefined, undefined, budget);
+
+		const response = await bounded(goUrl, { method: "POST", body: "a".repeat(REQUEST_BODY_LIMIT - 1) });
+
+		expect(await response.json()).toEqual(error);
+		expect(isHttpSizeRefusal(response)).toBe(false);
+		expect(budget.rejected).toBeUndefined();
+		expect(calls).toHaveLength(1);
+	});
 
 	it("records a gateway 403 for a plain upload near the wire limit", async () => {
-		const gateway = "<html><title>Forbidden</title></html>";
+		const gateway = "<html><title>Forbidden by gateway</title></html>";
 		const { calls, fetch } = captureFetch([new Response(gateway, { status: 403 })]);
 		const budget: RequestBudget = { httpOnly: false };
 		const bounded = transportFetch(go, fetch, undefined, undefined, budget);
@@ -227,7 +245,9 @@ describe("bounded HTTP transport", () => {
 		expect(budget.rejected).toEqual({ bytes: body.length, incremental: false, remote: true });
 	});
 
-	it.each<[number, string]>([
+	it.each<[number, string | null]>([
+		[403, null],
+		[403, "<html><title>Forbidden by gateway</title></html>"],
 		[403, "<html><title>Access Denied</title></html>"],
 		[403, '{"error":"Your workspace does not have permission for this model"}'],
 		[407, "<html>Proxy Authentication Required</html>"],
@@ -242,7 +262,7 @@ describe("bounded HTTP transport", () => {
 		expect(calls.map(encoding)).toEqual(["zstd"]);
 		expect(response.status).toBe(status);
 		expect(isHttpSizeRefusal(response)).toBe(false);
-		expect(await response.text()).toBe(error);
+		expect(await response.text()).toBe(error ?? "");
 		expect(budget.rejected).toBeUndefined();
 	});
 

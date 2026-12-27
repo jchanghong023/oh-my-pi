@@ -62,8 +62,9 @@ async function reduceRequest(
 		}
 	}
 	// A handoff can clip plain assistant replies without altering tool exchanges or the current request.
-	const result = context.messages.slice();
-	let saved = 0;
+	const candidates: { index: number; message: Exclude<Message, { role: "developer" }>; text: string; size: number }[] =
+		[];
+	let largestIndex = 0;
 	const roles = preserveLastUser ? (["assistant", "toolResult", "user"] as const) : (["toolResult", "user"] as const);
 	for (const role of roles) {
 		for (const [index, message] of messages.entries()) {
@@ -72,35 +73,50 @@ async function reduceRequest(
 			const text = textContent(message.content, "\n");
 			const size = Buffer.byteLength(text);
 			if (size < (message.role === "assistant" ? 1024 : 256)) continue;
-			let replacement: string | undefined;
-			const digest = await summarize([message]);
-			if (digest) {
-				replacement =
-					message.role === "user"
-						? `${clipUserText(text, Math.min(1024, Math.floor(text.length / 4)))}\n${renderCompactionSummaryContext(digest)}`
-						: digest;
-			}
-			if (!replacement || Buffer.byteLength(replacement) >= size) {
-				const fraction = Math.max(0.01, Math.min(0.75, 1 - (excess - saved) / size));
-				replacement = clipUserText(text, Math.floor(text.length * fraction));
-			}
-			const block = { type: "text" as const, text: replacement };
-			if (message.role === "assistant") {
-				result[start + index] = { ...message, content: [block] };
-			} else {
-				const media =
-					typeof message.content === "string" ? [] : message.content.filter(item => item.type !== "text");
-				const content = [block, ...media];
-				result[start + index] =
-					message.role === "user"
-						? { ...message, providerPayload: undefined, richText: undefined, content }
-						: { ...message, providerMetadata: undefined, content };
-			}
-			saved += size - Buffer.byteLength(replacement);
-			if (saved >= excess) return { ...context, messages: result };
+			const largest = candidates[largestIndex];
+			if (!largest || (largest.message.role === role && size > largest.size)) largestIndex = candidates.length;
+			candidates.push({ index, message, text, size });
 		}
 	}
-	if (saved > 0) return { ...context, messages: result };
+	// Summarize the largest contributor without promoting user text ahead of expendable tool output.
+	const largest = candidates[largestIndex];
+	let summary: string | undefined;
+	if (largest) {
+		const digest = await summarize([largest.message]);
+		if (digest) {
+			const replacement =
+				largest.message.role === "user"
+					? `${clipUserText(largest.text, Math.min(1024, Math.floor(largest.text.length / 4)))}\n${renderCompactionSummaryContext(digest)}`
+					: digest;
+			if (Buffer.byteLength(replacement) < largest.size) {
+				summary = replacement;
+				candidates.splice(largestIndex, 1);
+				candidates.unshift(largest);
+			}
+		}
+	}
+	let result: Message[] | undefined;
+	let saved = 0;
+	for (const { index, message, text, size } of candidates) {
+		const fraction = Math.max(0.01, Math.min(0.75, 1 - (excess - saved) / size));
+		const replacement = summary ?? clipUserText(text, Math.floor(text.length * fraction));
+		summary = undefined;
+		const block = { type: "text" as const, text: replacement };
+		result ??= context.messages.slice();
+		if (message.role === "assistant") {
+			result[start + index] = { ...message, content: [block] };
+		} else {
+			const media = typeof message.content === "string" ? [] : message.content.filter(item => item.type !== "text");
+			const content = [block, ...media];
+			result[start + index] =
+				message.role === "user"
+					? { ...message, providerPayload: undefined, richText: undefined, content }
+					: { ...message, providerMetadata: undefined, content };
+		}
+		saved += size - Buffer.byteLength(replacement);
+		if (saved >= excess) return { ...context, messages: result };
+	}
+	if (result && saved > 0) return { ...context, messages: result };
 	if (!incremental && lastUser > 0) {
 		const firstUser = messages.findIndex(item => item.role === "user");
 		const latestRequest = preserveLastUser

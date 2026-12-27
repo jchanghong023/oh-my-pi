@@ -10,6 +10,11 @@ import {
 } from "./compaction/registry";
 import { SHAPE_VARIANT_NAMES } from "@oh-my-pi/snapcompact";
 
+/** The per-run cap narrows known catalog windows and supplies the window when it is unknown. */
+export function limitContextWindow(window: number | null, maxContext: number | undefined): number | null {
+	return maxContext !== undefined && (!window || window < 0 || window > maxContext) ? maxContext : window;
+}
+
 const EMPTY_STRING_ARRAY: string[] = [];
 const EMPTY_MODEL_COMPACTION_THRESHOLDS: Record<string, AgentCompactionThresholdOverride> = {};
 

@@ -55,7 +55,7 @@ describe("Anthropic thinking leaves a capped request its output budget", () => {
 		if (path === "minimum thinking won't fit") expect(payload.thinking?.type).not.toBe("enabled");
 	});
 
-	it("adds the thinking budget to a capped adaptive request on Bedrock", async () => {
+	it.each([false, true])("includes thinking in the Bedrock cap only in bounded mode (%s)", async bounded => {
 		// Bedrock-hosted adaptive Claude shares maxTokens with thinking the same way.
 		const model = testModel("bedrock-converse-stream", "amazon-bedrock", "anthropic.claude-opus-4-7", {
 			name: "Claude Opus 4.7",
@@ -66,7 +66,8 @@ describe("Anthropic thinking leaves a capped request its output budget", () => {
 		const payload = await simplePayload<{ inferenceConfig?: { maxTokens?: number } }>(model, context, {
 			maxTokens: 13_107,
 			reasoning: Effort.High,
+			requestBudget: bounded ? { httpOnly: false } : undefined,
 		});
-		expect(payload.inferenceConfig?.maxTokens).toBe(13_107 + 16_384);
+		expect(payload.inferenceConfig?.maxTokens).toBe(bounded ? 13_107 : 13_107 + 16_384);
 	});
 });

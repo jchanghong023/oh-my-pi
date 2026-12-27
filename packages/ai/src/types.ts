@@ -600,6 +600,7 @@ export interface WebSocketRequestInfo {
 	readonly bytes: number;
 	/** Extension negotiated for the connection, not proof that this frame was compressed. */
 	readonly compression: "permessage-deflate" | "none" | "unknown";
+	readonly incremental: boolean;
 }
 
 export interface RawSseEvent {

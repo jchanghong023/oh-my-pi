@@ -140,11 +140,15 @@ describe("RequestMonitor.mirror", () => {
 		const mirror = new RequestMonitor();
 		hooks.onSseEvent?.({
 			...frame("response.create"),
-			webSocketRequest: { bytes: 812, compression: "permessage-deflate" },
+			webSocketRequest: { bytes: 812, compression: "permessage-deflate", incremental: true },
 		});
 		hooks.onSseEvent?.(frame("response.in_progress"));
 		mirror.mirror(trace.capture(), vi.fn());
-		expect(mirror.last?.webSocketRequest).toEqual({ bytes: 812, compression: "permessage-deflate" });
+		expect(mirror.last?.webSocketRequest).toEqual({
+			bytes: 812,
+			compression: "permessage-deflate",
+			incremental: true,
+		});
 		expect(mirror.last?.response).toBeUndefined();
 
 		void hooks.onResponse?.({ status: 200, headers: {}, requestBody: { uploadBytes: 237 } });

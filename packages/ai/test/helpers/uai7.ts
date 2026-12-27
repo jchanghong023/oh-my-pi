@@ -210,13 +210,9 @@ export function startCursorRunSse({ runSseStatus, onRun, onOpen, onAppend }: Cur
 			return runSseOpens;
 		},
 		stop: () => server.stop(true),
-		turn: (options: Parameters<typeof streamCursor>[2] = {}) =>
-			streamCursor(
-				model,
-				{
-					messages: [userMessage("transport", 1)],
-				},
-				{ apiKey: "test-token", providerRetryWait: async () => {}, ...options },
-			),
+		turn: (
+			options: Parameters<typeof streamCursor>[2] = {},
+			context: Context = { messages: [userMessage("transport", 1)] },
+		) => streamCursor(model, context, { apiKey: "test-token", providerRetryWait: async () => {}, ...options }),
 	};
 }

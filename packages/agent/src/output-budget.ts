@@ -69,7 +69,8 @@ export interface FittedOutputBudget {
  * OpenRouter-hosted model with no caller cap: the transport omits the catalog
  * default there so each upstream self-caps, and a fitted value would turn into
  * an explicit cap that filters upstreams). Otherwise lowers the cap to the
- * remaining room minus the fitting headway (never below {@link MIN_FITTED_OUTPUT_TOKENS}).
+ * remaining room minus the fitting headway, using {@link MIN_FITTED_OUTPUT_TOKENS}
+ * as a floor only up to the requested cap.
  * A prompt that fills the whole window still overflows and is left to the
  * caller's compaction. Near a full window the floor means a turn can stop on
  * `length` instead of failing with a 400.
@@ -78,10 +79,8 @@ export interface FittedOutputBudget {
  * pi-ai has no tokenizer; callers apply it in their `streamFn` (coding-agent
  * does so in its shared settings-aware wrapper).
  *
- * Not fixed: Anthropic budget-thinking transports raise `max_tokens` back to
- * at least the thinking budget plus a fallback buffer downstream
- * (`ensureMaxTokensForThinking`), so a fitted cap below that is overridden
- * and the request can still exceed the window as before.
+ * Outside bounded sessions, Anthropic budget-thinking transports can still raise
+ * `max_tokens` to include the thinking budget and its fallback buffer.
  */
 export function fitOutputTokensToContextWindow(
 	model: Model,
@@ -97,7 +96,7 @@ export function fitOutputTokensToContextWindow(
 	const estimatedPromptTokens = countPromptTokens(context, tokenizer);
 	const room = contextWindow - estimatedPromptTokens - (outputFitHeadway(model) ?? OUTPUT_FIT_HEADWAY_TOKENS);
 	return {
-		maxTokens: room >= requested ? maxTokens : Math.max(MIN_FITTED_OUTPUT_TOKENS, room),
+		maxTokens: room >= requested ? maxTokens : Math.min(requested, Math.max(MIN_FITTED_OUTPUT_TOKENS, room)),
 		estimatedPromptTokens,
 	};
 }

@@ -2236,11 +2236,14 @@ describe("openai-codex streaming", () => {
 			expect(getOpenAICodexWebSocketDebugStats(model, options)?.lastTurn?.request.webSocketRequest).toEqual({
 				bytes,
 				compression: "unknown",
+				incremental: index > 0,
 			});
-			expect(getProviderDetails({ model, ...options }).fields).toContainEqual({
-				label: "Body size",
-				value: formatBytes(bytes),
-			});
+			expect(getProviderDetails({ model, ...options }).fields).toEqual(
+				expect.arrayContaining([
+					{ label: "Original body", value: formatBytes(bytes) },
+					{ label: "Uploaded body", value: "not observable" },
+				]),
+			);
 		};
 		checkSize(0);
 		const secondContext = nextTurn(firstContext, firstReply, "Second question 中文");
@@ -3290,21 +3293,25 @@ describe("openai-codex streaming", () => {
 		expect(ws.sockets).toHaveLength(1);
 	});
 
-	it.each(["reconnect", "payload hook"] as const)(
+	it.each(["reconnect", "rejected upgrade", "payload hook"] as const)(
 		"falls back to SSE when an append becomes an oversized full Codex frame after %s",
 		async cause => {
 			const ws = installScriptedWebSocket(undefined, {
-				onConnect: socket => {
+				onConnect: (socket, index) => {
+					if (cause === "rejected upgrade" && index > 0) {
+						queueMicrotask(() => socket.emit("error", new ErrorEvent("error", { message: "Upgrade rejected" })));
+						return false;
+					}
 					socket.handshakeHeaders = { "sec-websocket-extensions": "permessage-deflate" };
 				},
 			});
 			const model = createCodexTestModel(CHATGPT_BACKEND);
 			const fetchMock = captureFetch(() => sseResponse(createCompletedCodexSse("HTTP")));
-			using options = wsSession("bounded-full", { fetch: fetchMock });
+			using options = wsSession("bounded-full", { fetch: fetchMock, codexSocketErrorFallback: true });
 			const context = createCodexTestContext("界".repeat(20_000));
 			const first = await runCodex(model, context, { ...options, requestBudget: { httpOnly: false } });
 			expect(first.stopReason).toBe("stop");
-			if (cause === "reconnect") ws.sockets[0]!.close();
+			if (cause !== "payload hook") ws.sockets[0]!.close();
 			const requestBudget: RequestBudget = { httpOnly: false };
 			const continued = await runCodex(model, nextTurn(context, first, "字".repeat(20_000)), {
 				...options,
@@ -3321,7 +3328,7 @@ describe("openai-codex streaming", () => {
 			expect(sticky.stopReason).toBe("stop");
 			expect(fetchMock.requests).toHaveLength(2);
 			expect(ws.requests).toHaveLength(1);
-			expect(ws.sockets).toHaveLength(cause === "reconnect" ? 2 : 1);
+			expect(ws.sockets).toHaveLength(cause === "payload hook" ? 1 : 2);
 		},
 	);
 
@@ -3352,7 +3359,7 @@ describe("openai-codex streaming", () => {
 			const bytes = Buffer.byteLength(JSON.stringify(ws.requests[1]));
 			expect(bytes).toBeGreaterThan(REQUEST_BODY_LIMIT);
 			expect(onSseEvent).toHaveBeenCalledWith(
-				expect.objectContaining({ webSocketRequest: { bytes, compression } }),
+				expect.objectContaining({ webSocketRequest: { bytes, compression, incremental: true } }),
 				model,
 			);
 			expect(requestBudget.rejected).toBeUndefined();

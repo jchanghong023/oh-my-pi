@@ -4612,7 +4612,7 @@ function buildParams(
 	}
 
 	disableThinkingIfToolChoiceForced(params, model);
-	ensureMaxTokensForThinking(params, maxOutputTokens);
+	ensureMaxTokensForThinking(params, options?.requestBudget ? params.max_tokens : maxOutputTokens);
 	applyPromptCaching(params, cacheControl);
 
 	return {

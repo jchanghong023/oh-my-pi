@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type {
 	Context,
+	FetchImpl,
 	ImageContent,
 	Model,
 	ProviderPayload,
@@ -8,8 +9,13 @@ import type {
 	ToolResultMessage,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { streamBoundedRequest } from "@oh-my-pi/pi-coding-agent/session/bounded-request";
+import { ContextLimit } from "@oh-my-pi/pi-coding-agent/session/context-limit";
 import {
 	boundedImageBytes,
 	dropUnreadableContextImages,
@@ -27,6 +33,8 @@ import {
 	replyWithAnswer,
 	wsSession,
 } from "../../ai/test/helpers/tai5";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 // This PNG decodes despite unusual IEND framing; the corrupt variant retains the signature and trailer.
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
@@ -140,6 +148,47 @@ describe("--max-context image requests", () => {
 			expect(urls).toEqual([`data:image/png;base64,${large.data}`, `data:image/png;base64,${png}`]);
 		}
 		expect(context.messages[0]?.content).toEqual([plain, large, inline]);
+	});
+
+	test("shrinks an image when only the compressed body is near the upload budget", async () => {
+		await using kit = new LeanSessionKit();
+		const settings = Settings.isolated();
+		settings.maxContext = 200_000;
+		const session = await kit.start({ settings });
+		const limit = new ContextLimit(settings.maxContext);
+		const claude = getBundledModel("anthropic", "claude-sonnet-4-6");
+		const image = denseImage(190, 177);
+		const question = user([plain, image]);
+		const context = { systemPrompt: ["Stable instructions. ".repeat(7_000)], messages: [question] };
+		const uploads: Uint8Array<ArrayBuffer>[] = [];
+		const fetch: FetchImpl = async (_input, init) => {
+			expect(new Headers(init?.headers).get("content-encoding")).toBe("gzip");
+			uploads.push(init?.body as Uint8Array<ArrayBuffer>);
+			return new Response();
+		};
+		const reply = await streamBoundedRequest(
+			session,
+			limit,
+			claude,
+			context.messages,
+			context,
+			{},
+			async (model, outgoing, options) => {
+				const send = transportFetch(model, fetch, undefined, undefined, options?.requestBudget);
+				await send("https://api.anthropic.com/v1/messages", { method: "POST", body: JSON.stringify(outgoing) });
+				const stream = new AssistantMessageEventStream();
+				stream.push({ type: "done", reason: "stop", message: createAssistantMessage("A screenshot") });
+				return stream;
+			},
+		).result();
+		expect(reply.content).toContainEqual({ type: "text", text: "A screenshot" });
+		expect(uploads).toHaveLength(1);
+		expect(uploads[0]!.byteLength).toBeLessThanOrEqual(100_000);
+		const sent = new TextDecoder().decode(Bun.gunzipSync(uploads[0]!));
+		expect(sent).toContain(context.systemPrompt[0]!);
+		expect(sent).toContain('"type":"image"');
+		expect(sent).not.toContain(image.data);
+		expect(question.content).toEqual([plain, image]);
 	});
 
 	test("shares one budget across messages, native replay and screenshots without changing originals", async () => {

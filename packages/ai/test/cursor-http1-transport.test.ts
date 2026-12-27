@@ -1,8 +1,15 @@
 import { expect, it } from "bun:test";
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { REQUEST_BODY_LIMIT, REQUEST_SIZE_EXCEEDED, type RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { AgentClientMessageSchema } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { fromBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
-import { cursorConnectFrame, cursorTextFrame, cursorTurnEndedFrame, startCursorRunSse } from "./helpers/uai7";
+import {
+	cursorConnectFrame,
+	cursorTextFrame,
+	cursorTurnEndedFrame,
+	startCursorRunSse,
+	userMessage,
+} from "./helpers/uai7";
 
 async function drain(response: AssistantMessageEventStream, onEvent?: (type: string) => void) {
 	const terminalEvents: string[] = [];
@@ -45,6 +52,28 @@ it("streams through RunSSE and sends a unary AgentClientMessage through BidiAppe
 		runSse.stop();
 	}
 });
+
+it.each(["http1", "http2"] as const)(
+	"refuses the oversized initial Cursor upload over %s before dispatch",
+	async transport => {
+		const runSse = startCursorRunSse();
+		try {
+			const requestBudget: RequestBudget = { httpOnly: false };
+			const data = Buffer.alloc(REQUEST_BODY_LIMIT).toBase64();
+			const result = await runSse
+				.turn(
+					{ transport, requestBudget },
+					{ messages: [userMessage([{ type: "image", mimeType: "image/png", data }])] },
+				)
+				.result();
+			expect(result.errorMessage).toContain(REQUEST_SIZE_EXCEEDED);
+			expect(requestBudget.rejected?.bytes).toBeGreaterThan(REQUEST_BODY_LIMIT);
+			expect(runSse.runSseOpens).toBe(0);
+		} finally {
+			runSse.stop();
+		}
+	},
+);
 
 it("settles a turn with the error an end-stream frame carries", async () => {
 	const runSse = startCursorRunSse({

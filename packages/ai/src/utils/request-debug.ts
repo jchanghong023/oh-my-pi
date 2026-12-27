@@ -1,5 +1,6 @@
 import { Buffer } from "node:buffer";
 import * as fs from "node:fs/promises";
+import { isCompanyOffline } from "@oh-my-pi/pi-utils";
 import { redactHeaders } from "./http-inspector";
 import { decodeRequestBodyBytes } from "./request-body";
 
@@ -61,20 +62,25 @@ export function isRequestDebugEnabled(): boolean {
 }
 
 export async function createRequestDebugSession(payload: RequestDebugPayload): Promise<RequestDebugSession> {
+	const metadataOnly = isCompanyOffline();
 	const { id, requestPath, responsePath, handle, overwrite } = await reserveRequestDebugFile();
 	const requestDump: Record<string, unknown> = {
 		id,
 		protocol: payload.protocol ?? "http",
 		method: payload.method,
-		url: payload.url,
+		url: metadataOnly ? URL.parse(payload.url)?.origin : payload.url,
 	};
-	const headers = redactHeaders(headersToRecord(payload.headers));
 	if (payload.bodyBytes !== undefined) requestDump.bodyBytes = payload.bodyBytes;
-	if (headers) requestDump.headers = headers;
-	if (payload.body !== undefined) requestDump.body = payload.body;
-	if (payload.bodyText !== undefined) requestDump.bodyText = payload.bodyText;
-	if (payload.bodyBase64 !== undefined) requestDump.bodyBase64 = payload.bodyBase64;
-	if (payload.bodyUnavailable !== undefined) requestDump.bodyUnavailable = payload.bodyUnavailable;
+	if (metadataOnly) {
+		requestDump.bodyUnavailable = "Not recorded in company intranet mode";
+	} else {
+		const headers = redactHeaders(headersToRecord(payload.headers));
+		if (headers) requestDump.headers = headers;
+		if (payload.body !== undefined) requestDump.body = payload.body;
+		if (payload.bodyText !== undefined) requestDump.bodyText = payload.bodyText;
+		if (payload.bodyBase64 !== undefined) requestDump.bodyBase64 = payload.bodyBase64;
+		if (payload.bodyUnavailable !== undefined) requestDump.bodyUnavailable = payload.bodyUnavailable;
+	}
 
 	try {
 		await handle.writeFile(`${JSON.stringify(requestDump, null, 2)}\n`, "utf8");
@@ -82,26 +88,24 @@ export async function createRequestDebugSession(payload: RequestDebugPayload): P
 		await handle.close();
 	}
 
-	return new FileRequestDebugSession(id, requestPath, responsePath, overwrite);
+	return new FileRequestDebugSession(id, requestPath, responsePath, overwrite, metadataOnly);
 }
 
 /**
  * Dump a fetch-shaped request to `rr-session-N.json`; the returned session's
- * `wrapResponse` streams the raw response into `rr-session-N.res.log`. Called
+ * `wrapResponse` logs the response to `rr-session-N.res.log`. In company
+ * intranet mode both files contain metadata only. Called
  * per request by `transportFetch` while `PI_REQ_DEBUG=1`.
  */
 export async function createFetchRequestDebugSession(
 	input: string | URL | Request,
 	init: RequestInit | undefined,
 ): Promise<RequestDebugSession> {
+	const metadata = { method: resolveRequestMethod(input, init), url: resolveRequestUrl(input) };
+	if (isCompanyOffline()) return createRequestDebugSession(metadata);
 	const headers = resolveRequestHeaders(input, init);
 	const body = await snapshotRequestBody(input, init, headers.get("content-type"), headers.get("content-encoding"));
-	return createRequestDebugSession({
-		method: resolveRequestMethod(input, init),
-		url: resolveRequestUrl(input),
-		headers,
-		...body,
-	});
+	return createRequestDebugSession({ ...metadata, headers, ...body });
 }
 
 class FileRequestDebugSession implements RequestDebugSession {
@@ -109,24 +113,34 @@ class FileRequestDebugSession implements RequestDebugSession {
 	readonly requestPath: string;
 	readonly responsePath: string;
 	readonly #overwriteResponseLog: boolean;
+	readonly #metadataOnly: boolean;
 
-	constructor(id: number, requestPath: string, responsePath: string, overwriteResponseLog: boolean) {
+	constructor(
+		id: number,
+		requestPath: string,
+		responsePath: string,
+		overwriteResponseLog: boolean,
+		metadataOnly: boolean,
+	) {
 		this.id = id;
 		this.requestPath = requestPath;
 		this.responsePath = responsePath;
 		this.#overwriteResponseLog = overwriteResponseLog;
+		this.#metadataOnly = metadataOnly;
 	}
 
 	async openResponseLog(statusLine: string, headers?: RequestDebugHeaders): Promise<RequestDebugResponseLog> {
 		const handle = await fs.open(this.responsePath, this.#overwriteResponseLog ? "w" : "wx");
-		const headerBlock = formatResponseHeaderBlock(statusLine, headers);
+		const headerBlock = this.#metadataOnly
+			? formatResponseHeaderBlock(statusLine.split(" ", 2).join(" "))
+			: formatResponseHeaderBlock(statusLine, headers);
 		await handle.write(textEncoder.encode(headerBlock));
-		return new FileRequestDebugResponseLog(handle);
+		return new FileRequestDebugResponseLog(handle, this.#metadataOnly);
 	}
 
 	async wrapResponse(response: Response): Promise<Response> {
 		const log = await this.openResponseLog(`HTTP ${response.status} ${response.statusText}`.trim(), response.headers);
-		if (!response.body) {
+		if (this.#metadataOnly || !response.body) {
 			await log.close();
 			return response;
 		}
@@ -172,13 +186,16 @@ class FileRequestDebugResponseLog implements RequestDebugResponseLog {
 	#pending: Promise<void> = Promise.resolve();
 	#closed: Promise<void> | undefined;
 
-	constructor(handle: fs.FileHandle) {
+	constructor(
+		handle: fs.FileHandle,
+		private readonly metadataOnly: boolean,
+	) {
 		this.#handle = handle;
 	}
 
 	write(chunk: Uint8Array | string): void {
 		const handle = this.#handle;
-		if (!handle) return;
+		if (!handle || this.metadataOnly) return;
 		const bytes = typeof chunk === "string" ? textEncoder.encode(chunk) : chunk.slice();
 		this.#pending = this.#pending.then(async () => {
 			await handle.write(bytes);

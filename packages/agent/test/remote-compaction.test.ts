@@ -2060,7 +2060,7 @@ describe("requestCompactionV2Streaming", () => {
 		}
 	});
 
-	test("a refused text summary delegates the original history once instead of retrying an oversized request", async () => {
+	test("a refused text summary delegates the original history and focus instead of retrying an oversized request", async () => {
 		const model = makeModel("openai-responses", { remoteCompaction: { enabled: false } });
 		const messages = [{ role: "user" as const, content: "Preserve order 417.", timestamp: 1 }];
 		const requestBudget: RequestBudget = { httpOnly: true };
@@ -2072,7 +2072,7 @@ describe("requestCompactionV2Streaming", () => {
 			}),
 			model,
 			"test-key",
-			undefined,
+			"Keep the reason for rejecting the first proposal.",
 			undefined,
 			{
 				requestBudget,
@@ -2080,8 +2080,12 @@ describe("requestCompactionV2Streaming", () => {
 					attempts++;
 					return rejectOversize(opts!.requestBudget!, 100_001, false);
 				},
-				compressMessages: async history =>
-					history[0]?.content === "Preserve order 417." ? "Order 417 remains." : undefined,
+				compressMessages: async (history, _signal, focus) =>
+					history.length === 1 &&
+					history[0]?.content === "Preserve order 417." &&
+					focus === "Keep the reason for rejecting the first proposal."
+						? "Order 417 remains."
+						: undefined,
 			},
 		);
 		expect(result.summary).toContain("Order 417 remains.");

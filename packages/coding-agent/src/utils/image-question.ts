@@ -1,8 +1,15 @@
 import { instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import { resolvedApiKeyBearer, seedApiKeyResolver } from "@oh-my-pi/pi-ai/auth-retry";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
-import { type Api, type AssistantMessage, completeSimple, type Context, type Model, type Usage } from "@oh-my-pi/pi-ai";
-import type { RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
+import {
+	type Api,
+	type AssistantMessage,
+	completeSimple,
+	type Context,
+	type Model,
+	type SimpleStreamOptions,
+	type Usage,
+} from "@oh-my-pi/pi-ai";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { extractTextContent } from "../commit/utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -184,7 +191,7 @@ export async function askImageQuestion(
 				},
 			],
 		};
-		const send = (outgoing: Context, requestBudget?: RequestBudget) =>
+		const send = (outgoing: Context, options?: SimpleStreamOptions) =>
 			instrumentedCompleteSimple(
 				model,
 				outgoing,
@@ -192,12 +199,12 @@ export async function askImageQuestion(
 					apiKey: typeof apiKey === "function" ? seedApiKeyResolver(initialKey, apiKey) : apiKey,
 					signal: effectiveSignal,
 					reasoning,
-					...(requestBudget && { requestBudget, codexSocketErrorFallback: true }),
+					...options,
 				},
 				{ telemetry, oneshotKind: "image_question", completeImpl },
 			);
 		response = await (session.settings.maxContext
-			? completeBoundedImageRequest(model, context, send)
+			? completeBoundedImageRequest(model, context, session.settings.maxContext, send)
 			: send(context));
 		session.costGate?.record(response.usage.cost.total);
 		journal?.(response, question);

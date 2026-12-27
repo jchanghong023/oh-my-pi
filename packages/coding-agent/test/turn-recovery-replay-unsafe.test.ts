@@ -213,18 +213,15 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 
 	it.each([
 		{ stopReason: "stop", workedThisTurn: false, shouldContinue: false },
-		{ stopReason: "stop", workedThisTurn: true, shouldContinue: true },
+		{ stopReason: "stop", workedThisTurn: true, shouldContinue: false },
 		{ stopReason: "length", workedThisTurn: false, shouldContinue: true },
 	] as const)(
 		"handles a heading-only $stopReason answer with current tool work: $workedThisTurn",
 		({ stopReason, workedThisTurn, shouldContinue }) => {
 			const answer = msg([{ type: "text", text: "## Findings\n## Next steps" }], { stopReason });
 			const { recovery, messages, continues } = continuationHost(answer);
-			const toolWork = [msg([call()], { stopReason: "toolUse" }), real()];
-			messages.unshift(...toolWork);
-
-			const turn = workedThisTurn ? [...toolWork, answer] : [answer];
-			expect(recovery.continueBoundedAnswer(answer, turn)).toBe(shouldContinue);
+			if (workedThisTurn) messages.unshift(msg([call()], { stopReason: "toolUse" }), real());
+			expect(recovery.continueBoundedAnswer(answer)).toBe(shouldContinue);
 			expect(continues).toEqual(shouldContinue ? ["bounded-answer"] : []);
 			if (!shouldContinue) expect(messages.at(-1)).toBe(answer);
 		},

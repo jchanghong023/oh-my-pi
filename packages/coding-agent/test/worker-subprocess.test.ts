@@ -59,11 +59,7 @@ function fakeWorkerSpawn(stdout?: ReadableStream<Uint8Array>): FakeWorker {
 	return worker;
 }
 
-/**
- * Resolve the first worker-error handler fires with. The subprocess wires the
- * error surface off `stderrDrained` so this always resolves after the stderr
- * tail has fully drained — no wall-clock races.
- */
+/** Wait for the first reported worker error without racing its delivery. */
 function firstWorkerError(sub: SpawnedSubprocess<FakeWorkerOutbound>): Promise<Error> {
 	const { promise, resolve } = Promise.withResolvers<Error>();
 	sub.errors.add(resolve);
@@ -235,16 +231,16 @@ describe("worker stdout frame dispatch", () => {
 		expect(received).toEqual([result]);
 	});
 
-	it("resolves stdoutDrained only after the last queued frame reaches the handlers", async () => {
+	it("delivers the last queued result before reporting EOF from a still-running worker", async () => {
 		const { sub, controller } = stdoutWorker();
 		const received: string[] = [];
 		sub.inbound.add(message => received.push(message.id));
+		const error = firstWorkerError(sub);
 		const atDrain = sub.stdoutDrained.then(() => [...received]);
-		const encoder = new TextEncoder();
-		controller.enqueue(encoder.encode(encodeWorkerStdoutFrame({ type: "pong", id: "first" })));
-		controller.enqueue(encoder.encode(encodeWorkerStdoutFrame({ type: "result", id: "last" })));
+		controller.enqueue(new TextEncoder().encode(encodeWorkerStdoutFrame({ type: "result", id: "last" })));
 		controller.close();
-		expect(await atDrain).toEqual(["first", "last"]);
+		expect(await atDrain).toEqual(["last"]);
+		expect((await error).message).toBe("stdout subprocess: stdout frame stream closed");
 	});
 
 	it("surfaces an unrecoverable stdout read error to the error handlers", async () => {

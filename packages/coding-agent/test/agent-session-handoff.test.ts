@@ -6,6 +6,7 @@ import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel, type MockModelOptions } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { rejectOversize } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -33,6 +34,7 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { toolResult } from "./helpers/tcodingagen25";
 import { fileToolSession } from "./helpers/Ucodingagen24";
 
 const HANDOFF_SECRET = "HANDOFF_SECRET_TOKEN_12345";
@@ -82,6 +84,7 @@ function assistantMessage(
 interface BuildOptions {
 	agent?: AgentOptions;
 	settings?: Record<string, unknown>;
+	maxContext?: number;
 	/** History appended after construction; defaults to a seed user/assistant exchange. */
 	seed?: Message[];
 	config?: Partial<AgentSessionConfig>;
@@ -106,8 +109,10 @@ describe("AgentSession handoff", () => {
 		await session.waitForIdle();
 	}
 
-	function build({ agent, settings, seed, config }: BuildOptions = {}): void {
+	function build({ agent, settings, maxContext, seed, config }: BuildOptions = {}): void {
 		events = [];
+		const sessionSettings = Settings.isolated({ ...BASE_SETTINGS, ...settings });
+		sessionSettings.maxContext = maxContext;
 		session = new AgentSession({
 			agent: new Agent({
 				convertToLlm: compactionModule.defaultConvertToLlm,
@@ -115,7 +120,7 @@ describe("AgentSession handoff", () => {
 				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [], ...agent?.initialState },
 			}),
 			sessionManager,
-			settings: Settings.isolated({ ...BASE_SETTINGS, ...settings }),
+			settings: sessionSettings,
 			modelRegistry,
 			obfuscator,
 			...config,
@@ -242,13 +247,15 @@ describe("AgentSession handoff", () => {
 	});
 
 	it.each([
-		["a Goal-first document", HANDOFF_TEXT],
-		["a Goal section after a title line", `# Handoff\n\n${HANDOFF_TEXT}`],
-	])("commits %s as a persisted in-place compaction", async (_label, handoffText) => {
+		["a Goal-first document", HANDOFF_TEXT, undefined],
+		["a Goal section after a title line", `# Handoff\n\n${HANDOFF_TEXT}`, undefined],
+		["a focused document within the context budget", HANDOFF_TEXT, "Keep the seed response."],
+	] as const)("commits %s as a persisted in-place compaction", async (_label, handoffText, focus) => {
+		if (focus) await rebuild({ maxContext: 30_000 });
 		const { sessionFile, sessionId } = session;
 		const spy = mockHandoff(handoffText);
 
-		const result = await session.compact(undefined, { mode: "handoff" });
+		const result = await session.compact(focus, { mode: "handoff" });
 		await drainMaintenance();
 
 		expect(spy).toHaveBeenCalledTimes(1);
@@ -261,6 +268,38 @@ describe("AgentSession handoff", () => {
 		expect(await Bun.file(sessionFile!).text()).toContain(JSON.stringify(handoffText));
 		expect(countEvents("auto_compaction_start")).toBe(0);
 		expect(countEvents("auto_compaction_end")).toBe(0);
+	});
+
+	it.each([
+		["token", 4_096, 0],
+		["upload", 100_000, 1],
+	] as const)("does not commit a focused handoff that exceeds the %s budget", async (_budget, maxContext, sent) => {
+		const sideModel = createMockModel({ responses: [{ content: [HANDOFF_TEXT] }] });
+		let sends = 0;
+		const sideStreamFn: StreamFn = (requestModel, context, options) => {
+			if (++sends === 1) rejectOversize(options!.requestBudget!, 100_001, false);
+			return sideModel.stream(requestModel, context, options);
+		};
+		const exactError = "Test process exited with code 37.";
+		const log = " test output".repeat(2_500);
+		const seed = [
+			userMessage("Run the test suite."),
+			assistantMessage(model, [{ type: "toolCall", id: "test", name: "test", arguments: {} }]),
+			toolResult("test", "test", `${log}\n${exactError}\n${log}`, { isError: true }),
+			assistantMessage(model, [{ type: "text", text: "Tests ran." }]),
+			userMessage("Prepare to transfer the work."),
+			assistantMessage(model, [{ type: "text", text: "Ready." }]),
+		];
+		await rebuild({ maxContext, seed, config: { sideStreamFn } });
+		session.agent.replaceMessages(seed);
+		const oldLeaf = sessionManager.getBranch().at(-1);
+
+		await expect(session.compact("Keep the exact test failure.", { mode: "handoff" })).rejects.toThrow(
+			"No handoff was applied",
+		);
+		expect(sends).toBe(sent);
+		expect(sessionManager.getBranch().at(-1)).toEqual(oldLeaf);
+		expect(session.agent.state.messages[2]).toEqual(seed[2]);
 	});
 
 	it("marks only applied edits as modified in the handoff, including a partially rejected batch", async () => {

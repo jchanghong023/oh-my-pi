@@ -88,7 +88,14 @@ describe("resolveImageQuestionModel offline mode", () => {
 
 describe("askImageQuestion", () => {
 	const model = makeProxyModel("vision");
-	const image = { resolvedPath: "/x.png", mimeType: "image/png", data: "AAAA", textNote: "", bytes: 3 };
+	const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jPioAAAAASUVORK5CYII=";
+	const image = {
+		resolvedPath: "/x.png",
+		mimeType: "image/png",
+		data: png,
+		textNote: "",
+		bytes: Buffer.from(png, "base64").length,
+	};
 	/** Asks "what?" on a keyed session extended with `extra`, answering through `completeImpl`. */
 	function ask(extra: object, completeImpl: typeof completeSimple) {
 		const base = makeSession(model, [model]);
@@ -104,6 +111,20 @@ describe("askImageQuestion", () => {
 		const resolved = { model, selectedPattern: "myproxy/vision" } as ResolvedImageQuestionModel;
 		return askImageQuestion(session, resolved, image, "what?", undefined, completeImpl);
 	}
+
+	it("reserves room for the image and question within the one-run context limit", async () => {
+		const settings = Settings.isolated();
+		settings.maxContext = 5_000;
+		let maxTokens: number | undefined;
+		const reply = assistantMessage([{ type: "text", text: "A cat." }]);
+		const complete: typeof completeSimple = async (_model, _context, options) => {
+			maxTokens = options?.maxTokens;
+			return reply;
+		};
+		expect((await ask({ settings }, complete)).text).toBe("A cat.");
+		expect(maxTokens).toBeGreaterThan(0);
+		expect(maxTokens).toBeLessThan(5_000);
+	});
 
 	it("sends no image question once the session is at its cost cap", async () => {
 		const costGate = new CostGate(Settings.isolated({ "session.maxCost": 1 }), 1.2, () => {});

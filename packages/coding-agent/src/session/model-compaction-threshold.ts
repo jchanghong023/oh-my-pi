@@ -20,6 +20,7 @@ import {
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
 	cfgExtendedContext,
+	limitContextWindow,
 } from "./context-settings";
 
 /** The compaction policy in force for `model`: the configured policy with its `compaction.modelThresholds` entry applied. */
@@ -34,14 +35,14 @@ export function resolveModelCompactionSettings(
 }
 
 /** Where auto-compaction triggers for `model` and which setting decides it, for the model hub preview. */
-export function describeModelCompactionPoint(scope: ScopeLike, model: Model): ModelCompactionPoint {
+export function describeModelCompactionPoint(scope: Settings, model: Model): ModelCompactionPoint {
 	const configured = cfgCompaction.get(scope);
 	const thresholds = cfgCompactionModelThresholdsEnabled.get(scope)
 		? cfgCompactionModelThresholds.get(scope)
 		: undefined;
 	const match = matchModelCompactionThreshold(thresholds, model);
 	const settings = applyModelCompactionThreshold(configured, thresholds, model);
-	const contextWindow = model.contextWindow ?? 0;
+	const contextWindow = limitContextWindow(model.contextWindow, scope.maxContext) ?? 0;
 	const trigger = settings.enabled && contextWindow > 0 ? resolveTrigger(settings, contextWindow) : undefined;
 	return {
 		tokens: trigger?.tokens,
@@ -152,7 +153,12 @@ function planModelCompactionEntry(
 		if (fixed && tokens >= ceiling) error = `Must be below the ${formatWindow(ceiling)} ${max}window`;
 		if (!fixed && tokens > ceiling) error = `Must not exceed the ${formatWindow(ceiling)} ${max}window`;
 	}
-	return { settings: applied, window, opensExtended: entry !== undefined && opensExtended, error };
+	return {
+		settings: applied,
+		window: limitContextWindow(window ?? null, settings.maxContext) ?? undefined,
+		opensExtended: entry !== undefined && opensExtended,
+		error,
+	};
 }
 
 /** A model entry in words, for the save message: `400,000-token base`, `fixed at 400,000 tokens`, `80% of the window`. */

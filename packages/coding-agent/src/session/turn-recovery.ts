@@ -128,7 +128,7 @@ import { journalJudgmentUsage } from "../judgment";
 import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-stop-classifier";
 import { UsageResetWait } from "./usage-reset-wait";
 import { REQUEST_SIZE_EXCEEDED } from "@oh-my-pi/pi-ai/utils/request-budget";
-import { ContextLimit, NO_CONTEXT_ROOM } from "./context-limit";
+import { ContextLimit, kStreamResumeReminder, NO_CONTEXT_ROOM } from "./context-limit";
 
 import {
 	cfgFeaturesUnexpectedStopDetection,
@@ -479,6 +479,7 @@ type RetrySagaEnd = Omit<Extract<AgentSessionEvent, { type: "auto_retry_end" }>,
 /** How {@link TurnRecovery.handleRetryableError} may recover a failed turn. */
 type RetryPolicyOptions = {
 	continuous?: { reportOnly: boolean };
+	fallbackOnly?: boolean;
 	allowModelFallback?: boolean;
 	fireworksFastFallback?: boolean;
 	hardErrorFallback?: boolean;
@@ -1063,40 +1064,29 @@ export class TurnRecovery {
 	}
 
 	#appendStreamReminder(retryCount: number, maxRetries: number | string): void {
-		this.#host.agent.appendMessage({
+		const reminder = {
 			role: "developer",
 			content: [{ type: "text", text: prompt.render(streamStallContinueTemplate, { retryCount, maxRetries }) }],
 			attribution: "agent",
 			timestamp: Date.now(),
-		});
+			[kStreamResumeReminder]: true,
+		} as const satisfies AgentMessage & { [kStreamResumeReminder]: true };
+		this.#host.agent.appendMessage(reminder);
 	}
 
-	continueBoundedAnswer(message: AssistantMessage, turn: readonly AgentMessage[]): boolean {
+	continueBoundedAnswer(message: AssistantMessage): boolean {
 		if (
-			(message.stopReason !== "length" && message.stopReason !== "stop") ||
+			message.stopReason !== "length" ||
 			this.#host.abortInProgress() ||
 			this.#host.isDisposed() ||
 			this.#host.hasQueuedMessages?.() ||
 			this.#retryCancelRequested ||
 			message.content.some(
 				block => block.type === "toolCall" || block.type === "image" || block.type === "anthropicServerTool",
-			)
+			) ||
+			!message.content.some(block => block.type === "text" && hasNonWhitespace(block.text))
 		)
 			return false;
-
-		// Some providers report a normal stop after producing only a report outline.
-		// Require tool work in this run, not a short reply or a standalone title.
-		if (message.stopReason === "stop") {
-			if (!turn.some(item => item.role === "toolResult")) return false;
-			const text = message.content
-				.filter(block => block.type === "text")
-				.map(block => block.text)
-				.join("\n");
-			const lines = text.trim().split(/\r?\n/).filter(hasNonWhitespace);
-			if (lines.length < 2 || !lines.every(line => /^#{1,6}[ \t]+\S/.test(line))) return false;
-		} else if (!message.content.some(block => block.type === "text" && hasNonWhitespace(block.text))) {
-			return false;
-		}
 
 		const buffered = this.#host.textOutput() === "buffered";
 		this.#host.agent.appendMessage({
@@ -1193,9 +1183,21 @@ export class TurnRecovery {
 
 	/** Applies automatic retry, credential rotation, and model fallback policy. */
 	handleRetryableError(message: AssistantMessage, options?: RetryPolicyOptions): Promise<boolean> {
-		// A different failure (e.g. quota after a bare 403) may have its own credential or model fallback.
-		if (this.limit?.lastFailure && this.limit.lastFailure === this.#failureKey(message))
+		if (this.limit?.lastFailure && this.limit.lastFailure === this.#failureKey(message)) {
+			// The same failure keeps its exhausted retry budget, but the quota
+			// fallback chain can now contain a usable model (e.g. after a login).
+			const retry = cfgRetry.get(this.#host.settings);
+			if (
+				retry.enabled &&
+				retry.modelFallback &&
+				retryFallbackAdmits(retry.fallbackOn, true) &&
+				options?.allowModelFallback !== false &&
+				!this.#host.modelFallbackDisabled?.() &&
+				AIError.is(this.#classifyRetryMessage(message), AIError.Flag.UsageLimit)
+			)
+				return this.#handleRetryableError(message, { ...options, fallbackOnly: true });
 			return Promise.resolve(false);
+		}
 		return this.#handleRetryableError(message, options);
 	}
 
@@ -3507,7 +3509,7 @@ export class TurnRecovery {
 			);
 			return false;
 		}
-		if (!options?.continuous && this.limit?.lastFailure) {
+		if (!options?.continuous && !options?.fallbackOnly && this.limit?.lastFailure) {
 			// A new failure gets the normal retry budget, without closing the open retry.
 			this.limit.lastFailure = undefined;
 			this.#retryAttempt = 0;
@@ -3517,11 +3519,13 @@ export class TurnRecovery {
 			this.#retryCancelRequested = false;
 			this.#retryContinuation++;
 		}
-		this.#retryAttempt++;
-		this.#genericAbortStreak =
-			message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage)
-				? this.#genericAbortStreak + 1
-				: 0;
+		if (!options?.fallbackOnly) {
+			this.#retryAttempt++;
+			this.#genericAbortStreak =
+				message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage)
+					? this.#genericAbortStreak + 1
+					: 0;
+		}
 
 		// Create retry promise on first attempt so waitForRetry() can await it
 		// Ensure only one promise exists (avoid orphaned promises from concurrent calls)
@@ -3577,6 +3581,7 @@ export class TurnRecovery {
 		// no same-model replay, but the fallback chain still gets its turn.
 		const transportRetriesExhausted = AIError.is(id, AIError.Flag.RetriesExhausted);
 		const retryBudgetExhausted =
+			options?.fallbackOnly === true ||
 			transportRetriesExhausted ||
 			this.#retryAttempt > maxRetries ||
 			this.#genericAbortStreak > GENERIC_ABORT_MAX_RETRIES;
@@ -3652,7 +3657,7 @@ export class TurnRecovery {
 				? undefined
 				: Math.max(0, recordedUsageLimitOutcome.retryAtMs - Date.now()) + SIBLING_UNBLOCK_BUFFER_MS;
 
-		if (staleOpenAIResponsesReplayError) {
+		if (staleOpenAIResponsesReplayError && !options?.fallbackOnly) {
 			this.#host.resetCurrentResponsesProviderSession("stale replay error");
 		}
 
@@ -3662,7 +3667,7 @@ export class TurnRecovery {
 		if (!staleOpenAIResponsesReplayError && recordedUsageLimitOutcome) {
 			const rotated = recordedUsageLimitOutcome.switchedCredential && !retryBudgetExhausted;
 			let restored = false;
-			if (!rotated) {
+			if (!rotated && !options?.fallbackOnly) {
 				const resetAbortController = this.#armRetryWait();
 				const startedAtMs = Date.now();
 				const unblockAtMs = parsedRetryAfterMs === undefined ? undefined : startedAtMs + parsedRetryAfterMs;
@@ -3777,7 +3782,7 @@ export class TurnRecovery {
 		const currentSelector = currentModel
 			? formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel())
 			: undefined;
-		if (accountPolicyDenial && currentModel) {
+		if (accountPolicyDenial && currentModel && !options?.fallbackOnly) {
 			const accountPolicyKey = `${currentModel.provider}/${currentModel.id}`;
 			const rotationsRemaining =
 				this.#accountPolicyRotationsRemaining.get(accountPolicyKey) ??
@@ -3966,7 +3971,7 @@ export class TurnRecovery {
 			) {
 				if (classifierRefusal) {
 					this.#refusalWalkTried.add(refusalWalkKey);
-				} else {
+				} else if (!options?.fallbackOnly) {
 					// A usage-limit wait already knows when this provider can serve
 					// the session again (report reset, merged credential block,
 					// sibling unblock); cooling down for less sends the revert back
@@ -4017,6 +4022,11 @@ export class TurnRecovery {
 			} else if (usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs) {
 				delayMs = parsedRetryAfterMs;
 			}
+		}
+
+		if (options?.fallbackOnly) {
+			if (!switchedModel) return false;
+			if (this.limit) this.limit.lastFailure = undefined;
 		}
 
 		// The provider stopped during reasoning, not before generation. If the configured chain

@@ -12,6 +12,8 @@
 
 ### Fixed
 
+- WeLink 用户可以在工具等待电脑端审批前收到已生成的完整进展。
+- 请求空间受限时，同一保留优先级的工具结果中优先摘要最占空间的一项。
 - Bedrock agents can now deliver their final budget report without being offered another tool call.
 - Request telemetry now shows the thinking effort actually used after queued input changes it.
 - Queued input withdrawn during request preparation no longer reaches the model or transcript, and other messages in the batch are prepared again with only the input still being delivered.

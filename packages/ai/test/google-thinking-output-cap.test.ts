@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { Api, Context, Model, ThinkingBudgets } from "@oh-my-pi/pi-ai/types";
+import type { Api, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { captureRequests, userMessage } from "./helpers/uai7";
@@ -25,7 +25,7 @@ function bundled(provider: GeneratedProvider, id: string): Model<Api> {
 async function captureGenerationConfig(
 	model: Model<Api>,
 	maxTokens: number | undefined,
-	options: { thinkingBudgets?: ThinkingBudgets; reasoning?: Effort } = {},
+	options: Pick<SimpleStreamOptions, "requestBudget" | "thinkingBudgets" | "reasoning"> = {},
 ): Promise<GenerationConfig | undefined> {
 	const { fetch, requests } = captureRequests(() =>
 		Response.json({ error: { message: "bad request" } }, { status: 400 }),
@@ -34,7 +34,7 @@ async function captureGenerationConfig(
 		apiKey: "k",
 		maxTokens,
 		reasoning: options.reasoning ?? Effort.High,
-		thinkingBudgets: options.thinkingBudgets,
+		...options,
 		fetch,
 	}).result();
 	return (JSON.parse(String(requests[0]?.body)) as { generationConfig?: GenerationConfig }).generationConfig;
@@ -49,6 +49,15 @@ describe("Google thinking headroom in maxOutputTokens", () => {
 
 		expect(config?.maxOutputTokens).toBe(512 + 16384);
 		expect(config?.thinkingConfig?.thinkingLevel).toBe("HIGH");
+	});
+
+	it.each([
+		["Gemini", bundled("google", "gemini-3.1-pro-preview"), { thinkingLevel: "HIGH" }],
+		["Vertex", bundled("google-vertex", "gemini-3.1-pro-preview"), { thinkingLevel: "HIGH" }],
+		["Gemini 2.5", bundled("google", "gemini-2.5-flash"), { thinkingBudget: 3000 - 1024 }],
+	] as const)("%s keeps thinking inside the bounded total output cap", async (_name, model, thinkingConfig) => {
+		const config = await captureGenerationConfig(model, 3000, { requestBudget: { httpOnly: false } });
+		expect(config).toMatchObject({ maxOutputTokens: 3000, thinkingConfig });
 	});
 
 	it.each([

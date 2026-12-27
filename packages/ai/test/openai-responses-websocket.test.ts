@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
-import { streamSimple } from "@oh-my-pi/pi-ai";
+import { getProviderDetails, streamSimple } from "@oh-my-pi/pi-ai";
 import { type as schemaType } from "@oh-my-pi/omptype";
 import {
 	openOpenAIResponsesCompactionEventStream,
@@ -13,6 +13,7 @@ import type {
 	Model,
 	ProviderResponseMetadata,
 	ProviderSessionState,
+	RawSseEvent,
 	SimpleStreamOptions,
 	Tool,
 } from "@oh-my-pi/pi-ai/types";
@@ -356,13 +357,20 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 			seed = Math.imul(seed, 1664525) + 1013904223;
 			data[i] = seed >>> 24;
 		}
-		const onSseEvent = mock(() => {});
+		const onSseEvent = mock((_event: RawSseEvent) => {});
 		expectText(await f.run({ requestBudget, onSseEvent }, f.next(first, data.toString("base64"))), "WS");
 		const bytes = Buffer.byteLength(JSON.stringify(f.requests[1]?.body));
 		expect(bytes).toBeGreaterThan(REQUEST_BODY_LIMIT);
 		expect(onSseEvent).toHaveBeenCalledWith(
-			expect.objectContaining({ webSocketRequest: { bytes, compression: "permessage-deflate" } }),
+			expect.objectContaining({ webSocketRequest: { bytes, compression: "permessage-deflate", incremental: true } }),
 			f.model,
+		);
+		const diagnostics = onSseEvent.mock.calls.find(([event]) => event.webSocketRequest)?.[0];
+		expect(getProviderDetails({ model: f.model, webSocketRequest: diagnostics?.webSocketRequest }).fields).toEqual(
+			expect.arrayContaining([
+				{ label: "Last request", value: "incremental" },
+				{ label: "Uploaded body", value: "not observable" },
+			]),
 		);
 		expect(f.chain()).toEqual(["full:1", "resp_1:1"]);
 		expect(f.counts()).toEqual({ ws: 2, upgrades: 1, http: 0 });

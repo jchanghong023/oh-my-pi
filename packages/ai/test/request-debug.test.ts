@@ -9,6 +9,7 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { createRequestDebugSession } from "@oh-my-pi/pi-ai/utils/request-debug";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { removeWithRetries } from "../../utils/src/temp";
+import { withEnv } from "./helpers";
 import { assistantMessage, testModel } from "./helpers/uai2";
 
 const enc = new TextEncoder();
@@ -96,6 +97,21 @@ describe("PI_REQ_DEBUG request/response recording", () => {
 		delete Bun.env.PI_REQ_DEBUG;
 		await (await post(async () => new Response("ok"), "https://provider.test/off")).text();
 		expect(await fs.readdir(tempDir)).toEqual([]);
+	});
+
+	it("keeps intranet HTTP dumps to metadata without changing the response", async () => {
+		await withEnv({ OMP_OFFLINE: "1" }, async () => {
+			const response = await post(
+				async () => new Response("private reply", { status: 400, statusText: "private reason" }),
+				"https://provider.test/chat?key=private-query",
+				{ body: '{"message":"private prompt"}' },
+			);
+			expect(await response.text()).toBe("private reply");
+			const dump = await latestDump();
+			expect(dump.request).toMatchObject({ method: "POST", url: "https://provider.test" });
+			expect(dump.headers).toBe("HTTP 400");
+			expect(dump.raw).not.toContain("private");
+		});
 	});
 
 	it("records every fetch while the env flag is enabled", async () => {

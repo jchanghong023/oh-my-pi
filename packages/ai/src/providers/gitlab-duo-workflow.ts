@@ -1219,7 +1219,7 @@ async function runGitLabDuoWorkflow(
 				goal,
 				restProjectId,
 				workflowDefinition,
-				options.signal,
+				options,
 			));
 		const availableModels = await fetchGitLabDuoWorkflowAvailableModels(
 			fetchImpl,
@@ -1364,7 +1364,7 @@ async function runGitLabDuoWorkflow(
 			goal,
 			restProjectId,
 			workflowDefinition,
-			options.signal,
+			options,
 		);
 		startPayload = { ...startPayload, workflowID: workflowId };
 	};
@@ -1721,16 +1721,18 @@ async function createGitLabDuoWorkflow(
 	baseUrl: string,
 	apiKey: string,
 	namespaceId: string,
-	goal?: string,
-	projectId?: string,
-	workflowDefinition: GitLabDuoWorkflowDefinition = GITLAB_DUO_WORKFLOW_DEFINITION,
-	signal?: AbortSignal,
+	goal: string | undefined,
+	projectId: string | undefined,
+	workflowDefinition: GitLabDuoWorkflowDefinition,
+	options: GitLabDuoWorkflowOptions,
 ): Promise<string> {
 	const body = buildGitLabDuoWorkflowCreateBody(namespaceId, {
 		goal: isGitLabDuoWorkflowInlineFlow(workflowDefinition) ? "" : goal,
 		projectId,
 		workflowDefinition,
 	});
+	options.signal?.throwIfAborted();
+	if (body.goal) options.beforePromptDispatch?.();
 	const response = await fetchImpl(gitLabApiUrl(baseUrl, "/api/v4/ai/duo_workflows/workflows"), {
 		method: "POST",
 		headers: {
@@ -1738,7 +1740,7 @@ async function createGitLabDuoWorkflow(
 			"content-type": "application/json",
 		},
 		body: JSON.stringify(body),
-		signal: gitLabDuoWorkflowRestSignal(signal),
+		signal: gitLabDuoWorkflowRestSignal(options.signal),
 	});
 	traceGitLabDuoWorkflow("workflow.create.response", {
 		status: response.status,
@@ -2071,7 +2073,15 @@ export function runGitLabDuoWorkflowSocket(
 				mcpTools: startPayload.mcpTools.length,
 				preapprovedTools: startPayload.preapproved_tools.length,
 			});
-			ws.send(JSON.stringify({ startRequest: startPayload }));
+			if (settled || options.signal?.aborted) return;
+			try {
+				const frame = JSON.stringify({ startRequest: startPayload });
+				options.beforePromptDispatch?.();
+				ws.send(frame);
+			} catch (error) {
+				settle("closed", error);
+				close();
+			}
 		};
 	}
 	resetIdleTimer();

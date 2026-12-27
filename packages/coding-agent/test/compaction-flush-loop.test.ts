@@ -86,6 +86,23 @@ function makeBuiltinCtx(queue: CompactionQueuedMessage[]) {
 }
 
 describe("queued builtins", () => {
+	test.each([false, true])("follows up with literal /task-goal after compaction (retry: %s)", async willRetry => {
+		const text = "/task-goal set This is ordinary input";
+		const { ctx, helpers } = makeBuiltinCtx([
+			{ text: "first prompt", mode: "followUp" },
+			{ text, mode: "followUp", literal: true },
+		]);
+		const followed: string[] = [];
+		Object.assign(ctx.session, {
+			followUp: async (input: string) => {
+				followed.push(input);
+				return true;
+			},
+		});
+		await helpers.flushCompactionQueue({ willRetry });
+		expect(followed).toEqual(willRetry ? ["first prompt", text] : [text]);
+	});
+
 	test("queued /new returns the remaining input instead of sending it in the new session", async () => {
 		const remaining = { text: "work in the original session", mode: "steer" } as const;
 		const { helpers, requests, returned, sessionId } = makeBuiltinCtx([

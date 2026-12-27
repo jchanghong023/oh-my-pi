@@ -696,7 +696,11 @@ export class ResponsesWebSocketConnection {
 		else {
 			payload = serialized?.payload ?? JSON.stringify(frame);
 			if (frame.type === "response.create") {
-				request = { bytes: serialized?.bytes ?? Buffer.byteLength(payload), compression: this.#compression };
+				request = {
+					bytes: serialized?.bytes ?? Buffer.byteLength(payload),
+					compression: this.#compression,
+					incremental: Boolean(frame.previous_response_id),
+				};
 			}
 			notifyFrame(this.#streamObserver, frame, payload, "→", request);
 		}

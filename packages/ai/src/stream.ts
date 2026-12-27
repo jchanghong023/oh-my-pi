@@ -38,7 +38,7 @@ import { withProbedThinking } from "./thinking-probe";
 import { getEnvApiKey } from "./env-api-key";
 import * as AIError from "./error";
 import { ProviderHttpError } from "./error";
-import { assertProviderEnabled } from "./registry/oauth";
+import { assertModelProviderEnabled } from "./registry/oauth";
 import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./error/rate-limit";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import { mergeHeaders } from "./providers/anthropic-headers";
@@ -353,10 +353,19 @@ export const __providerInFlightForTesting = {
 };
 
 function admitProviderRequest(
+	model: Model<Api>,
 	options: Pick<StreamOptions, "beforeDispatch" | "beforePromptDispatch" | "requestBudget"> | undefined,
 ): void {
 	options?.beforeDispatch?.();
 	if (!options?.beforePromptDispatch) return;
+	// The built-in Duo workflow sends setup POSTs before dispatching the prompt itself.
+	if (
+		model.api === "gitlab-duo-agent" &&
+		model.transport !== "pi-native" &&
+		!getProviderHooks(model.provider)?.stream &&
+		!getCustomApi(model.api)
+	)
+		return;
 	// Probes can share the transport, so arm its checkpoint only for the admitted chat request.
 	if (options.requestBudget) options.requestBudget.beforePromptDispatch = options.beforePromptDispatch;
 	else options.beforePromptDispatch();
@@ -390,7 +399,7 @@ function withProviderInFlightLimit<
 	const policy = planCapExempt ? undefined : authPolicyFor(model.provider);
 	const limit = resolveProviderInFlightLimit(model.provider, policy?.maxInFlight, options);
 	if (limit === undefined) {
-		admitProviderRequest(options);
+		admitProviderRequest(model, options);
 		return healLeakedThinking(model, context, dispatch(false));
 	}
 	const sharedScope =
@@ -410,7 +419,7 @@ function withProviderInFlightLimit<
 			if (options?.signal?.aborted) {
 				throw options.signal.reason ?? new AIError.AbortError("Provider request aborted before dispatch");
 			}
-			admitProviderRequest(options);
+			admitProviderRequest(model, options);
 			const inner = healLeakedThinking(model, context, dispatch(true));
 			let terminalEvent: AssistantMessageEvent | undefined;
 			for await (const event of inner) {
@@ -606,7 +615,7 @@ function streamDispatch<TApi extends Api>(
 	limited: boolean,
 ): AssistantMessageEventStream {
 	// A provider turned off in its auth rules is never called, even with a key passed in directly.
-	assertProviderEnabled(model.provider);
+	assertModelProviderEnabled(model);
 	const requestOptions = withSupportedSamplingParams(
 		model,
 		withTransportFetch(model, (options || {}) as StreamOptions),
@@ -1279,7 +1288,6 @@ function streamSimpleRoute<TApi extends Api>(
 	if (model.api === "gitlab-duo-agent") {
 		// Does not route through withProviderInFlightLimit, so heal explicitly.
 		requestOptions.beforeDispatch?.();
-		requestOptions.beforePromptDispatch?.();
 		return healLeakedThinking(
 			model,
 			context,
@@ -1621,6 +1629,7 @@ function mapGoogleGenerateContentOptions<TApi extends "google-generative-ai" | "
 
 	const effort = standardEffort(requireSupportedEffort(model, reasoning));
 	const budgetModel = model as Model<"google-generative-ai">;
+	const boundedMaxTokens = options?.requestBudget ? base.maxTokens : undefined;
 
 	// Gemini 3+ models use thinkingLevel exclusively instead of thinkingBudget.
 	// https://ai.google.dev/gemini-api/docs/thinking#set-budget
@@ -1628,11 +1637,13 @@ function mapGoogleGenerateContentOptions<TApi extends "google-generative-ai" | "
 		return castApi<"google-generative-ai">({
 			...base,
 			// Caller's maxTokens is desired output; Gemini counts thinking against the cap.
-			maxTokens: googleMaxOutputTokens(
-				base.maxTokens,
-				model,
-				googleThinkingHeadroom(model, effort, options?.thinkingBudgets),
-			),
+			maxTokens:
+				boundedMaxTokens ??
+				googleMaxOutputTokens(
+					base.maxTokens,
+					model,
+					googleThinkingHeadroom(model, effort, options?.thinkingBudgets),
+				),
 			serviceTier: options?.serviceTier,
 			thinking: {
 				enabled: true,
@@ -1645,11 +1656,13 @@ function mapGoogleGenerateContentOptions<TApi extends "google-generative-ai" | "
 	}
 
 	const requestedBudget = getGoogleBudget(budgetModel, effort, options?.thinkingBudgets);
-	const maxTokens = googleMaxOutputTokens(
-		base.maxTokens,
-		model,
-		requestedBudget > 0 ? requestedBudget : googleThinkingHeadroom(model, effort, options?.thinkingBudgets),
-	);
+	const maxTokens =
+		boundedMaxTokens ??
+		googleMaxOutputTokens(
+			base.maxTokens,
+			model,
+			requestedBudget > 0 ? requestedBudget : googleThinkingHeadroom(model, effort, options?.thinkingBudgets),
+		);
 	let budgetTokens = requestedBudget;
 	// If not enough room for thinking + output, reduce thinking budget.
 	if (requestedBudget > 0 && maxTokens !== undefined && maxTokens <= requestedBudget) {
@@ -1795,10 +1808,12 @@ function mapOptionsForApi<TApi extends Api>(
 			// same max_tokens: adaptive thinking can use all of it and leave no answer.
 			// Give thinking its budget on top, as the budget-only path below does. An
 			// uncapped request keeps the provider default.
+			const boundedMaxTokens = options.requestBudget ? base.maxTokens : undefined;
 			const maxTokensWithThinking =
-				base.maxTokens === undefined
+				boundedMaxTokens ??
+				(base.maxTokens === undefined
 					? undefined
-					: maxTokensWithThinkingBudget(base.maxTokens, model.maxTokens, thinkingBudget);
+					: maxTokensWithThinkingBudget(base.maxTokens, model.maxTokens, thinkingBudget));
 
 			// For Opus 4.6+ and Sonnet 4.6+: use adaptive thinking with effort level
 			// For older models: use budget-based thinking
@@ -1815,7 +1830,7 @@ function mapOptionsForApi<TApi extends Api>(
 				});
 			}
 
-			if (ANTHROPIC_USE_INTERLEAVED_THINKING) {
+			if (ANTHROPIC_USE_INTERLEAVED_THINKING && boundedMaxTokens === undefined) {
 				if (
 					model.maxTokens !== null &&
 					model.maxTokens !== undefined &&
@@ -1838,8 +1853,9 @@ function mapOptionsForApi<TApi extends Api>(
 				}
 			}
 
-			// Caller's maxTokens is desired output, so add thinking budget on top. With no caller/model cap, use a finite total fallback.
-			const maxTokens = maxTokensWithThinkingBudget(base.maxTokens, model.maxTokens, thinkingBudget);
+			// A bounded request already set aside the total output space, including thinking.
+			const maxTokens =
+				boundedMaxTokens ?? maxTokensWithThinkingBudget(base.maxTokens, model.maxTokens, thinkingBudget);
 
 			// Keep the provider's output buffer after thinking, reducing the
 			// budget before its wire-level clamp could fall below the API minimum.
@@ -1895,8 +1911,11 @@ function mapOptionsForApi<TApi extends Api>(
 			// the anthropic-messages adaptive path: a caller's cap is the output it
 			// wants, so add the effort's budget on top. Uncapped requests keep the
 			// provider default.
+			const boundedMaxTokens = options?.requestBudget ? bedrockBase.maxTokens : undefined;
 			if (model.thinking?.mode === "anthropic-adaptive") {
-				if (options?.cacheReplay) return castApi<"bedrock-converse-stream">(bedrockBase);
+				if (options?.cacheReplay || boundedMaxTokens !== undefined) {
+					return castApi<"bedrock-converse-stream">(bedrockBase);
+				}
 				const reasoning = bedrockBase.reasoning;
 				const budget = reasoning
 					? (options?.thinkingBudgets?.[reasoning] ?? BEDROCK_CLAUDE_THINKING[reasoning])
@@ -1915,6 +1934,14 @@ function mapOptionsForApi<TApi extends Api>(
 			}
 			const budgetInfo = resolveBedrockThinkingBudget(model as Model<"bedrock-converse-stream">, options);
 			if (!budgetInfo) return bedrockBase as OptionsForApi<TApi>;
+			if (boundedMaxTokens !== undefined) {
+				const budget = Math.min(budgetInfo.budget, boundedMaxTokens - MIN_OUTPUT_TOKENS);
+				return castApi<"bedrock-converse-stream">(
+					budget < ANTHROPIC_THINKING.minimal
+						? { ...bedrockBase, reasoning: undefined }
+						: { ...bedrockBase, thinkingBudgets: { ...bedrockBase.thinkingBudgets, [budgetInfo.level]: budget } },
+				);
+			}
 			let maxTokens = bedrockBase.maxTokens ?? model.maxTokens ?? OUTPUT_CAP_WHEN_UNKNOWN;
 			let thinkingBudgets = bedrockBase.thinkingBudgets;
 			if (maxTokens <= budgetInfo.budget) {

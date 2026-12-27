@@ -74,7 +74,7 @@ function transcriptParts(messages: Message[], vision: boolean): TranscriptPart[]
 	return parts;
 }
 
-function compressionContext(parts: TranscriptPart[], previous: string | undefined): Context {
+function compressionContext(parts: TranscriptPart[], previous: string | undefined, focus: string | undefined): Context {
 	const content: UserContentBlock[] = [];
 	function append(source: string, data: TranscriptPart["data"]): void {
 		content.push({
@@ -83,6 +83,7 @@ function compressionContext(parts: TranscriptPart[], previous: string | undefine
 		});
 		if (typeof data !== "string") content.push(data);
 	}
+	if (focus) append("summary focus", focus);
 	if (previous) append("prior summary", previous);
 	for (const { source, data } of parts) append(source, data);
 	return { systemPrompt: SYSTEM_PROMPT, messages: [{ role: "user", content, timestamp: Date.now() }] };
@@ -109,6 +110,7 @@ export async function compressMessages(
 	session: AgentSession,
 	messages: Message[],
 	signal?: AbortSignal,
+	focus?: string,
 ): Promise<string | undefined> {
 	signal?.throwIfAborted();
 	const { settings, modelRegistry, model: activeModel } = session;
@@ -162,7 +164,7 @@ export async function compressMessages(
 		while (pending.length > 0) {
 			signal?.throwIfAborted();
 			const current = pending.pop()!;
-			const result = await summarize(model, compressionContext(current, summary));
+			const result = await summarize(model, compressionContext(current, summary, focus));
 			if (result === SPLIT_INPUT) {
 				const split = splitParts(current);
 				if (split) {

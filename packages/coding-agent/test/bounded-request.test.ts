@@ -66,6 +66,34 @@ describe("bounded conversation transport", () => {
 		expect(fitted.messages.filter(m => m.role === "assistant" || m.role === "toolResult")).toEqual([call, result]);
 	});
 
+	test("keeps the latest decision and its question before older replies during recovery", () => {
+		const limit = new ContextLimit(4_096);
+		limit.failures = 8;
+		const goal = prompt("Inventory public routes.").messages[0]!;
+		const olderReply = createAssistantMessage(" old".repeat(350));
+		const olderFollowUp = prompt("Continue investigating.").messages[0]!;
+		const question = createAssistantMessage(`${" evidence".repeat(115)}\nShould we keep route A or B?`);
+		const decision = prompt("选 A").messages[0]!;
+		const context = {
+			messages: [
+				goal,
+				olderReply,
+				olderFollowUp,
+				toolCall("inspect", "read", { path: "log.txt" }),
+				toolResult("inspect", "read", large),
+				question,
+				decision,
+			],
+		};
+
+		const fitted = limit.fit(model, context, {}, new Tokenizer(model), "main");
+		expect(fitted.messages).toContain(goal);
+		expect(fitted.messages).toContain(question);
+		expect(fitted.messages).toContain(decision);
+		expect(fitted.messages).not.toContain(olderReply);
+		expect(fitted.messages.some(message => message.role === "toolResult")).toBe(false);
+	});
+
 	test("shares a small window between the original goal and latest instruction without editing local history", () => {
 		const messages = [
 			...prompt(`Goal: audit ${large} read only`).messages,
@@ -176,7 +204,48 @@ describe("bounded conversation transport", () => {
 		},
 	);
 
-	test("a second gateway rejection returns to normal recovery instead of cycling the compressor", async () => {
+	test("summarizes the oversized tool result without clipping the earlier small result", async () => {
+		await using kit = new LeanSessionKit();
+		const settings = Settings.isolated();
+		settings.maxContext = 200_000;
+		const session = await kit.start({ settings });
+		const limit = new ContextLimit(settings.maxContext);
+		const send = createSettingsAwareStreamFn(settings);
+		using socket = wsSession("two-results");
+		const { apiKey, sessionId, providerSessionState } = socket;
+		const fetch = captureFetch();
+		const small = "service status healthy ".repeat(15);
+		const findings = "The job failed because its certificate expired.";
+		const log = `${large}${findings}${large}`;
+		const first = toolCall("status", "inspect", { service: "scheduler" });
+		const second = toolCall("log", "inspect", { file: "jobs.log" });
+		const context = prompt("Diagnose the failed job.");
+		const smallResult = toolResult("status", "inspect", small);
+		const bigResult = toolResult("log", "inspect", log);
+		context.messages.push({ ...first, content: [...first.content, ...second.content] }, smallResult, bigResult);
+		const summarize = vi
+			.spyOn(compressor, "compressMessages")
+			.mockImplementation(async (_session, messages) => (messages[0] === bigResult ? findings : undefined));
+		const result = await streamBoundedRequest(
+			session,
+			limit,
+			{ ...model, baseUrl: "https://tool-log-gateway.invalid/v1" },
+			context.messages,
+			context,
+			{ apiKey, sessionId, providerSessionState, fetch },
+			send,
+		).result();
+
+		expect(result.stopReason).toBe("stop");
+		expect(summarize).toHaveBeenCalledTimes(1);
+		expect(fetch.requests).toHaveLength(1);
+		const body = JSON.stringify(fetch.requests[0]!.body);
+		expect(body).toContain(small);
+		expect(body).toContain(findings);
+		expect(body).not.toContain(large);
+	});
+
+	test.each([413, 403])("a second HTTP %i size rejection does not cycle the compressor", async status => {
 		await using kit = new LeanSessionKit();
 		const settings = Settings.isolated();
 		settings.maxContext = 200_000;
@@ -186,7 +255,7 @@ describe("bounded conversation transport", () => {
 		const send = createSettingsAwareStreamFn(settings);
 		using socket = wsSession("repeat-refusal");
 		const { apiKey, sessionId, providerSessionState } = socket;
-		const fetch = captureFetch(() => new Response("request too large", { status: 413 }));
+		const fetch = captureFetch(() => Response.json({ error: { code: "request_body_too_large" } }, { status }));
 		const context = prompt("check the log ".repeat(3000));
 		const summarize = vi.spyOn(compressor, "compressMessages").mockResolvedValue("The record is missing.");
 		const result = await streamBoundedRequest(
@@ -199,7 +268,7 @@ describe("bounded conversation transport", () => {
 			send,
 		).result();
 		expect(result.stopReason).toBe("error");
-		expect(String(result.errorStatus ?? result.errorMessage)).toContain("413");
+		expect(String(result.errorStatus ?? result.errorMessage)).toContain(String(status));
 		expect(summarize).toHaveBeenCalledTimes(1);
 		expect(fetch.requests).toHaveLength(2);
 		expect(JSON.stringify(fetch.requests[1]!.body)).toContain("The record is missing.");
@@ -249,7 +318,7 @@ describe("bounded conversation transport", () => {
 		expect(context.messages[1]).toMatchObject({ content: [{ type: "text", text: log }] });
 	});
 
-	test("oversized full switches to HTTP until history resets; immovable excess cannot spin", async () => {
+	test("oversized full stays on HTTP after a branch rewrite; compaction reallows WebSocket", async () => {
 		await using kit = new LeanSessionKit();
 		const settings = Settings.isolated();
 		settings.maxContext = 200_000;
@@ -270,8 +339,12 @@ describe("bounded conversation transport", () => {
 		expect(fetch.requests).toHaveLength(2);
 		expect(ws.requests).toHaveLength(0);
 		limit.clearHistory();
+		expect((await turn(prompt("Shorter branch, still HTTP"))).stopReason).toBe("stop");
+		expect(fetch.requests).toHaveLength(3);
+		expect(ws.requests).toHaveLength(0);
+		limit.clearHistory(true);
 		expect((await turn(prompt("After compaction"))).stopReason).toBe("stop");
-		expect(beforePromptDispatch).toHaveBeenCalledTimes(3);
+		expect(beforePromptDispatch).toHaveBeenCalledTimes(4);
 		expect(ws.requests).toHaveLength(1);
 		const noise = new Uint8Array(140_000);
 		let seed = 9;
@@ -281,8 +354,8 @@ describe("bounded conversation transport", () => {
 		}
 		const rejected = await turn({ ...prompt("Question"), systemPrompt: [noise.toBase64()] });
 		expect(rejected.errorMessage).toContain("100000");
-		expect(beforePromptDispatch).toHaveBeenCalledTimes(3);
-		expect(fetch.requests).toHaveLength(2);
+		expect(beforePromptDispatch).toHaveBeenCalledTimes(4);
+		expect(fetch.requests).toHaveLength(3);
 		expect(ws.requests).toHaveLength(1);
 	});
 });
