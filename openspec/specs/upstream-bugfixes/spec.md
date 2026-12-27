@@ -224,12 +224,12 @@ v19.4.3（`95ebe3e61d`）包含 `4ca10c01b2`，已在上游将 Shell 请求的 `
 ##### 浏览器动作使用过期 ARIA 引用
 
 - 基线：`b28a3d938d`（v19.4.0；v19.4.1 仍受影响）。
-- 症状：等待 `tab.act()` 判定期间，其他快照或页面导航可能让动作命中不同元素。
-- 根因：动作仅保留可复用的引用编号，未保留产生它的快照和文档身份。
-- 本地修复：`tools/browser/{act.ts,aria/aria-snapshot.ts}` 将判定和引用绑定到同一次快照，经浏览器后端传递并拒绝过期引用。
-- 验证：Windows 浏览器快照文件 6 通过，含替换快照与新文档路径，使用一次性 Chromium。
-- 上游状态：未提交。
-- 移除条件：上游能确保浏览器动作只操作判定时对应的元素，无法确认时拒绝。
+- 症状：等待 `tab.act()` 判定期间，其他快照、页面导航或菜单扫描可能让动作命中不同元素。
+- 根因：动作仅保留可复用的引用编号和隐藏菜单项的页面临时标记，未确认它们仍指向判定时的元素。
+- 本地修复：上游 PR #24453（`882827c09d`）把 ARIA 引用绑定到元素与文档身份后，撤销 fork 的快照编号绑定和各浏览器后端的 `snapshotId` 传递，改用上游实现；`tools/browser/act.ts` 仅保留隐藏菜单标记的扫描前缀，防止判定期间其他菜单扫描（如 `tab.observe()`）重标记同一元素。
+- 验证：合并 `a5437f9f44` 后 `bun run check` 通过；`browser-snapshot-plus.test.ts`、`browser-menus.test.ts`、`browser-nav-frames-dialogs.test.ts`、`browser-read-after-navigation.test.ts`、`browser-tern-tab.test.ts`、`browser-webkit-open.test.ts`、`browser-aria-snapshot.test.ts` 合计 105 通过，`browser-in-process-run.test.ts`、`browser-screenshot-plus.test.ts`、`browser-tab-call.test.ts`、`browser-busy-tab.test.ts`、`browser-cmux-observation.test.ts` 合计 47 通过；隐藏菜单标记的扫描隔离无专门用例。
+- 上游状态：ARIA 引用部分已合并 `882827c09d`（PR #24453，尚未包含在 v19.8.14 及之前版本）；隐藏菜单标记的扫描隔离未提交。
+- 移除条件：上游为 `tab.act()` 的隐藏菜单标记按扫描隔离，或能确认菜单项仍是判定时的元素；移除后上述浏览器测试通过。
 
 ##### 旧提示模板迁移误译外层循环元数据
 
