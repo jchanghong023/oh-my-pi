@@ -7,7 +7,7 @@
 - `OMP_OFFLINE=1` 启用公司内网模式：停用 Web Search 和 `omp update`（含 `--check`），Browser 与普通模式一样按配置使用，保留已启用的内网 HTTP(S) 读取。`--offline` 只覆盖本次运行的模型离线设置，不启用公司内网模式。两者可并用，不能互相替代。
 - 上游基线本身的缺陷（上游代码自身的问题）及其修复必须记录在 `upstream-bugfixes` 规格中：归档前为 `openspec/changes/<变更>/specs/upstream-bugfixes/spec.md`，归档后为 `openspec/specs/upstream-bugfixes/spec.md`。每条记录含基线、症状、根因、本地修复、验证、上游状态和移除条件；fork 自有功能实现的缺陷不记入，用户可见修复仍须写入对应包的 changelog。
 - 上游基线测试失败时，只修复用户能感知到的真实业务缺陷；测试断言、测试夹具或基线测试自身的平台假设不算业务缺陷，不得修改上游基线测试代码来让失败消失。为适配 fork 自有行为（默认值、能力开关、bundled 资源、平台运行通道等）而调整测试不属于此禁止范围。
-- 在满足 Fork 需求的前提下，必须选择与上游差异最小的实现。禁止过度设计或扩大改动范围；能改一个文件完成，就不要改两个。仅在确有必要时新增测试。
+- 在满足 Fork 需求的前提下最小化与上游的差异。上游已满足就撤销本地定制；部分满足就复用上游，仅补缺口。能改一个文件就不改两个。
 - 不得修改上游的 `docs/`。Fork 自身的需求文档只记录在 `openspec/`，新手使用指南只记录在 `fork-docs/OMP新手使用指南.md`。修改代码前，必须阅读 `openspec/` 中与当前需求相关的目录和文档。
 - `openspec/`、根目录 `AGENTS.md`、`fork-docs/OMP新手使用指南.md`（新手使用指南与功能清单）和 `fork-docs/intranet-environment.md`（验收环境权威）是本项目的权威文档，未经用户明确授权不得修改。功能清单与规格冲突时以 `openspec/specs/` 为准。
 - 新手使用指南面向第一次使用 OMP 的普通用户。优先写可直接照做的步骤和预期结果，少用术语。面向开发者和 AI 的环境约束写在 `fork-docs/intranet-environment.md`，需求和验收标准写在 `openspec/`。
@@ -73,7 +73,6 @@ This repo contains multiple packages, but **`packages/coding-agent/`** is the pr
 
 ## 面向产品使用者和决策者的沟通规则
 
-- 用户是产品使用者和决策者，不是代码或文档的编写者。不得假设用户熟悉代码实现、文档结构、测试细节或历史设计决策。
 - 用户负责明确产品需求、判断实际效果和作出关键决策。AI 在授权范围内负责技术调查、代码实现、文档维护和验证，不得将这些工作转交给用户。
 - 默认用中文回复，围绕实际使用场景、用户可感知的行为和决策影响沟通。
 - 先说结论和实际影响，再说实现细节。描述问题时，先说在什么情况下会发生什么，再解释原因。
@@ -379,37 +378,9 @@ Rejected, with measurements, so nobody re-litigates them: **sccache** (cannot ca
 
 ## Testing Guidance
 
-Test the contract the system exposes — not the easiest internal detail to assert.
-
-- Every new test must defend one **concrete, externally observable contract**: behavior, output shape, state transition, error mapping, or a regression-prone parsing boundary. If you cannot name the contract, do not add the test.
-
-### Good vs. bad test filter
-
-- **Name the failure mode.** Every test MUST state what a consumer observes if it regresses. Cannot name one? NEVER add it.
-- **Good: transformation.** One fixture MAY prove parse/render/normalize/encode/resolve behavior when output is computed, not echoed.
-- **Good: branch or boundary.** Distinct inputs, empty values, malformed input, version/provider routing, and state transitions MUST prove distinct outcomes.
-- **Good: external contract.** Exact bytes/shape MAY be asserted when a provider, parser, protocol, or persisted consumer reads them.
-- **Good: precedence or negative contract.** Keep explicit `false`/override-wins assertions and required absence only when they prevent a documented leak, downgrade, 400, or incompatible wire field.
-- **Good: regression.** A repro MUST trigger the prior real failure path and assert the corrected observable result.
-- **Bad: static echo.** NEVER test a constructor/builder merely copied a fixture or baked constant into an in-memory config/metadata field.
-- **Bad: success passthrough.** NEVER assert `fn(x) === x` when `x` was already supplied/declared valid; assert a transform, rejection, or downstream effect instead.
-- **Bad: wording/defaults.** NEVER assert prompt/UI boilerplate, a default literal, object existence, non-empty output, or length growth without a consumer contract.
-- **Bad: duplicate rows.** Parameterized/loop rows MUST each cover a distinct branch, provider/model path, or consumer contract; delete same-path duplicates.
-- **Metadata exception.** Exact metadata, identity, ordering, or `undefined` MAY remain only when a downstream consumer depends on it and the test establishes branch, precedence, negative-contract, wire, or regression evidence.
-- **Termination exception.** For cyclic/large inputs, assert a bounded output, surfaced error, or state change; bare `not.toThrow()` is insufficient.
-- No placeholder tests, tautologies, or "the code ran" assertions (`expect(true).toBe(true)`, bare `not.toThrow()`, non-empty string checks, length-grew checks, "prompt exists" checks without semantic assertion).
-- Prefer contract-level tests over implementation details. Avoid asserting internal helper wiring, field assignment, singleton identity, incidental ordering, prompt boilerplate, or passthrough option forwarding unless another component depends on that exact detail.
-- Don't duplicate coverage across abstraction levels. If an integration test already proves the behavior, drop the narrower unit test that restates it through mocks.
-- Tests **must be full-suite safe**, not just file-local safe. No long-lived file-wide mutations of `Bun.*`, `process.platform`, `process.env`, or `Bun.env` when a narrower seam exists. Prefer per-test `vi.spyOn(...)` with `vi.restoreAllMocks()` in `afterEach`. A test that passes alone but poisons later files is broken.
-- **Never use `mock.module()`**. Bun's `mock.module()` mutates the global module registry and leaks across files ([oven-sh/bun#12823](https://github.com/oven-sh/bun/issues/12823)). Use `spyOn` on the imported module object instead. For pass deps, import the pass and spy on `.run`. For package deps, namespace-import and spy on the exported function.
-- For lifecycle/stateful code, prefer one test per invariant or transition over several tiny tests asserting one field each from the same transition.
-- For error handling, trigger the real failure path and assert the surfaced contract — don't instantiate error classes directly or inspect internal metadata.
-- Smoke tests are acceptable only when they catch a failure mode narrower tests would miss. "Package boots" or "command starts" alone is not enough.
-- Assert exact strings, ordering, and formatting only when downstream code parses or depends on the exact bytes. Otherwise assert semantic content.
-- Compile-time guarantees → type checks/type tests, not runtime placeholders.
-- **Never source-grep.** A test that reads an implementation file (`.ts`/`.rs`/build script) and asserts on its _text_ — `expect(src).toContain("someCall()")`, `.toMatch(/import .../)`, `.not.toContain("oldName")`, or "comment must say X" — is banned. It tests how code _looks_, not what it _does_: it breaks on harmless refactors (comment reflow, rename, import reorder) and passes while the behavior is broken. Assert the observable contract instead (run the code, check output/state/error), use the runtime smoke probe for wiring you cannot exercise in-process, and enforce structural invariants (no value-import of X, no self-import) with a type test or an oxlint rule — never a string scan of the source. (Reading a file your code _wrote_ — apply-patch result, generated bundle, temp fixture — and asserting on that output is fine; that is behavior, not a source grep.)
-- Don't add tests for tiny low-risk changes unless they protect a real contract or fix a regression-prone edge case.
-- Run only tests affected by the current change unless the user explicitly requests a broader gate.
+- Preserve distinct provider paths, precedence, negative contracts, and persisted/wire formats. For cyclic or large inputs assert a bound, surfaced error, or state change, not just completion. Type guarantees belong in type checks.
+- NEVER pin prompt/UI boilerplate, fixture echoes, or mere output growth. Smoke tests must catch failures narrower checks miss.
+- Keep tests deterministic and isolated. Scope spies to a test and restore them in `afterEach` (`vi.restoreAllMocks()`). Avoid file-wide `Bun.*`, `process.platform`, `process.env`, or `Bun.env` mutations. NEVER use `mock.module()` — Bun leaks module replacements across files ([#12823](https://github.com/oven-sh/bun/issues/12823)). Spy on the imported namespace or pass's `.run`.
 
 ## Changelog
 
