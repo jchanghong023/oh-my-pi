@@ -1636,17 +1636,17 @@ export const cfgProvidersFetch = register({
 		tab: "providers",
 		group: "Services",
 		label: "Fetch Provider",
-		description: "Reader backend priority for the fetch/read URL tool",
+		description: "OMP_OFFLINE disables remote URL readers; --offline only affects models.",
 		options: [
 			{
 				value: "auto",
 				label: "Auto",
-				description: "Priority: local > parallel > firecrawl > jina",
+				description: "Without OMP_OFFLINE: local > Parallel > Firecrawl > Jina",
 			},
 			{ value: "local", label: "Local", description: "In-process reader engine (always available)" },
-			{ value: "parallel", label: "Parallel", description: "Requires PARALLEL_API_KEY" },
-			{ value: "firecrawl", label: "Firecrawl", description: "Requires FIRECRAWL_API_KEY" },
-			{ value: "jina", label: "Jina", description: "Uses r.jina.ai reader (JINA_API_KEY optional)" },
+			{ value: "parallel", label: "Parallel", description: "Remote in normal mode; requires PARALLEL_API_KEY" },
+			{ value: "firecrawl", label: "Firecrawl", description: "Remote in normal mode; requires FIRECRAWL_API_KEY" },
+			{ value: "jina", label: "Jina", description: "r.jina.ai in normal mode; JINA_API_KEY optional" },
 		],
 	},
 });

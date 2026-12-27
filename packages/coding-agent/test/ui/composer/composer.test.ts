@@ -684,6 +684,17 @@ describe("pending compaction", () => {
 	});
 });
 
+test("keeps a recalled CJK draft and its caret visible when the default box no longer fits", () => {
+	const { composer, type } = make({ text: "草稿", caret: "terminal" });
+	type("\r", UP);
+	const env = corpusEnvironment("dark");
+	env.setFocus(composer.field);
+	const narrow = paintNode(env, composer.node, 5);
+	expect(plainRows([...narrow.rows]).filter(Boolean)).toEqual(["草稿"]);
+	expect(narrow.cursor).toMatchObject({ col: 4 });
+	expect(rows(composer, 20).at(-1)).toMatch(/╰.*草稿.*╯/);
+});
+
 describe("IME-safe cursor layout", () => {
 	const ime = (options: ComposerOptions) => make({ text: "hi", caret: "terminal", imeSafeCursor: true, ...options });
 	const BOX_BOTTOM = `╰${"─".repeat(18)}╯`;

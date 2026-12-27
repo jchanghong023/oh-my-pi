@@ -39,6 +39,7 @@ const YIELDING_DEFAULTS: Partial<Record<Keybinding, KeyId | readonly KeyId[]>> =
 	"app.plan.toggle": "shift+tab",
 	"app.model.selectTemporary": "ctrl+t",
 	"app.tools.activity": "f4",
+	"app.session.undoRewind": "alt+u",
 };
 
 /** Chords lowercased (config chords are case-insensitive) and deduplicated, in configured order. */

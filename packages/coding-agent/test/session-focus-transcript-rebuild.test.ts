@@ -527,16 +527,22 @@ describe("live Cursor focus recovery without another delta", () => {
 	});
 
 	it.each([true, false])(
-		"shows submitted work in compact mode and preserves real interruptions (complete: %s)",
+		"shows submitted data or errors in compact mode and preserves real interruptions (complete: %s)",
 		async complete => {
-			const data = { conclusion: "RESULT_START", evidence: `${"detail ".repeat(12)}RESULT_END` };
-			const call = toolCallMessage("submit", "yield", { key: 1, data });
+			const evidence = Array.from({ length: 51 }, (_, index) => ({
+				finding: index === 50 ? "RESULT_END" : `finding ${index + 1}`,
+			}));
+			const payload = complete
+				? { data: { conclusion: "RESULT_START", evidence } }
+				: { error: "RESULT_START: unable to read the requested workspace. RESULT_END" };
+			const args = { key: 1, ...payload };
+			const call = toolCallMessage("submit", "yield", args);
 			const submitted: ToolResultMessage = {
 				role: "toolResult",
 				toolCallId: "submit",
 				toolName: "yield",
 				content: [text("Item 1 submitted.")],
-				details: { status: "success", type: ["item1"], data, complete },
+				details: { status: "success", type: ["item1"], ...payload, complete },
 				isError: false,
 				timestamp: 3,
 			};
@@ -556,7 +562,7 @@ describe("live Cursor focus recovery without another delta", () => {
 				type: "tool_execution_start",
 				toolCallId: submitted.toolCallId,
 				toolName: submitted.toolName,
-				args: { key: 1, data },
+				args,
 				intent: undefined,
 			});
 			await worker.emit({

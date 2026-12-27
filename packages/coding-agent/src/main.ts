@@ -11,6 +11,7 @@ import { bindAgentMesh } from "./irc/mesh";
 import {
 	APP_NAME,
 	directoryIsMissing,
+	getAccessibleCwd,
 	getAgentDir,
 	getProjectDir,
 	isCompanyOffline,
@@ -18,7 +19,7 @@ import {
 	setProjectDir,
 	VERSION,
 } from "@oh-my-pi/pi-utils/dirs";
-import { $env, isBunTestRuntime, setInteractiveHost } from "@oh-my-pi/pi-utils/env";
+import { $env, isBunTestRuntime, isCompiledBinary, setInteractiveHost } from "@oh-my-pi/pi-utils/env";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { fuzzyFilter } from "./utils/fuzzy";
@@ -44,6 +45,7 @@ import type { SessionPickerOptions } from "./modes/view-model/apps/session-picke
 import { applyStartupCwd } from "./cli/startup-cwd";
 import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "./config/auxiliary-model-policy";
 import { initializeModelLane } from "./config/company-models";
+import { getCompanyConfigError } from "./config/company-provider";
 import { type HydrateStartupModelCaches, ModelRegistry } from "./config/model-registry";
 import {
 	getModelPreset,
@@ -80,7 +82,7 @@ import {
 	preloadPluginRoots,
 	resolveActiveProjectRegistryPath,
 } from "./discovery/helpers";
-import { injectOmpExtensionCliRoots } from "./discovery/omp-extension-roots";
+import { injectOmpExtensionCliRoots, selectExtensionRootMode } from "./discovery/omp-extension-roots";
 import { aggregateExtensionFlags } from "./extensibility/extensions/flags";
 import { formatExtensionLoadNotifications } from "./extensibility/extensions/load-errors";
 import {
@@ -97,6 +99,7 @@ import type { MCPManager } from "./mcp";
 import { cfgMcpAllowedServers } from "./mcp/settings";
 import { withAcpSessionLog } from "./modes/acp/session-log";
 import type { InteractiveMode } from "./modes/interactive-mode";
+import { watchBinaryUpdate } from "./modes/interactive/binary-update-notice";
 import { offerForeignConfigMigration, pendingForeignConfigMigration } from "./modes/foreign-config-migration";
 import { formatSessionContinuationNotice } from "./modes/persistence-failure";
 import { cfgTitleRefreshOnReplan } from "./utils/title-settings";
@@ -472,6 +475,7 @@ export async function submitInteractiveInput(
 			try {
 				forwarded = await session.prompt(input.text, {
 					submittedAt: input.submittedAt,
+					inputSource: input.inputSource,
 					...(input.richText && { richText: input.richText }),
 					images: input.images,
 					audios: input.audios,
@@ -714,6 +718,7 @@ async function runInteractiveMode(
 	modelFallbackMessage?: string,
 	initialAudios?: AudioContent[],
 	startYellowChat?: typeof YellowChat.startYellowChat,
+	launchDir?: string,
 ): Promise<void> {
 	postmortem.setStartupPhase("initializing the interactive terminal");
 	// Captured before setup: the setup wizard may replace the model the fallback warning describes.
@@ -808,6 +813,8 @@ async function runInteractiveMode(
 					(startupGoal !== undefined || initialMessage !== undefined || initialMessages.length > 0),
 			}),
 		);
+
+		if (launchDir !== undefined) watchBinaryUpdate(launchDir, mode.exitSignal, message => mode.showWarning(message));
 
 		if (logger.isStarting()) {
 			// Only a fully initialized mode can render notices. Until this point,
@@ -1371,6 +1378,7 @@ export async function createSessionManager(
 	askToMoveSession: SessionPrompt = promptMoveSession,
 	options: {
 		nativeFlagOwnership?: "preliminary" | "resolved";
+		skipAutoResume?: boolean;
 		onSessionContinuation?: (continuation: SessionContinuation) => void;
 	} = {},
 ): Promise<SessionManager | undefined> {
@@ -1446,9 +1454,9 @@ export async function createSessionManager(
 			{ sessionId },
 		);
 	}
-	// Auto-resume behaves like --continue (marking it, so the session's model/thinking are restored);
-	// an explicit startup goal starts fresh.
-	if (parsed.goal === undefined && cfgAutoResume.get(activeSettings)) {
+	// Auto-resume behaves like --continue and restores the saved model/thinking.
+	// An explicit startup goal or `omp setup` starts fresh.
+	if (!options.skipAutoResume && parsed.goal === undefined && cfgAutoResume.get(activeSettings)) {
 		const manager = await continueRecent();
 		if (manager.getEntries().length > 0) parsed.continue = true;
 		return manager;
@@ -1622,6 +1630,7 @@ export async function buildSessionOptions(
 			parsed.appendSystemPrompt !== undefined ||
 			parsed.tools !== undefined ||
 			parsed.noTools === true ||
+			parsed.pi === true ||
 			outputSchema !== undefined;
 		if (!forkCacheShapeChanged && header?.providerPromptCacheKey) {
 			options.providerPromptCacheKey = header.providerPromptCacheKey;
@@ -1696,13 +1705,10 @@ export async function buildSessionOptions(
 	if (parsed.noPrewalk && (parsed.prewalk || parsed.prewalkInto !== undefined)) {
 		throw new Error("--no-prewalk cannot be combined with --prewalk or --prewalk-into");
 	}
-	options.suppressAutoPrewalk = parsed.noPrewalk;
+	options.suppressAutoPrewalk = parsed.pi || parsed.noPrewalk;
 	const explicitPrewalk = parsed.prewalk === true || parsed.prewalkInto !== undefined;
-	const prewalkEnabled = parsed.noPrewalk
-		? false
-		: explicitPrewalk
-			? true
-			: !restoringSession && cfgPrewalkEnabled.get(activeSettings);
+	const prewalkEnabled =
+		!options.suppressAutoPrewalk && (explicitPrewalk || (!restoringSession && cfgPrewalkEnabled.get(activeSettings)));
 	if (prewalkEnabled) {
 		const target = parsed.prewalkInto ?? cfgPrewalkInto.get(activeSettings);
 		// An explicit `--prewalk-into` sees the pre-`--model` default role; `prewalk.into` resolves live.
@@ -1765,14 +1771,15 @@ export async function buildSessionOptions(
 	// First-input titling and replan-driven title refresh both read this one field.
 	if (titleSystemPrompt) options.titleSystemPrompt = titleSystemPrompt;
 
-	if (parsed.noTools) {
-		// PI keeps package discovery for rules and manually invoked skills.
-		options.toolNames = parsed.tools && parsed.tools.length > 0 ? parsed.tools : [];
+	if (parsed.pi) {
+		options.piMode = true;
 		options.restrictToolNames = true;
-		if (parsed.pi) {
-			options.piMode = true;
-			cfgSkillsManualSkills.override(activeSettings, ["**"]);
-		} else options.disableExtensionDiscovery = true;
+		options.toolNames = ["read", "bash", "edit", "write", "task", "wait", "eval"];
+		cfgSkillsManualSkills.override(activeSettings, ["**"]);
+	} else if (parsed.noTools) {
+		options.toolNames = parsed.tools ?? [];
+		options.restrictToolNames = true;
+		options.disableExtensionDiscovery = true;
 	} else if (parsed.tools) {
 		options.toolNames = parsed.tools;
 	}
@@ -1834,11 +1841,11 @@ export async function runRootCommand(
 		// Non-prepaint commands still need a default theme; an existing Composer already initialized one.
 		logger.time("initTheme:initial", ensureTheme);
 
-		try {
-			await logger.time("applyStartupCwd", applyStartupCwd, parsedArgs);
-		} catch (error: unknown) {
-			exitWithError(`Error: ${errorMessage(error)}`);
-		}
+		// Linux records relative executable paths against the process cwd at exec,
+		// before either --cwd or resuming a different project can change it.
+		const launchDir =
+			process.platform === "linux" && isCompanyOffline() && isCompiledBinary() ? getAccessibleCwd() : undefined;
+		await logger.time("applyStartupCwd", applyStartupCwd, parsedArgs);
 
 		const notifs: (InteractiveModeNotify | null)[] = [];
 
@@ -1890,7 +1897,7 @@ export async function runRootCommand(
 				home,
 				getProjectDir(),
 				{
-					mode: parsedArgs.pi ? "pi" : parsedArgs.noExtensions ? "explicit-only" : "merge",
+					mode: selectExtensionRootMode(parsedArgs.pi, parsedArgs.noExtensions),
 					replace: true,
 				},
 			);
@@ -1980,7 +1987,8 @@ export async function runRootCommand(
 		// The company lane must exist before this registry composes its provider
 		// rows synchronously; SDK-side sessions use the same helper, so the
 		// non-persistent role defaults are installed once per settings instance.
-		await initializeModelLane(settingsInstance, { offline: companyOffline, warn: true });
+		await initializeModelLane(settingsInstance, { offline: companyOffline });
+		const companyConfigError = companyOffline ? getCompanyConfigError() : undefined;
 
 		const modelRegistry = logger.time(
 			"modelRegistry:init",
@@ -2133,6 +2141,7 @@ export async function runRootCommand(
 							: session => promptMoveSession(session, startupNoticeStream(parsedArgs)),
 						{
 							nativeFlagOwnership: "preliminary",
+							skipAutoResume: deps.forceSetupWizard,
 							onSessionContinuation: continuation => resumedContinuations.push(continuation),
 						},
 					),
@@ -2207,9 +2216,15 @@ export async function runRootCommand(
 			const continuation = await findSessionContinuation(selected.path);
 			if (continuation) resumedContinuations.push(continuation);
 			const chosen = continuation?.session ?? selected;
+			const move =
+				(await SessionManager.isStrandedIn(chosen, cwd, parsedArgs.sessionDir, settingsInstance)) ||
+				(!isProtocolMode &&
+					!!chosen.cwd &&
+					(await directoryIsMissing(chosen.cwd)) &&
+					(await promptMoveSession(chosen, startupNoticeStream(parsedArgs))) === "accepted");
 			const manager = await exitOnSessionResolutionError(async () =>
 				forkIfMovedAway(
-					(await SessionManager.isStrandedIn(chosen, cwd, parsedArgs.sessionDir))
+					move
 						? await openRelocatedSession(chosen, cwd, parsedArgs.sessionDir)
 						: await SessionManager.open(chosen.path, undefined, undefined, {
 								launchSessionDir: parsedArgs.sessionDir,
@@ -2376,6 +2391,7 @@ export async function runRootCommand(
 			stopStartupWatchdog();
 			// Stop recording spans, or every later session appends to the timing tree for the server's life.
 			logger.endTiming();
+			if (companyConfigError) startupWarning(companyConfigError);
 			await runAcpMode(createAcpSession);
 			return;
 		}
@@ -2679,6 +2695,8 @@ export async function runRootCommand(
 			if (!isInteractive && session.model) writeStartupWarning(modelFallbackMessage);
 		}
 
+		// A failed company session restore already includes this reason in its fatal report.
+		if (companyConfigError) startupWarning(companyConfigError);
 		const modelRegistryError = modelRegistry.getError();
 		for (const warning of modelRegistry.drainConfigWarnings()) startupWarning(warning);
 		if (modelRegistryError) notifs.push({ kind: "error", message: modelRegistryError.message });
@@ -2791,6 +2809,7 @@ export async function runRootCommand(
 					parsedArgs.yellowWeLink
 						? (require("./welink/yellow-chat") as typeof YellowChat).startYellowChat
 						: undefined,
+					launchDir,
 				);
 			} finally {
 				startupLease?.dispose();

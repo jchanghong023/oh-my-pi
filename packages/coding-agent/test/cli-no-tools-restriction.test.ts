@@ -105,6 +105,40 @@ describe("--no-tools", () => {
 		},
 	);
 
+	it("continues PI with delegation and Eval disabled and does not arm automatic Prewalk", async () => {
+		const cwd = tempDir.path();
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		const sessionManager = SessionManager.inMemory(cwd);
+		sessionManager.appendMessage({ role: "user", content: "Earlier conversation", timestamp: 1 });
+		const args = parseArgs(["-c", "--pi", "--cwd", cwd]);
+		const settings = Settings.isolated({
+			"task.maxRecursionDepth": 0,
+			"eval.js": false,
+			"eval.py": false,
+			"prewalk.enabled": true,
+			"prewalk.auto": "on",
+		});
+		const options = await buildSessionOptions(args, [], sessionManager, modelRegistry, settings);
+		const { session: resumed } = await createAgentSession({
+			...options,
+			cwd,
+			agentDir: cwd,
+			modelRegistry,
+			sessionManager,
+			settings,
+			model: getBundledModel("openai", "gpt-4o-mini"),
+			skills: [],
+			contextFiles: [],
+			rules: [],
+		});
+		try {
+			expect(resumed.getEnabledToolNames()).toEqual(["read", "bash", "edit", "write", "wait"]);
+			expect(resumed.prewalkOwnsTodo).toBe(false);
+		} finally {
+			await resumed.dispose();
+		}
+	});
+
 	it("applies PI and the context limit independently to each continued launch", async () => {
 		const cwd = tempDir.path();
 		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));

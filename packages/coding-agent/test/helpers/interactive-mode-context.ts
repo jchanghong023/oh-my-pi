@@ -586,7 +586,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 			display: {
 				toolOutputExpanded: display.toolOutputExpanded,
 				toolActivity: display.toolActivity,
-				cleanTranscript: () => isCleanTranscript(displayMode()),
+				mode: displayMode,
 				hideThinking: display.hideThinkingBlock,
 				proseOnlyThinking: display.proseOnlyThinking,
 				expandThinkingBlocks: display.expandThinkingBlocks,

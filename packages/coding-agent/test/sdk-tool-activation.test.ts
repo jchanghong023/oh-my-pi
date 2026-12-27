@@ -16,6 +16,8 @@ import {
 	testSetExtensionHandlerTimeoutMs,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import * as lspServers from "@oh-my-pi/pi-coding-agent/lsp/servers";
+import { cfgLspEnabled, cfgLspLazy } from "@oh-my-pi/pi-coding-agent/lsp/settings";
 import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import * as memoryBackendModule from "@oh-my-pi/pi-coding-agent/memory-backend";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
@@ -1298,6 +1300,37 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(requestTools[1]).toContain("todo");
 		expect(await session.newSession()).toBe(true);
 		expect(session.getAllToolNames()).not.toContain("todo");
+	});
+
+	it("reports and warms language servers after LSP is enabled in an active UI session", async () => {
+		const cwd = makeTempDir();
+		const settings = Settings.isolated();
+		const server = { name: "test-lsp", fileTypes: [".ts"] };
+		vi.spyOn(lspServers, "discoverStartupLspServers").mockReturnValue([{ ...server, status: "available" }]);
+		vi.spyOn(lspServers, "warmupLspServers").mockResolvedValue({ servers: [{ ...server, status: "ready" }] });
+		const { session, lspServers: status } = await createAgentSession({
+			...bareSessionOptions(),
+			cwd,
+			agentDir: cwd,
+			modelRegistry,
+			settings,
+			sessionManager: SessionManager.inMemory(),
+			model: getBundledModel("openai", "gpt-4o-mini"),
+			hasUI: true,
+			enableLsp: true,
+			rules: [],
+			workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+		});
+		cleanups.push(() => session.dispose());
+		expect(status).toEqual([]);
+
+		cfgLspEnabled.set(settings, true);
+		await settleSettingListeners(session);
+		expect(status).toEqual([{ ...server, status: "available" }]);
+
+		cfgLspLazy.set(settings, false);
+		await settleSettingListeners(session);
+		expect(status).toEqual([{ ...server, status: "ready", error: undefined }]);
 	});
 
 	it("keeps restricted host tool lists isolated from configured custom capabilities", async () => {

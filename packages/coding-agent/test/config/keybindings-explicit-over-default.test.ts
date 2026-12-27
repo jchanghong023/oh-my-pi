@@ -97,15 +97,21 @@ describe("explicit keybindings outrank default chords", () => {
 		}
 	});
 
-	it("accepts the open slash completion when Tab also cycles thinking", () => {
-		const t = wired({ keys: { "app.thinking.cycle": "tab" } });
+	it.each([
+		{ chord: "tab", accepted: "example" },
+		{ chord: "down", accepted: "other" },
+	])("gives the open slash completion priority over thinking on $chord", ({ chord, accepted }) => {
+		const t = wired({ keys: { "app.thinking.cycle": chord } });
 		const cycle = vi.fn();
 		Object.assign(t.session, { cycleThinkingLevel: cycle });
 		t.editor.setText("/");
-		t.editor.setAutocomplete(new PromptActionAutocompleteProvider([{ name: "example" }], process.cwd(), []));
+		t.editor.setAutocomplete(
+			new PromptActionAutocompleteProvider([{ name: "example" }, { name: "other" }], process.cwd(), []),
+		);
 		expect(t.editor.completing()).toBe(true);
+		if (chord === "down") t.press("down");
 		t.press("tab");
-		expect(t.editor.text()).toBe("/example ");
+		expect(t.editor.text()).toBe(`/${accepted} `);
 		expect(cycle).not.toHaveBeenCalled();
 	});
 });

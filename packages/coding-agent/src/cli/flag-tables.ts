@@ -328,7 +328,7 @@ export function flagConsumesValue(flag: string, next: string | undefined): boole
 	if (next === undefined || (flag.startsWith("--") && flag.includes("="))) return false;
 	const valueLike = !next.startsWith("-");
 	// Checked before STRING_VALUE_FLAGS, which also contains them.
-	if (EXTENSION_SHADOWABLE_STRING_FLAGS.has(flag)) return valueLike;
+	if (flag === "--max-context" || EXTENSION_SHADOWABLE_STRING_FLAGS.has(flag)) return valueLike;
 	// Known string flags consume any successor (`--system-prompt --foo` ⇒ the prompt is `--foo`).
 	if (STRING_VALUE_FLAGS.has(flag)) return true;
 	if (OPTIONAL_VALUE_FLAGS.has(flag)) return optionalFlagTakes(OPTIONAL_FLAGS[flag], next);

@@ -229,6 +229,7 @@ export class ToolCall {
 	readonly #sealed = signal(false);
 	readonly #backgroundParked = signal(false);
 	readonly #activityVisible = signal(true);
+	#superseded = false;
 	readonly #showImages = signal(true);
 	readonly #presentation = signal<ToolPresentation>("full");
 	readonly #renderContext = signal<Readonly<Record<string, unknown>> | undefined>(undefined);
@@ -516,7 +517,13 @@ export class ToolCall {
 
 	/** The user's "show tool activity" setting. */
 	setActivityVisible(visible: boolean): void {
-		this.#activityVisible.set(visible);
+		this.#activityVisible.set(visible && !this.#superseded);
+	}
+
+	/** Hide a replaced todo card without deleting its position in the tool history. */
+	supersedeTodoSnapshot(): void {
+		this.#superseded = true;
+		this.setActivityVisible(false);
 	}
 
 	/** The user's "show images" setting. */

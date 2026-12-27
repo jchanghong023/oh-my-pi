@@ -65,21 +65,27 @@ export function composerField(node: UiNode): UiNode | undefined {
 function paintComposer(node: UiNode, cx: PaintContext): Block {
 	const term = ((node.props() as { term?: ComposerTerm }).term ?? {}) as ComposerTerm;
 	const theme = cx.theme;
-	const shape = composerShape(term.shape);
-	const paddingX = term.paddingX ?? shape.paddingX;
-	const side = shape.sideWidth(paddingX);
-	const gutterWidth = shape.gutter ? Math.min(visibleWidth(shape.gutter), Math.max(0, cx.width - 2 * side)) : 0;
-	const contentWidth = Math.max(0, cx.width - 2 * side - gutterWidth);
+	const configured = composerShape(term.shape);
+	const configuredPadding = term.paddingX ?? configured.paddingX;
 	// A side-bordered shape without padding keeps a column for the end-of-row caret.
-	const reserve = shape.sideBorders && paddingX === 0 ? 1 : 0;
-	const wrapWidth = Math.max(1, contentWidth - reserve);
+	const reserve = configured.sideBorders && configuredPadding === 0 ? 1 : 0;
+	const configuredSide = configured.sideWidth(configuredPadding);
+	// When the box can't fit a double-width character, drop its frame and prompt gutter.
+	const unframed = configured.id === "box" && cx.width - 2 * configuredSide - reserve < 2;
+	const shape = unframed ? composerShape("band") : configured;
+	const paddingX = unframed ? shape.paddingX : configuredPadding;
+	const side = unframed ? 0 : configuredSide;
+	const interior = Math.max(0, cx.width - 2 * side);
+	const gutterWidth = unframed || !shape.gutter ? 0 : Math.min(visibleWidth(shape.gutter), interior);
+	const contentWidth = interior - gutterWidth;
+	const wrapWidth = Math.max(1, contentWidth - (unframed ? 0 : reserve));
 	const field = composerField(node);
 	const block = field ? cx.paint(field, wrapWidth + caretOverflow(shape, paddingX)) : EMPTY_BLOCK;
 
 	// A status source draws for the shape's attachment at the cells inside its side chrome.
 	const status =
 		typeof term.status === "function"
-			? shape.statusAttachment && term.status(cx, shape.statusAttachment, Math.max(0, cx.width - 2 * side))
+			? shape.statusAttachment && term.status(cx, shape.statusAttachment, interior)
 			: term.status;
 	const chrome: ComposerChromeContext = {
 		width: cx.width,
@@ -120,7 +126,7 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 		if (block.cursor?.row === i) {
 			cursor = {
 				row: rows.length + (textFirst ? 0 : rendered.textRow),
-				col: side + gutterWidth + block.cursor.col,
+				col: side + gutterWidth + (unframed ? Math.min(block.cursor.col, wrapWidth - 1) : block.cursor.col),
 			};
 		}
 		rows.push(...(textFirst ? rendered : rendered.rows));

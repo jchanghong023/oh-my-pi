@@ -136,6 +136,24 @@ describe("working row", () => {
 		["retryHint", () => <RetryHint retryKey="f5" />],
 	];
 	test.each(cases)("%s", (fixture, factory) => expectTree(fixtures[fixture], described(factory)));
+
+	test("shows a clickable compaction Stop without an interrupt keycap", () => {
+		const tree = described(() => (
+			<WorkingRow
+				spec={{
+					label: "Compacting context…",
+					startedAt: NOW,
+					variant: { kind: "compaction" },
+					interruptWithPointer: true,
+				}}
+				now={() => NOW}
+			/>
+		));
+		const stop = tree.c?.find(node => node.p?.role === "omp.working.stop");
+		expect(stop?.p?.actions).toEqual({ click: "interrupt" });
+		expect(stop?.p?.title).toBe("Stop");
+		expect(stop?.c?.map(node => node.k)).toEqual(["text"]);
+	});
 });
 
 test.each([

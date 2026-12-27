@@ -19,7 +19,10 @@ it("rotates only the provider-facing session id and prunes cached stream state",
 	let closeCount = 0;
 	session.providerSessionState.set("websocket", { close: () => void closeCount++ });
 
+	const trace = session.requests.begin(session.model!);
+	session.requests.release();
 	const result = session.freshSession()!;
+	expect(session.requests.last).toBe(trace);
 
 	expect(result.previousSessionId).toBe(persisted.id);
 	expect(result.sessionId).not.toBe(persisted.id);

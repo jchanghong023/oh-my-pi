@@ -31,7 +31,7 @@ export const launchHelp = {
 		}),
 		prewalk: Flags.boolean({
 			description:
-				"Switch from the active model to a fast/cheap model at the first edit/write after the plan's todo list exists (default off; see prewalk.enabled)",
+				"Switch to a fast/cheap model at the first edit/write after the plan's todo list exists (default off; unavailable with --pi)",
 		}),
 		"no-prewalk": Flags.boolean({
 			description: "Disable prewalk, including prewalk.auto, even if prewalk.enabled is set",
@@ -193,7 +193,7 @@ export const launchHelp = {
 		"max-time": Flags.string({ description: "Stop the session after this duration (e.g., 600, 10m, 1h)" }),
 		"max-context": Flags.string({
 			description:
-				"Limit the token window (e.g. 30k), target 100,000 bytes per request and retry model errors until stopped. Includes subagents for this launch only",
+				"Fit the token window (e.g. 30k), target 100,000 bytes per request and retry model errors until stopped. Services without an output cap (e.g. Codex and Cursor) cannot guarantee the total window. Includes subagents for this launch only",
 		}),
 		"output-schema": Flags.string({
 			description:

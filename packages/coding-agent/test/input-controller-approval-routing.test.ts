@@ -26,4 +26,32 @@ describe("approval composer routing from a focused view", () => {
 			expect(focusedPrompt).toHaveBeenCalledTimes(approvalOwnsComposer ? 0 : 1);
 		}
 	});
+
+	it("keeps the approval draft local during WeLink takeover and allows /welink off", async () => {
+		const yellowChat = {
+			on: true,
+			command(args: string | undefined) {
+				if (args === "off") this.on = false;
+			},
+		};
+		const t = createInputContext({
+			ctx: { yellowChat, approvalOwnsComposer: true },
+			session: { isStreaming: true },
+		});
+		const controller = new InputController(t.ctx);
+		controller.setupEditorSubmitHandler();
+
+		await submitDraft(t.editor, "keep the build dir");
+		expect(t.editor.text()).toBe("keep the build dir");
+		expect(t.session.prompt).not.toHaveBeenCalled();
+
+		t.editor.clearDraft();
+		await submitDraft(t.editor, "/welink off");
+		expect(yellowChat.on).toBe(false);
+		expect(t.session.prompt).not.toHaveBeenCalled();
+
+		await submitDraft(t.editor, "now steer the turn");
+		await controller.waitForSubmissionDispatches();
+		expect(t.session.prompt).toHaveBeenCalledWith("now steer the turn", expect.anything());
+	});
 });

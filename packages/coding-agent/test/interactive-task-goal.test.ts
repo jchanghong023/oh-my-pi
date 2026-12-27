@@ -17,8 +17,11 @@ import type { Api, AssistantMessage, Context, ImageContent, Model, SimpleStreamO
 import { createMockModel, type MockCall, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
+import { cfgSecretsEnabled } from "@oh-my-pi/pi-coding-agent/secrets/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryEnabled } from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -249,13 +252,17 @@ describe("InteractiveMode /task-goal", () => {
 	// (repo root vs package dir) and must not crowd the task-goal stage out.
 	const h = useModeHarness({
 		terminal: { columns: 120, rows: 30 },
-		session: () => ({
-			settings: Settings.isolated({
+		session: ({ dir }) => {
+			const settings = Settings.isolated({
 				modelRoles: { smol: "anthropic/claude-sonnet-4-5" },
 				"compaction.enabled": false,
-			}),
-			...toolConfig(["read", "todo", "goal"], ["read", "todo"]),
-		}),
+			});
+			return {
+				settings,
+				secrets: new SessionSecrets(settings, dir, () => dir, dir),
+				...toolConfig(["read", "todo", "goal"], ["read", "todo"]),
+			};
+		},
 	});
 
 	beforeEach(() => {
@@ -277,6 +284,45 @@ describe("InteractiveMode /task-goal", () => {
 			"  Document the importer.\nAcceptance:\n- Include a migration example for ^anthropic/claude-sonnet-4-5.  \n\n";
 		const last = "clear stale release notes";
 		const empty = "Goal queue is empty.";
+
+		it("retains the protected credential in both the set and queued objectives", async () => {
+			const primary = immediatePrimary(h);
+			const passed = Promise.withResolvers<void>();
+			cfgSecretsEnabled.override(h.session.settings, "auto");
+			await open(h, VIBE_VARIANT);
+			const credential = "synthetic-goal-credential";
+			const { id, n, placeholder } = await h.session.registerNamedSecret("e-goal-test", credential, {
+				ephemeral: true,
+			});
+			const atom = { type: "secret", id, n, ephemeral: true } as const;
+			// The harness's direct mock stream bypasses the terminal's secret-aware conversion.
+			const modelInput = () =>
+				messageText(
+					convertToLlm(h.session.messages, h.model, h.session.obfuscator).findLast(m => m.role === "user")!,
+				);
+			installReviews(async call => {
+				if (call === 1) await passed.promise;
+				return { kind: "pass" };
+			});
+			try {
+				h.mode.composer.setRichText(["/task-goal set Start using ", atom]);
+				await pressSubmit(h);
+				await waitForState(h, "checking");
+				expect(modelInput()).toBe(`Start using ${placeholder}`);
+				h.mode.composer.setRichText(["/goal-queue Continue using ", atom]);
+				await pressSubmit(h);
+				await waitForStatus(h, "Queued goal #1.");
+				await submit(h, "/goal-queue");
+				const listing = (await waitForStatus(h, /1\. Continue using/)).join("\n");
+				expect(listing).not.toContain(placeholder);
+				expect(listing).not.toContain(credential);
+				passed.resolve();
+				await waitUntil(() => primary.calls.length === 2, "the protected goal handoff");
+				expect(modelInput()).toBe(`Continue using ${placeholder}`);
+			} finally {
+				passed.resolve();
+			}
+		});
 
 		it.each([
 			{ name: "Team", variant: VARIANTS[0]! },
@@ -400,11 +446,12 @@ describe("InteractiveMode /task-goal", () => {
 			}
 		});
 
-		it("keeps the completed goal visible when clearing an undelivered supervised queue head", async () => {
+		it.each(["clear", "replace"] as const)("%s invalidates an undelivered supervised queue head", async action => {
 			const primary = immediatePrimary(h);
 			const passed = Promise.withResolvers<void>();
 			const preparing = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
+			const replacement = "Publish a new import guide.";
 			await open(h, VIBE_VARIANT);
 			installReviews(async () => {
 				await passed.promise;
@@ -418,18 +465,32 @@ describe("InteractiveMode /task-goal", () => {
 				await release.promise;
 				return "test-key";
 			});
+			let setting: Promise<void> | undefined;
 			try {
 				passed.resolve();
 				await preparing.promise;
-				await submit(h, "/goal-queue clear");
-				expect(h.session.taskGoalState).toMatchObject({ phase: "complete", objective: first });
+				if (action === "replace") {
+					setting = submit(h, "/task-goal set " + replacement);
+					await waitUntil(() => h.session.taskGoalState?.objective === replacement, "the manual replacement");
+				} else {
+					await submit(h, "/goal-queue clear");
+					expect(h.session.taskGoalState).toMatchObject({ phase: "complete", objective: first });
+				}
 			} finally {
 				release.resolve();
+				await setting;
 				await h.session.waitForIdle();
 			}
-			await waitForStatus(h, "目标已完成");
-			expect(h.session.taskGoalState).toMatchObject({ phase: "complete", objective: first });
-			expect(primary.calls.map(call => callUserTexts(call).at(-1))).toEqual([first]);
+			const objective = action === "replace" ? replacement : first;
+			await waitUntil(
+				() => h.session.taskGoalState?.objective === objective && h.session.taskGoalState.phase === "complete",
+				"the completed goal",
+			);
+			await submit(h, "/goal-queue");
+			await waitForStatus(h, empty);
+			expect(primary.calls.map(call => callUserTexts(call).at(-1))).toEqual(
+				action === "replace" ? [first, replacement] : [first],
+			);
 		});
 
 		it("keeps the queue through pause, pending and missing-item work on the first goal", async () => {
@@ -451,6 +512,12 @@ describe("InteractiveMode /task-goal", () => {
 				await waitForStatus(h, "监督验收中");
 				await submit(h, "/goal-queue " + next);
 				await waitForStatus(h, "Queued goal #1.");
+				{
+					using _python = vi.spyOn(h.session, "isEvalRunning", "get").mockReturnValue(true);
+					await submit(h, "/clear");
+					await waitForStatus(h, "before resetting the context");
+					expect(h.session.taskGoalState?.phase).toBe("checking");
+				}
 				await pressEscape(h);
 				await waitForStatus(h, "目标已暂停");
 				interruptedPass.resolve();
@@ -594,7 +661,7 @@ describe("InteractiveMode /task-goal", () => {
 			});
 			try {
 				await open(h, VARIANTS[0]!);
-				installReviews(async call => {
+				const reviews = installReviews(async call => {
 					if (call === 1) await latePass.promise;
 					return { kind: "pass" };
 				});
@@ -608,11 +675,12 @@ describe("InteractiveMode /task-goal", () => {
 				await submit(h, "/goal-queue Do not run this from worker view.");
 				await waitForStatus(h, /main session/i);
 				expect(workerModel.calls).toHaveLength(0);
-				await h.mode.unfocusSession();
-				await submit(h, "/goal-queue");
-				await waitForStatus(h, /1[.)]\s+Document the importer/);
-
+				expect(reviews.calls[0]!.signal?.aborted).toBe(false);
 				latePass.resolve();
+				await waitForState(h, "complete");
+				expect(reviews.calls).toHaveLength(1);
+				expect(userTexts(h.session)).toEqual([first]);
+				await h.mode.unfocusSession();
 				await waitUntil(() => primary.calls.length === 2, "the main session to take its queued goal");
 				await waitForStatus(h, "目标已完成");
 				expect(userTexts(h.session)).toEqual([first, next]);
@@ -658,15 +726,15 @@ describe("InteractiveMode /task-goal", () => {
 			await h.mode.focusAgentSession(ref.id);
 			expect(h.mode.viewSession).toBe(worker);
 
+			expect(reviews.calls[0]!.signal?.aborted).toBe(false);
 			const scheduledText = "Check the revised importer results.";
 			schedule.add(scheduledText, Date.now() - 1);
 			schedule.start();
 			await waitUntil(() => primary.calls.length === 2, "scheduled work in the main session");
 			await h.session.waitForIdle();
 			expect(userTexts(h.session)).toContain(scheduledText);
-			// The check held while detached is stale and can never complete the goal.
+			// The actual new run (not opening the worker view) invalidates the previous check.
 			expect(reviews.calls[0]!.signal?.aborted).toBe(true);
-			expect(reviews.calls).toHaveLength(1);
 
 			firstReview.resolve();
 			await h.mode.unfocusSession();

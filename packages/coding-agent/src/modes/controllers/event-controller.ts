@@ -3171,8 +3171,8 @@ export class EventController {
 		if (previous && previous.tool !== tool && displaceableBy(previous.tool) !== undefined) {
 			previous.tool.seal();
 			const transcript = this.ctx.shell.transcript;
-			if (!transcript.retired(previous.tool.block)) transcript.remove(previous.tool.block);
-			else this.#todoSnapshotsInHistory.add(previous.id);
+			if (transcript.retired(previous.tool.block)) this.#todoSnapshotsInHistory.add(previous.id);
+			else previous.tool.call?.supersedeTodoSnapshot();
 		}
 		this.#displaceableTodo = { tool, id: toolCallId };
 	}
@@ -3488,7 +3488,7 @@ export class EventController {
 		if (!this.#viewAwaitingAsyncWork()) return undefined;
 		if (viewSession === session)
 			return this.#waitPhase === "async" ? formatAsyncWaitLabel(session.wakeSources, compact) : undefined;
-		return formatAsyncWaitLabel(isLocalAgentSession(viewSession) ? viewSession.wakeSources : undefined, compact);
+		return formatAsyncWaitLabel(viewSession.wakeSources, compact);
 	}
 
 	/**

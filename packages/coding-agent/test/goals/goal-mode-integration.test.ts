@@ -16,6 +16,8 @@ import { GoalTool } from "@oh-my-pi/pi-coding-agent/goals/tools/goal-tool";
 import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
+import { cfgSecretsEnabled } from "@oh-my-pi/pi-coding-agent/secrets/settings";
 import { messageFace, type MessageFaceEnv } from "../../src/modes/interactive/messages";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -34,6 +36,7 @@ import { cfgWorktreeOnExit } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { createTools, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { signal } from "@oh-my-pi/pi-tui";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
+import * as externalEditor from "../../src/utils/external-editor";
 import unattendedBlock from "../../src/prompts/goals/goal-autopilot-unattended.md" with { type: "text" };
 import { initTheme } from "../../src/ui/theme/service";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -101,6 +104,7 @@ describe("InteractiveMode goal mode integration", () => {
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools, messages: [] }, convertToLlm }),
 			sessionManager: SessionManager.create(cwd, cwd),
 			settings,
+			secrets: new SessionSecrets(settings, cwd, () => cwd, cwd),
 			modelRegistry,
 			toolRegistry,
 			rebuildSystemPrompt: async () => ({ systemPrompt: ["Test"] }),
@@ -626,6 +630,37 @@ describe("InteractiveMode goal mode integration", () => {
 		await fourth.done;
 	});
 
+	it.each(["quoted prompts", "a later secret-only prompt"])(
+		"keeps the protected credential in its LoopN item with %s",
+		async variant => {
+			cfgSecretsEnabled.override(session.settings, "auto");
+			await initMode();
+			vi.spyOn(session, "prewarmModelConnection").mockImplementation(() => {});
+			const { id, n, placeholder } = await session.registerNamedSecret("e-loop-test", "synthetic-loop-credential", {
+				ephemeral: true,
+			});
+			const atom = { type: "secret", id, n, ephemeral: true } as const;
+			const started = mode.getUserInput();
+			const quoted = variant === "quoted prompts";
+			mode.composer.setRichText(
+				quoted ? ['/loopn "Start using ', atom, '" "Continue using ', atom, '"'] : ["/loopn Start ", atom],
+			);
+			mode.composer.submit();
+			const first = await started;
+			try {
+				expect(first.richText).toEqual(quoted ? ["Start using ", atom] : ["Start"]);
+				mode.finishPendingSubmission(first);
+				const next = await fireContinuation();
+				expect(next.input()?.text).toBe(quoted ? `Continue using ${placeholder}` : placeholder);
+				const second = next.input();
+				if (second) mode.finishPendingSubmission(second);
+			} finally {
+				mode.disableLoopMode();
+				submitInput("cleanup");
+			}
+		},
+	);
+
 	describe("queued goal handoff", () => {
 		const first = "Inspect the importer";
 		const second = "Audit the export\nAcceptance: report any missing fields.";
@@ -973,6 +1008,51 @@ describe("InteractiveMode goal mode integration", () => {
 			}
 		});
 
+		it("retains the queue head when Precise is entered during its delivery preparation", async () => {
+			const requests = recordRequests();
+			await start();
+			await command(`/goal-queue ${second}`);
+			const preparing = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const warning = vi.spyOn(mode, "showWarning");
+			let waiter: Promise<unknown> | undefined;
+			try {
+				await session.prompt(finish);
+				await until(() => !session.getGoalModeState(), "first goal exit");
+				vi.spyOn(modelRegistry, "getApiKey").mockImplementationOnce(async () => {
+					preparing.resolve();
+					await release.promise;
+					return "test-key";
+				});
+				waiter = mode.getUserInput();
+				await preparing.promise;
+				mode.composer.setText("/precise");
+				mode.composer.submit();
+				await mode.waitForSubmissionDispatches();
+				release.resolve();
+
+				await until(
+					() => warning.mock.calls.some(([message]) => message.includes("Exit precise mode first")),
+					"the blocked queue head",
+				);
+				expect(await expectQueue(second)).toContain("Exit precise mode first");
+				expect(session.getPreciseModeState()?.enabled).toBe(true);
+				expect(session.getGoalModeState()).toBeUndefined();
+				expect(requests.some(request => request.text === second)).toBe(false);
+
+				await command("/precise");
+				await command("/goal-queue retry");
+				await until(() => requests.some(request => request.text === second), "retried goal dispatch");
+				await session.waitForIdle();
+				await expectQueue();
+				expect(requests.filter(request => request.text === second)).toHaveLength(1);
+			} finally {
+				release.resolve();
+				submitInput("cleanup");
+				await waiter;
+			}
+		});
+
 		it("rolls back failed queue starts and lets overlapping retries deliver only the original head", async () => {
 			cfgRetryEnabled.set(session.settings, false);
 			const requests = recordRequests(undefined, second);
@@ -991,7 +1071,7 @@ describe("InteractiveMode goal mode integration", () => {
 					() => warning.mock.calls.some(([message]) => message.includes("Goal creation refused")),
 					"goal creation failure",
 				);
-				expect(await expectQueue(second, third)).toMatch(/failed/i);
+				expect(await expectQueue(second, third)).toContain("Goal creation refused");
 				expect(session.getGoalModeState()).toBeUndefined();
 
 				vi.spyOn(modelRegistry, "getApiKey").mockRejectedValueOnce(new Error("Initial delivery refused"));
@@ -1000,7 +1080,9 @@ describe("InteractiveMode goal mode integration", () => {
 					() => warning.mock.calls.some(([message]) => message.includes("Initial delivery refused")),
 					"initial delivery failure",
 				);
-				expect(await expectQueue(second, third)).toMatch(/failed/i);
+				const listing = await expectQueue(second, third);
+				expect(listing).toContain("Initial delivery refused");
+				expect(listing).not.toContain("Goal creation refused");
 				expect(session.getGoalModeState()).toBeUndefined();
 				expect(session.getActiveToolNames()).toEqual(expect.arrayContaining(["read", "ask"]));
 				expect(session.getActiveToolNames()).not.toContain("goal");
@@ -1264,27 +1346,122 @@ describe("InteractiveMode goal mode integration", () => {
 			await waiter.done;
 		});
 
-		it("cancels the pending continuation while a local drop command waits for confirmation", async () => {
+		it("restarts the full continuation delay after showing the goal", async () => {
 			await initMode();
 			await startAutopilotGoal();
-			const answer = Promise.withResolvers<boolean>();
-			const confirm = vi.spyOn(mode, "showHookConfirm").mockReturnValue(answer.promise);
+			vi.useFakeTimers();
+			const waiter = await armInputWaiter();
+			try {
+				vi.advanceTimersByTime(5_000);
+				mode.composer.setText("/goal-autopilot show");
+				mode.composer.submit();
+				await mode.waitForSubmissionDispatches();
+				vi.advanceTimersByTime(AUTOPILOT_DELAY - 1);
+				await waitForMicrotasks();
+				expect(waiter.input()).toBeUndefined();
+				vi.advanceTimersByTime(1);
+				await waitForMicrotasks();
+				expect(waiter.input()).toMatchObject({ customType: "goal-continuation" });
+			} finally {
+				vi.useRealTimers();
+				submitInput("cleanup");
+				await waiter.done;
+			}
+		});
+
+		async function finishBackgroundTurn(): Promise<void> {
+			const delivered = Promise.withResolvers<void>();
+			const unsubscribe = session.subscribe(event => {
+				if (event.type === "agent_end") delivered.resolve();
+			});
+			session.agent.emitExternalEvent({
+				type: "agent_end",
+				messages: [createAssistantMessage("Scheduled work done")],
+			});
+			await delivered.promise;
+			unsubscribe();
+		}
+
+		async function expectFullDelay(waiter: InputWaiter): Promise<void> {
+			vi.advanceTimersByTime(AUTOPILOT_DELAY - 1);
+			await waitForMicrotasks();
+			expect(waiter.input()).toBeUndefined();
+			vi.advanceTimersByTime(1);
+			await waitForMicrotasks();
+			expect(waiter.input()).toMatchObject({ customType: "goal-continuation" });
+		}
+
+		it("waits through a background turn during external editing and restarts after an empty return", async () => {
+			await initMode();
+			await startAutopilotGoal();
+			vi.spyOn(externalEditor, "getEditorCommand").mockReturnValue("test-editor");
+			const editor = Promise.withResolvers<string>();
+			vi.spyOn(externalEditor, "openInEditor").mockReturnValue(editor.promise);
+			const suspend = vi.spyOn(mode, "suspend").mockImplementation(run => run());
+			vi.useFakeTimers();
+			const waiter = await armInputWaiter();
+			try {
+				vi.advanceTimersByTime(5_000);
+				mode.openExternalEditor();
+				expect(suspend).toHaveBeenCalledTimes(1);
+				vi.advanceTimersByTime(AUTOPILOT_DELAY);
+				await waitForMicrotasks();
+				expect(waiter.input()).toBeUndefined();
+				await finishBackgroundTurn();
+				vi.advanceTimersByTime(AUTOPILOT_DELAY);
+				await waitForMicrotasks();
+				expect(waiter.input()).toBeUndefined();
+
+				editor.resolve("");
+				await mode.waitForSubmissionDispatches();
+				await expectFullDelay(waiter);
+			} finally {
+				editor.resolve("");
+				vi.useRealTimers();
+				submitInput("cleanup");
+				await waiter.done;
+			}
+		});
+
+		it.each(["drop confirmation", "goal menu"])("blocks continuation until %s is dismissed", async dialog => {
+			await initMode();
+			await startAutopilotGoal();
+			const dismissed = Promise.withResolvers<void>();
+			const showDialog =
+				dialog === "drop confirmation"
+					? vi.spyOn(mode, "showHookConfirm").mockImplementation(async () => {
+							await dismissed.promise;
+							return false;
+						})
+					: vi.spyOn(mode, "showHookSelector").mockImplementation(async () => {
+							await dismissed.promise;
+							return undefined;
+						});
 			vi.useFakeTimers();
 			const waiter = await armInputWaiter();
 			vi.advanceTimersByTime(5_000);
 
-			const command = "/goal-autopilot drop";
+			const command = dialog === "drop confirmation" ? "/goal-autopilot drop" : "/goal-autopilot";
 			mode.composer.onSubmit?.(command, [command]);
 			await waitForMicrotasks();
 			try {
-				expect(confirm).toHaveBeenCalled();
+				expect(showDialog).toHaveBeenCalled();
 				expect(mode.composer.text()).toBe("");
 				vi.advanceTimersByTime(AUTOPILOT_DELAY);
 				await waitForMicrotasks();
 				expect(waiter.input()).toBeUndefined();
 				expect(session.getGoalModeState()?.goal.status).toBe("active");
+
+				await finishBackgroundTurn();
+				vi.advanceTimersByTime(AUTOPILOT_DELAY);
+				await waitForMicrotasks();
+				expect(waiter.input()).toBeUndefined();
+
+				dismissed.resolve();
+				await mode.waitForSubmissionDispatches();
+				await expectFullDelay(waiter);
 			} finally {
-				answer.resolve(false);
+				dismissed.resolve();
 				vi.useRealTimers();
 				submitInput("cleanup");
 				await waiter.done;
@@ -1532,7 +1709,7 @@ describe("InteractiveMode goal mode integration", () => {
 		});
 
 		it.each(skillModes)("clears the /%s draft before awaiting the skill turn", async (name, handler) => {
-			const turn = Promise.withResolvers<void>();
+			const turn = Promise.withResolvers<boolean>();
 			const handleModeCommand = vi.fn((_prompt?: string) => turn.promise);
 			const composer = { clearDraft: vi.fn(), setText: vi.fn() };
 			const command = BUILTIN_MODE_SLASH_COMMANDS.find(candidate => candidate.name === name);
@@ -1544,7 +1721,7 @@ describe("InteractiveMode goal mode integration", () => {
 			);
 			await Promise.resolve();
 			const clearedBeforeTurnFinished = composer.clearDraft.mock.calls.length + composer.setText.mock.calls.length;
-			turn.resolve();
+			turn.resolve(true);
 			await inFlight;
 
 			expect(handleModeCommand.mock.calls[0]?.[0]).toBe("do X /skill:grilling");

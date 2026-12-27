@@ -4,7 +4,7 @@
  * composer placements, extension statuses and live modes.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { createRoot, setNativeRenderingForTest, signal } from "@oh-my-pi/pi-tui";
+import { createRoot, isUiNode, setNativeRenderingForTest, signal } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -61,10 +61,42 @@ describe("status segment gallery", () => {
 	});
 });
 
+test("the terminal footer shows the WeLink receiver independently of hook status", () => {
+	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "unicode" }));
+	createRoot(dispose => {
+		try {
+			const state = { ...corpusStatusFacts(), hooks: ["Extension status"] };
+			const facts = signal<StatusFacts>(state);
+			const { panel } = createStatusLine({
+				settings: () => ({ preset: "default", showHookStatus: false }),
+				facts,
+				placement: () => ({ bar: "full", gap: false, autocomplete: false }),
+			});
+			if (!isUiNode(panel)) throw new Error("Expected the status panel node");
+			const contents = () =>
+				paintNode(env, panel, 120)
+					.rows.map(row => Bun.stripANSI(row))
+					.join("\n");
+			expect(contents()).not.toContain("WeLink");
+			facts.set({ ...state, weLinkActive: true });
+			expect(contents()).toContain("WeLink");
+			expect(contents()).not.toContain("Extension status");
+		} finally {
+			dispose();
+		}
+	});
+});
+
 test("a narrow compact bottom bar drops overflowing segments only for the default preset", () => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "unicode" }));
-	const branch = "feature/long-branch-name-for-a-terminal-with-a-narrow-status-bar";
-	const facts = { ...corpusStatusFacts(), git: { branch, status: null, pr: null } };
+	const branch = "feature/long-branch-name-for-a-narrow-status-bar";
+	const facts: StatusFacts = {
+		...corpusStatusFacts(),
+		activeMs: 60_000,
+		collab: { role: "host", participantCount: 3 },
+		recording: true,
+		git: { branch, status: null, pr: null },
+	};
 	createRoot(dispose => {
 		try {
 			const settings = signal<StatusLineSettings>({});
@@ -80,6 +112,7 @@ test("a narrow compact bottom bar drops overflowing segments only for the defaul
 				const narrow = rows();
 				expect(narrow).toHaveLength(1);
 				expect(narrow[0]).toContain("Opus");
+				expect(narrow[0]).toContain("1m");
 				columns.set(120);
 				expect(rows().join("\n")).toContain(branch);
 				columns.set(80);
@@ -89,6 +122,33 @@ test("a narrow compact bottom bar drops overflowing segments only for the defaul
 				expect(custom.join("\n")).toContain(branch);
 				settings.set({});
 			}
+		} finally {
+			dispose();
+		}
+	});
+});
+
+test("the default status line shows Vim's pending command and visual line count", () => {
+	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "unicode" }));
+	createRoot(dispose => {
+		try {
+			const facts = signal<StatusFacts>({
+				...corpusStatusFacts(),
+				vim: { mode: "normal", pending: "15d", selectedLines: 0, display: "text" },
+			});
+			const { preview } = createStatusLine({
+				settings: () => ({}),
+				facts,
+				placement: () => ({ bar: "full", gap: false, autocomplete: false }),
+			});
+			const bar = preview(undefined);
+			const text = () =>
+				paintNode(env, bar, 120)
+					.rows.map(row => Bun.stripANSI(row))
+					.join("\n");
+			expect(text()).toContain("NORMAL 15d");
+			facts.set({ ...facts(), vim: { mode: "visual-line", pending: "", selectedLines: 3, display: "text" } });
+			expect(text()).toContain("V-LINE 3L");
 		} finally {
 			dispose();
 		}
@@ -108,10 +168,12 @@ test("compact automatic thinking distinguishes pending, low and high in the mode
 	createRoot(dispose => {
 		try {
 			const facts = signal<StatusFacts>({ ...corpusStatusFacts(), autoThinking: true });
+			const preset = signal<StatusLineSettings>(settings);
 			const { preview } = createStatusLine({
-				settings: () => settings,
+				settings: preset,
 				facts,
 				placement: () => ({ bar: "full", gap: false, autocomplete: false }),
+				compactColumns: () => 40,
 			});
 			const bar = preview(undefined);
 			for (const level of [undefined, "low", "high"]) {
@@ -119,6 +181,9 @@ test("compact automatic thinking distinguishes pending, low and high in the mode
 				const effort = level ? ` ${symbols.symbol(`thinking.${level}`).split(" ")[0]}` : "";
 				expect(Bun.stripANSI(paintNode(env, bar, 40).rows[0] ?? "").trim()).toBe(`${auto}${effort} Opus`);
 			}
+			preset.set({ compactThinkingLevel: true });
+			const narrow = Bun.stripANSI(paintNode(env, bar, 40).rows[0] ?? "");
+			expect(narrow).toContain(`${auto} ${symbols.symbol("thinking.high").split(" ")[0]} Opus`);
 		} finally {
 			dispose();
 		}

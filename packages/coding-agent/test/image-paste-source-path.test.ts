@@ -4,11 +4,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { imageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
+import { imageAttachmentSource, tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
+import { persistSessionMediaFile } from "@oh-my-pi/pi-coding-agent/utils/media-file";
 import { ADVISOR_RENDER_OPTIONS } from "@oh-my-pi/pi-coding-agent/advisor/delta-split";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -235,6 +237,41 @@ describe("path-pasted image source path (#12244)", () => {
 			expect(imageAttachmentSource(draft.selectedImages[0]!)).toBeUndefined();
 		} finally {
 			await original.dispose();
+		}
+	});
+
+	it("resolves attachment://1 to the original pasted video after the source is replaced", async () => {
+		const manager = SessionManager.create(tmpDir, path.join(tmpDir, "sessions"));
+		const target = createSession(manager);
+		try {
+			const source = path.join(tmpDir, "capture.mp4");
+			await Bun.write(source, "original video bytes");
+			const kept = await persistSessionMediaFile(source, "video", manager);
+			if (!kept) throw new Error("Expected a saved video");
+			const image = tagImageAttachmentSource(
+				{ type: "image", data: TINY_PNG, mimeType: "image/png" },
+				source,
+				"video",
+				{
+					keptPath: kept.url,
+				},
+			);
+			await Bun.write(source, "replacement video bytes");
+			await target.prompt("Inspect the video", { images: [image] });
+
+			const resource = await InternalUrlRouter.instance().resolve("attachment://1", {
+				session: {
+					cwd: tmpDir,
+					hasUI: false,
+					settings: target.settings,
+					getSessionFile: () => manager.getSessionFile() ?? null,
+					getSessionSpawns: () => null,
+					getImageAttachments: () => target.getImageAttachments(),
+				},
+			});
+			expect(await Bun.file(resource.sourcePath!).text()).toBe("original video bytes");
+		} finally {
+			await target.dispose();
 		}
 	});
 

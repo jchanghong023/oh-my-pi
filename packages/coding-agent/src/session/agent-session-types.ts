@@ -577,12 +577,12 @@ export interface AgentSessionConfig {
 	showsTitle?: boolean;
 }
 
-/** Inbound chat has no verified attribution to the local user. */
-export type PromptInputSource = "welink" | "yellow-welink";
+/** Inputs not directly submitted by the local user. */
+export type PromptInputSource = "welink" | "yellow-welink" | "loop";
 
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
-	/** Origin of inbound chat; separate from how the message is shown in the transcript. */
+	/** Origin of non-local or automatic input, independent of how it is shown in the transcript. */
 	inputSource?: PromptInputSource;
 	/** The submitted document. The string input is only its routing projection. */
 	richText?: readonly RichTextPart[];
@@ -739,7 +739,7 @@ export interface SteerOptions {
 
 /** Options for AgentSession.sendUserMessage(). */
 export interface SendUserMessageOptions {
-	/** Origin of inbound chat; separate from how the message is shown in the transcript. */
+	/** Origin of non-local or automatic input, independent of how it is shown in the transcript. */
 	inputSource?: PromptInputSource;
 	/** The submitted document, including positions of attached images. */
 	richText?: PromptOptions["richText"];

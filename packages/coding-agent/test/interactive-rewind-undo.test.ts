@@ -126,6 +126,18 @@ describe("Undo a history move in a text terminal", () => {
 		expect(mode.composer.pendingImages).toEqual([replacement]);
 	});
 
+	it("lets an explicit Alt+U open the tree instead of undoing the rewind", async () => {
+		const { journal, firstAnswer } = await openConversation(false);
+		const { mode, term } = h;
+		mode.keybindings.setUserBindings({ "app.session.tree": "alt+u" });
+		await rewindPrompt();
+		expect(term.screen().find(row => row.includes("Undo"))).not.toMatch(/Alt\+U|⌥U/i);
+
+		term.press("alt+u");
+		await term.waitFor(rows => rows.some(row => row.includes("Session Tree")));
+		expect(journal.getLeafId()).toBe(firstAnswer);
+	});
+
 	it("lets the keyboard undo /tree without losing later typing or attachments", async () => {
 		const { journal, firstAnswer, leaf } = await openConversation(false);
 		const { mode, term } = h;

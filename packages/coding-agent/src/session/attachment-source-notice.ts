@@ -51,7 +51,7 @@ export function renderAttachmentSourceNotice(
 		content: prompt.render(isVideo ? videoAttachmentPrompt : imageAttachmentPrompt, {
 			index: String(index),
 			ref: ref !== undefined ? formatWireReference(isVideo ? "VID" : "IMG", ref) : undefined,
-			path: source.path,
+			path: source.keptPath ?? source.path,
 			videoId,
 			askAnswer: options?.askAnswer === true,
 		}),

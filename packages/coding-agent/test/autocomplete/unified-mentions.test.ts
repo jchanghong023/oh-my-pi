@@ -408,36 +408,45 @@ describe("PeerMentions", () => {
 describe("GithubMentionPart (the GitHub half of Git)", () => {
 	afterEach(() => vi.restoreAllMocks());
 
-	it("finds indexed PRs and issues from a nested directory without making it the forge lookup cwd", async () => {
+	it("refreshes the GitHub remote after a move without using the nested directory for forge lookups", async () => {
 		const root = "/repo";
+		let cwd = path.join(root, "docs");
+		let repo = "owner/repo";
 		vi.spyOn(vcs, "git").mockReturnValue({ info: () => ({ repoRoot: root }) } as never);
 		vi.spyOn(github, "available").mockReturnValue(true);
 		const lookup = vi
-			.spyOn(ghCommon, "tryResolveCurrentRepo")
-			.mockImplementation(async cwd => (cwd === root ? "owner/repo" : undefined));
+			.spyOn(ghCommon, "tryResolveCurrentRepoFresh")
+			.mockImplementation(async lookupCwd => (lookupCwd === root ? repo : undefined));
 		vi.spyOn(githubCache, "resolveGithubCacheAuthKey").mockReturnValue("key");
 		vi.spyOn(githubCache, "getForgeIndexFreshnessSync").mockReturnValue(Date.now());
-		vi.spyOn(githubCache, "readForgeIndexSync").mockReturnValue([
+		vi.spyOn(githubCache, "readForgeIndexSync").mockImplementation(indexedRepo => [
 			{
-				kind: "issue",
+				kind: "pr",
 				number: 12,
-				title: "Crash on resume",
+				title: indexedRepo === "owner/repo" ? "Crash on resume" : "Fix export",
 				state: "open",
 				author: "tester",
 				updatedAt: "",
 				fetchedAt: 0,
 			},
 		]);
-		const part = new GithubMentionPart(() => path.join(root, "docs"));
+		const part = new GithubMentionPart(() => cwd);
 		part.warm();
-		// One async pass resolves the repo and reads the index; sync queries are deterministic after.
-		await part.queryAsync(ask("@git:#12"), signal(), () => {});
-		expect(lookup.mock.calls.map(([cwd]) => cwd)).toEqual([root]);
-		expect(inserts(part.querySync(ask("@git:#12")))).toEqual(["issue://12"]);
+		await part.queryAsync(ask("@git:pr:"), signal(), () => {});
+		const before = part.querySync(ask("@git:#12"));
+		expect(before.items[0]?.description).toBe("Crash on resume");
+		expect(inserts(before)).toEqual(["pr://owner/repo/12"]);
+
+		repo = "forge.example/other/project";
+		cwd = path.join(root, "src");
+		await part.queryAsync(ask("@git:pr:"), signal(), () => {});
+		const after = part.querySync(ask("@git:#12"));
+		expect(after.items[0]?.description).toBe("Fix export");
+		expect(inserts(after)).toEqual(["pr://forge.example/other/project/12"]);
+		expect(lookup.mock.calls.map(([lookupCwd]) => lookupCwd)).toEqual([root, root]);
 		// Unknown to the index: both kinds stay candidates.
 		expect(inserts(part.querySync(ask("@git:#99")))).toEqual(["pr://99", "issue://99"]);
-		expect(inserts(part.querySync(ask("@git:pr:")))).toEqual([]);
-		expect(inserts(part.querySync(ask("@git:issue:")))).toEqual(["issue://12"]);
+		expect(inserts(part.querySync(ask("@git:issue:")))).toEqual([]);
 	});
 });
 

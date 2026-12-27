@@ -236,6 +236,47 @@ describe("extension transcript presenters", () => {
 	/** Spy the host's scrollback replays (rebuilding terminal history). */
 	const replays = () => vi.spyOn(mode.shell.host!, "replayHistory");
 
+	it.each(["ast_edit", "bash"] as const)("keeps a proposed AST replacement visible under compact %s", async name => {
+		vi.spyOn(session, "hasBuiltInTool").mockImplementation(tool => tool === name);
+		await start();
+		mode.syncDisplayMode("compact");
+		const id = "review-rewrite";
+		const astArgs = { ops: [{ pat: "before()", out: "after()" }], paths: ["example.ts"], dryRun: true };
+		const proposal = {
+			applied: false,
+			totalReplacements: 1,
+			filesTouched: 1,
+			displayContent: "example.ts (1 replacement)\n-1│before();\n+1│after();",
+		};
+		const card = mode.presentToolCall({
+			id,
+			name,
+			cwd: tempDir.path(),
+			args: name === "ast_edit" ? astArgs : { command: "ast_edit" },
+			tool: undefined,
+		});
+		card.setArgsComplete(id);
+		card.setExecutionStarted(id);
+		card.updateResult(
+			{
+				content: [],
+				details:
+					name === "ast_edit"
+						? proposal
+						: {
+								toolCommands: [
+									{ tool: "ast_edit", mode: "execute", exitCode: 0, args: astArgs, inner: proposal },
+								],
+							},
+				isError: false,
+			},
+			false,
+			id,
+		);
+		await term.settle();
+		expectText(buffer(), ["proposed", "after();"]);
+	});
+
 	it("restores the pending steer ahead of a draft when the native queue pill’s Edit is clicked", async () => {
 		mode.compactionQueuedMessages = [{ text: "Check the release", mode: "steer" }];
 		mode.updatePendingMessagesDisplay();

@@ -9,7 +9,7 @@ export function isUnansweredAskTimeout(details: unknown, text?: string): boolean
 		isRecord(details) &&
 		Array.isArray(details.answers) &&
 		details.answers.length === 0 &&
-		(details.timedOutUnanswered === true || details.timedOut === true || text === ASK_TIMED_OUT_UNANSWERED)
+		(details.timedOut === true || text === ASK_TIMED_OUT_UNANSWERED)
 	);
 }
 
@@ -19,8 +19,6 @@ export interface AskToolDetails {
 	answers: FormAnswer[];
 	/** Notes attached to options (chosen or not) and cards; separate from the answer data. */
 	notes?: OptionNote[];
-	/** The deadline submitted the form's current values instead of the user; unset when a timeout left a required field empty and no answer was given. */
+	/** The deadline ended the ask; an empty answers array means nothing was submitted. */
 	timedOut?: boolean;
-	/** The deadline elapsed with a required field empty, so no answer was submitted. */
-	timedOutUnanswered?: boolean;
 }

@@ -6,6 +6,7 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { CompactDock } from "@oh-my-pi/pi-coding-agent/modes/interactive/compact-dock";
 import type { InteractiveModeContext, PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { AsyncJobSnapshot, AsyncJobSnapshotItem } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { ASK_TIMED_OUT_UNANSWERED } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
@@ -87,6 +88,7 @@ function makeDock(options: {
 	const dockContext = Object.assign(context, {
 		collabGuest: context.collabGuest,
 		statusLine: statusLine(statusSession()),
+		hyperlinks: () => false,
 		transcriptContext: () => ({ messages: context.viewSession.agent.state.messages }),
 	});
 	options.prepare?.(dockContext);
@@ -259,6 +261,18 @@ describe("CompactDock six-row content", () => {
 		expect(tools[0]?.tool?.took).toBeDefined();
 	});
 
+	it("only groups consecutive successful language-server calls with the same action", () => {
+		const { dock, context } = makeDock({});
+		finish(presentTool(context, "lsp", { action: "definition", file: "src/a.ts" }));
+		finish(presentTool(context, "lsp", { action: "references", file: "src/a.ts" }));
+		finish(presentTool(context, "lsp", { action: "references", file: "src/b.ts" }));
+
+		const rows = dock.render(120).filter(row => row.tag === "tool");
+		expect(rows.map(row => row.tool?.name)).toEqual(["lsp ×2", "lsp"]);
+		expect(rows[0]?.text).toContain("references");
+		expect(rows[1]?.text).toContain("definition");
+	});
+
 	it("keeps mixed edits between two updates from being counted as one kind of edit", () => {
 		const { dock, context } = makeDock({});
 		finish(presentTool(context, "edit", { path: "a.ts" }), { details: { op: "update", path: "a.ts" } });
@@ -293,6 +307,15 @@ describe("CompactDock six-row content", () => {
 		const page = () => dock.render(120).map(row => row.text);
 		expect(page()).toEqual(["echo 6", "echo 5", "echo 4", "echo 3"]);
 		expect(dock.handleKey("end")).toBe(true);
+		expect(page()).toEqual(["echo 2", "echo 1"]);
+		// A tall draft can leave no space for the history panel; its browsing keys
+		// must reach the editor, and the same history page returns once there is room.
+		const below = vi
+			.spyOn(context.shell, "rowsBelow")
+			.mockImplementation(slot => (slot === "compact" ? context.shell.size().rows : 0));
+		expect(page()).toEqual([]);
+		for (const key of ["pageUp", "pageDown", "home", "end", "escape"]) expect(dock.handleKey(key)).toBe(false);
+		below.mockRestore();
 		expect(page()).toEqual(["echo 2", "echo 1"]);
 		calls[0]!.updateResult({ content: [], isError: false }, false, calls[0]!.call!.id, 30);
 		expect(page()).toEqual(["echo 2", "echo 1"]);
@@ -673,17 +696,19 @@ describe("CompactDock tool summaries", () => {
 		expect(cancelledRow?.iconRunning).toBe(false);
 	});
 
-	it("distinguishes an unanswered ask timeout (including restored results) from a submitted default", () => {
+	it("distinguishes manual asks, timeout submissions, and unanswered timeouts", () => {
 		const { dock, context } = makeDock({});
-		const args = { html: '<form><input name="transport" required></form>' };
-		finish(presentTool(context, "ask", args), { details: { answers: [], timedOutUnanswered: true } });
+		const args = { html: '<form><label>Transport <input name="transport" value="rail" required></label></form>' };
+		const answers = [{ name: "transport", answer: "rail" }];
+		finish(presentTool(context, "ask", args), { details: { answers: [], timedOut: true } });
 		finish(presentTool(context, "ask", args), { details: { answers: [] }, text: ASK_TIMED_OUT_UNANSWERED });
-		finish(presentTool(context, "ask", args), {
-			details: { answers: [{ name: "transport", answer: "rail" }], timedOut: true },
-		});
+		finish(presentTool(context, "ask", args), { details: { answers, timedOut: true } });
+		finish(presentTool(context, "ask", args), { details: { answers } });
+
 		const asks = dock.render(120).filter(row => row.tool?.name === "ask");
-		expect(asks.map(row => row.icon)).toEqual(["status.success", "status.error", "status.error"]);
-		expect(asks.slice(1).map(row => row.text)).toEqual(["超时，未作答", "超时，未作答"]);
+		expect(asks.map(row => row.icon)).toEqual(["status.success", "status.success", "status.error", "status.error"]);
+		expect(asks[1]?.text).toBe(`超时自动提交 · ${asks[0]?.text}`);
+		expect(asks.slice(2).map(row => row.text)).toEqual(["超时，未作答", "超时，未作答"]);
 	});
 
 	it("shows an empty-output success while hidden presenters and interrupted waits stay out", () => {
@@ -787,6 +812,24 @@ describe("CompactDock todo layout", () => {
 		context.setToolActivity("detailed");
 		dock.setActive(false);
 		expect(paintTodo(context).join("\n")).toContain("Inspect the lexer");
+	});
+
+	it("shows the running task's stage in the expanded-width compact preview", () => {
+		const { context } = makeDock({});
+		context.hud.todo.phases.set([
+			{ name: "Investigation", tasks: [{ content: "Check input", status: "pending" }] },
+			{ name: "Implementation", tasks: [{ content: "Write parser", status: "in_progress" }] },
+		]);
+		const preview = paintTodo(context).join("\n");
+		expect(preview).toContain("Implementation");
+		expect(preview).toContain("Write parser");
+
+		context.hud.todo.phases.set([
+			{ name: "Investigation", tasks: [{ content: "Check input", status: "pending" }] },
+			{ name: "Implementation", tasks: [{ content: "Write parser", status: "pending" }] },
+		]);
+		context.hud.todo.descriptions.set(["Write parser"]);
+		expect(paintTodo(context).join("\n")).toContain("Write parser");
 	});
 
 	it("lands End on the last task when its page has no room for the decorative tail", () => {
@@ -922,6 +965,91 @@ describe("CompactDock thinking summary", () => {
 });
 
 describe("CompactDock branch replay", () => {
+	it("preserves replaced todo calls in F4 and as search grouping boundaries after replay", () => {
+		const { dock, context } = makeDock({});
+		const helpers = new UiHelpers(context);
+		const messages: AgentMessage[] = [];
+		const calls: [string, ToolCall["arguments"]][] = [
+			["grep", { pattern: "alpha" }],
+			["todo", { op: "init" }],
+			["grep", { pattern: "beta" }],
+			["todo", { op: "done" }],
+		];
+		for (const [index, [name, args]] of calls.entries()) {
+			const id = `history-${index}`;
+			messages.push({
+				...assistant,
+				content: [{ type: "toolCall", id, name, arguments: args }],
+				stopReason: "toolUse",
+				timestamp: index * 2 + 1,
+			});
+			messages.push({
+				role: "toolResult",
+				toolCallId: id,
+				toolName: name,
+				content: [],
+				...(name === "todo" ? { details: { phases: [] } } : {}),
+				isError: false,
+				timestamp: index * 2 + 2,
+			});
+		}
+		helpers.renderSessionContext({ ...context.sessionManager.buildSessionContext(), messages });
+		expect(
+			dock
+				.render(120)
+				.filter(row => row.tool?.name === "grep")
+				.map(row => row.text),
+		).toEqual(["beta", "alpha"]);
+
+		expect(dock.handleKey("f4")).toBe(true);
+		expect(dock.render(120).map(row => row.text)).toEqual([
+			expect.stringContaining("done"),
+			"beta",
+			expect.stringContaining("init"),
+			"alpha",
+		]);
+	});
+
+	it("restores the selected turn's diff when compaction starts after its prompt", () => {
+		const modelMessages: AgentMessage[] = [];
+		const { dock, context } = makeDock({ messages: modelMessages });
+		const manager = context.sessionManager;
+		manager.appendMessage({ role: "user", content: "Edit a file", timestamp: 1 });
+		const kept = manager.appendMessage({
+			...assistant,
+			stopReason: "toolUse",
+			content: [{ type: "toolCall", id: "compact-edit", name: "edit", arguments: { path: "restored.ts" } }],
+		});
+		manager.appendMessage({
+			role: "toolResult",
+			toolCallId: "compact-edit",
+			toolName: "edit",
+			content: [],
+			details: { path: "restored.ts", diff: "@@ -1 +1 @@\n-before\n+after\n" },
+			isError: false,
+			timestamp: 2,
+		});
+		manager.appendCompaction("Summary", undefined, kept, 100);
+		modelMessages.push(...manager.buildSessionContext().messages);
+		const below = vi.spyOn(context.shell, "rowsBelow").mockReturnValue(0);
+		try {
+			const env = staticEnvironment(loadThemeSync("dark"));
+			const slot = context.shell.dock.slot("compactDiff");
+			const draw = () => {
+				const [node] = resolveChildren(slot.view)();
+				return node ? stripEscapes(paintNode(env, node, 80).rows.join("\n")) : "";
+			};
+			for (const collapseCompactedHistory of [false, true]) {
+				dock.restore(manager.buildSessionContext({ transcript: true, collapseCompactedHistory }));
+				expect(draw()).toContain("restored.ts");
+			}
+			manager.appendResetBoundary();
+			dock.restore(manager.buildSessionContext({ transcript: true }));
+			expect(draw()).not.toContain("restored.ts");
+		} finally {
+			below.mockRestore();
+		}
+	});
 	it("recomputes the result outcome and thinking summary after a branch activity reset", () => {
 		const { dock, context } = makeDock({ messages: [assistant] });
 		const failed: AssistantMessage = {
@@ -1059,6 +1187,25 @@ describe("CompactDock lifecycle", () => {
 		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("失败：Provider unavailable");
 		dock.observe({ type: "auto_retry_end", success: true, attempt: 2 });
 		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("等待输入");
+	});
+
+	it("keeps background compaction and its cancel key visible when switching modes mid-turn", () => {
+		const { dock, context } = makeDock({ runActive: true });
+		context.setToolActivity("detailed");
+		dock.setActive(false);
+		context.showWorking("turn", { label: "Working…", startedAt: Date.now() });
+		context.hud.status.background.run.set({
+			label: "Creating handoff summary in the background",
+			startedAt: Date.now(),
+			interruptKey: "escape",
+		});
+
+		context.setToolActivity("compact");
+		dock.setActive(true);
+		expect(dock.render(120).find(row => row.tag === "omp")).toMatchObject({
+			text: expect.stringMatching(/正在压缩上下文.*Esc 取消/),
+			action: "interrupt",
+		});
 	});
 
 	it("names the paused run's advisor wait instead of the model stage", () => {

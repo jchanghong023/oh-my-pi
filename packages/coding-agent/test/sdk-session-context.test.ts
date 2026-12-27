@@ -374,12 +374,20 @@ describe("SDK session context and dispatch", () => {
 				],
 			});
 			const session = await start(compressor);
-			const summary = await compressMessages(session, [
-				toolCall("file-17", "read", { path: "staging.conf" }),
-				toolResult("file-17", "read", "Permission denied", { isError: true }),
-			]);
+			const focus = "Keep the exact access failure.";
+			const summary = await compressMessages(
+				session,
+				[
+					toolCall("file-17", "read", { path: "staging.conf" }),
+					toolResult("file-17", "read", "Permission denied", { isError: true }),
+				],
+				undefined,
+				focus,
+			);
 			expect(summary).toBe("Staging file was inaccessible.");
 			const [, first, second] = compressor.calls.map(call => JSON.stringify(call.context.messages));
+			expect(first).toContain(focus);
+			expect(second).toContain(focus);
 			expect(first).toContain("staging.conf");
 			expect(first).toContain("file-17");
 			expect(first).not.toContain("Permission denied");
@@ -1055,6 +1063,10 @@ describe("SDK session context and dispatch", () => {
 			expect(systemPrompt).toContain(baseMarker);
 			expect(systemPrompt).not.toContain("`task`: delegate");
 			expect(systemPrompt).not.toContain("`wait`: wait");
+			if (testCase.editMode === "none") {
+				expect(systemPrompt).not.toContain("`edit`: make targeted changes");
+				expect(systemPrompt).toContain("`write`: create or fully replace files");
+			}
 		} else {
 			expect(systemPrompt).not.toContain(baseMarker);
 		}

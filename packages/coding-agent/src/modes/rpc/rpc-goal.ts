@@ -673,6 +673,22 @@ export class RpcGoalController {
 		await run;
 	}
 
+	/** Apply the target's ask policy before an extension can prompt from `session_switch`. */
+	adoptAutopilotBeforeSwitchHook(): void {
+		if (this.#session.restrictToolNames) return;
+		const target = this.#session.sessionManager.getModelBranchView().findLast(entry => entry.type === "mode_change");
+		const goal =
+			target?.mode === "goal" && cfgGoalEnabled.get(this.#session.settings)
+				? goalFromModeData(target.data)
+				: undefined;
+		if (goal?.origin === "goal-autopilot" && goal.status === "active") {
+			this.#session.setGoalModeState({ enabled: true, mode: "active", goal });
+		} else if (this.#session.getGoalModeState()?.goal.origin === "goal-autopilot") {
+			this.#session.setGoalModeState(undefined);
+		}
+		// Tool ownership and resume notifications remain with the post-switch reconcile.
+	}
+
 	async #reconcileOnce(options: { preserveActiveGoal?: boolean } | undefined): Promise<void> {
 		// Goal state and the goal tool belong to the session that set them; the
 		// session itself keeps both across a switch, so clear them here first.

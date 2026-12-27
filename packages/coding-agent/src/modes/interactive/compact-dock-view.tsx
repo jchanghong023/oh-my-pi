@@ -29,6 +29,8 @@ export interface CompactRow {
 	/** Theme token for the text. */
 	readonly detailTone: string;
 	readonly animated?: boolean;
+	/** Drop alignment padding to keep high-priority text intact in a narrow frame. */
+	readonly tight?: boolean;
 	readonly action?: "interrupt";
 	readonly icon?: "status.success" | "status.error" | "status.pending" | "tool.delete" | "tool.move";
 	/** Tool rows use a clock/name instead of the aligned job tag. */
@@ -93,6 +95,7 @@ export function mountCompactDock(
 											tag: row.tag,
 											text: row.text,
 											tagWidth: COMPACT_TAG_WIDTH,
+											tight: row.tight,
 											iconWidth,
 											pad: pad !== "",
 											tone: row.tone,

@@ -3342,7 +3342,10 @@ export class Composer {
 					actions={{ click: "interrupt" }}
 					role="omp.composer.stop"
 					text="Stop"
-					title="Stop  esc"
+					title={() => {
+						const key = getKeybindings().keysFor("app.interrupt")[0];
+						return key === undefined ? "Stop" : `Stop  ${formatTooltipKey(key)}`;
+					}}
 					tone="error"
 				/>
 			) : (

@@ -111,6 +111,8 @@ export type CompactionQueuedMessage = {
 	richText?: readonly RichTextPart[];
 	mode: "steer" | "followUp";
 	images?: ImageContent[];
+	/** `/queue` or queue shorthand admitted this as a message, not a command. */
+	literal?: boolean;
 	/** A LoopN item is literal text and belongs only to the cycle that queued it. */
 	loopNCycle?: readonly string[];
 };
@@ -137,12 +139,14 @@ export interface GoalCommandOptions {
 
 export type SubmittedUserInput = {
 	text: string;
+	inputSource?: PromptOptions["inputSource"];
 	richText?: readonly RichTextPart[];
 	/** Submission time shared by the optimistic prompt bubble and its persisted turn. */
 	submittedAt?: number;
 	images?: ImageContent[];
 	imageLinks?: (string | undefined)[];
 	audios?: AudioContent[];
+	audioLinks?: (string | undefined)[];
 	customType?: string;
 	/** Passed through to the session record only when a custom submission needs it. */
 	details?: Record<string, unknown>;
@@ -921,7 +925,7 @@ export interface InteractiveModeContext {
 	waitForSubmissionDispatches(): Promise<void>;
 	/** True while a foreground submission is accepted but not yet handed to the session. */
 	hasPendingSubmission(): boolean;
-	yellowChat?: { readonly on: boolean; command(args: string): void; clear?(): void };
+	yellowChat?: { readonly on: boolean; command(args: string): void; clear?(): void; onFork?(): void };
 	/** Move the `!`/`$` runs deferred by {@link presentExecRun} from the `pendingShell` slot into the transcript. */
 	flushPendingExecRuns(): void;
 	/** Drop the `!`/`$` runs deferred by {@link presentExecRun} (a transcript replay or session switch drops them with the transcript). */

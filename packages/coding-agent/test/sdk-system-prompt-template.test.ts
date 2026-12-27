@@ -138,7 +138,10 @@ describe("SDK systemPrompt replacements", () => {
 		},
 	])("uses $lane native template without loading it", async ({ native, systemPrompt }) => {
 		const session = await start({ systemPrompt }, native);
-		expect(session.systemPrompt).toEqual([systemPrompt].flat());
+		const model = createMockModel({ responses: [{ content: ["ok"] }] });
+		session.agent.streamFn = model.stream;
+		await session.prompt("Hello");
+		expect(model.calls[0]?.context.systemPrompt).toEqual([systemPrompt].flat());
 	});
 
 	it.each<Partial<CreateAgentSessionOptions>>([
@@ -164,7 +167,10 @@ describe("SDK systemPrompt replacements", () => {
 			MALFORMED,
 		);
 		expect(defaultPrompt.join("\n\n")).toContain("⁂ Tool Policy");
-		expect(session.systemPrompt).toEqual(["callback replacement"]);
+		const model = createMockModel({ responses: [{ content: ["ok"] }] });
+		session.agent.streamFn = model.stream;
+		await session.prompt("Hello");
+		expect(model.calls[0]?.context.systemPrompt).toEqual(["callback replacement"]);
 	});
 
 	it("applies task.eager to the main agent prompt only, never to subagents", async () => {

@@ -487,8 +487,10 @@ async function runPrintModeCore(
 		}
 	};
 
+	let runDeadlineExpired = false;
 	// Always subscribe to enable session persistence via _handleAgentEvent
 	session.subscribe(event => {
+		if (event.type === "notice" && event.source === "retry-deadline") runDeadlineExpired = true;
 		if (schemaRun) trackYield(event);
 		// In JSON mode, output all events
 		if (mode === "json") {
@@ -638,7 +640,7 @@ async function runPrintModeCore(
 	// Remaining messages are CLI-authored: dispatch the recovery command as
 	// reached, prompt everything else.
 	for (const message of messages) {
-		if (strictMCPFailure || invalidYieldLoop !== undefined) break;
+		if (strictMCPFailure || invalidYieldLoop !== undefined || runDeadlineExpired) break;
 		if (await dispatchCliMessage(message)) {
 			readinessDirty = true;
 			continue;
@@ -664,11 +666,10 @@ async function runPrintModeCore(
 	// so the wait races it; reaching it cancels the jobs and any pending retry
 	// (dispose below) and fails the run. Signal teardown disposes the session, which
 	// ends the wait.
-	let asyncWaitExpired = false;
 	const printWake = admittedAgentTurn && !strictMCPFailure && cfgAsyncPrintWake.get(session.settings);
 	const waitForRunEnd = async (): Promise<void> => {
-		// A stopped invalid-yield loop ends the run: dispose cancels the jobs it would have waited for.
-		if (invalidYieldLoop !== undefined) return;
+		// A stopped run disposes the jobs it would have waited for.
+		if (invalidYieldLoop !== undefined || runDeadlineExpired) return;
 		if (!printWake) {
 			// A loop the session runs after a terminal yield (a steer) is still the run's turn, not background work.
 			if (schemaRun) await session.waitForIdle();
@@ -694,12 +695,12 @@ async function runPrintModeCore(
 		};
 		try {
 			// A run that ended just as the deadline fired is complete: its answer stands.
-			asyncWaitExpired = (await expires(session.waitForRunEnd())) && session.isRunActive;
+			if ((await expires(session.waitForRunEnd())) && session.isRunActive && !runDeadlineExpired) {
+				runDeadlineExpired = true;
+				writeStderrLine("Error: --max-time reached before the run ended; unfinished holding jobs were cancelled.");
+			}
 		} finally {
 			clearTimeout(deadlineTimer);
-		}
-		if (asyncWaitExpired) {
-			writeStderrLine("Error: --max-time reached before the run ended; unfinished holding jobs were cancelled.");
 		}
 	};
 	await waitForRunEnd();
@@ -714,6 +715,7 @@ async function runPrintModeCore(
 			stopped: () =>
 				signalTeardownActive() ||
 				invalidYieldLoop !== undefined ||
+				runDeadlineExpired ||
 				endedByDeliberateStop(session) ||
 				session.costCapRefusal !== costCapRefusalBeforeTurn ||
 				(options.deadline !== undefined && Date.now() >= options.deadline),
@@ -731,7 +733,7 @@ async function runPrintModeCore(
 	session.prepareForHeadlessAdvisorDrain();
 	// Past --max-time a follow-up turn can still sit in retry backoff, which this wait
 	// includes and only dispose cancels: skip it so teardown can run.
-	if (!asyncWaitExpired) await session.waitForIdle();
+	if (!runDeadlineExpired) await session.waitForIdle();
 
 	// Read via the session accessor, not the raw state tail: a classifier
 	// refusal is pruned from active context at settle, and an aborted turn
@@ -755,7 +757,7 @@ async function runPrintModeCore(
 		(assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") &&
 		!isSilentAbort(assistantMsg) &&
 		!signalTeardownActive();
-	const answered = !terminalFailure && !strictMCPFailure && !asyncWaitExpired && !costCapped;
+	const answered = !terminalFailure && !strictMCPFailure && !runDeadlineExpired && !costCapped;
 
 	// An --output-schema run reports its yield, never the assistant's prose.
 	let schemaResult: string | undefined;
@@ -836,7 +838,7 @@ async function runPrintModeCore(
 
 	// A turn-fatal exit cannot hold automation for the full normal drain budget. A run
 	// past --max-time skips the drain entirely: its jobs are still live until dispose.
-	if (!strictMCPFailure && !asyncWaitExpired) {
+	if (!strictMCPFailure && !runDeadlineExpired) {
 		// Print mode's drain budget covers a fallback-chain switch; the reviewer's
 		// verdict is the point of a headless advisor run, so wait through recovery,
 		// and wait on `strict` reviewers past the budget like every primary boundary.
@@ -891,6 +893,6 @@ async function runPrintModeCore(
 	// A run without a valid result exits 4, even when a command was refused or persistence failed: the schema
 	// check runs only when no turn failed, no wait expired and strict MCP held, so it outranks only those two.
 	if (schemaFailed) return OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE;
-	if (terminalFailure || durabilityFailure || strictMCPFailure || builtinFailed || asyncWaitExpired) return 1;
+	if (terminalFailure || durabilityFailure || strictMCPFailure || builtinFailed || runDeadlineExpired) return 1;
 	return costCapped ? PRINT_MODE_COST_CAP_EXIT_CODE : 0;
 }

@@ -693,7 +693,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		if (answered.timedOut && named.some(field => fieldError(field, answered.data[field.name!]) !== undefined)) {
 			return {
 				content: [{ type: "text", text: ASK_TIMED_OUT_UNANSWERED }],
-				details: { answers: [], timedOutUnanswered: true },
+				details: { answers: [], timedOut: true },
 			};
 		}
 

@@ -165,6 +165,7 @@ export class SessionStatusLine implements StatusLineModel {
 	readonly #saved: Signal<StatusLineSettings>;
 	readonly #preview = signal<Partial<StatusLineSettings> | undefined>(undefined);
 	readonly #hooks = signal<ReadonlyMap<string, string>>(new Map());
+	readonly #weLinkActive = signal(false);
 	readonly #awaiting = signal(false);
 	readonly #collab = signal<CollabStatus | null>(null);
 	/** The running subagents the agents badge counts. */
@@ -514,6 +515,10 @@ export class SessionStatusLine implements StatusLineModel {
 		if (text === undefined) next.delete(key);
 		else next.set(key, text);
 		this.#hooks.set(next);
+	}
+
+	setWeLinkActive(active: boolean): void {
+		this.#weLinkActive.set(active);
 	}
 
 	setAwaitingAnswer(awaiting: boolean): void {
@@ -884,6 +889,7 @@ export class SessionStatusLine implements StatusLineModel {
 				: {}),
 			...(this.#quota() ? { quota: this.#quota() } : {}),
 			...(taskGoalStatus ? { taskGoalStatus } : {}),
+			...(this.#weLinkActive() ? { weLinkActive: true } : {}),
 			hooks: [...this.#hooks()]
 				.filter(([key]) => key !== TASK_GOAL_HOOK_KEY)
 				.sort(([a], [b]) => a.localeCompare(b))

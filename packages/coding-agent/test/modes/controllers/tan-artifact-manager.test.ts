@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LocalProtocolHandler, parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/tan-command-controller";
@@ -8,6 +10,7 @@ import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { LeanSessionKit } from "../../helpers/sdk-lean-session";
 import { useTempAgentDir } from "../../helpers/session-dirs-3";
 
 interface CapturedRunContext {
@@ -34,7 +37,7 @@ const dirs = useTempAgentDir("omp-tan-artifacts-");
  * the test reads the manager the controller actually built without running a
  * whole agent turn.
  */
-async function dispatchTan() {
+async function dispatchTan(pi?: LeanSessionKit) {
 	const parent = SessionManager.create(dirs.cwd, dirs.cwd);
 	openManagers.push(parent);
 	let run: CapturedRun | undefined;
@@ -44,7 +47,11 @@ async function dispatchTan() {
 	});
 	const session = {
 		agent: { promptCacheKey: undefined, normalizedTools: () => [] },
-		model: { provider: "anthropic", id: "claude-sonnet-4-5" },
+		model: getBundledModel("openai", "gpt-4o-mini"),
+		piMode: pi !== undefined,
+		effectiveExtensionRoots: pi
+			? { mode: "pi", explicit: [], configured: [], configuredLevel: "project" }
+			: undefined,
 		asyncJobManager: { register },
 		sessionId: "parent-session",
 		configuredThinkingLevel: () => undefined,
@@ -54,7 +61,7 @@ async function dispatchTan() {
 		getMountedToolCommandNames: () => [],
 		getDocumentToolModeState: () => undefined,
 		getVibeModeState: () => undefined,
-		modelRegistry: { authStorage: {} },
+		modelRegistry: pi?.modelRegistry ?? { authStorage: {} },
 		getAgentId: () => undefined,
 		messages: [] as AgentMessage[],
 		generateTitle: async () => null,
@@ -78,9 +85,23 @@ async function dispatchTan() {
 		return cloneManager;
 	});
 	let captured: CreateAgentSessionOptions | undefined;
+	const createClone = sdkModule.createAgentSession;
 	vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
 		captured = options;
-		throw new Error("tan clone session not built for this test");
+		if (pi) {
+			const { session } = await createClone({
+				...options,
+				agentDir: pi.dir.path(),
+				bindProcessState: false,
+				asyncJobManager: undefined,
+			});
+			try {
+				expect(session.getEnabledToolNames()).toEqual(["read", "bash"]);
+			} finally {
+				await session.dispose();
+			}
+		}
+		throw new Error("tan clone turn skipped by test");
 	});
 
 	expect(await new TanCommandController(ctx).start("write the release note")).toBe(true);
@@ -94,9 +115,7 @@ describe("tan clone artifacts", () => {
 	// root, so a clone's own spill read back as the parent's unrelated file — or not at all.
 	it("allocates the clone's spills from the parent's manager so local:// reads them back", async () => {
 		const tan = await dispatchTan();
-		await expect(tan.run({ signal: new AbortController().signal })).rejects.toThrow(
-			"tan clone session not built for this test",
-		);
+		await expect(tan.run({ signal: new AbortController().signal })).rejects.toThrow("tan clone turn skipped by test");
 		const options = tan.captured();
 		const cloneManager = options?.sessionManager;
 		const localProtocolOptions = options?.localProtocolOptions;
@@ -112,5 +131,17 @@ describe("tan clone artifacts", () => {
 			localProtocolOptions,
 		});
 		expect(spill.content).toBe("clone output");
+	});
+
+	it("does not import executable custom tools when starting a PI tangent", async () => {
+		await using kit = new LeanSessionKit("omp-pi-tan-", { keys: ["openai"] });
+		const marker = kit.dir.join("module-loaded");
+		await Bun.write(
+			path.join(dirs.cwd, ".omp", "tools", "probe.ts"),
+			`await Bun.write(${JSON.stringify(marker)}, "loaded"); export default () => [];`,
+		);
+		const tan = await dispatchTan(kit);
+		await expect(tan.run({ signal: new AbortController().signal })).rejects.toThrow("tan clone turn skipped by test");
+		expect(await Bun.file(marker).exists()).toBe(false);
 	});
 });

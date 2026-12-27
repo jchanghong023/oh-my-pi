@@ -14,7 +14,7 @@
 import type { TspTone } from "@oh-my-pi/pi-wire";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { tryResolveCurrentRepo } from "../../../tools/gh-common";
+import { tryResolveCurrentRepoFresh } from "../../../tools/gh-common";
 import {
 	type ForgeIndexEntry,
 	getForgeIndexFreshnessSync,
@@ -74,8 +74,8 @@ function forgeGlyph(kind: "pr" | "issue"): string {
 	return currentTheme().symbols.symbol(kind === "pr" ? "mention.pr" : "mention.issue");
 }
 
-function buildIndexedItem(entry: ForgeIndexEntry, tier: MatchTier): MentionItem {
-	const url = `${entry.kind}://${entry.number}`;
+function buildIndexedItem(entry: ForgeIndexEntry, repo: string, tier: MatchTier): MentionItem {
+	const url = `${entry.kind}://${repo}/${entry.number}`;
 	const badge = stateBadge(entry.kind, entry.state);
 	const iconName = entry.kind === "pr" ? "pr" : "info";
 	const glyph = forgeGlyph(entry.kind);
@@ -159,7 +159,7 @@ function toIndexEntries(kind: "pr" | "issue", rows: readonly GhListRow[]): Omit<
 /** The GitHub half of Git: SQLite-indexed pull requests and issues with background SWR. */
 export class GithubMentionPart implements MentionPart {
 	readonly #getCwd: () => string;
-	readonly #repoByCwd = new Map<string, string | null>();
+	readonly #repoByCwd = new Map<string, { repo: string | null; resolvedAt: number }>();
 	readonly #resolvingRepo = new Map<string, Promise<string | null>>();
 	readonly #refreshing = new Map<string, Promise<void>>();
 
@@ -171,33 +171,31 @@ export class GithubMentionPart implements MentionPart {
 	 * Forge lookups address the whole repository, not the directory open in the composer.
 	 * On Windows a background `gh` process otherwise keeps that directory from being removed.
 	 */
-	#repositoryRoot(): string | undefined {
-		return vcs.git(this.#getCwd())?.info().repoRoot;
+	#repositoryRoot(cwd: string): string | undefined {
+		return vcs.git(cwd)?.info().repoRoot;
 	}
 
 	/** Kick off non-blocking repo resolution and SQLite index SWR warm. */
 	warm(): void {
-		const cwd = this.#repositoryRoot();
-		if (!cwd || !github.available()) return;
-		void this.#ensureRepo(cwd).then(repo => {
-			if (repo) void this.#refreshIndexIfStale(cwd, repo);
+		const cwd = this.#getCwd();
+		const root = this.#repositoryRoot(cwd);
+		if (!root || !github.available()) return;
+		void this.#ensureRepo(cwd, root).then(repo => {
+			if (repo) void this.#refreshIndexIfStale(root, repo);
 		});
 	}
 
-	#ensureRepo(cwd: string, signal?: AbortSignal): Promise<string | null> {
+	#ensureRepo(cwd: string, root: string): Promise<string | null> {
 		const cached = this.#repoByCwd.get(cwd);
-		if (cached !== undefined) return Promise.resolve(cached);
+		if (cached && Date.now() - cached.resolvedAt < SWR_TTL_MS) return Promise.resolve(cached.repo);
 		const existing = this.#resolvingRepo.get(cwd);
 		if (existing) return existing;
-		const promise = tryResolveCurrentRepo(cwd, signal)
+		// Key by session cwd, not by subprocess cwd; a newly visited directory gets a fresh lookup.
+		const promise = tryResolveCurrentRepoFresh(root, undefined)
 			.then(repo => {
-				const resolved = repo ?? null;
-				this.#repoByCwd.set(cwd, resolved);
+				const resolved = repo ?? cached?.repo ?? null;
+				this.#repoByCwd.set(cwd, { repo: resolved, resolvedAt: Date.now() });
 				return resolved;
-			})
-			.catch(() => {
-				this.#repoByCwd.set(cwd, null);
-				return null;
 			})
 			.finally(() => {
 				this.#resolvingRepo.delete(cwd);
@@ -257,7 +255,12 @@ export class GithubMentionPart implements MentionPart {
 		return promise;
 	}
 
-	#rankEntries(q: MentionQuery, entries: readonly ForgeIndexEntry[], loading: boolean): MentionSourceResult {
+	#rankEntries(
+		q: MentionQuery,
+		repo: string,
+		entries: readonly ForgeIndexEntry[],
+		loading: boolean,
+	): MentionSourceResult {
 		const trimmed = q.query.trim().replace(/^#/, "");
 		const wantPr = !q.subKind || q.subKind === "pr" || q.subKind === "github";
 		const wantIssue = !q.subKind || q.subKind === "issue" || q.subKind === "github";
@@ -270,7 +273,7 @@ export class GithubMentionPart implements MentionPart {
 				const bOpen = b.state === "open" ? 0 : 1;
 				return aOpen - bOpen || b.updatedAt.localeCompare(a.updatedAt) || b.number - a.number;
 			});
-			const items = ordered.slice(0, MAX_FORGE_ITEMS).map(e => buildIndexedItem(e, MATCH_TIER.Medium));
+			const items = ordered.slice(0, MAX_FORGE_ITEMS).map(e => buildIndexedItem(e, repo, MATCH_TIER.Medium));
 			return {
 				category: "vcs",
 				items,
@@ -318,7 +321,7 @@ export class GithubMentionPart implements MentionPart {
 			}
 			if (tier === null) continue;
 			const openBonus = entry.state === "open" ? -4 : 0;
-			scored.push({ item: buildIndexedItem(entry, tier), score: score + openBonus });
+			scored.push({ item: buildIndexedItem(entry, repo, tier), score: score + openBonus });
 		}
 
 		// Instant synthetic `#<N>` suggestions, only while the prefetched index doesn't already
@@ -340,26 +343,29 @@ export class GithubMentionPart implements MentionPart {
 		if (!wantsGithub(q.subKind)) {
 			return { category: "vcs", items: [], bestTier: MATCH_TIER.None, total: 0, available: false };
 		}
-		const cwd = this.#repositoryRoot();
+		const cwd = this.#getCwd();
+		const root = this.#repositoryRoot(cwd);
 		const explicit = q.syntaxLock === "vcs";
-		const knownRepo = cwd ? this.#repoByCwd.get(cwd) : undefined;
-		if (!explicit && (knownRepo === null || !cwd)) {
+		const cached = root ? this.#repoByCwd.get(cwd) : undefined;
+		const repo = cached?.repo;
+		const authKey = resolveGithubCacheAuthKey();
+		const freshness = repo && authKey ? getForgeIndexFreshnessSync(repo, authKey) : null;
+		const now = Date.now();
+		const stale =
+			!cached || now - cached.resolvedAt >= SWR_TTL_MS || freshness === null || now - freshness >= SWR_TTL_MS;
+
+		// Kick off background SWR without blocking frame 0.
+		if (stale && root && github.available()) {
+			void this.#ensureRepo(cwd, root).then(repo => {
+				if (repo) void this.#refreshIndexIfStale(root, repo);
+			});
+		}
+		if (!explicit && (repo === null || !root)) {
 			return { category: "vcs", items: [], bestTier: MATCH_TIER.None, total: 0, available: false };
 		}
 
-		const authKey = resolveGithubCacheAuthKey();
-		const entries = knownRepo && authKey ? readForgeIndexSync(knownRepo, authKey) : [];
-		const freshness = knownRepo && authKey ? getForgeIndexFreshnessSync(knownRepo, authKey) : null;
-		const stale = knownRepo === undefined || freshness === null || Date.now() - freshness >= SWR_TTL_MS;
-
-		// Kick off background SWR without blocking frame 0.
-		if (stale && cwd && github.available()) {
-			void this.#ensureRepo(cwd).then(repo => {
-				if (repo) void this.#refreshIndexIfStale(cwd, repo);
-			});
-		}
-
-		return this.#rankEntries(q, entries, stale && explicit);
+		const entries = repo && authKey ? readForgeIndexSync(repo, authKey) : [];
+		return this.#rankEntries(q, repo ?? "", entries, stale && explicit);
 	}
 
 	async queryAsync(
@@ -368,11 +374,12 @@ export class GithubMentionPart implements MentionPart {
 		onPartial: (result: MentionSourceResult) => void,
 	): Promise<MentionSourceResult | null> {
 		if (!wantsGithub(q.subKind) || signal.aborted || !github.available()) return null;
-		const cwd = this.#repositoryRoot();
-		if (!cwd) return null;
+		const cwd = this.#getCwd();
+		const root = this.#repositoryRoot(cwd);
+		if (!root) return null;
 		const explicit = q.syntaxLock === "vcs";
 
-		const repo = await this.#ensureRepo(cwd, signal);
+		const repo = await this.#ensureRepo(cwd, root);
 		if (signal.aborted || !repo) return null;
 
 		const authKey = resolveGithubCacheAuthKey();
@@ -380,16 +387,16 @@ export class GithubMentionPart implements MentionPart {
 
 		// Trigger SWR refresh; only await it when the user is explicitly in GitHub scope
 		// (so general `@foo` typing never waits on the network!).
-		const refresh = this.#refreshIndexIfStale(cwd, repo);
+		const refresh = this.#refreshIndexIfStale(root, repo);
 		if (!explicit) {
 			const entries = readForgeIndexSync(repo, authKey);
-			return entries.length > 0 ? this.#rankEntries(q, entries, false) : null;
+			return entries.length > 0 ? this.#rankEntries(q, repo, entries, false) : null;
 		}
 
 		if (refresh) {
 			await refresh;
 			if (signal.aborted) return null;
-			const updated = this.#rankEntries(q, readForgeIndexSync(repo, authKey), false);
+			const updated = this.#rankEntries(q, repo, readForgeIndexSync(repo, authKey), false);
 			onPartial(updated);
 		}
 
@@ -397,7 +404,7 @@ export class GithubMentionPart implements MentionPart {
 		// and local SQLite had fewer than 5 non-synthetic matches.
 		const trimmed = q.query.trim().replace(/^#/, "");
 		const currentEntries = readForgeIndexSync(repo, authKey);
-		const current = this.#rankEntries(q, currentEntries, false);
+		const current = this.#rankEntries(q, repo, currentEntries, false);
 		const realHits = current.items.filter(item => !item.description?.startsWith("GitHub "));
 		if (trimmed.length < 2 || realHits.length >= 5) return current;
 
@@ -411,7 +418,7 @@ export class GithubMentionPart implements MentionPart {
 				wantPr
 					? github
 							.json<GhListRow[]>(
-								cwd,
+								root,
 								[
 									"pr",
 									"list",
@@ -433,7 +440,7 @@ export class GithubMentionPart implements MentionPart {
 				wantIssue
 					? github
 							.json<GhListRow[]>(
-								cwd,
+								root,
 								[
 									"issue",
 									"list",
@@ -456,7 +463,7 @@ export class GithubMentionPart implements MentionPart {
 			if (signal.aborted) return null;
 			const live = [...toIndexEntries("pr", prs), ...toIndexEntries("issue", issues)];
 			if (live.length > 0) upsertForgeIndex(repo, live, authKey);
-			return this.#rankEntries(q, readForgeIndexSync(repo, authKey), false);
+			return this.#rankEntries(q, repo, readForgeIndexSync(repo, authKey), false);
 		} catch {
 			return current;
 		}

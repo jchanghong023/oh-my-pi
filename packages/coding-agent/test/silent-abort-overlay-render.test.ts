@@ -32,7 +32,7 @@ afterEach(() => {
 });
 
 /** Render the hub transcript of a JSONL session holding the user turn `prompt` and `assistant`. */
-function renderTranscript(assistant: Partial<AssistantMessage>, prompt = "hello"): string {
+function renderTranscript(assistant: Partial<AssistantMessage>, prompt = "hello", beforeReply: object[] = []): string {
 	const timestamp = new Date().toISOString();
 	const sessionFile = path.join(tmpDir, "session.jsonl");
 	const entries = [
@@ -44,10 +44,11 @@ function renderTranscript(assistant: Partial<AssistantMessage>, prompt = "hello"
 			timestamp,
 			message: { role: "user", content: prompt, timestamp: Date.now() },
 		},
+		...beforeReply,
 		{
 			type: "message",
 			id: "a",
-			parentId: "u",
+			parentId: beforeReply.length ? "result" : "u",
 			timestamp,
 			message: { ...createAssistantMessage(""), content: [], ...assistant },
 		},
@@ -104,6 +105,61 @@ it.each([
 	const text = renderTranscript(assistant);
 	expect(text).not.toContain(SILENT_ABORT_MARKER);
 	expect(text).not.toContain("Error:");
+});
+
+it.each([true, false])("shows the assignment and submitted answer in Hub history (complete: %s)", complete => {
+	const timestamp = new Date().toISOString();
+	const data = "FIRST FINDING\nSECOND FINDING\nTHIRD FINDING\nFOURTH FINDING\nLAST FINDING";
+	const entries = [
+		{
+			type: "session_init",
+			id: "init",
+			parentId: null,
+			timestamp,
+			systemPrompt: ["INTERNAL SYSTEM PROMPT"],
+			context: "SHARED REQUIREMENT",
+			task: "INDIVIDUAL ASSIGNMENT",
+			tools: ["yield"],
+		},
+		{
+			type: "message",
+			id: "call",
+			parentId: "u",
+			timestamp,
+			message: {
+				...createAssistantMessage(""),
+				stopReason: "toolUse",
+				content: [{ type: "toolCall", id: "submit", name: "yield", arguments: { key: 1, data } }],
+			},
+		},
+		{
+			type: "message",
+			id: "result",
+			parentId: "call",
+			timestamp,
+			message: {
+				role: "toolResult",
+				toolName: "yield",
+				toolCallId: "submit",
+				content: [{ type: "text", text: "Item 1 submitted." }],
+				details: { status: "success", type: ["item1"], data, complete },
+				isError: false,
+				timestamp: Date.now(),
+			},
+		},
+	];
+	const shown = stripEscapes(
+		renderTranscript(
+			{ stopReason: "aborted", errorMessage: "Request was aborted" },
+			"INDIVIDUAL ASSIGNMENT",
+			entries,
+		),
+	);
+	expect(shown).toMatch(/SHARED REQUIREMENT[\s\S]+INDIVIDUAL ASSIGNMENT/);
+	expect(shown).not.toContain("INTERNAL SYSTEM PROMPT");
+	expect(shown).toContain("LAST FINDING");
+	expect(shown.match(/FIRST FINDING/g)).toHaveLength(1);
+	expect(shown.includes("Operation aborted")).toBe(!complete);
 });
 
 it("renders a real error with an Error: line", () => {

@@ -214,7 +214,7 @@ describe("AskTool form dialog", () => {
 			'<form><input name="transport" required></form>',
 		);
 		expect(text(result)).toContain("no answer was given");
-		expect(result.details).toEqual({ answers: [], timedOutUnanswered: true });
+		expect(result.details).toEqual({ answers: [], timedOut: true });
 	});
 
 	it("aborts the turn when the user cancels the form", async () => {

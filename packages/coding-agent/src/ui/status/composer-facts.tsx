@@ -232,6 +232,9 @@ export function composerFacts(props: {
 					out.push({ key: `hook-${index}`, role: "omp.composer.fact", priority: 0, spans: dim([{ t: text }]) });
 			});
 		}
+		if (state.weLinkActive) {
+			out.push({ key: "welink", role: "omp.composer.fact", priority: ids.length + 1, spans: [{ t: "WeLink" }] });
+		}
 		if (state.taskGoalStatus) {
 			const text = sanitizeStatusText(state.taskGoalStatus);
 			if (text) out.push({ key: "task_goal", role: "omp.composer.fact", priority: 0, spans: dim([{ t: text }]) });
@@ -437,11 +440,13 @@ export function StatusBarPreview(props: {
 				{segs}
 			</status>
 		);
-		if (!(props.settings().showHookStatus ?? true) || state.hooks.length === 0) return bar;
+		const hooks = (props.settings().showHookStatus ?? true) ? state.hooks : [];
+		if (!state.weLinkActive && hooks.length === 0) return bar;
 		return (
 			<col role="omp.status.panel">
 				{bar}
-				{state.hooks.map((status, index) => (
+				{state.weLinkActive && <text key="welink" role="omp.status.welink" text="WeLink" wrap="none" />}
+				{hooks.map((status, index) => (
 					<text key={`hook-${index}`} role="omp.status.hook" text={sanitizeStatusText(status)} wrap="none" />
 				))}
 			</col>

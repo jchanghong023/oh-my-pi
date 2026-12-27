@@ -100,6 +100,7 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts, com
 		});
 	}
 	const rightCount = badges.length + right.length;
+	const narrow = compactColumns !== undefined && compactColumns < 120;
 	const out: StatusSeg[] = [];
 	// The draft's mode takes the brand's place (`pi`); without the brand it leads the bar and drops last.
 	if (
@@ -116,11 +117,13 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts, com
 			key: id,
 			side: "left",
 			priority:
-				id === "subagents" && compactColumns !== undefined && compactColumns < 120
+				narrow && (id === "subagents" || id === "collab" || id === "stream")
 					? 1
-					: elastic
-						? rightCount + left.length + 2
-						: rightCount + 1 + (left.length - index),
+					: narrow && id === "git"
+						? 1.5 // An overlong branch yields before context and elapsed time.
+						: elastic
+							? rightCount + left.length + 2
+							: rightCount + 1 + (left.length - index),
 			...(elastic ? { min: ELASTIC_MIN } : {}),
 			...view,
 		});
@@ -263,7 +266,9 @@ export function createStatusLine(props: StatusLineProps): {
 					...options,
 					model: {
 						...model,
-						...(width < 60 && model?.showThinkingLevel === undefined ? { showThinkingLevel: false } : {}),
+						...(width < 60 && !settings.compactThinkingLevel && model?.showThinkingLevel === undefined
+							? { showThinkingLevel: false }
+							: {}),
 						maxLength:
 							model?.maxLength ??
 							(model?.display === undefined && model?.showProvider === undefined
@@ -382,6 +387,9 @@ export function createStatusLine(props: StatusLineProps): {
 					}}
 				</For>
 			</status>
+			<Show when={() => props.facts().weLinkActive}>
+				<text key="welink" role="omp.status.welink" text="WeLink" wrap="none" />
+			</Show>
 			<Index each={hooks}>
 				{(status, index) => (
 					<text

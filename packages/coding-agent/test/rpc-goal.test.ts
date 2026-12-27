@@ -107,7 +107,7 @@ describe("RPC goal command", () => {
 
 	async function start(options: {
 		continuation: boolean;
-		script?: "complete" | "idle" | "slow" | "slow-idle";
+		script?: "complete" | "idle" | "slow" | "slow-idle" | "switch-ask";
 		plan?: boolean;
 		persist?: boolean;
 		restrict?: boolean;
@@ -134,6 +134,23 @@ describe("RPC goal command", () => {
 		await client.start();
 		return client;
 	}
+
+	test("a session_switch hook's first RPC UI request uses the saved goal's ask policy", async () => {
+		const rpc = await start({ continuation: false, script: "switch-ask", persist: true });
+		const cwd = await fs.realpath(directory!);
+		for (const origin of ["goal-autopilot", undefined] as const) {
+			const target = SessionManager.create(cwd, cwd);
+			if (origin) target.appendModeChange("goal", { goal: { ...goalState("Publish the release").goal, origin } });
+			target.appendMessage({ role: "user", content: "Saved work", timestamp: 1 });
+			await target.ensureOnDisk();
+			await target.flush();
+			await target.close();
+			const sessionPath = target.getSessionFile()!;
+			expect(await rpc.switchSession({ sessionPath })).toEqual({ cancelled: false });
+			const reply = (await rpc.getMessages()).findLast(message => message.role === "assistant");
+			expect(reply?.content).toContainEqual({ type: "text", text: origin ? "Ask is hidden." : "Ask is available." });
+		}
+	}, 30_000);
 
 	/** Resolves once an event matching `match` arrives; dispose to unsubscribe. */
 	function nextEvent(rpc: RpcClient, match: (event: { type: string; message?: { role?: string } }) => boolean) {

@@ -6,6 +6,7 @@ export const STATUS_LINE_PRESETS: Record<StatusLinePreset, PresetDef> = {
 	default: {
 		leftSegments: [
 			"pi",
+			"vim",
 			"model",
 			"mode",
 			"collab",

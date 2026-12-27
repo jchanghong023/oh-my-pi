@@ -15,6 +15,7 @@ try {
  * lightweight CLI runner from pi-utils.
  */
 import * as fs from "node:fs";
+import * as path from "node:path";
 import type * as WorkerThreads from "node:worker_threads";
 import type { MessagePort } from "node:worker_threads";
 import type { CliConfig, CommandMetadata } from "@oh-my-pi/pi-utils/cli";
@@ -26,6 +27,7 @@ import {
 	MIN_BUN_VERSION,
 	profileOwningPath,
 	resolveProfileEnv,
+	resolveProjectDir,
 	setProfile,
 	VERSION,
 } from "@oh-my-pi/pi-utils/dirs";
@@ -45,6 +47,7 @@ import { isNativeShell, runNativeShell } from "./cli/native-shell";
 import { isSessionPathArg } from "./cli/flag-tables";
 import { extractProfileFlags } from "./cli/profile-bootstrap";
 import { scanPrepaintArgv } from "./cli/prepaint";
+import { CliUsageError as LaunchUsageError } from "./cli/usage-error";
 import {
 	COMPUTER_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
@@ -496,7 +499,11 @@ export async function runCli(argv: string[]): Promise<void> {
 		// credentials live there (#22120). An ID prefix names no file and picks nothing.
 		const owner =
 			extracted.resume !== undefined && isSessionPathArg(extracted.resume)
-				? profileOwningPath(extracted.resume)
+				? profileOwningPath(
+						extracted.cwd && !path.isAbsolute(extracted.resume)
+							? path.resolve(resolveProjectDir(extracted.cwd), extracted.resume)
+							: extracted.resume,
+					)
 				: undefined;
 		if (extracted.profile !== undefined) {
 			const requested = resolveCliProfile(extracted.profile);
@@ -649,6 +656,7 @@ export async function runCli(argv: string[]): Promise<void> {
 					name === "launch" ||
 					name === "join" ||
 					name === "acp" ||
+					name === "config" ||
 					(name === "setup" && resolved.argv.length === 1)
 				) {
 					return;
@@ -689,5 +697,12 @@ if (isProcessEntry || !Bun.isMainThread) {
 	postmortem.registerStdioDisconnectHandling();
 	const entry = runCli(process.argv.slice(2));
 	postmortem.reportUnsettledEntry(entry, () => runningCommand);
-	void entry.catch(postmortem.fatal);
+	void entry.catch(error =>
+		postmortem.fatal(
+			error,
+			runningCommand === "launch" && error instanceof LaunchUsageError
+				? { exitCode: 2, hint: `Run \`${APP_NAME} --help\` for available flags.` }
+				: undefined,
+		),
+	);
 }

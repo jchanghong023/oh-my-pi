@@ -375,6 +375,51 @@ describe("Enter while a file attachment is loading", () => {
 		}
 	});
 
+	it("submits the same video file the paste preview used after the source is overwritten", async () => {
+		using dir = TempDir.createSync("omp-paste-video-copy-");
+		const path = join(dir.path(), "clip.mp4");
+		await Bun.write(path, "original video bytes");
+		const { ctx, term, enter } = setup();
+		vi.spyOn(ctx.sessionManager, "getArtifactsDir").mockReturnValue(join(dir.path(), "artifacts"));
+		vi.spyOn(video, "probeVideo").mockResolvedValue({
+			durationSec: 3,
+			videoCodec: "h264",
+			audioCodec: undefined,
+			width: 320,
+			height: 180,
+			fps: 30,
+			formatName: "mp4",
+		});
+		const previewPath = Promise.withResolvers<string>();
+		vi.spyOn(video, "buildVideoContactSheetPng").mockImplementation(async input => {
+			previewPath.resolve(input);
+			return { png: { data: PNG_1X1.toString("base64"), mimeType: "image/png" }, thumbs: 1, cols: 1, rows: 1 };
+		});
+		const sent = Promise.withResolvers<{
+			keptPath: string | undefined;
+			link: string | undefined;
+		}>();
+		ctx.composer.onSubmit = () => {
+			sent.resolve({
+				keptPath: imageAttachmentSource(ctx.composer.pendingImages[0]!)?.keptPath,
+				link: ctx.composer.pendingImageLinks[0],
+			});
+		};
+		try {
+			term.paste(pathToFileURL(path).href);
+			const preview = await previewPath.promise;
+			await ctx.composer.whenAttached();
+			await Bun.write(path, "replacement video bytes");
+			enter(false);
+			const submitted = await sent.promise;
+			expect(submitted.keptPath).toBe(`local://${preview.slice(preview.lastIndexOf("attached-video-"))}`);
+			expect(submitted.link).toBe(preview);
+			expect(await Bun.file(preview).text()).toBe("original video bytes");
+		} finally {
+			term.dispose();
+		}
+	});
+
 	it("includes a failed video's path in the waiting submission, not the next draft", async () => {
 		using dir = TempDir.createSync("omp-paste-video-");
 		const path = join(dir.path(), "broken.mp4");

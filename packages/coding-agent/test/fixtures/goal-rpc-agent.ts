@@ -57,6 +57,7 @@ const heldJob = Promise.withResolvers<string>();
 const slowTurnStalled = Promise.withResolvers<void>();
 let hookTurnArmed = false;
 let hookStallPending = false;
+const inspectSwitchAsk = Bun.env.GOAL_RPC_SCRIPT === "switch-ask";
 const hookRelease = Promise.withResolvers<void>();
 const skillPath = path.join(cwd, "goaltest-skill", "SKILL.md");
 await Bun.write(skillPath, "---\nname: goaltest\ndescription: goaltest skill\n---\n\ngoaltest skill body\n");
@@ -69,6 +70,7 @@ const { session } = await createAgentSession({
 	authStorage,
 	modelRegistry,
 	settings,
+	...(inspectSwitchAsk ? { hasUI: true } : {}),
 	model: getBundledModel("anthropic", "claude-sonnet-4-5"),
 	disableExtensionDiscovery: true,
 	skills: [
@@ -193,6 +195,7 @@ const { session } = await createAgentSession({
 				},
 			});
 			pi.on("session_switch", async () => {
+				if (inspectSwitchAsk) await pi.sendUserMessage("Inspect the tools after switching.");
 				if (!hookTurnArmed) return;
 				hookTurnArmed = false;
 				hookStallPending = true;
@@ -214,6 +217,11 @@ const turns: MockResponse[] =
 let slowTurnPending = Bun.env.GOAL_RPC_SCRIPT === "slow" || Bun.env.GOAL_RPC_SCRIPT === "slow-idle";
 const mock = createMockModel({
 	handler: async (context, options) => {
+		if (inspectSwitchAsk) {
+			return {
+				content: [context.tools?.some(tool => tool.name === "ask") ? "Ask is available." : "Ask is hidden."],
+			};
+		}
 		if (hookStallPending && JSON.stringify(context.messages.at(-1) ?? null).includes("goaltest hook turn")) {
 			hookStallPending = false;
 			const held = Promise.withResolvers<void>();

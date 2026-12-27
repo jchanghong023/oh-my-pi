@@ -536,7 +536,7 @@ export class BtwController {
 
 	/** The topic's latest answer is ready to send, and no branch or session move would race the new main-session turn. */
 	#canSend(record: BtwHistoryRecord): boolean {
-		return !this.#busy() && this.#injects.get(getBtwTurnKey(record)) === "ready";
+		return !this.ctx.yellowChat?.on && !this.#busy() && this.#injects.get(getBtwTurnKey(record)) === "ready";
 	}
 
 	/** How a turn's `<inject>` block shows in history/cards: sent, pending on the latest turn, or plain text. */
@@ -1281,6 +1281,7 @@ export class BtwController {
 	/** Whether "Steer with this" may send the topic's conversation now: answered, settled, its latest turn not sent yet. */
 	#canSteer(record: BtwHistoryRecord): boolean {
 		return (
+			!this.ctx.yellowChat?.on &&
 			!this.#busy() &&
 			!this.ctx.focusedAgentId &&
 			!this.ctx.collabGuest &&

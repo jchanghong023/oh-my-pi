@@ -4,6 +4,7 @@
 
 import { Command } from "@oh-my-pi/pi-utils/cli";
 import * as logger from "@oh-my-pi/pi-utils/logger";
+import { setStartupPhase } from "@oh-my-pi/pi-utils/postmortem";
 import { type Args as ParsedArgs, parseArgs, reportCliUsageError } from "../cli/args";
 import { prepareAcpTerminalAuthArgs } from "../modes/acp/terminal-auth";
 import { launchHelp } from "./launch-help";
@@ -25,12 +26,14 @@ export default class Index extends Command {
 	static strict = false;
 
 	async run(): Promise<void> {
+		setStartupPhase("parsing launch options");
 		const { args } = prepareAcpTerminalAuthArgs(this.argv);
 		let parsed: ParsedArgs;
 		try {
 			parsed = parseArgs(args);
 		} catch (error) {
-			if (reportCliUsageError(error)) {
+			// Process startup unwinds to postmortem; callers of the embedded CLI keep their usage result.
+			if (!logger.isStarting() && reportCliUsageError(error)) {
 				process.exitCode = 2;
 				return;
 			}
@@ -43,7 +46,7 @@ export default class Index extends Command {
 		} catch (error) {
 			// Usage errors found after startup (e.g. `--tools` checked against the
 			// discovered registry) may leave live handles; exit instead of draining.
-			if (reportCliUsageError(error)) {
+			if (!logger.isStarting() && reportCliUsageError(error)) {
 				process.exit(2);
 			}
 			throw error;

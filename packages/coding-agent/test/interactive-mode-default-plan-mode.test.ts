@@ -8,6 +8,7 @@ import { cfgStartupQuiet } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { resolveExactModelIdentity } from "../src/config/model-resolver";
 import type { CustomTool } from "../src/extensibility/custom-tools/types";
 import { resolveLocalUrlToPath } from "../src/internal-urls";
@@ -31,6 +32,7 @@ const STARTUP = { "plan.defaultOnStartup": true, "compaction.enabled": false };
 
 interface HarnessOptions {
 	settings?: Readonly<Record<string, unknown>>;
+	piMode?: boolean;
 	/** A registered `write`: built-in or extension shadow, inactive unless `-active`. */
 	write?: "builtin" | "builtin-active" | "shadow" | "shadow-active";
 	/** Registered, inactive. */
@@ -87,6 +89,8 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 					},
 				}),
 				settings: Settings.isolated(options.settings),
+				piMode: options.piMode,
+				restrictToolNames: options.piMode,
 				toolRegistry: toolCommands.tools,
 				builtInToolNames,
 				rebuildSystemPrompt: async () => {
@@ -117,6 +121,20 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
 		await mode.handlePlanApproval({ planFilePath, planExists: true, title: "PLAN" });
 	}
+
+	it("keeps a refused PI plan request in the composer without sending it", async () => {
+		await createHarness({ piMode: true, write: "builtin-active" });
+		const draft = "/plan Rewrite the importer";
+		const submit = vi.fn();
+		mode.onInputCallback = submit;
+		const warn = vi.spyOn(mode, "showWarning");
+
+		await executeBuiltinSlashCommand(draft, { ctx: mode, input: { richText: [draft] }, draftDetached: true });
+
+		expect(warn).toHaveBeenCalledWith("Plan mode is unavailable in a --pi session.");
+		expect(mode.composer.text()).toBe(draft);
+		expect(submit).not.toHaveBeenCalled();
+	});
 
 	// `plan-mode-active.md` drafts the plan with `write`. Under `tools.discoveryMode === "all"`
 	// it is registered but hidden, so entry force-activates it (#3165) — only the built-in:

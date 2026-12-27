@@ -6,6 +6,7 @@ import { createPluginSettingsHost } from "@oh-my-pi/pi-coding-agent/extensibilit
 import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { cfgTaskPerCallModelAllow } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { cfgSearxngEndpoint } from "@oh-my-pi/pi-coding-agent/web/settings";
+import { nativeRendering, setNativeRenderingForTest } from "@oh-my-pi/pi-tui";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { SettingsWindow } from "../../src/ui/overlays/settings/settings";
@@ -65,6 +66,24 @@ it("a value saved or reset in the settings panel replaces a session override", a
 	cfgExtendedContext.override(settings, true);
 	host.unset("extendedContext");
 	expect(cfgExtendedContext.get(settings)).toBe(false);
+});
+
+it("the Tern generation-rate setting displays on by default, off when saved, and on after reset", async () => {
+	await Settings.init({ cwd: box.cwd, agentDir: box.agentDir });
+	const wasNative = nativeRendering();
+	try {
+		setNativeRenderingForTest(true);
+		const host = createSettingsHost();
+		expect(host.get("composer.tokenRate")).toBe(true);
+		host.set("composer.tokenRate", false);
+		expect(host.get("composer.tokenRate")).toBe(false);
+		host.unset("composer.tokenRate");
+		expect(host.get("composer.tokenRate")).toBe(true);
+		setNativeRenderingForTest(false);
+		expect(createSettingsHost().get("composer.tokenRate")).toBe(false);
+	} finally {
+		setNativeRenderingForTest(wasNative);
+	}
 });
 
 // A project-supplied list must not be promoted to global through the editor.

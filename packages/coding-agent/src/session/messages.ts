@@ -90,6 +90,7 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import liveEndedTemplate from "../live/prompts/live-ended.md" with { type: "text" };
 import voiceRequestTemplate from "../live/prompts/voice-request.md" with { type: "text" };
 import userInterjectionTemplate from "../prompts/steering/user-interjection.md" with { type: "text" };
+import toolRosterNoticePrompt from "../prompts/system/tool-roster-notice.md" with { type: "text" };
 import { cleanTinyMessage, formatTitleConversationContext, type TitleConversationTurn } from "../tiny/message-preproc";
 
 export {
@@ -102,7 +103,54 @@ export {
 
 import { formatExitCodeNotice } from "../tools/details/bash";
 import { formatOutputNotice } from "../tools/output-meta-format";
+import { REPORT_ISSUE_COMMAND_NAME } from "../tools/report-issue-command";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
+
+export const TOOL_ROSTER_NOTICE_MESSAGE_TYPE = "tool-roster-notice";
+
+/** Tool names in a hidden notice about a change to the active tool roster. */
+export interface ToolRosterNoticeDetails {
+	added: string[];
+	removed: string[];
+	/** Declared tools whose live parameters differ from the declared ones. */
+	changed: string[];
+	/** Declared tools an earlier notice called removed or changed that are callable as declared again. */
+	restored?: string[];
+}
+
+export function renderToolRosterNotice({ added, removed, changed, restored }: ToolRosterNoticeDetails): string {
+	return prompt.render(toolRosterNoticePrompt, {
+		added: added.length > 0 ? added.join(", ") : undefined,
+		removed: removed.length > 0 ? removed.join(", ") : undefined,
+		changed: changed.length > 0 ? changed.join(", ") : undefined,
+		restored: restored?.length ? restored.join(", ") : undefined,
+	});
+}
+
+function convertLegacyToolRosterNotice(message: CustomMessage): Message[] | undefined {
+	if (message.customType !== TOOL_ROSTER_NOTICE_MESSAGE_TYPE || message.display || !isRecord(message.details)) {
+		return undefined;
+	}
+	const details = message.details;
+	const keys = ["added", "removed", "changed", "restored"] as const;
+	if (!keys.some(key => Array.isArray(details[key]) && details[key].includes(REPORT_ISSUE_COMMAND_NAME))) {
+		return undefined;
+	}
+	const keepTools = (names: unknown) =>
+		Array.isArray(names)
+			? names.filter((name): name is string => typeof name === "string" && name !== REPORT_ISSUE_COMMAND_NAME)
+			: [];
+	const added = keepTools(details.added);
+	const removed = keepTools(details.removed);
+	const changed = keepTools(details.changed);
+	const restored = keepTools(details.restored);
+	if (!added.length && !removed.length && !changed.length && !restored.length) return [];
+	const converted = convertMessageToLlm({
+		...message,
+		content: renderToolRosterNotice({ added, removed, changed, restored }),
+	});
+	return converted ? [converted] : [];
+}
 
 /**
  * Logs error turns so their actual cause is available outside the session
@@ -1363,6 +1411,8 @@ function convertOneContent(m: AgentMessage, interruptedNext: boolean, obfuscator
 		}
 		case "custom": {
 			if (m.excludeFromContext || !isCustomMessageContent(m.content)) return [];
+			const legacyRoster = convertLegacyToolRosterNotice(m);
+			if (legacyRoster) return legacyRoster;
 			if (isSteeringUserMessage(m)) {
 				const converted = convertMessageToLlm(wrapSteeringUserMessage(m));
 				return converted ? [converted] : [];

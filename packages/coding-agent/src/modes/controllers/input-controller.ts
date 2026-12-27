@@ -16,6 +16,7 @@ import {
 	legacyTextToRichText,
 	numberedChipLabel,
 	obfuscateRichText,
+	richTextFromProviderText,
 	richTextToLlmText,
 	richTextToPlainCopy,
 	shiftAudioAtoms,
@@ -382,6 +383,7 @@ export class InputController {
 			isTerminalLocal: isClipboardTerminalLocal,
 		},
 		private readonly uiHelpers = sharedUiHelpers(ctx),
+		private readonly onInputDispatchIdle?: () => void,
 	) {}
 
 	/** Resolve the current tiny role at use time so project/session reloads cannot leave a stale model. */
@@ -413,7 +415,7 @@ export class InputController {
 	 * Each submission awaits the previous one's, so queue placement follows submission order.
 	 */
 	#submissionHookOrder: Promise<void> = Promise.resolve();
-	/** Submissions (Enter or the follow-up key) the session has not admitted yet and that still dispatch locally. */
+	/** Input still dispatching locally, including an external editor holding the composer. */
 	readonly #submissionDispatches = new Set<Promise<void>>();
 
 	get hasSubmissionDispatches(): boolean {
@@ -752,7 +754,10 @@ export class InputController {
 		commandName: string | undefined,
 		richText: readonly RichTextPart[] | undefined,
 		runtime: Omit<Parameters<typeof executeBuiltinSlashCommand>[1], "ctx">,
-	): Promise<{ remaining: string; loopNCycle?: InteractiveModeContext["loopNCycle"] } | undefined> {
+	): Promise<
+		| { remaining: string; richText?: readonly RichTextPart[]; loopNCycle?: InteractiveModeContext["loopNCycle"] }
+		| undefined
+	> {
 		const execution = executeBuiltinSlashCommand(text, { ...runtime, ctx: this.ctx });
 		// The handler starts the cycle synchronously; its result crosses an await.
 		const startedCycle = commandName === "loopn" ? this.ctx.loopNCycle : undefined;
@@ -763,9 +768,24 @@ export class InputController {
 		if (remaining === undefined) return undefined;
 		if (commandName === "loopn" && typeof slashResult === "string") {
 			if (!startedCycle || startedCycle !== this.ctx.loopNCycle) return undefined;
-			return { remaining, loopNCycle: startedCycle };
+			// Parsed arguments need not be a suffix of the draft, even when their plain text happens to match.
+			return {
+				remaining,
+				loopNCycle: startedCycle,
+				richText: richText
+					? flattenRichText(richTextFromProviderText(remaining, this.ctx.session.obfuscator, undefined, true))
+					: undefined,
+			};
 		}
-		return { remaining };
+		return {
+			remaining,
+			richText:
+				remaining === text
+					? richText
+					: text.endsWith(remaining)
+						? stripDraftPrefix(richText, text.length - remaining.length)
+						: undefined,
+		};
 	}
 
 	/** Whether the composer's field holds keyboard focus. */
@@ -916,7 +936,7 @@ export class InputController {
 			return true;
 		}
 		if (km.matches(key, "app.thinking.cycle")) {
-			if (km.matches(key, "tui.input.tab") && this.ctx.composer.completing()) return false;
+			if (this.ctx.composer.completing()) return false;
 			this.cycleThinkingFromComposer();
 			return true;
 		}
@@ -1365,8 +1385,21 @@ export class InputController {
 			// Playback from the completed response can overlap the next agent
 			// turn. Silence it before interrupting any ongoing main-turn work.
 			vocalizer.clear();
+			if (!this.ctx.focusedAgentId && this.ctx.loopNActive) this.ctx.pauseLoop();
 			this.ctx.lastEscapeTime = 0;
 			return;
+		}
+
+		if (this.ctx.focusedAgentId) {
+			// Esc never interrupts the focused agent's turn: clear typed text,
+			// else return the view to the main session. Interrupt via empty
+			// steer-flush submit if needed.
+			if (this.ctx.composer.text().trim()) {
+				this.ctx.composer.setText("");
+			} else {
+				void this.ctx.unfocusSession();
+			}
+			return; // double-escape backtrack (/tree, /branch) stays main-only
 		}
 
 		// A merely enabled or already-paused loop must not swallow Esc from an idle task goal:
@@ -1379,10 +1412,12 @@ export class InputController {
 			// a checking task goal, so stop it alongside the loop.
 			const pause = (): void => {
 				const streaming = this.ctx.session.isStreaming;
+				this.ctx.pauseLoop();
 				if (streaming) {
 					this.#abortStreamingTurn();
+				} else if (this.ctx.eventController.isAwaitingAsyncWork()) {
+					void this.ctx.eventController.stopAwaitingAsyncWork();
 				}
-				this.ctx.pauseLoop();
 				this.ctx.cancelPendingSubmission();
 				// A setup cancelled before its turn starts emits no `agent_end`: hand the queue back here.
 				this.#restoreYieldCompactionOnStop();
@@ -1391,17 +1426,6 @@ export class InputController {
 			if (this.ctx.session.isStreaming) this.#confirmTurnStop(confirmed, pause);
 			else pause();
 			return;
-		}
-		if (this.ctx.focusedAgentId) {
-			// Esc never interrupts the focused agent's turn: clear typed text,
-			// else return the view to the main session. Interrupt via empty
-			// steer-flush submit if needed.
-			if (this.ctx.composer.text().trim()) {
-				this.ctx.composer.setText("");
-			} else {
-				void this.ctx.unfocusSession();
-			}
-			return; // double-escape backtrack (/tree, /branch) stays main-only
 		}
 		if (this.ctx.collabGuest) {
 			// Guest Esc: ask the host to interrupt its agent; the local replica
@@ -1773,13 +1797,18 @@ export class InputController {
 		};
 	}
 
-	/** A document-mode command and its first task must not run in a different conversation. */
-	#returnStaleDocumentDraft(
+	/** Commands that change the conversation's work must stay with their submission origin. */
+	#returnStaleCommandDraft(
 		origin: TuiSubmissionOrigin,
 		draft: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
 		hookText?: string,
 	): boolean {
-		if (!isDocumentModeCommand(draft.text) && !(hookText && isDocumentModeCommand(hookText))) return false;
+		const taskGoal =
+			parseSlashCommand(draft.text)?.name === "task-goal" ||
+			(hookText !== undefined && parseSlashCommand(hookText)?.name === "task-goal");
+		if (!taskGoal && !isDocumentModeCommand(draft.text) && !(hookText && isDocumentModeCommand(hookText))) {
+			return false;
+		}
 		const { session, focusedAgentId, sessionManager, composer } = this.ctx;
 		if (
 			!origin.dialogSignal.aborted &&
@@ -1791,7 +1820,11 @@ export class InputController {
 		)
 			return false;
 		restoreDetachedDraft(composer, draft.richText ?? draft.text, draft.images, draft.imageLinks);
-		this.ctx.showStatus("Conversation changed: document mode command returned to the editor");
+		this.ctx.showStatus(
+			taskGoal
+				? "Conversation changed: task-goal command returned to the editor"
+				: "Conversation changed: document mode command returned to the editor",
+		);
 		return true;
 	}
 
@@ -1801,7 +1834,7 @@ export class InputController {
 		origin: TuiSubmissionOrigin,
 	): Promise<boolean> {
 		let { text, richText, images, imageLinks } = draft;
-		const isStale = () => this.#returnStaleDocumentDraft(origin, draft, text);
+		const isStale = () => this.#returnStaleCommandDraft(origin, draft, text);
 		if (isStale()) return false;
 		// A startup-deferred extension's input hook must see the first submission.
 		const { session } = this.ctx;
@@ -1834,11 +1867,24 @@ export class InputController {
 
 	/** Consume real goal-queue input locally before input hooks or destination routing. */
 	#runGoalQueueCommand(
-		draft: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
+		draft: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks" | "audios" | "audioLinks">,
 		liveDraft = false,
 	): Promise<string | boolean> | undefined {
 		const { text } = draft;
 		if (!text.startsWith("/goal-queue") || parseSlashCommand(text)?.name !== "goal-queue") return undefined;
+		if (draft.audios?.length) {
+			if (!liveDraft) {
+				this.ctx.composer.insertRichText(
+					draft.richText ?? text,
+					draft.images,
+					draft.imageLinks,
+					draft.audios,
+					draft.audioLinks,
+				);
+			}
+			this.ctx.showWarning("/goal-queue takes text only; remove the attachments to run it");
+			return Promise.resolve(true);
+		}
 		if (liveDraft) this.#clearDraft();
 		return executeBuiltinSlashCommand(text, { ctx: this.ctx, input: draft, draftDetached: true });
 	}
@@ -1846,12 +1892,13 @@ export class InputController {
 	/** No match returns synchronously so Enter can take the attachment slots before replay advances. */
 	#handleWeLink(raw: string, document?: readonly RichTextPart[]): true | Promise<void> | undefined {
 		const { yellowChat, composer, approvalOwnsComposer } = this.ctx;
-		if (!yellowChat || approvalOwnsComposer) return;
+		if (!yellowChat) return;
 		const attached = composer.pendingImages.length > 0 || composer.pendingAudios.length > 0;
 		if (!yellowChat.on && (attached || !raw.trimStart().startsWith("/"))) return;
 		let text = normalizeSubmissionText(raw);
-		const armed = yellowChat.on && document ? this.#takeArmedBareCommand() : undefined;
-		const bare = yellowChat.on && document ? this.#resolveBareSlashCommand(text, raw, attached, armed) : undefined;
+		const interpretBare = yellowChat.on && document && !approvalOwnsComposer;
+		const armed = interpretBare ? this.#takeArmedBareCommand() : undefined;
+		const bare = interpretBare ? this.#resolveBareSlashCommand(text, raw, attached, armed) : undefined;
 		if (bare) text = bare.command;
 		const command = attached ? undefined : parseSlashCommand(text);
 		if (!bare && command?.name === "welink") {
@@ -1860,7 +1907,8 @@ export class InputController {
 			return true;
 		}
 		if (!yellowChat.on) return;
-		if (command && isWeLinkLocalControl(command.name, command.args)) {
+		// The dialog handles explicit approval choices before handing a draft submission here.
+		if (!approvalOwnsComposer && command && isWeLinkLocalControl(command.name, command.args)) {
 			if (bare?.confirm) {
 				this.#confirmBareCommand(raw, text);
 				return true;
@@ -2089,11 +2137,11 @@ export class InputController {
 			this.#submissionHookOrder = hooksDone.promise;
 			try {
 				await earlier;
-				if (!(await this.#prepareSubmissionInput(draft, origin)) || this.#returnStaleDocumentDraft(origin, draft)) {
+				if (!(await this.#prepareSubmissionInput(draft, origin)) || this.#returnStaleCommandDraft(origin, draft)) {
 					return;
 				}
 			} catch (error) {
-				if (this.#returnStaleDocumentDraft(origin, draft)) return;
+				if (this.#returnStaleCommandDraft(origin, draft)) return;
 				throw error;
 			} finally {
 				hooksDone.resolve();
@@ -2135,14 +2183,7 @@ export class InputController {
 						draftDetached,
 					});
 					if (settled === undefined) return;
-					loopNCycle = settled.loopNCycle;
-					const remaining = settled.remaining;
-					if (remaining !== text) {
-						richText = text.endsWith(remaining)
-							? stripDraftPrefix(richText, text.length - remaining.length)
-							: undefined;
-						text = remaining;
-					}
+					({ loopNCycle, remaining: text, richText } = settled);
 				} catch (error) {
 					// Detached mode commands (plan/vibe/goal/guided-goal) rethrow so
 					// this caller — the one that took the draft's images out of the
@@ -2924,14 +2965,7 @@ export class InputController {
 		// left in the queue keep theirs so their delivery echo is still recognized
 		// as local and does not blank the editor the dequeue just restored to.
 		this.ctx.locallySubmittedUserSignatures.delete(`${popped.text}\u0000${popped.images?.length ?? 0}`);
-		// A real /goal-queue invocation never enters the message queue. Preserve a literal
-		// message with that spelling even when it is being merged into an existing draft.
-		const literalGoalQueue =
-			!this.ctx.focusedAgentId && parseSlashCommand(popped.text.trimStart())?.name === "goal-queue";
-		this.#restoreEntriesToEditor([popped], {
-			queued: this.#restoresAsQueued(popped),
-			keepQueuePrefix: literalGoalQueue,
-		});
+		this.#restoreEntriesToEditor([popped], { queued: this.#restoresAsQueued(popped) });
 		this.ctx.showStatus("Restored last queued message to editor", feedback.state);
 	}
 
@@ -2958,7 +2992,7 @@ export class InputController {
 	 * Only the main session owns the separate compaction queue; focused views
 	 * must not restore its messages into a subagent's composer.
 	 */
-	#popLastQueuedMessage(): DequeuedMessage | undefined {
+	#popLastQueuedMessage(): (DequeuedMessage & { literal?: boolean }) | undefined {
 		const yieldCompaction = this.ctx.focusedAgentId ? undefined : this.ctx.yieldCompaction;
 		// Steering pops first, as in `AgentSession.popLastQueuedMessage`. Behind a yield compaction,
 		// the session's follow-ups are older than it: the follow-ups it holds go next, then the request.
@@ -2977,6 +3011,7 @@ export class InputController {
 				text: last.text,
 				richText: last.richText,
 				images: last.images,
+				literal: last.literal,
 				queue: last.mode === "steer" ? "steering" : "followUp",
 			};
 		}
@@ -3147,7 +3182,9 @@ export class InputController {
 
 		this.releaseStaleYieldCompaction();
 		if (this.ctx.session.isCompacting || this.ctx.yieldCompaction) {
-			for (const message of messages) this.ctx.compactionQueuedMessages.push({ ...message, mode: "followUp" });
+			for (const message of messages) {
+				this.ctx.compactionQueuedMessages.push({ ...message, mode: "followUp", literal: true });
+			}
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.showStatus(
 				messages.length === 1
@@ -3280,11 +3317,11 @@ export class InputController {
 			this.#submissionHookOrder = hooksDone.promise;
 			try {
 				await earlier;
-				if (!(await this.#prepareSubmissionInput(draft, origin)) || this.#returnStaleDocumentDraft(origin, draft)) {
+				if (!(await this.#prepareSubmissionInput(draft, origin)) || this.#returnStaleCommandDraft(origin, draft)) {
 					return;
 				}
 			} catch (error) {
-				if (this.#returnStaleDocumentDraft(origin, draft)) return;
+				if (this.#returnStaleCommandDraft(origin, draft)) return;
 				restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
 				this.ctx.showError(error instanceof Error ? error.message : String(error));
 				return;
@@ -3377,14 +3414,7 @@ export class InputController {
 					followUp: origin.position,
 				});
 				if (settled === undefined) return;
-				loopNCycle = settled.loopNCycle;
-				const remaining = settled.remaining;
-				if (remaining !== text) {
-					richText = text.endsWith(remaining)
-						? stripDraftPrefix(richText, text.length - remaining.length)
-						: undefined;
-					text = remaining;
-				}
+				({ loopNCycle, remaining: text, richText } = settled);
 			} catch (error) {
 				this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
 				return;
@@ -3554,8 +3584,8 @@ export class InputController {
 	}
 
 	/**
-	 * Resolves once every submission (Enter or the follow-up key) reached the session (prompt or
-	 * custom-message admission, or the pending-submission hand-off) or finished dispatching locally.
+	 * Waits for local input to reach the session or finish dispatching, and for the external
+	 * editor to return its draft to the composer.
 	 */
 	async waitForSubmissionDispatches(): Promise<void> {
 		while (this.#submissionDispatches.size > 0) await Promise.all(this.#submissionDispatches);
@@ -3565,7 +3595,9 @@ export class InputController {
 		const done = Promise.withResolvers<void>();
 		this.#submissionDispatches.add(done.promise);
 		return () => {
-			if (this.#submissionDispatches.delete(done.promise)) done.resolve();
+			if (!this.#submissionDispatches.delete(done.promise)) return;
+			done.resolve();
+			if (this.#submissionDispatches.size === 0) this.onInputDispatchIdle?.();
 		};
 	}
 
@@ -3620,7 +3652,7 @@ export class InputController {
 	 * keeps the plain merge. Returns the number of entries restored.
 	 */
 	#restoreEntriesToEditor(
-		entries: readonly RestoredQueuedMessage[],
+		entries: readonly (RestoredQueuedMessage & { literal?: boolean })[],
 		options?: { currentText?: string; queued?: boolean; keepQueuePrefix?: boolean },
 	): number {
 		if (entries.length === 0) {
@@ -3643,11 +3675,17 @@ export class InputController {
 		const draft =
 			current === undefined || current === composer.text() ? composer.richText() : legacyTextToRichText(current);
 		const draftParts = flattenRichText(draft);
+		// Preserve a literal queued message at the front of the editor draft.
+		// A real /goal-queue invocation never enters the message queue.
+		const keepQueuePrefix =
+			options?.keepQueuePrefix ||
+			(!this.ctx.focusedAgentId &&
+				(entries[0]!.literal || parseSlashCommand(entries[0]!.text.trimStart())?.name === "goal-queue"));
 		const queuedDraft =
-			(options?.queued || options?.keepQueuePrefix) &&
+			(keepQueuePrefix || options?.queued) &&
 			parseQueueShorthand(richTextToLlmText(draftParts).trim()) !== undefined;
 		const combined: RichText =
-			options?.keepQueuePrefix || (options?.queued && (queuedDraft || !draftParts.length))
+			keepQueuePrefix || (options?.queued && (queuedDraft || !draftParts.length))
 				? [
 						formatQueuedRichText(
 							queuedDraft
@@ -3685,7 +3723,7 @@ export class InputController {
 				signal?.throwIfAborted();
 				if (!prepared) return null;
 				const image: ImageContent = prepared.source
-					? tagImageAttachmentSource(prepared.image, prepared.source.path, prepared.source.kind)
+					? tagImageAttachmentSource(prepared.image, prepared.source.path, prepared.source.kind, prepared.source)
 					: { type: "image", data: prepared.image.data, mimeType: prepared.image.mimeType };
 				// Keep the source URL on the image, but use a local file or stable blob for the chip.
 				const [link] = await materializeImageChipLinks([image], this.ctx.sessionManager);
@@ -3880,7 +3918,17 @@ export class InputController {
 				}
 				signal?.throwIfAborted();
 				load.progress(0.2);
-				const sheet = await buildVideoContactSheetPng(absolutePath, meta, probeSignal);
+				const sessionManager = this.ctx.sessionManager;
+				const kept = await untilAborted(probeSignal, () =>
+					persistSessionMediaFile(absolutePath, "video", sessionManager),
+				).catch(error => {
+					if (timeout.aborted && !signal?.aborted) throw new VideoError("Timed out saving the pasted video.");
+					throw error;
+				});
+				if (!kept && sessionManager.getArtifactsDir()) {
+					throw new VideoError("Couldn't save the pasted video; kept its path as text.");
+				}
+				const sheet = await buildVideoContactSheetPng(kept?.filePath ?? absolutePath, meta, probeSignal);
 				signal?.throwIfAborted();
 				load.progress(0.6);
 				const preview = await this.#normalizePastedImage(
@@ -3888,7 +3936,9 @@ export class InputController {
 					"Unsupported pasted video preview format",
 					signal,
 				);
-				return preview ? { image: preview, source: { path: absolutePath, kind: "video" } } : null;
+				return preview
+					? { image: preview, source: { path: absolutePath, kind: "video", keptPath: kept?.url } }
+					: null;
 			},
 			pastedPath,
 		);
@@ -4830,6 +4880,8 @@ export class InputController {
 		}
 
 		const currentText = this.ctx.composer.expandedText();
+		this.ctx.cancelGoalContinuation({ autopilotOnly: true });
+		const finish = this.#beginSubmissionDispatch();
 		try {
 			const result = await this.ctx.suspend(() => openInEditor(editorCmd, currentText, { extension: ".omp.md" }));
 			if (result !== null) this.ctx.composer.setText(result);
@@ -4837,6 +4889,8 @@ export class InputController {
 			this.ctx.showWarning(
 				`Failed to open external editor: ${error instanceof Error ? error.message : String(error)}`,
 			);
+		} finally {
+			finish();
 		}
 	}
 

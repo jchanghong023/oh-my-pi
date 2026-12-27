@@ -349,12 +349,14 @@ export class TanCommandController {
 								agentDisplayName: TAN_AGENT.name,
 								parentTaskPrefix: cloneId,
 								tanFork: true,
+								piMode: session.piMode,
+								restrictToolNames: session.piMode || undefined,
 								asyncJobManager: manager,
 								parentAgentId: ownerId,
 								// The clone's own spawns join the owner's subagent tree, as their transcripts nest in it.
 								rootSessionId: parentLocalSessionId,
 								agentRegistry,
-								disableExtensionDiscovery: true,
+								disableExtensionDiscovery: !session.piMode,
 								// `[]` is truthy and would make the child pick bindPreparedExtensions([])
 								// over a populated path fallback, so collapse an empty list to undefined.
 								preloadedPreparedExtensions: parentPreparedExtensions?.length
@@ -378,6 +380,7 @@ export class TanCommandController {
 							task: trimmedWork,
 							tools: clone.getEnabledToolNames(),
 							mountedTools: clone.getMountedToolCommandNames(),
+							...(session.piMode ? { restrictToolNames: true } : {}),
 						});
 						const abortClone = () => {
 							void clone?.abort();

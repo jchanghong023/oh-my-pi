@@ -253,7 +253,11 @@ export const cfgStatusLinePreset = register({
 		label: "Status Line Preset",
 		description: "Pre-built status line configurations",
 		options: [
-			{ value: "default", label: "Default", description: "Model, path, git, context, tokens, cost" },
+			{
+				value: "default",
+				label: "Default",
+				description: "Model, path, Git, subagents, speed, cache, context, elapsed time",
+			},
 			{ value: "minimal", label: "Minimal", description: "Path and git only" },
 			{ value: "compact", label: "Compact", description: "Model, git, cost, context" },
 			{ value: "full", label: "Full", description: "All segments including time" },
@@ -768,6 +772,7 @@ export const cfgTuiTitleState = register({
 		tab: "appearance",
 		group: "Display",
 		label: "Terminal Title Run State",
+		condition: "terminalTitleStateAvailable",
 		description:
 			"Show the agent run state in the terminal title's separator — an animated spinner while working (a static ':' under WSL and VS Code), '>' when it's your turn, '!' when the agent is waiting on you",
 	},
@@ -1110,14 +1115,14 @@ export const cfgDisplayUsageItems = register({
 		group: "Display",
 		label: "Usage Items",
 		description:
-			"Turn items draw one line under the answer that ends a turn; request items draw a row under each request",
+			"Turn items appear after the final reply; request items appear after each request, except Request delta, which appears only after the final reply",
 		condition: "usageLinesShown",
 		options: [
 			{ value: "turn.time", label: "Turn time", description: "Prompt to yield, tool calls included" },
 			{ value: "turn.tokens", label: "Turn tokens", description: "Prompt and output tokens of every request" },
 			{ value: "turn.cost", label: "Turn cost" },
 			{ value: "request.stamp", label: "Request time", description: "When the request finished" },
-			{ value: "request.delta", label: "Request delta", description: "Prompt to this request (Δ)" },
+			{ value: "request.delta", label: "Request delta", description: "Time from prompt to final reply (Δ)" },
 			{ value: "request.duration", label: "Request duration", description: "How long this API call took" },
 			{ value: "request.input", label: "Request input", description: "Prompt tokens, cache writes included" },
 			{ value: "request.output", label: "Request output" },

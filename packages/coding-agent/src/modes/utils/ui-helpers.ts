@@ -6,8 +6,8 @@ import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { providerActiveNotice } from "@oh-my-pi/pi-catalog/compat/auth";
 import { batch, jsx } from "@oh-my-pi/pi-tui";
 import { logger } from "@oh-my-pi/pi-utils";
-import type { RichText, RichTextPart } from "@oh-my-pi/pi-wire";
-import { legacyTextToRichText, richTextToLlmText, richTextToPlainCopy } from "../../atoms";
+import { flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
+import { legacyTextToRichText, richTextFromProviderText, richTextToLlmText, richTextToPlainCopy } from "../../atoms";
 import { settings } from "../../config/settings";
 import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
@@ -25,7 +25,7 @@ import {
 	getAssistantMessageLinkTargets,
 	refreshAssistantMessageLinkTargets,
 } from "../../session/transcript/link-targets";
-import { GENERIC_ABORT_SENTINEL, isLiveTranscriptMessage } from "../../session/transcript/messages";
+import { isLiveTranscriptMessage } from "../../session/transcript/messages";
 import { groupedReadUsageCallIds, readArgsCollapseIntoGroup } from "../../session/transcript/read-tool-group";
 import { TranscriptReplayPrefix } from "../../session/transcript/replay-prefix";
 import { ServedModelTracker } from "../../session/transcript/served-model-marker";
@@ -51,7 +51,7 @@ import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../sla
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import { STEP_SUMMARY_PURPOSE, stepSummariesFromUsage } from "../../step-summary/step-summarizer";
-import { yieldItem } from "../../task/yield-sections";
+import { isLegacyWorkPoolEndAbort } from "../../task/yield-sections";
 import type { QueuedMessageGroup } from "../../ui/dock/queue";
 import type { Shell, TranscriptBlock } from "../../ui/shell";
 import { SpokenTurnBlock } from "../../ui/transcript/messages/frame";
@@ -180,8 +180,9 @@ type ImageChipSource = { kind: "file"; path: string } | { kind: "internal"; path
  * opens a stable blob copy of that file. Undefined when no file backs the image.
  */
 function imageChipSource(image: ImageContent, sessionManager: ImageChipSessionManager): ImageChipSource | undefined {
-	const sourcePath = imageAttachmentSource(image)?.path;
-	if (!sourcePath) return undefined;
+	const attachment = imageAttachmentSource(image);
+	if (!attachment) return undefined;
+	const sourcePath = attachment.keptPath ?? attachment.path;
 	const router = InternalUrlRouter.instance();
 	if (!router.canHandle(sourcePath)) return { kind: "file", path: sourcePath };
 	try {
@@ -191,7 +192,7 @@ function imageChipSource(image: ImageContent, sessionManager: ImageChipSessionMa
 				getSessionId: () => sessionManager.getSessionId(),
 			},
 		});
-		return located === undefined ? undefined : { kind: "internal", path: located };
+		return located === undefined ? undefined : { kind: attachment.keptPath ? "file" : "internal", path: located };
 	} catch {
 		return undefined;
 	}
@@ -693,7 +694,7 @@ export class UiHelpers {
 				// One a live update found in scrollback stayed there as history: the rebuild keeps it too.
 				const kept =
 					previous.call !== undefined && ctx.eventController?.keptTodoSnapshot(previous.call.id) === true;
-				if (!kept) transcript.remove(previous.block);
+				if (!kept) previous.call?.supersedeTodoSnapshot();
 				return;
 			}
 			if (nextToolName !== undefined) return;
@@ -767,19 +768,13 @@ export class UiHelpers {
 			if (resume || transcript.repairing) this.ctx.noteDisplayableThinkingContent(message);
 			if (message.role !== "toolResult") flushPendingUsage();
 			if (message.role === "assistant") {
-				// Older workers recorded an empty abort immediately after completing a workpool batch.
+				const previous = messages[i - 1];
 				if (
-					message.stopReason === "aborted" &&
-					message.errorMessage === GENERIC_ABORT_SENTINEL &&
-					!message.content.length &&
-					!message.usage.totalTokens &&
-					ctx.viewSession !== this.ctx.session
+					ctx.viewSession !== this.ctx.session &&
+					previous?.role === "toolResult" &&
+					isLegacyWorkPoolEndAbort(message, previous)
 				) {
-					const previous = messages[i - 1];
-					if (previous?.role === "toolResult" && previous.toolName === "yield" && !previous.isError) {
-						const item = yieldItem(previous.details);
-						if (item?.status === "success" && item.complete) continue;
-					}
+					continue;
 				}
 				const timeline = splitAssistantMessageToolTimeline(message);
 				const assistant = ctx.presentAssistant(timeline.beforeTools, {
@@ -1744,6 +1739,7 @@ export class UiHelpers {
 			}
 			return true;
 		}
+		if (message.literal) return this.#enqueueCompactionMessage(message, onQueued, canDispatch);
 		const text = message.richText ? richTextToLlmText(message.richText) : message.text;
 		const commandName = parseSlashCommand(text)?.name;
 		const isLoopNBuiltin = commandName === "loopn";
@@ -1779,13 +1775,16 @@ export class UiHelpers {
 			// not to the batch rollback that can still retry unrelated inputs.
 			const loopN = executedCycle && this.loopNPromptOptions(executedCycle);
 			if (loopN) this.ctx.setLoopPrompt(builtin);
+			const richText = loopN
+				? flattenRichText(richTextFromProviderText(builtin, this.ctx.session.obfuscator, undefined, true))
+				: text.endsWith(builtin)
+					? stripDraftPrefix(message.richText, text.length - builtin.length)
+					: undefined;
 			try {
 				const forwarded = await this.ctx.session.prompt(builtin, {
 					streamingBehavior: message.mode,
 					images: message.images,
-					richText: text.endsWith(builtin)
-						? stripDraftPrefix(message.richText, text.length - builtin.length)
-						: undefined,
+					richText,
 					onPromptQueued: onQueued,
 					...loopN,
 					isStillCurrent: () => canDispatch() && loopN?.isStillCurrent() !== false,
@@ -1824,6 +1823,14 @@ export class UiHelpers {
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return true;
 		}
+		return this.#enqueueCompactionMessage(message, onQueued, canDispatch);
+	}
+
+	async #enqueueCompactionMessage(
+		message: CompactionQueuedMessage,
+		onQueued: (queued: readonly AgentMessage[]) => void,
+		canDispatch: () => boolean,
+	): Promise<boolean> {
 		const dispose = this.ctx.recordLocalSubmission(message.text, message.images?.length ?? 0, message.richText);
 		try {
 			const options = {
@@ -2020,6 +2027,7 @@ export class UiHelpers {
 				const message = queuedMessages[i];
 				const text = message.richText ? richTextToLlmText(message.richText) : message.text;
 				if (
+					message.literal ||
 					message.loopNCycle ||
 					parseSlashCommand(text)?.name === "goal-queue" ||
 					!this.ctx.isKnownSlashCommand(text)
@@ -2105,6 +2113,7 @@ export class UiHelpers {
 			// is not sent as a literal prompt after compaction.
 			if (
 				this.#isCurrentQueuedMessage(first) &&
+				!first.literal &&
 				!first.loopNCycle &&
 				isKnownSkillCommand(this.ctx, first.text, first.richText)
 			) {
@@ -2151,7 +2160,7 @@ export class UiHelpers {
 						images: first.images,
 						richText: first.richText,
 						onPromptQueued: onFirstQueued,
-						...(literalGoalQueue && { expandPromptTemplates: false, runCommands: false }),
+						...((first.literal || literalGoalQueue) && { expandPromptTemplates: false, runCommands: false }),
 						...loopN,
 						onPromptAdmitted: onFirstAdmitted,
 						isStillCurrent: () => !handedBack && loopN?.isStillCurrent() !== false,

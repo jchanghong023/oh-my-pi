@@ -88,6 +88,35 @@ describe("InteractiveMode prompt-template autocomplete (#2462)", () => {
 		expect(await describeSwitch()).toBe("Model: anthropic/claude-opus-4-5");
 	});
 
+	it("offers task-goal arguments only in a supported session", async () => {
+		const { mode, session, dir, slot } = await setup();
+		await mode.refreshSlashCommandState(dir);
+		const describeGoal = async () =>
+			(await items(slot.current, "/task-goal")).find(item => item.value === "task-goal")?.description;
+		const goalArgs = async () => (await items(slot.current, "/task-goal ")).map(item => item.label);
+
+		expect(await describeGoal()).toContain("/team or /vibe main session only");
+		expect(await goalArgs()).toEqual([]);
+		mode.planModeEnabled = true;
+		expect(await describeGoal()).toContain("blocked by plan mode");
+		expect(await goalArgs()).toEqual([]);
+		mode.planModeEnabled = false;
+		await session.setVibeModeState({ enabled: true });
+		expect(await goalArgs()).toEqual(["set", "clear"]);
+	});
+
+	it("only offers the local /welink control when WeLink intercepts the project command", async () => {
+		const { mode, dir, slot } = await setup();
+		const fileCommands = [{ name: "welink", description: "Project helper", content: "body", source: "project" }];
+		const welink = async () => (await items(slot.current, "/welink")).filter(item => item.value === "welink");
+		await mode.refreshSlashCommandState(dir, fileCommands);
+		expect((await welink()).map(item => item.description)).toEqual(["Project helper"]);
+
+		mode.yellowChat = { on: false, command() {} };
+		await mode.refreshSlashCommandState(dir, fileCommands);
+		expect((await welink()).map(item => item.description)).toEqual(["[on|off] - 查看或切换 WeLink 接管"]);
+	});
+
 	it("normalizes file-command hints before autocomplete renders them", async () => {
 		const { mode, dir, slot } = await setup();
 		await mode.refreshSlashCommandState(dir, [

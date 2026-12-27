@@ -83,10 +83,11 @@ export class SessionProviderBoundary {
 				const label = `Image #${index + 1}`;
 				const uri = `attachment://${index + 1}`;
 				// File-backed attachments resolve to their file so tools and clickable links
-				// open it. Clipboard images committed to the session carry an internal URL,
-				// located against the session's current root so `/move` keeps them readable.
+				// open it. Saved videos and clipboard images use a session-relative URL,
+				// located against the current root so `/move` keeps them readable.
 				// Payloads without a file materialize a blob copy instead.
-				const source = imageAttachmentSource(image)?.path;
+				const attachment = imageAttachmentSource(image);
+				const source = attachment?.keptPath ?? attachment?.path;
 				try {
 					if (source) {
 						const router = InternalUrlRouter.instance();

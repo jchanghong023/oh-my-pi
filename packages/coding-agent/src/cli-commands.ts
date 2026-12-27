@@ -458,14 +458,19 @@ export function isHelpOrVersion(arg: string | undefined): boolean {
 export function leadingSubcommandIndex(argv: readonly string[]): number {
 	const first = argv[0];
 	if (isHelpOrVersion(first) || first === "--license" || first === "--smoke-test") return -1;
+	let print = false;
 	for (let index = 0; index < argv.length; index += 1) {
 		const arg = argv[index];
 		if (arg === "--") return -1;
 		// The bootstrap leaves this marker to keep the preceding option from
 		// absorbing a token after a removed profile flag. It takes no value itself.
 		if (arg === PROFILE_BOOTSTRAP_BOUNDARY_ARG) continue;
+		// Preserve the preexisting one-shot prompt; management invocations still begin with the verb.
+		if (print && arg === "yellow-welink") return -1;
 		if (!arg.startsWith("-")) return isSubcommand(arg) ? index : -1;
+		if (arg === "--print" || arg === "-p") print = true;
 		if (flagConsumesValue(arg, argv[index + 1])) index += 1;
+		else if (arg === "--max-context") return -1; // Launch reports the missing required value.
 	}
 	return -1;
 }

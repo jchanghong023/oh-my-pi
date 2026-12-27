@@ -252,8 +252,8 @@ describe("--pi", () => {
 			unrecognizedFlags: [],
 		});
 		expect(parsed.systemPrompt).toContain("`task`: delegate independent work");
-		expect(parsed.noTools).toBe(true);
-		expect(parsed.tools).toEqual(["read", "bash", "edit", "write", "task", "wait", "eval"]);
+		expect(parsed.noTools).toBeUndefined();
+		expect(parsed.tools).toBeUndefined();
 		expect(parsed.maxContext).toBeUndefined();
 		expect([parsed.noSkills, parsed.noRules, parsed.noContextFiles]).toEqual([undefined, undefined, undefined]);
 	});
@@ -297,6 +297,11 @@ describe("--pi", () => {
 				expect(() => parseArgs(combined)).toThrow(CliUsageError);
 			}
 		}
+	});
+
+	it("rejects explicit Prewalk in PI before opening a session", () => {
+		expect(() => parseArgs(["--pi", "--prewalk"])).toThrow(/Prewalk requires todo/);
+		expect(() => parseArgs(["--prewalk-into", "smol", "--pi"])).toThrow(/Prewalk requires todo/);
 	});
 
 	it.each(["--extension", "-e", "--trusted-extension", "--hook"])(

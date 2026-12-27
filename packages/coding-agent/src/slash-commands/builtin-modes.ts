@@ -7,6 +7,7 @@ import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { hasKnownNativeToolCalls } from "@oh-my-pi/pi-catalog/compat/native-tool-calls";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
+import { richTextToLlmText } from "../atoms";
 import {
 	formatModelString,
 	getModelMatchPreferences,
@@ -46,12 +47,13 @@ import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
 import { WORK_MODE_IDS, type WorkModeId, WORK_MODES } from "../work-modes/definitions";
 import { dosePresets, formatDoses, parseDoses } from "./helpers/dose";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
-import { parseSubcommand, usage } from "./helpers/parse";
+import { parseSlashCommand, parseSubcommand, usage } from "./helpers/parse";
 import { handleSecurityCommand } from "./helpers/security";
 import { inlineChoice, replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
 import { buildArgumentCompletions, buildEffortArgumentCompletions } from "./builtin-completions";
 import type {
 	GoalCommandResult,
+	ParsedSlashCommand,
 	SlashCommandResult,
 	SlashCommandRuntime,
 	SlashCommandSpec,
@@ -92,14 +94,15 @@ function resolveSessionModelSelector(
 type ModelSwitch = ResolveCliModelResult & { speed?: ModelSpeed };
 
 /** Resolve a `/model` / `/switch` selector, splitting a `:<speed>` suffix off it as `--model` does (`opus:high:fast`). */
-function resolveModelSwitch(selector: string, session: AgentSession, settings: Settings): ModelSwitch {
+async function resolveModelSwitch(selector: string, session: AgentSession, settings: Settings): Promise<ModelSwitch> {
+	await session.modelRegistry.authStorage.credentials.poll();
 	const { base, speed } = splitCliModelSpeed(modelMentionSelector(selector), () => session.modelRegistry.getAll());
 	return { ...resolveSessionModelSelector(base, session, settings), speed };
 }
 
 /** TUI `/model <selector>` and `/switch <selector>`: a session-only switch, like a pick in either picker. */
 async function switchModelTui(selector: string, ctx: InteractiveModeContext): Promise<void> {
-	const { model, thinkingLevel, speed, warning } = resolveModelSwitch(selector, ctx.session, ctx.settings);
+	const { model, thinkingLevel, speed, warning } = await resolveModelSwitch(selector, ctx.session, ctx.settings);
 	if (!model) {
 		ctx.showError(`Unknown model: ${selector}`);
 		return;
@@ -160,13 +163,15 @@ const PLAN_YOLO_REFUSAL = "Plan mode is unavailable in a --plan-yolo session.";
  * @returns the refusal shown to the user, if any
  */
 function planModeRefusal(
-	session: Pick<AgentSession, "settings" | "restrictToolNames" | "getGoalModeState" | "planYoloConfigured">,
+	session: Pick<AgentSession, "settings" | "restrictToolNames" | "piMode" | "getGoalModeState" | "planYoloConfigured">,
 ): string | undefined {
 	if (!cfgPlanEnabled.get(session.settings)) return "Plan mode is disabled. Enable it in settings (plan.enabled).";
 	// `--plan-yolo` approves its own plan; explicit plan mode would lose its approval to it.
 	if (session.planYoloConfigured) return PLAN_YOLO_REFUSAL;
-	// Plan mode ends with `propose`, which a --no-tools session does not register.
-	if (session.restrictToolNames) return "Plan mode is unavailable in a --no-tools session.";
+	// Plan mode ends with `propose`, which restricted tool sessions do not register.
+	if (session.restrictToolNames) {
+		return `Plan mode is unavailable in a ${session.piMode ? "--pi" : "--no-tools"} session.`;
+	}
 	if (session.getGoalModeState()) return "Exit goal mode first.";
 	return undefined;
 }
@@ -178,13 +183,19 @@ function draftModeHandler(
 		prompt: string | undefined,
 		input: TuiSlashCommandRuntime["input"],
 	) => Promise<boolean>,
+	keepUnsentPrompt?: (ctx: InteractiveModeContext) => boolean,
 ): SlashCommandSpec["handleTui"] {
 	return (command, runtime) =>
-		runWithDetachedDraft(command, runtime, () => {
-			const input = runtime.input;
-			const richText = stripDraftPrefix(input?.richText, command.text.length - command.args.length);
-			return run(runtime.ctx, command.args || undefined, input && { ...input, richText });
-		});
+		runWithDetachedDraft(
+			command,
+			runtime,
+			() => {
+				const input = runtime.input;
+				const richText = stripDraftPrefix(input?.richText, command.text.length - command.args.length);
+				return run(runtime.ctx, command.args || undefined, input && { ...input, richText });
+			},
+			{ restoreText: Boolean(command.args && keepUnsentPrompt?.(runtime.ctx)) },
+		);
 }
 
 /** Whether the session runs on the Ultrafast tier (`ultra`) or on Fast without Ultrafast, as `/fast` and `/ultrafast` report it. */
@@ -374,10 +385,19 @@ const SAMPLING_PARAMETERS = [
 }>;
 
 /** Why `/task-goal` is blocked in `ctx`: plan mode wins over the session-kind check. */
-function taskGoalBlock(ctx: InteractiveModeContext): "plan" | "session" | undefined {
+export function taskGoalBlock(ctx: InteractiveModeContext): "plan" | "session" | undefined {
 	if (ctx.planModeEnabled) return "plan";
 	if (!ctx.session.allowsTaskGoal || ctx.viewSession !== ctx.session) return "session";
 	return undefined;
+}
+
+/** Keep session-bound secret references through text-only parsers without exposing their values. */
+function protectedCommand(command: ParsedSlashCommand, runtime: TuiSlashCommandRuntime): ParsedSlashCommand {
+	const richText = runtime.input?.richText;
+	const obfuscator = runtime.ctx.session.obfuscator;
+	if (!richText || !obfuscator) return command;
+	const parsed = parseSlashCommand(richTextToLlmText(richText, { obfuscator }).trimStart());
+	return parsed?.name === command.name ? parsed : command;
 }
 
 /** Split the raw command without trimming the pasted objective. */
@@ -418,7 +438,7 @@ const TASK_GOAL_SLASH_COMMAND: SlashCommandSpec = {
 			);
 			return;
 		}
-		const { verb, rest } = parseTaskGoalCommand(command.text);
+		const { verb, rest } = parseTaskGoalCommand(protectedCommand(command, runtime).text);
 		if (verb === "set") {
 			if (!rest.trim()) {
 				ctx.showWarning("Usage: /task-goal set <objective>");
@@ -570,7 +590,10 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (args !== "" && verb !== "on" && verb !== "off") return { prompt: args };
 			await runtime.output(enable ? "Plan mode on." : "Plan mode off.");
 		},
-		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handlePlanModeCommand(prompt, input)),
+		handleTui: draftModeHandler(
+			(ctx, prompt, input) => ctx.handlePlanModeCommand(prompt, input),
+			ctx => !ctx.planModeEnabled,
+		),
 	},
 	{
 		name: "plan-review",
@@ -623,10 +646,11 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (refuseImages(command, runtime)) return;
 			clearSubmittedText(runtime);
 			const { session } = runtime.ctx;
+			const protectedInput = protectedCommand(command, runtime);
 			const objective =
 				session.allowsTaskGoal && session.taskGoalState
-					? command.text.slice(command.name.length + 1).replace(/^(?:\r\n|[\s:])/, "")
-					: command.args;
+					? protectedInput.text.slice(command.name.length + 1).replace(/^(?:\r\n|[\s:])/, "")
+					: protectedInput.args;
 			runtime.ctx.handleGoalQueueCommand(objective);
 		},
 	},
@@ -704,7 +728,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		getTuiAutocompleteDescription: runtime => (runtime.ctx.loopNActive ? "LoopN: on" : "LoopN: off"),
 		handleTui: (command, runtime) => {
 			if (refuseImages(command, runtime)) return;
-			const prompt = runtime.ctx.handleLoopNCommand(command.args);
+			const prompt = runtime.ctx.handleLoopNCommand(protectedCommand(command, runtime).args);
 			clearSubmittedText(runtime);
 			if (prompt) return { prompt };
 		},
@@ -739,7 +763,11 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				return;
 			}
 			const selector = command.args.trim();
-			const { model: match, thinkingLevel, speed } = resolveModelSwitch(selector, runtime.session, runtime.settings);
+			const {
+				model: match,
+				thinkingLevel,
+				speed,
+			} = await resolveModelSwitch(selector, runtime.session, runtime.settings);
 			if (!match) {
 				return usage(
 					`Unknown model: ${selector}. Use ACP \`session/setModel\` for picker-driven selection or list available models with /model.`,
@@ -781,7 +809,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				await outputCurrentModel(runtime);
 				return;
 			}
-			const { model, thinkingLevel, speed } = resolveModelSwitch(selector, runtime.session, runtime.settings);
+			const { model, thinkingLevel, speed } = await resolveModelSwitch(selector, runtime.session, runtime.settings);
 			if (!model) return usage(`Unknown model: ${selector}`, runtime);
 			const speedError = speed && modelSpeedError(model, speed);
 			if (speedError) return usage(speedError, runtime);

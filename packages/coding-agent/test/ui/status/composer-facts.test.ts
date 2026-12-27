@@ -109,6 +109,28 @@ test("a goal's budget outlasts the branch as the native composer bar narrows", (
 	});
 });
 
+test("the native composer shows the WeLink receiver independently of hook status", () => {
+	const env = corpusEnvironment("dark");
+	createRoot(dispose => {
+		try {
+			const state = { ...corpusStatusFacts(), hooks: ["Extension status"] };
+			const facts = signal<StatusFacts>(state);
+			const { extras } = composerFacts({
+				settings: () => ({ preset: "default", showHookStatus: false }),
+				facts,
+			});
+			if (!isUiNode(extras)) throw new Error("Expected the composer extras node");
+			const contents = () => JSON.stringify(describeTree(extras, env));
+			expect(contents()).not.toContain("WeLink");
+			facts.set({ ...state, weLinkActive: true });
+			expect(contents()).toContain("WeLink");
+			expect(contents()).not.toContain("Extension status");
+		} finally {
+			dispose();
+		}
+	});
+});
+
 test("the composer bar shows what composer.bar lists, in its order, and leaves out the rest", () => {
 	const env = corpusEnvironment("dark");
 	createRoot(dispose => {

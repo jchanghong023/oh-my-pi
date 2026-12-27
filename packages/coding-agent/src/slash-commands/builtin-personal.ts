@@ -1,7 +1,7 @@
 import { prompt } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../async/job-manager";
 import jchimePrompt from "../prompts/jchime.md" with { type: "text" };
-import { cfgTaskMaxConcurrency } from "../task/settings";
+import { taskConcurrencyLimit } from "../task/concurrency";
 import { thenClear } from "./helpers/spec-handlers";
 import type { SlashCommandSpec } from "./types";
 
@@ -28,7 +28,7 @@ export const personalCommands: ReadonlyArray<SlashCommandSpec> = [
 			if (arg && session.asyncJobManager instanceof AsyncJobManager) {
 				session.asyncJobManager.notifyTaskConcurrencyChanged();
 			}
-			const limit = session.taskConcurrencyOverride ?? cfgTaskMaxConcurrency.get(session.settings);
+			const limit = taskConcurrencyLimit(session);
 			ctx.showStatus(`Max concurrent tasks: ${limit || "Unlimited"}`);
 		}),
 	},

@@ -5,6 +5,7 @@ import { settings } from "../src/config/settings";
 import { cfgDisplayCollapseCompacted } from "../src/modes/settings";
 import type { AgentSessionEvent } from "../src/session/agent-session-events";
 import type { AsyncJobSnapshot } from "../src/session/agent-session-types";
+import { TAN_RESULT_MESSAGE_TYPE } from "../src/session/messages";
 import { keyLabel } from "../src/ui/keys/hints";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { compactCapture } from "./helpers/compact-capture";
@@ -255,6 +256,13 @@ describe("compact terminal states", () => {
 			await clickCancel();
 			await term.waitFor(() => omp().includes("已取消重试"), 1000);
 			expect(abort).toHaveBeenCalledWith({ userInitiated: true });
+			await dispatch({
+				type: "agent_end",
+				messages: [{ ...createAssistantMessage(""), stopReason: "error", errorMessage: "Timeout" }],
+			});
+			await mark("retry cancelled after the run settles");
+			expect(omp()).toContain("已取消重试");
+			expect(omp()).not.toContain("失败");
 		} finally {
 			abort.mockRestore();
 			retrying.mockRestore();
@@ -288,10 +296,180 @@ describe("compact terminal states", () => {
 		await fixture.term.settle();
 		expect(omp()).toContain("Esc 取消");
 		expect(omp()).toContain("正在重试");
+		fixture.term.resize(18, 40);
+		await fixture.term.settle();
+		expect(omp()).toContain("Esc");
+		fixture.term.resize(40, 12);
 		await dispatch({ type: "auto_retry_end", success: true, attempt: 2 });
 		await mark("recovered");
 		expect(omp()).not.toContain("重试");
 	});
+	scenario("retry recovery reports the whole turn, even after a standalone tangent ends", async mark => {
+		const { session, mode, term } = fixture;
+		const request = { role: "user", content: "Change the file.", timestamp: Date.now() - 3000 } as const;
+		session.agent.appendMessage(request);
+		session.sessionManager.appendMessage(request);
+		const finish = await begin("edit", { path: "example.ts", i: "Fix the example" });
+		await finish({ path: "example.ts", op: "update", diff: "@@ -1 +1 @@\n-old\n+new\n" });
+		await dispatch({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 1000, errorMessage: "Timeout" });
+		await dispatch({ type: "turn_start" });
+		const answer = { ...createAssistantMessage("Changed the file."), completedAt: request.timestamp + 3000 };
+		session.agent.appendMessage(answer);
+		session.sessionManager.appendMessage(answer);
+		await dispatch({ type: "message_end", message: answer });
+		await dispatch({ type: "auto_retry_end", success: true, attempt: 1 });
+		await dispatch({ type: "agent_end", messages: [answer] });
+		await mark("resumed answer");
+		expect(omp()).toContain("已完成 · 1 次调用 · 3.0s");
+		expect(term.screen().some(row => row.includes("修改 example.ts"))).toBe(true);
+
+		await session.sendCustomMessage({
+			customType: TAN_RESULT_MESSAGE_TYPE,
+			content: "Check a different approach",
+			display: true,
+			excludeFromContext: true,
+			attribution: "agent",
+			details: { agentId: "Side", work: "Check a different approach", failed: false, durationMs: 1, report: "Done" },
+		});
+		await mark("independent tangent finished");
+		expect(omp()).toContain("已完成 · 1 次调用 · 3.0s");
+		expect(term.screen().some(row => row.includes("修改 example.ts"))).toBe(true);
+		await mode.renderInitialMessages({ clearTerminalHistory: true, resetCompactActivity: "session" });
+		await mark("restored main history");
+		expect(omp()).toContain("已完成 · 1 次调用 · 3.0s");
+		expect(term.screen().some(row => row.includes("修改 example.ts"))).toBe(true);
+	});
+
+	scenario("a kept truncated answer is not shown as idle", async mark => {
+		await dispatch({ type: "agent_start" });
+		const message = { ...createAssistantMessage("Here is the partial answer."), stopReason: "length" } as const;
+		await dispatch({ type: "message_end", message });
+		await dispatch({ type: "agent_end", messages: [message] });
+		await mark("partial answer");
+		expect(omp()).toContain("回答不完整");
+	});
+
+	scenario("thinking skips a partial fence and keeps a fitting conclusion with a version", async mark => {
+		const { term } = fixture;
+		const thought = (thinking: string) =>
+			({
+				...createAssistantMessage(""),
+				content: [{ type: "thinking", thinking }],
+			}) satisfies Message;
+		await dispatch({ type: "agent_start" });
+		await dispatch({
+			type: "message_end",
+			message: thought(`${"Verbose reasoning continues ".repeat(6)}Done. Use version 2.1.`),
+		});
+		term.resize(45, 40);
+		await mark("fitting conclusion");
+		expect(summary("Use version 2.1.")).toBe(true);
+		expect(summary("Verbose")).toBe(false);
+		const partial = thought("``");
+		await dispatch({
+			type: "message_update",
+			message: partial,
+			assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "``", partial },
+		});
+		await mark("partial opening fence");
+		expect(summary("Use version 2.1.")).toBe(true);
+		await dispatch({ type: "message_end", message: thought("```ts\nconst x = 1;\n```") });
+		await mark("code-only thought");
+		expect(summary("Use version 2.1.")).toBe(true);
+	});
+
+	scenario("short windows prefer current work and narrow windows keep the jobs shortcut", async mark => {
+		const { session, term } = fixture;
+		const background = Array.from(
+			{ length: 5 },
+			(_, index) =>
+				({
+					id: `Job${index}`,
+					type: "bash",
+					label: "Background job",
+					startTime: Date.now(),
+					status: "running",
+				}) as const,
+		);
+		let running: AsyncJobSnapshot["running"] = [background[0]!];
+		const spy = vi.spyOn(session, "getAsyncJobSnapshot").mockImplementation(() => ({
+			running,
+			recent: [],
+			delivery: { queued: 0, delivering: false, pendingJobIds: [] },
+		}));
+		try {
+			await dispatch({
+				type: "message_end",
+				message: { ...createAssistantMessage(""), content: [{ type: "thinking", thinking: "Earlier thought." }] },
+			});
+			await begin("read", { path: "working.ts", i: "Read the work" });
+			term.resize(100, 16);
+			await mark("short window");
+			expect(summary("Earlier thought.")).toBe(false);
+			expect(compact().some(row => row.includes("Job0"))).toBe(true);
+			expect(tool("working.ts")).toContain("working.ts");
+			term.resize(100, 40);
+			await mark("tall window");
+			expect(summary("Earlier thought.")).toBe(true);
+			running = background;
+			term.resize(24, 40);
+			await refresh();
+			await mark("narrow window");
+			expect(compact().some(row => row.includes("+1 (/jobs)"))).toBe(true);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	scenario("named peers are listed ahead of other jobs during explicit and automatic waits", async mark => {
+		const { session } = fixture;
+		const job = {
+			id: "DetachedJob",
+			type: "bash",
+			label: "Detached command",
+			startTime: 1,
+			status: "running",
+		} as const;
+		const active = vi.spyOn(session, "isRunActive", "get").mockReturnValue(false);
+		const wake = vi.spyOn(session, "wakeSources", "get").mockReturnValue(undefined);
+		const snapshot = vi.spyOn(session, "getAsyncJobSnapshot").mockReturnValue({
+			running: [job],
+			recent: [],
+			delivery: { queued: 0, delivering: false, pendingJobIds: [] },
+		});
+		const check = (agent: string) => {
+			const current = compact();
+			const peer = current.findIndex(row => /\bwait\s/.test(row) && row.includes(agent));
+			expect(peer).toBeGreaterThan(-1);
+			expect(current.findIndex(row => /\bbg\s/.test(row) && row.includes(job.id))).toBeGreaterThan(peer);
+		};
+		try {
+			const finish = await begin("wait", {});
+			const call = session.agent.state.messages.at(-1);
+			if (call?.role !== "assistant" || call.content[0]?.type !== "toolCall") throw new Error("Missing wait call");
+			await dispatch({
+				type: "tool_execution_update",
+				toolName: "wait",
+				toolCallId: call.content[0].id,
+				args: {},
+				partialResult: { content: [], details: { op: "wait", replyFrom: ["ReplyingPeer"] } },
+			});
+			await mark("waiting for a reply");
+			check("ReplyingPeer");
+			await finish({});
+			active.mockReturnValue(true);
+			wake.mockReturnValue({ jobs: [], agents: ["WakingChild"], queued: false });
+			await dispatch({ type: "agent_pause", messages: [], yielded: true, awaiting: true });
+			await mark("automatic pause until child wakes");
+			check("WakingChild");
+			expect(compact().some(row => row.includes("ReplyingPeer"))).toBe(false);
+		} finally {
+			active.mockRestore();
+			wake.mockRestore();
+			snapshot.mockRestore();
+		}
+	});
+
 	scenario("animation follows a running tool, pauses the action on questions and freezes on success", async mark => {
 		const { mode, term } = fixture;
 		const finish = await begin("read", { path: "await.ts", i: "Inspect parser" });

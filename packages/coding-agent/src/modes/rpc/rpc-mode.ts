@@ -1887,10 +1887,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			response => parseValueDialogResponse(response, undefined),
 		),
 	);
-	// The session's one switch reconciler runs once a transcript change commits, whoever started it: a loop on
-	// another transcript ends, and plan mode is reconciled.
-	session.setSessionSwitchReconciler(async () => {
+	// Reconcile on commit, before session_switch extensions can submit the first turn.
+	session.setSessionSwitchReconciler(async resumed => {
 		loopController.checkSession();
+		if (resumed) goalController.adoptAutopilotBeforeSwitchHook();
 		await planController.reconcileSessionSwitch();
 	});
 	const hostToolBridge = new RpcHostToolBridge(output);

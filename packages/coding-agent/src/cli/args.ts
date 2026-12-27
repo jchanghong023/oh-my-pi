@@ -141,6 +141,7 @@ export function validateGoalStartup(
 	if (args.messages.length > 0 || args.fileArgs.length > 0 || pipedInput !== undefined) {
 		throw new CliUsageError("--goal cannot be combined with a positional message, @file, or stdin prompt.");
 	}
+	if (args.pi) throw new CliUsageError("--goal cannot be combined with --pi.");
 	if (args.planYolo || args.noTools) {
 		throw new CliUsageError("--goal cannot be combined with --plan-yolo or --no-tools.");
 	}
@@ -237,16 +238,15 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		const hasValue = next !== undefined && next !== PROFILE_BOOTSTRAP_BOUNDARY_ARG;
 		const valueLike = hasValue && (inlineValue || !next.startsWith("-"));
 		if (arg === "--tools") sawToolsFlag = true;
-		if (arg === "--pi" && inlineValue) {
-			throw new CliUsageError("--pi does not accept a value. Use --pi to enable it or omit it to disable it.");
+		if ((arg === "--pi" || arg === "--welink") && inlineValue) {
+			throw new CliUsageError(`${arg} does not accept a value. Use ${arg} to enable it or omit it to disable it.`);
 		}
 		if (arg === "--max-context" && !valueLike)
 			throw new CliUsageError("--max-context requires a token limit (e.g. 30k)");
 
-		// Extension-registered flags shadow same-named built-ins: a value-taking built-in branch would
-		// eat the user's message. `--preset` and `--pi` apply before extensions load.
+		// Extensions may shadow built-ins except startup options applied before extensions load.
 		const extFlag =
-			arg.startsWith("--") && arg !== "--preset" && arg !== "--pi" && arg !== "--max-context"
+			arg.startsWith("--") && arg !== "--preset" && arg !== "--pi" && arg !== "--max-context" && arg !== "--welink"
 				? extensionFlags?.get(arg.slice(2))
 				: undefined;
 		if (extFlag) {
@@ -275,15 +275,15 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		} else if (Object.hasOwn(OPTIONAL_FLAGS, arg)) {
 			const config = OPTIONAL_FLAGS[arg];
 			config.set(result, optionalFlagTakes(config, next) ? args[++i] : undefined);
-		} else if ((arg === "--welink" || arg === "--yellow-welink") && inlineValue) {
+		} else if (arg === "--yellow-welink" && inlineValue) {
 			result.invalidFlagValues.push(
 				`${arg} does not accept a value. Use ${arg} to enable it or omit it to disable it.`,
 			);
 		} else if (Object.hasOwn(BOOLEAN_FLAGS, arg)) {
 			result[BOOLEAN_FLAGS[arg]] = true;
-		} else if ((arg === "--profile" || arg === "--alias") && next !== undefined) {
+		} else if ((arg === "--profile" || arg === "-P" || arg === "--alias") && next !== undefined) {
 			// Normally stripped by `extractProfileFlags`; kept for direct parseArgs callers.
-			result[arg === "--profile" ? "profile" : "alias"] = args[++i];
+			result[arg === "--alias" ? "alias" : "profile"] = args[++i];
 		} else if (arg.startsWith("@")) {
 			const filePath = arg.slice(1);
 			const quote = filePath[0];
@@ -310,8 +310,9 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 				"--pi fixes the tool surface to read, bash, edit, write, task, wait, and eval; a structured result also needs the yield tool, so --output-schema cannot be combined with --pi. Drop one of --pi, --no-tools, --tools, --plan-yolo, or --output-schema.",
 			);
 		}
-		result.noTools = true;
-		result.tools = ["read", "bash", "edit", "write", "task", "wait", "eval"];
+		if (result.prewalk || result.prewalkInto !== undefined) {
+			throw new CliUsageError("--pi cannot be combined with --prewalk or --prewalk-into: Prewalk requires todo.");
+		}
 		if (result.systemPrompt === undefined && result.systemPromptTemplate === undefined) {
 			result.systemPrompt = prompt.render(piSystemPrompt, { delegation: true }).trim();
 		}
@@ -334,7 +335,7 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 			throw new CliUsageError(`--trusted-extension requires an absolute path: ${trustedPath}`);
 		}
 	}
-	if (result.noTools && (extensionCount > 0 || trustedFlagCount > 0)) {
+	if ((result.pi || result.noTools) && (extensionCount > 0 || trustedFlagCount > 0)) {
 		throw new CliUsageError(
 			`${result.pi ? "--pi" : "--no-tools"} cannot be combined with --extension, -e, --hook, or --trusted-extension`,
 		);

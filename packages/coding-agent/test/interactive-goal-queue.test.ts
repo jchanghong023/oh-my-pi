@@ -5,6 +5,7 @@ import type { Context } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { goalFromModeData } from "@oh-my-pi/pi-coding-agent/goals/state";
+import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { buildAvailableSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/available-commands";
@@ -147,10 +148,21 @@ describe("InteractiveMode /goal-queue command", () => {
 		expect(h.mode.composer.pendingImages).toEqual([IMAGE_ONE]);
 		h.mode.composer.setRichText([], []);
 
+		const recording = { type: "audio" as const, data: "c2FtcGxl", mimeType: "audio/wav" };
+		h.mode.composer.setText("/goal-queue Inspect this recording ");
+		h.mode.composer.attachAudio(recording, { link: "local://recording.wav" });
+		const draft = h.mode.composer.richText();
+		await pressSubmit(h);
+		await waitForRows(h, /goal.queue.*remove the attachments/i);
+		expect(h.mode.composer.richText()).toEqual(draft);
+		expect(h.mode.composer.pendingAudios).toEqual([recording]);
+		expect(h.mode.composer.pendingAudioLinks).toEqual(["local://recording.wav"]);
+		h.mode.composer.setRichText([], []);
+
 		await submit(h, "/goal-queue");
 		const lastQueued = /3[.)]\s+clear stale caches/;
 		await waitForRows(h, lastQueued);
-		expect(h.term.screen().join("\n")).not.toMatch(/4[.)]\s+Objective with image/);
+		expect(h.term.screen().join("\n")).not.toMatch(/4[.)]\s+(Objective with image|Inspect this recording)/);
 		await submit(h, "/goal-queue  clear  ");
 		await submit(h, "/goal-queue");
 		await h.term.waitFor(
@@ -195,6 +207,9 @@ describe("InteractiveMode /goal-queue command", () => {
 			h.mode.yellowChat = undefined;
 			await submit(h, `/queue ${literal}`);
 			pressKey(h.mode.shell, "alt+up");
+			await pressSubmit(h);
+			// The same literal must survive the bulk handback that Escape uses.
+			new InputController(h.mode).restoreQueuedMessagesToEditor();
 			await pressSubmit(h);
 			await submit(h, "/goal-queue");
 			await waitForRows(h, /1[.)]\s+Verify the rollout plan\./);

@@ -357,6 +357,21 @@ describe("InteractiveMode vibe mode toggle", () => {
 		expect(calls.map(call => call.vibe)).toEqual([false, false, true, false]);
 	});
 
+	it.each([true, false])("mentions Todo in Team instructions only when available (%s)", async todo => {
+		const fixture = openMode(todo ? ["read", "todo"] : ["read"]);
+		const { mode, session } = fixture;
+		const { calls } = scriptStream();
+		try {
+			await mode.handleVibeModeCommand(undefined, undefined, "team");
+			await session.prompt("Delegate the report export.");
+			expect(calls[0]?.tools.includes("todo")).toBe(todo);
+			const instructions = JSON.stringify(calls[0]?.messages);
+			expect(instructions.includes("`todo`")).toBe(todo);
+		} finally {
+			await close(fixture);
+		}
+	});
+
 	it("omits persisted Vibe directives from restored model context", () => {
 		h.session.sessionManager.appendCustomMessageEntry(
 			VIBE_MODE_CONTEXT_MESSAGE_TYPE,
@@ -694,6 +709,23 @@ describe("InteractiveMode vibe mode toggle", () => {
 		},
 	);
 
+	it("/delete reports a failed removal instead of showing success", async () => {
+		const file = await persistVibe(h, undefined, "team");
+		const oldId = h.session.sessionId;
+		using _drop = vi.spyOn(h.session.sessionManager, "dropSession").mockRejectedValue(new Error("Access denied"));
+
+		const deletion = submitCommand("/delete");
+		await h.term.waitFor(rows => rows.some(row => row.includes("Delete current session?")));
+		h.term.press("up");
+		h.term.press("enter");
+		await deletion;
+
+		await h.term.waitFor(rows => rows.some(row => row.includes("Access denied")));
+		expect(h.term.text()).not.toContain("Session deleted");
+		expect(h.session.sessionId).not.toBe(oldId);
+		expect(await Bun.file(file).exists()).toBe(true);
+	});
+
 	it("/delete does not leave Vibe active when mode entry is still in progress", async () => {
 		await h.mode.init({ suppressWelcomeIntro: true });
 		await h.session.sessionManager.ensureOnDisk();
@@ -721,10 +753,14 @@ describe("InteractiveMode vibe mode toggle", () => {
 		expect(h.session.getVibeModeState()).toBeUndefined();
 	});
 
-	it("/new keeps the old Team session current until a slow worker stops", async () => {
+	it.each(["/new", "in-memory /delete"])("%s waits for a slow Team worker to stop", async command => {
 		h.authStorage.keys.setRuntime(h.model.provider, "test-key");
 		const manager = new AsyncJobManager({});
-		const fixture = openMode(["read", "todo"], undefined, { ownedAsyncJobManager: manager });
+		const memory = command !== "/new";
+		const fixture = openMode(["read", "todo"], undefined, {
+			ownedAsyncJobManager: manager,
+			...(memory ? { sessionManager: SessionManager.inMemory(h.dir) } : {}),
+		});
 		const { mode, session, term } = fixture;
 		const started = Promise.withResolvers<void>();
 		const stopWorker = Promise.withResolvers<void>();
@@ -738,27 +774,46 @@ describe("InteractiveMode vibe mode toggle", () => {
 
 		let replacing: Promise<void> | undefined;
 		try {
-			const file = await persistVibe(fixture, undefined, "team");
+			let file: string | undefined;
+			if (memory) {
+				await mode.init({ suppressWelcomeIntro: true });
+				await mode.handleVibeModeCommand(undefined, undefined, "team");
+			} else {
+				file = await persistVibe(fixture, undefined, "team");
+			}
 			const id = session.sessionId;
 			const parent = vibeParent(manager, {
 				cwd: h.dir,
 				getAgentId: () => session.getAgentId() ?? null,
 				getSessionId: () => id,
-				getSessionFile: () => file,
+				getSessionFile: () => file ?? null,
+				getAgentSession: () => session,
 				sessionManager: session.sessionManager,
 			});
 			await registry.spawn(parent, { cli: "fast", prompt: "Run the job" });
 			await started.promise;
 
-			replacing = mode.handleNewCommand();
+			replacing = memory ? mode.handleDeleteCommand() : mode.handleNewCommand();
 			await term.waitFor(() => !mode.vibeModeEnabled, 1500);
 			await term.settle();
 			expect(session.sessionId).toBe(id);
+			if (file) {
+				await mode.handleVibeModeCommand(undefined, undefined, "team");
+				await term.waitFor(rows => rows.some(row => row.includes("Wait for the session change")));
+				expect(mode.vibeModeEnabled).toBe(false);
+			} else {
+				expect(term.text()).not.toContain("Nothing to delete");
+			}
 
 			stopWorker.resolve();
 			await replacing;
-			expect(session.sessionId).not.toBe(id);
-			expect(await Bun.file(file).exists()).toBe(true);
+			if (file) {
+				expect(session.sessionId).not.toBe(id);
+				expect(await Bun.file(file).exists()).toBe(true);
+			} else {
+				await term.waitFor(rows => rows.some(row => row.includes("Nothing to delete")));
+				expect(session.sessionId).toBe(id);
+			}
 		} finally {
 			stopWorker.resolve();
 			await replacing;
@@ -1098,6 +1153,8 @@ describe("InteractiveMode vibe mode toggle", () => {
 			expect(await Promise.race([abortSettled.promise.then(() => "aborted"), entering])).toBe("aborted");
 			expect(session.getActiveToolNames().toSorted()).toEqual(ordinary);
 			expect(session.getVibeModeState()).toBeUndefined();
+			await mode.handlePreciseModeCommand();
+			expect(mode.preciseModeEnabled).toBe(false);
 			await session.steer("Unrelated steer");
 			await ticks();
 			expect(calls).toHaveLength(1);
@@ -1109,6 +1166,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 		expect(await entering).toBe(true);
 		await oldPrompt;
 		await session.waitForIdle();
+		expect(session.sessionManager.buildSessionContext().mode).toBe("vibe");
 		expect(calls[0]!.tools.toSorted()).toEqual(ordinary);
 		expect(calls.length).toBeGreaterThan(1);
 		for (const call of calls.slice(1)) {
@@ -1312,6 +1370,38 @@ describe("InteractiveMode vibe mode toggle", () => {
 			await close(fixture);
 		}
 	});
+
+	it.each(["none", "requirements"] as const)(
+		"restores PI tools after leaving Requirements by switching to %s",
+		async targetMode => {
+			const target = openMode(["read"], undefined);
+			const file =
+				targetMode === "requirements"
+					? await persistVibe(target, ["read"], targetMode)
+					: await storedSession("none");
+			await close(target);
+			await using kit = new LeanSessionKit("pi-requirements-switch-", { keys: ["openai"] });
+			const fixture = await openPiMode(kit);
+			const { mode, session } = fixture;
+			try {
+				await mode.init({ suppressWelcomeIntro: true });
+				const preludes = session.getEvalPreludes().map(prelude => prelude.name);
+				await submitCommand("/requirements", mode);
+				expect(session.getActiveToolNames().toSorted()).toEqual(piRequirementsTools);
+
+				expect(await session.switchSession(file, { keepModel: true })).toBe(true);
+				if (targetMode === "requirements") {
+					expect(session.getActiveToolNames().toSorted()).toEqual(piRequirementsTools);
+					await submitCommand("/requirements", mode);
+				}
+				expect(session.getVibeModeState()).toBeUndefined();
+				expect(session.getActiveToolNames().toSorted()).toEqual(piTools);
+				expect(session.getEvalPreludes().map(prelude => prelude.name)).toEqual(preludes);
+			} finally {
+				await close(fixture);
+			}
+		},
+	);
 
 	it.each(["enter", "exit"] as const)("cancels a pending PI retry when users %s Requirements", async transition => {
 		await using kit = new LeanSessionKit("pi-requirements-retry-", { keys: ["openai"] });
@@ -1591,7 +1681,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 	it("keeps running and queued Team work until the user explicitly confirms exit", () =>
 		verifyTeamWorkSurvives(false));
 
-	it("keeps a pending Team spawn when the user declines to exit", async () => {
+	it.each([false, true])("starts a pending Team spawn only when exit is declined (confirm: %s)", async confirmed => {
 		const manager = new AsyncJobManager({});
 		const fixture = openMode(["read", "todo"], undefined, { ownedAsyncJobManager: manager });
 		const { mode, session, term } = fixture;
@@ -1599,7 +1689,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 		const releaseAllocation = Promise.withResolvers<void>();
 		const reserve = AgentOutputManager.prototype.reserve;
 		let spawn: Promise<VibeSpawnOutcome> | undefined;
-		using _worker = vi.spyOn(executor, "runSubprocess").mockImplementation(async options => finishedVibeRun(options));
+		using worker = vi.spyOn(executor, "runSubprocess").mockImplementation(async options => finishedVibeRun(options));
 		using _allocation = vi.spyOn(AgentOutputManager.prototype, "reserve").mockImplementation(async function (
 			this: AgentOutputManager,
 			...args
@@ -1618,6 +1708,12 @@ describe("InteractiveMode vibe mode toggle", () => {
 				sessionManager: session.sessionManager,
 			});
 			const registry = VibeSessionRegistry.global();
+			const teardown = Promise.withResolvers<void>();
+			const killAll = registry.killAll.bind(registry);
+			using _termination = vi.spyOn(registry, "killAll").mockImplementationOnce(async (...args) => {
+				teardown.resolve();
+				return killAll(...args);
+			});
 			spawn = registry.spawn(parent, { cli: "fast", prompt: "Review the report export." });
 			await Promise.race([
 				allocationStarted.promise,
@@ -1629,10 +1725,18 @@ describe("InteractiveMode vibe mode toggle", () => {
 			const exiting = mode.handleVibeModeCommand(undefined, undefined, "team");
 			try {
 				await term.waitFor(rows => rows.some(row => row.includes("Exit /team?")), 1_500);
+				if (confirmed) term.press("up");
 				term.press("enter");
+				if (confirmed) await Promise.race([teardown.promise, exiting]);
 			} finally {
 				releaseAllocation.resolve();
 				await exiting;
+			}
+			if (confirmed) {
+				await expect(spawn).rejects.toThrow("Team mode is exiting");
+				expect(worker).not.toHaveBeenCalled();
+				expect(mode.vibeModeEnabled).toBe(false);
+				return;
 			}
 			expect(mode.vibeModeEnabled).toBe(true);
 			const { id, jobId } = await spawn;

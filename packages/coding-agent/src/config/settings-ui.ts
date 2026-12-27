@@ -14,6 +14,7 @@ import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import {
 	cfgComposerPredictions,
+	cfgComposerTokenRate,
 	cfgDisplayToolActivity,
 	cfgDisplayUsageEnabled,
 	cfgTuiVimMode,
@@ -31,6 +32,7 @@ import { cfgLspLocalBinaries, cfgLspProjectConfig, cfgLspWorkspaceDiagnostics } 
 import { cfgToolsTextToolCalls } from "../session/context-settings";
 import { nativeRendering } from "@oh-my-pi/pi-tui";
 import { terminalCapabilities } from "@oh-my-pi/pi-tui/driver/session";
+import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 
 /** Condition over the global settings; hidden (false) until they are initialized. */
 function whenSettings(test: (settings: Settings) => boolean): () => boolean {
@@ -45,6 +47,7 @@ const CONDITIONS: Record<string, () => boolean> = {
 	vimModeEnabled: whenSettings(s => cfgTuiVimMode.get(s) === true),
 	composerPredictionsEnabled: whenSettings(s => cfgComposerPredictions.get(s) === true),
 	usageLinesShown: whenSettings(s => cfgDisplayUsageEnabled.get(s) === true),
+	terminalTitleStateAvailable: () => !isCompanyOffline(),
 	requestUsageShown: whenSettings(s => showsUsage(usageItems(s), "request")),
 	hindsightActive: whenSettings(s => cfgMemoryBackend.get(s) === "hindsight"),
 	mnemopiActive: whenSettings(s => cfgMemoryBackend.get(s) === "mnemopi"),
@@ -97,7 +100,7 @@ export function createSettingsHost(): SettingsHost {
 			entries.push({
 				path: setting.id,
 				type: setting.type,
-				defaultValue: setting.default,
+				defaultValue: setting.id === cfgComposerTokenRate.id && nativeRendering() ? true : setting.default,
 				ui: note ? { ...ui, description: `${ui.description}${note}` } : ui,
 				enumValues: setting.enumValues,
 				credential: setting.isCredential,
@@ -114,6 +117,9 @@ export function createSettingsHost(): SettingsHost {
 	return {
 		entries,
 		get: path => {
+			if (path === cfgComposerTokenRate.id && nativeRendering() && !cfgComposerTokenRate.isConfigured(settings)) {
+				return true;
+			}
 			const value = lookup(path)?.layered(settings);
 			return path === cfgDisplayToolActivity.id && value !== "auto"
 				? resolveDisplayMode(value, nativeRendering())

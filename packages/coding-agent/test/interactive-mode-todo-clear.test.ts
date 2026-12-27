@@ -284,6 +284,13 @@ describe("InteractiveMode todo HUD", () => {
 
 		await reopen();
 		expect(render()).toContain("ship");
+		expect(mode.todoExpanded).toBe(true);
+		await mode.handleTodoCommand("collapse");
+
+		await reopen();
+		mode.setToolActivity("detailed");
+		expect(render()).toContain("ship");
+		expect(mode.todoExpanded).toBe(false);
 		expect(session.getTodoPhases()).toEqual(phases);
 	});
 
@@ -409,7 +416,7 @@ describe("InteractiveMode todo HUD", () => {
 		expect(render()).toContain("3 more todos");
 	});
 
-	it("pages an expanded todo list in detailed display at 17 rows", async () => {
+	it("keeps an expanded long todo list pageable when detailed display grows past 17 rows", async () => {
 		const { term } = harness;
 		const tasks = Array.from({ length: 30 }, (_, index) => ({
 			content: `Paging task ${String(index + 1).padStart(2, "0")}`,
@@ -433,9 +440,17 @@ describe("InteractiveMode todo HUD", () => {
 			screen: expect.stringContaining(secondTask),
 		});
 
-		term.press("pagedown");
+		term.resize(120, 18);
+		await term.waitFor(rows => mode.shell.size().rows === 18 && rows.some(row => row.includes(firstTask)));
+		term.press("end");
 		await term.settle();
-		expect(term.screen().join("\n")).not.toContain(firstTask);
+		expect(term.screen().join("\n")).toContain(tasks.at(-1)!.content);
+		term.press("home");
+		await term.settle();
+		expect(term.screen().join("\n")).toContain(firstTask);
+		term.press("escape");
+		await term.settle();
+		expect(mode.todoExpanded).toBe(false);
 	});
 
 	describe("compact todo for small terminal height (< 18 rows)", () => {

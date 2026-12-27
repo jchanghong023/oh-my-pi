@@ -581,7 +581,7 @@ describe("AgentSession task-goal lifecycle", () => {
 		expect(userTexts(session.messages)).toContain(replacement);
 	});
 
-	it("takes a queued set back on Esc, restoring ask and a fresh acceptance", async () => {
+	it("pauses the queued goal on Esc without delivering the withdrawn objective", async () => {
 		const review = spyReview(async () => ({ kind: "pass" }));
 		const firstStarted = Promise.withResolvers<void>();
 		let calls = 0;
@@ -593,7 +593,7 @@ describe("AgentSession task-goal lifecycle", () => {
 						firstStarted.resolve();
 						return { content: ["still working"], delayMs: 60_000 };
 					}
-					return { content: [calls === 2 ? "Ordinary answer." : "Goal finished."] };
+					return { content: ["Goal finished."] };
 				},
 			},
 			settings: { "compaction.enabled": false, "retry.enabled": false },
@@ -603,30 +603,23 @@ describe("AgentSession task-goal lifecycle", () => {
 		await firstStarted.promise;
 
 		const objective = "Ship the queued objective.";
-		await session.setTaskGoal(objective, "steer");
-		expect(session.taskGoalState?.phase).toBe("executing");
-
-		// Esc: the editor takes the undelivered set message back. The goal must not
-		// stay latched in `executing`, where `ask` stays suppressed forever.
+		await session.setTaskGoal(objective, "followUp");
+		const version = session.taskGoalState?.version;
 		const restored = session.clearQueue({ forInterrupt: true });
-		expect(restored.steering.map(message => message.text)).toContain(objective);
-		expect(session.taskGoalState).toBeUndefined();
-		expect(session.queuedMessageCount).toBe(0);
+		expect(restored.followUp.map(message => message.text)).toContain(objective);
 		await session.abort({ reason: USER_INTERRUPT_LABEL });
 		await session.waitForIdle();
 		await running.catch(() => {});
 
-		// The withdrawn set message never reached the model, so nothing starts a goal.
+		expect(session.taskGoalState).toMatchObject({ version, objective, phase: "paused" });
+		expect(session.queuedMessageCount).toBe(0);
 		expect(mock.calls).toHaveLength(1);
 		expect(review).not.toHaveBeenCalled();
-		await session.prompt("Ordinary follow-up.");
-		await session.waitForIdle();
-		expect(review).not.toHaveBeenCalled();
 
-		// A later goal owns a normal round and its own acceptance.
-		await session.setTaskGoal("Publish the release notes.");
-		await waitFor("the fresh acceptance", () => session.taskGoalState?.phase === "complete");
-		expect(review.mock.calls.map(call => call[1])).toEqual(["Publish the release notes."]);
+		await session.prompt("Resume and finish the release.");
+		await waitFor("the retained goal's acceptance", () => session.taskGoalState?.phase === "complete");
+		expect(review.mock.calls.map(call => call[1])).toEqual([objective]);
+		expect(userTexts(mock.calls[1]!.context.messages)).not.toContain(objective);
 	});
 
 	it.each([
@@ -667,7 +660,7 @@ describe("AgentSession task-goal lifecycle", () => {
 		expect(review).not.toHaveBeenCalled();
 	});
 
-	it("a resume abort does not pause the goal, but a genuine user interrupt still does", async () => {
+	it.each([false, true])("manual resume reviews after a stop (queued input: %s)", async queued => {
 		let reviews = 0;
 		spyReview(async () => {
 			reviews++;
@@ -684,7 +677,7 @@ describe("AgentSession task-goal lifecycle", () => {
 						firstStarted.resolve();
 						return { content: ["too late"], delayMs: 60_000 };
 					}
-					if (calls === 2) return { content: ["Resumed and done."] };
+					if (calls === 2 || calls === 4) return { content: ["Resumed and done."] };
 					thirdStarted.resolve();
 					return { content: ["also too late"], delayMs: 60_000 };
 				},
@@ -695,10 +688,13 @@ describe("AgentSession task-goal lifecycle", () => {
 
 		const run = session.setTaskGoal("Finish the objective.");
 		await firstStarted.promise;
-		// `.`/`c` continue interrupts the streaming turn with the user-interrupt
-		// label, then immediately resumes it: that internal abort is not a manual
-		// stop, so the goal must reach acceptance instead of persisting paused.
-		await session.resume();
+		if (queued) {
+			await session.followUp("Answer after the current response.");
+			// The empty Enter submits pending input rather than stopping the goal.
+			await session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true, detachTools: true });
+		} else {
+			await session.resume();
+		}
 		await session.waitForIdle();
 		await waitFor("the acceptance after resume", () => reviews === 1);
 		await run;
@@ -712,6 +708,10 @@ describe("AgentSession task-goal lifecycle", () => {
 		await interrupted.catch(() => {});
 		await session.waitForIdle();
 		expect(session.taskGoalState?.phase).toBe("paused");
+
+		await session.resume();
+		await waitFor("the acceptance after the explicit resume", () => reviews === 2);
+		expect(session.taskGoalState?.phase).toBe("pending");
 	});
 
 	it("keeps a goal paused when an older queued skill runs and resumes on a new skill invocation", async () => {

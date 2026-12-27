@@ -26,6 +26,7 @@ export type CompactRowTerm = {
 	/** Fixed cell the status glyph is right-aligned in, then one space. */
 	readonly iconWidth?: number;
 	readonly pad: boolean;
+	readonly tight?: boolean;
 	/** Theme token for the tag. */
 	readonly tone: string;
 	/** Theme token for the text. */
@@ -144,7 +145,7 @@ function paintCompactRow(node: UiNode, cx: PaintContext): Block {
 	const tag = tagText
 		? `${tagText}${" ".repeat(Math.max(0, tagWidth - visibleWidth(tagText)))}  `
 		: " ".repeat(tagWidth + 2);
-	const lead = `${pad}${iconSlot}${tag}`;
+	const lead = term.tight ? `${term.icon || iconRunning ? iconSlot : ""}${tagText} ` : `${pad}${iconSlot}${tag}`;
 	const text = textValue
 		? animated && !cx.reduceMotion
 			? shimmerText(textValue, cx.now(true), "classic", shimmerTiers(theme))

@@ -191,6 +191,59 @@ describe("AgentSession task-goal compaction", () => {
 		expect(session.taskGoalState?.objective).toBe(OBJECTIVE);
 	});
 
+	it("waits for a background handoff before reviewing the finished primary turn", async () => {
+		const primaryStarted = Promise.withResolvers<void>();
+		const primaryRelease = Promise.withResolvers<void>();
+		const handoffStarted = Promise.withResolvers<void>();
+		const handoffRelease = Promise.withResolvers<string>();
+		const reviewed = Promise.withResolvers<void>();
+		const review = vi.spyOn(agentCore, "instrumentedCompleteSimple").mockImplementation(async (_m, _c, _o, trace) => {
+			if (trace?.oneshotKind === "task_goal_review") reviewed.resolve();
+			return createAssistantMessage('{"kind":"pass"}');
+		});
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(async () => {
+			handoffStarted.resolve();
+			return handoffRelease.promise;
+		});
+		const { session } = h.create({
+			mock: {
+				responses: [
+					{ content: ["Initial release notes."] },
+					{ content: ["Migration suite planned."] },
+					async () => {
+						primaryStarted.resolve();
+						await primaryRelease.promise;
+						return { content: [MILESTONE] };
+					},
+				],
+			},
+			settings: {
+				...SETTINGS,
+				"compaction.thresholdTokens": 1_000_000,
+				modelRoles: { smol: "anthropic/claude-opus-4-5" },
+			},
+		});
+		await session.prompt("Release background.\n".repeat(100));
+		await session.prompt("Prepare the migration suite.\n".repeat(100));
+		const goal = session.setTaskGoal(OBJECTIVE);
+		await primaryStarted.promise;
+		const compact = session.compact(undefined, { mode: "handoff" });
+		void compact.catch(handoffStarted.reject);
+		try {
+			await handoffStarted.promise;
+			primaryRelease.resolve();
+			await goal;
+			await session.waitForIdle();
+			expect(session.isBackgroundCompacting).toBe(true);
+			expect(review.mock.calls.some(call => call[3]?.oneshotKind === "task_goal_review")).toBe(false);
+		} finally {
+			primaryRelease.resolve();
+			handoffRelease.resolve("## Goal\nFinish the migration release.\n");
+			await compact.catch(() => {});
+		}
+		await reviewed.promise;
+	});
+
 	it("reviews only the latest reply and in-memory goal after manual compaction", async () => {
 		const summary = "Manual summary: migration work was performed.";
 		const compact = stubSummary(summary);

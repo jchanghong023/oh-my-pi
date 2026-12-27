@@ -598,6 +598,17 @@ describe("BtwController", () => {
 		const note = noteIn(ctx.shell);
 		expect(note.clicks("btw-steer")).toEqual(["omp.btw.aside.tool"]);
 		expect(note.menu).toContain("btw-steer");
+
+		ctx.yellowChat = { on: true, command() {} };
+		const copy = vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
+		note.press("btw-copy");
+		// A card action shown before takeover must still be refused when pressed.
+		note.press("btw-steer");
+		await drain();
+		expect(copy).toHaveBeenCalledWith("Because.");
+		expect(prompt).not.toHaveBeenCalled();
+
+		ctx.yellowChat = undefined;
 		note.press("btw-steer");
 		note.press("btw-steer");
 		await drain();

@@ -24,6 +24,7 @@ import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, logger, Snowflake, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { getActiveProfile, getConfigDirName } from "@oh-my-pi/pi-utils/dirs";
+import { getForkXdgDataHome } from "@oh-my-pi/pi-utils/env";
 import { unsavedModelPresetWarning } from "../../config/model-presets";
 import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
 import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
@@ -697,6 +698,7 @@ export class CommandController {
 			const providerDetails = getProviderDetails({
 				model,
 				sessionId: session.sessionId,
+				maxContext: session.settings.maxContext,
 				requestBody: response?.requestBody,
 				webSocketRequest: trace?.webSocketRequest,
 				lastTransport:
@@ -1514,7 +1516,14 @@ export class CommandController {
 				await Bun.sleep(10);
 			}
 		}
-		if (!(await this.ctx.session.newSession(options, beforeReplace))) return;
+		let deleteError: Error | undefined;
+		const replacement = beforeReplace && {
+			beforeReplace,
+			onDeleteError: (error: Error) => {
+				deleteError = error;
+			},
+		};
+		if (!(await this.ctx.session.newSession(options, replacement))) return;
 		// Unfocus any subagent before resetting the transcript so the new session starts on main.
 		await this.ctx.unfocusSession();
 		this.ctx.eventController.resetTranscriptAnchors();
@@ -1527,7 +1536,8 @@ export class CommandController {
 		this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 		this.ctx.resetTranscript();
 
-		if (label) this.ctx.present(() => successLineView(label));
+		if (deleteError) this.ctx.showError(`Could not fully delete the previous session: ${deleteError.message}`);
+		else if (label) this.ctx.present(() => successLineView(label));
 		await this.ctx.reloadTodos();
 		// The old session's rows leave terminal scrollback too.
 		this.ctx.shell.host?.replayHistory();
@@ -1612,6 +1622,7 @@ export class CommandController {
 			return;
 		}
 
+		this.ctx.yellowChat?.onFork?.();
 		this.ctx.statusLine.refresh();
 
 		this.ctx.present(() =>
@@ -1728,7 +1739,7 @@ export class CommandController {
 					PI_PROFILE: activeProfile,
 					PI_CONFIG_FILES: this.ctx.settings.getConfigFiles().join(path.delimiter),
 					PI_CODING_AGENT_SESSION_DIR: environment.PI_CODING_AGENT_SESSION_DIR,
-					XDG_DATA_HOME: environment.XDG_DATA_HOME,
+					XDG_DATA_HOME: getForkXdgDataHome(environment.XDG_DATA_HOME),
 					XDG_STATE_HOME: environment.XDG_STATE_HOME,
 					XDG_CACHE_HOME: environment.XDG_CACHE_HOME,
 				}),
@@ -1910,6 +1921,15 @@ export class CommandController {
 		if (moved && !quiet) this.ctx.present(() => successLineView(`Moved to ${resolvedPath}`));
 	}
 
+	/** Move to a selected absolute path without interpreting it as TUI text or offering to create it. */
+	async moveToExistingDirectory(directory: string, canMove: () => boolean, onMoved: () => void): Promise<void> {
+		const quiet = isEmptySession(this.ctx.session);
+		const moved = await this.#withSessionMove(() =>
+			canMove() ? this.#relocateWithNotice(directory, onMoved) : Promise.resolve(false),
+		);
+		if (moved && !quiet) this.ctx.present(() => successLineView(`Moved to ${directory}`));
+	}
+
 	/**
 	 * `/wt [<branch>]` — reuse the branch's checkout or create one, then move
 	 * the session there like `/move`. New branches start from the source HEAD;
@@ -1994,7 +2014,7 @@ export class CommandController {
 	}
 
 	/** Keep retained input parked until rebinding and the model's move notice are complete. */
-	async #relocateWithNotice(cwd: string): Promise<boolean> {
+	async #relocateWithNotice(cwd: string, onMoved?: () => void): Promise<boolean> {
 		const fromCwd = this.ctx.sessionManager.getCwd();
 		if (path.resolve(fromCwd) === path.resolve(cwd)) return false;
 
@@ -2002,14 +2022,14 @@ export class CommandController {
 		const session = this.ctx.session;
 		await session.withQueueDrainPaused(async () => {
 			if (session.isStreaming) await session.abort({ reason: USER_INTERRUPT_LABEL });
-			moved = await this.#relocateSession(cwd);
+			moved = await this.#relocateSession(cwd, onMoved);
 			if (moved && !isEmptySession(session)) await announceSessionMove(session, { fromCwd, cwd });
 		});
 		return moved;
 	}
 
 	/** Relocate only while #withSessionMove holds the BTW gate; false means no successful move. */
-	async #relocateSession(resolvedPath: string): Promise<boolean> {
+	async #relocateSession(resolvedPath: string, onMoved?: () => void): Promise<boolean> {
 		if (resolvedPath === path.resolve(this.ctx.sessionManager.getCwd())) return false;
 
 		const previousState = this.ctx.sessionManager.captureState();
@@ -2044,6 +2064,7 @@ export class CommandController {
 				return false;
 			}
 
+			onMoved?.();
 			this.ctx.updateEditorBorderColor();
 			await this.ctx.reloadTodos();
 			return true;
@@ -2442,6 +2463,7 @@ export class CommandController {
 				startedAt,
 				variant: { kind: "compaction" },
 				interruptKey: this.ctx.maintenanceInterruptKey(),
+				interruptWithPointer: true,
 			};
 			this.ctx.eventController.setManualCompactionSpec(session, manualSpec);
 			if (this.ctx.viewSession === session) {

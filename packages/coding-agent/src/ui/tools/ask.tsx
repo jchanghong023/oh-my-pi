@@ -38,9 +38,8 @@ import { NoteText } from "./run";
 export interface AskDetails {
 	readonly answers?: unknown;
 	readonly notes?: unknown;
-	/** The deadline submitted the form's current values instead of the user. */
+	/** The deadline ended the ask instead of the user. */
 	readonly timedOut?: boolean;
-	readonly timedOutUnanswered?: boolean;
 }
 
 interface AskArgs {

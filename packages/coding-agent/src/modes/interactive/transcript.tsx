@@ -48,12 +48,14 @@ import {
 	type PythonExecutionMessage,
 	SKILL_PROMPT_MESSAGE_TYPE,
 } from "../../session/transcript/messages";
-import type { ToolActivityMode } from "../settings";
+import { type DisplayMode, isCleanTranscript, type ToolActivityMode } from "../settings";
 import { messageBlock, readTranscriptPresentation } from "../../session/transcript/transcript-presentation";
+import { isSubmittedYield } from "../../task/yield-sections";
 import { capturePage } from "../../tools/browser/page-shot";
 import { type SpotlightDetails, spotlightDetails } from "../../tools/details/spotlight";
 import { TODO_STRIKE_FRAME_MS, TODO_STRIKE_TOTAL_FRAMES } from "../../tools/details/todo";
 import { isOpenWaitDetails } from "../../tools/details/wait";
+import { toolCommandDispatches } from "../../tools/tool-commands";
 import { presentShellInspector } from "../../ui/apps/shell-visualizer";
 import "../../ui/tools";
 // The terminal looks of what the presenter mounts (tool presenters register their own).
@@ -112,8 +114,7 @@ export interface DisplayFlags {
 	readonly toolOutputExpanded: Signal<boolean>;
 	/** `display.toolActivity`. */
 	readonly toolActivity: Signal<ToolActivityMode>;
-	/** The clean/compact projection shared by clean and compact (the applied display mode). */
-	readonly cleanTranscript: Accessor<boolean>;
+	readonly mode: Accessor<DisplayMode>;
 	/** Thinking hidden (the effective state: the setting, or thinking off with nothing to reveal). */
 	readonly hideThinking: Signal<boolean>;
 	readonly proseOnlyThinking: Signal<boolean>;
@@ -481,7 +482,7 @@ export class TranscriptPresenter {
 			transient: signals.transient,
 			finalized: signals.finalized,
 			hideThinking: display.hideThinking,
-			hideThinkingActivity: display.cleanTranscript,
+			hideThinkingActivity: () => isCleanTranscript(display.mode()),
 			expandThinking: display.expandThinkingBlocks,
 			proseOnlyThinking: display.proseOnlyThinking.peek(),
 			showImages: display.showImages,
@@ -639,7 +640,7 @@ export class TranscriptPresenter {
 						presented.customType === "advisor" || presented.customType === SKILL_PROMPT_MESSAGE_TYPE;
 					const fold = cardExpansion(display.toolOutputExpanded);
 					const presentation = computed(() => this.presentationOf(messageBlock(presented)));
-					const hidden = () => face.suppressInCleanTranscript === true && display.cleanTranscript();
+					const hidden = () => face.suppressInCleanTranscript === true && isCleanTranscript(display.mode());
 					this.#watchPresentation(
 						() => block,
 						() => (hidden() ? false : presentation()),
@@ -862,21 +863,29 @@ export class TranscriptPresenter {
 		// A submitted subagent answer occupies its own tool slot, even when activity is hidden.
 		const subagentYield = builtIn && spec.name === "yield" && this.#host.focusedSubagent;
 		const submitted = () => {
-			if (!subagentYield) return false;
+			if (!subagentYield || call.facts.partial()) return false;
 			const result = call.facts.result();
-			const details = result?.details;
-			return (
-				!call.facts.partial() &&
-				!result?.isError &&
-				isRecord(details) &&
-				details.status === "success" &&
-				details.data !== undefined
-			);
+			return !!result && !result.isError && isSubmittedYield(result.details);
 		};
 		let strikeEnd: Timer | undefined;
 		const factory = () => {
 			// The call is made outside the block's scope: it goes when the block does.
 			onCleanup(() => call.dispose());
+			const proposedAstEdit = computed(() => {
+				if (!builtIn || display.mode() !== "compact" || call.facts.partial()) return false;
+				const result = call.facts.result();
+				if (spec.name === "ast_edit") return !!result && !result.isError && isAstEditProposal(result.details);
+				return (
+					spec.name === "bash" &&
+					toolCommandDispatches(spec.name, result).some(
+						dispatch =>
+							dispatch.tool === "ast_edit" &&
+							dispatch.mode === "execute" &&
+							dispatch.exitCode === 0 &&
+							isAstEditProposal(dispatch.inner),
+					)
+				);
+			});
 			if (striking) {
 				const facts = call.facts;
 				holdSettle(() => striking() && facts.activityVisible() && facts.presentation() === "full");
@@ -887,7 +896,7 @@ export class TranscriptPresenter {
 				untrack(() => call.setExpanded(value));
 			});
 			effect(() => {
-				const value = submitted() || display.toolActivity() !== "hidden";
+				const value = submitted() || proposedAstEdit() || display.toolActivity() !== "hidden";
 				untrack(() => call.setActivityVisible(value));
 			});
 			effect(() => {
@@ -909,7 +918,10 @@ export class TranscriptPresenter {
 				});
 			});
 			effect(() => {
-				const presentation = toolPresentation(answer(), submitted() ? "detailed" : display.toolActivity());
+				const presentation = toolPresentation(
+					answer(),
+					submitted() || proposedAstEdit() ? "detailed" : display.toolActivity(),
+				);
 				untrack(() => call.setPresentation(presentation));
 			});
 			this.#watchPresentation(() => block, answer);
@@ -1345,6 +1357,15 @@ function eventFace(
 			onToggle={expanded => fold.toggle(!expanded)}
 			visible={visible}
 		/>
+	);
+}
+
+function isAstEditProposal(details: unknown): details is { applied: false; totalReplacements: number } {
+	return (
+		isRecord(details) &&
+		details.applied === false &&
+		typeof details.totalReplacements === "number" &&
+		details.totalReplacements > 0
 	);
 }
 

@@ -241,7 +241,7 @@ function rightCells(cx: ComposerRowContext): number {
 /** The classic frame: rounded box, status in the top border, the last row merged into the bottom border. */
 const box: ComposerShape = {
 	id: "box",
-	label: "Rounded Box",
+	label: "Rounded Box (Default)",
 	description: "Status line embedded in top border, compact 2-line prompt",
 	statusAttachment: "top-border",
 	bottomBar: "none",
@@ -281,7 +281,7 @@ const box: ComposerShape = {
 /** The status as a band above the input, the prompt as a corner gutter. */
 const band: ComposerShape = {
 	id: "band",
-	label: "Status Band (Default)",
+	label: "Status Band",
 	description: "Flush soft-capped status band above a curved prompt, no frame",
 	statusAttachment: "top-band",
 	bottomBar: "none",
@@ -397,4 +397,4 @@ const rail: ComposerShape = {
 };
 
 // Picker order: the default first.
-for (const shape of [band, box, claude, pi, borderless, rule, field, rail]) registerComposerShape(shape);
+for (const shape of [box, band, claude, pi, borderless, rule, field, rail]) registerComposerShape(shape);

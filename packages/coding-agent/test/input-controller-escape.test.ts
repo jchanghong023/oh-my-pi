@@ -243,6 +243,19 @@ describe("InputController escape behavior", () => {
 		expect(queued.session.abort).toHaveBeenCalledWith({ ...INTERRUPT, detachTools: true });
 	});
 
+	it("restores a queued literal /goal-queue message without turning it into a clear command", async () => {
+		const handleGoalQueueCommand = vi.fn();
+		const t = setup({
+			ctx: { working: "turn", handleGoalQueueCommand },
+			session: { isStreaming: true },
+		});
+		t.session.clearQueue.mockReturnValue({ steering: [], followUp: [{ text: "/goal-queue clear" }] });
+		t.esc();
+		await t.submit(t.editor.expandedText());
+		expect(handleGoalQueueCommand).not.toHaveBeenCalled();
+		expect(t.session.followUp.mock.calls.map(([text]) => text)).toEqual(["/goal-queue clear"]);
+	});
+
 	it("pauses the loop on Esc, aborting only a streaming iteration", () => {
 		for (const streaming of [true, false]) {
 			const t = setup({ ctx: { loopModeEnabled: true, pauseLoop: vi.fn() }, session: { isStreaming: streaming } });
@@ -327,13 +340,21 @@ describe("InputController escape behavior", () => {
 		}
 	});
 
-	it("returns a focused subagent view to main on Esc without aborting it or its maintenance (#2819)", () => {
-		const t = setup({ ctx: { focusedAgentId: "Worker" }, session: { isCompacting: true, isRetrying: true } });
-		t.esc();
-		expect(t.ctx.unfocusSession).toHaveBeenCalledTimes(1);
-		for (const abort of ["abort", "abortCompaction", "abortRetry"] as const)
-			expect(t.session[abort]).not.toHaveBeenCalled();
-	});
+	it.each([false, true])(
+		"returns from a focused subagent on Esc without interrupting main (LoopN: %s)",
+		loopNActive => {
+			const pauseLoop = vi.fn();
+			const t = setup({
+				ctx: { focusedAgentId: "Worker", loopModeEnabled: loopNActive, loopNActive, pauseLoop },
+				session: { isStreaming: true, isCompacting: true, isRetrying: true },
+			});
+			t.esc();
+			expect(t.ctx.unfocusSession).toHaveBeenCalledTimes(1);
+			expect(pauseLoop).not.toHaveBeenCalled();
+			for (const abort of ["abort", "abortCompaction", "abortRetry"] as const)
+				expect(t.session[abort]).not.toHaveBeenCalled();
+		},
+	);
 
 	it("aborts main-view maintenance on Esc, logging abort failures while treating it as handled", () => {
 		const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
@@ -385,6 +406,16 @@ describe("InputController escape behavior", () => {
 		expect(stopAwaitingAsyncWork).toHaveBeenCalledTimes(1);
 	});
 
+	it("stops both LoopN and the paused run, not the background job, on Esc", () => {
+		const pauseLoop = vi.fn();
+		const t = setup({ ctx: { working: "turn", loopModeEnabled: true, loopNActive: true, pauseLoop } });
+		t.fn.eventController.isAwaitingAsyncWork.mockReturnValue(true);
+		t.esc();
+		expect(pauseLoop).toHaveBeenCalledTimes(1);
+		expect(t.fn.eventController.stopAwaitingAsyncWork).toHaveBeenCalledTimes(1);
+		expect(t.session.abort).not.toHaveBeenCalled();
+	});
+
 	it("cancels a pending prompt or a running `!` command before ending a background-job wait", () => {
 		const pending = setup({ ctx: { working: "turn" } });
 		pending.fn.cancelPendingSubmission.mockReturnValue(true);
@@ -421,9 +452,17 @@ describe("InputController escape behavior", () => {
 		expect(loop.ctx.pauseLoop).not.toHaveBeenCalled();
 		expect(loop.session.abort).not.toHaveBeenCalled();
 
+		const loopN = setup({
+			ctx: { loopModeEnabled: true, loopNActive: true, pauseLoop: vi.fn() },
+			session: { isStreaming: true },
+		});
+		loopN.esc();
+		expect(loopN.ctx.pauseLoop).toHaveBeenCalledTimes(1);
+		expect(loopN.session.abort).not.toHaveBeenCalled();
+
 		const idle = setup();
 		idle.esc();
-		expect(clear).toHaveBeenCalledTimes(2);
+		expect(clear).toHaveBeenCalledTimes(3);
 		// A second Esc after silence must NOT fire the double-Esc gesture — the first consumed the arm.
 		isSpeaking.mockReturnValue(false);
 		idle.esc();

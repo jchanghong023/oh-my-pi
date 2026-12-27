@@ -159,6 +159,10 @@ function paintTodoHud(node: UiNode, cx: PaintContext): Block {
 	const compactMode = model.compactDisplay();
 	if (model.expanded() && Number.isFinite(budget)) {
 		const all = todoHudRows(cx.theme, view, cx.width, compactMode);
+		if (!compactMode && all.length <= budget) {
+			model.lastPage = 0;
+			return { rows: all };
+		}
 		const size = Math.max(1, budget - 1);
 		const end = all.length - 1; // The decorative tail is not a page of todo content.
 		model.lastPage = Math.max(0, Math.ceil((end - 2) / size) - 1);

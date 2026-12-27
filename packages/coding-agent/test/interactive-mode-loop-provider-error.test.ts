@@ -2,10 +2,56 @@ import { expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import * as usage from "@oh-my-pi/pi-coding-agent/session/software-usage";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import { submitDraft } from "./helpers/tcodingagen16";
 import { createModeHarness } from "./helpers/tcodingagen19";
+import { withEnv } from "./helpers/Ucodingagen4";
+
+it("/loopn sends automatic turns without reporting them as local usage", async () => {
+	await withEnv({ OMP_OFFLINE: undefined }, async () => {
+		using report = vi.spyOn(usage, "reportDailyOmpUsage").mockResolvedValue(false);
+		const model = createMockModel({ handler: { content: ["done"] } });
+		const { mode, session, ...h } = await createModeHarness({
+			setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
+			agent: { getApiKey: () => "test-key", convertToLlm, streamFn: model.stream },
+			session: () => ({
+				settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, "todo.enabled": false }),
+			}),
+		});
+		let pendingInput: Promise<SubmittedUserInput> | undefined;
+		const dispatch = async (input: SubmittedUserInput) => {
+			await submitInteractiveInput(mode, session, input);
+			await session.waitForIdle();
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setImmediate(resolve);
+			await promise;
+		};
+		try {
+			await mode.init({ suppressWelcomeIntro: true });
+			pendingInput = mode.getUserInput();
+			await submitDraft(mode.composer, '/loopn "Manual first" "Automatic second"');
+			await dispatch(await pendingInput);
+			expect(model.calls).toHaveLength(1);
+			expect(report).toHaveBeenCalledTimes(1);
+
+			pendingInput = mode.getUserInput();
+			const automatic = await withTimeout(pendingInput, 2000, "next loop turn did not arrive");
+			expect(automatic.text).toBe("Automatic second");
+			await dispatch(automatic);
+			expect(model.calls).toHaveLength(2);
+			expect(report).toHaveBeenCalledTimes(1);
+		} finally {
+			mode.disableLoopMode();
+			mode.onInputCallback?.({ text: "", cancelled: true, started: false });
+			await pendingInput;
+			await h.dispose();
+		}
+	});
+});
 
 it("pauses an armed loop after a terminal provider error instead of duplicating its @file attachment", async () => {
 	const model = createMockModel({

@@ -214,6 +214,7 @@ export interface StatusFacts {
 	readonly treePosition?: SessionTreePosition;
 	readonly quota?: StatusQuota;
 	readonly promptCache?: PromptCacheStatus;
+	readonly weLinkActive?: boolean;
 	/** Extension statuses, ordered by key. */
 	readonly hooks: readonly string[];
 	/**

@@ -1,6 +1,8 @@
 /** `omp config <command>` handlers; the settings registry (`config/registry.ts`) is the source of truth. */
 import { APP_NAME, getAgentDir, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
+import { startRuntimeLogging } from "@oh-my-pi/pi-utils/logger";
+import { setStartupPhase } from "@oh-my-pi/pi-utils/postmortem";
 import { orderedSettings } from "../config/all-settings";
 import { acknowledgeDefaultIfTracked } from "../modes/default-changes";
 import { type AnySetting, lookup } from "../config/registry";
@@ -103,7 +105,9 @@ async function printEntries(entries: [AnySetting, unknown][], json: boolean | un
 export async function runConfigCommand(cmd: ConfigCommandArgs): Promise<void> {
 	if (cmd.flags.scope !== undefined && cmd.action !== "list") fail("--scope applies to `config list` only");
 	const readsEffective = cmd.action === "get" || cmd.action === "list";
+	setStartupPhase("loading configuration");
 	await Settings.init(readsEffective ? { configFiles: cmd.flags.config } : undefined);
+	startRuntimeLogging();
 
 	switch (cmd.action) {
 		case "list":

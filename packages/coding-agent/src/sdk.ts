@@ -83,13 +83,14 @@ import { bucketRules } from "./capability/rule-buckets";
 import type { EffectiveExtensionRoots } from "./capability/types";
 import { type OAuthAccountPools, SessionAccountPoolScope } from "./config/account-pools";
 import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mode";
-import { canUseCompanyModels, COMPANY_OFFLINE_ROLE_DEFAULTS, initializeModelLane } from "./config/company-models";
+import { canUseCompanyModels, initializeModelLane } from "./config/company-models";
 import { COMPANY_PROVIDER_ID, companyModelCredentialError, usesCompanyModelLane } from "./config/company-provider";
 import { streamBoundedRequest } from "./session/bounded-request";
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
 import { usableProviderRegistrations } from "./config/provider-trial";
 import {
 	disabledProviderIds,
+	findUnavailableCompanyDefault,
 	findUnavailableCompanySelector,
 	formatModelString,
 	formatModelStringWithRouting,
@@ -127,7 +128,12 @@ import { resolveProviderFileCredential } from "./blob-broker/provider-file-crede
 import { wrapStreamFnWithBlobUrlFallback } from "./blob-broker/stream-fallback";
 import { initializeWithSettings } from "./discovery";
 import { clearPluginRootsAndCaches } from "./discovery/helpers";
-import { setInvocationConfiguredExtensions, withOmpExtensionRootScope } from "./discovery/omp-extension-roots";
+import {
+	isExplicitOnlyExtensionRootMode,
+	selectExtensionRootMode,
+	setInvocationConfiguredExtensions,
+	withOmpExtensionRootScope,
+} from "./discovery/omp-extension-roots";
 import { disposeVmContextsByOwner } from "./eval/js/context-manager";
 import { getEnabledEvalPreludes, type EvalPreludeDefinition } from "./eval/preludes";
 import { disposeAllKernelSessions, disposeKernelSessionsByOwner } from "./eval/py/executor";
@@ -227,6 +233,7 @@ import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
 import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.md" with { type: "text" };
 import mcpToolCommandGuidanceTemplate from "./prompts/system/mcp-tool-command-guidance.md" with { type: "text" };
+import piSystemPrompt from "./prompts/system/pi.md" with { type: "text" };
 import lateDiagnosticTemplate from "./prompts/tools/lsp-late-diagnostic.md" with { type: "text" };
 import { AgentIdOwnedError, AgentLifecycleManager, freeAgentIdForSpawn } from "./registry/agent-lifecycle";
 import { IrcBus } from "./irc/bus";
@@ -888,6 +895,8 @@ export interface CreateAgentSessionOptions {
 	systemPromptTemplate?: string;
 	/** Already-loaded custom prompt text rendered through the bundled custom system prompt template. */
 	customSystemPrompt?: string;
+	/** Use the short PI subagent base for the tools actually advertised. */
+	piShortPrompt?: boolean;
 	/** Already-loaded text appended through the bundled system prompt templates. */
 	appendSystemPrompt?: string;
 	/**
@@ -1326,7 +1335,7 @@ export interface CreateAgentSessionResult {
 	mcpManager?: MCPManager;
 	/** Warning if session was restored with a different model than saved */
 	modelFallbackMessage?: string;
-	/** LSP servers detected for startup; warmup may continue in the background */
+	/** Live LSP startup status for interactive sessions; initially empty when LSP is disabled. */
 	lspServers?: LspStartupServerInfo[];
 	/** Start cache-aware online runtime model discovery after the first UI paint. */
 	startBackgroundModelDiscovery?: () => Promise<void>;
@@ -2194,9 +2203,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	registerLocalInferenceApi();
 	const extensionRoots = options.extensionRoots?.();
 	const explicit = extensionRoots?.explicit ?? options.additionalExtensionPaths ?? [];
-	const mode = options.piMode
-		? "pi"
-		: (extensionRoots?.mode ?? (options.disableExtensionDiscovery ? "explicit-only" : "merge"));
+	const mode = selectExtensionRootMode(options.piMode, options.disableExtensionDiscovery, extensionRoots?.mode);
 	return await withOmpExtensionRootScope(explicit, mode, () => createAgentSessionScoped(options));
 }
 
@@ -2251,12 +2258,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// use live settings so later discoveries still see scope changes.
 	const buildSessionExtensionRoots = (): EffectiveExtensionRoots => {
 		const inherited = options.extensionRoots?.();
-		if (inherited) {
-			return options.piMode && inherited.mode !== "pi" ? { ...inherited, mode: "pi" } : inherited;
-		}
+		const mode = selectExtensionRootMode(options.piMode, options.disableExtensionDiscovery, inherited?.mode);
+		if (inherited) return inherited.mode === mode ? inherited : { ...inherited, mode };
 		return {
 			explicit: options.additionalExtensionPaths ?? [],
-			mode: options.piMode ? "pi" : options.disableExtensionDiscovery ? "explicit-only" : "merge",
+			mode,
 			configured: cfgExtensions.get(settings),
 			configuredLevel: settings.extensionsSourceLevel(),
 		};
@@ -2277,8 +2283,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				cacheDbPath: getModelDbPath(agentDir),
 			},
 		);
-	let prewalk = options.prewalk;
-	let deferredPrewalk = options.deferredPrewalk;
+	let prewalk = options.piMode ? undefined : options.prewalk;
+	let deferredPrewalk = options.piMode ? undefined : options.deferredPrewalk;
 	// Track whether we internally created the authStorage so we can close it
 	// if construction fails before the session takes ownership.
 	const ownsAuthStorage = !options.authStorage && !options.modelRegistry;
@@ -2477,9 +2483,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		: logger.time("discoverSlashCommands", discoverSlashCommands, cwd);
 	slashCommandsPromise.catch(() => {});
 	const customCommandsPromise =
-		options.disableExtensionDiscovery || options.restrictToolNames === true
+		!options.piMode && (options.disableExtensionDiscovery || options.restrictToolNames === true)
 			? Promise.resolve<CustomCommandsLoadResult>({ commands: [], errors: [] })
-			: logger.time("discoverCustomCommands", loadCustomCommandsInternal, { cwd, agentDir });
+			: logger.time("discoverCustomCommands", loadCustomCommandsInternal, { cwd, agentDir, piMode: options.piMode });
 	customCommandsPromise.catch(() => {});
 	const skillsSettings = cfgSkills.get(settings);
 	const disabledExtensionIds = cfgDisabledExtensions.get(settings);
@@ -2527,9 +2533,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				: logger.time("discoverCustomToolPaths", () =>
 						discoverCustomToolPaths([], cwd, agentDir, {
 							// Explicit-only sessions keep tools of explicit extension roots only, like custom commands.
-							ambient: !(options.extensionRoots
-								? options.extensionRoots().mode === "explicit-only"
-								: options.disableExtensionDiscovery),
+							ambient: !isExplicitOnlyExtensionRootMode(extensionRoots.mode),
 						}),
 					);
 	customToolPathsPromise?.catch(() => {});
@@ -2675,16 +2679,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const modelMatchPreferences = getModelMatchPreferences(settings);
 	const defaultRoleValue = settings.getModelRole("default");
 	const hasModelScope = cfgEnabledModels.get(settings).length > 0;
-	const companyDefaultBlock = !hasExplicitModel
-		? findUnavailableCompanySelector(
-				defaultRoleValue?.trim()
-					? resolveConfiguredModelPatterns(defaultRoleValue, settings)
-					: [COMPANY_OFFLINE_ROLE_DEFAULTS.default],
-				{ settings, scopeCatalog: () => modelRegistry.getAvailable() },
-			)
-		: undefined;
-	const canAdoptDefaultRole = (resolved: ResolvedModelRoleValue) =>
-		(!companyDefaultBlock || (resolved.matchedPatternIndex ?? 0) < companyDefaultBlock.index) && !companyRestoreBlock;
 	const defaultSelector =
 		!hasExplicitModel && !hasModelScope ? getStartupModelRoleSelector(defaultRoleValue, settings) : undefined;
 	if (options.model) {
@@ -2711,6 +2705,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 	}
 
+	let companyDefaultBlock: { index: number; error: string } | undefined;
 	let defaultRoleSpec: ResolvedModelRoleValue = {
 		model: undefined,
 		thinkingLevel: undefined,
@@ -2735,6 +2730,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				await hydrateFullStartupModelCaches();
 				return resolveAllowedModels(modelRegistry, settings, modelMatchPreferences);
 			});
+			companyDefaultBlock = findUnavailableCompanyDefault(settings, modelRegistry, allowedModels);
 			defaultRoleSpec = logger.time("resolveDefaultModelRole", () =>
 				resolveModelRoleValue(defaultRoleValue, allowedModels, {
 					settings,
@@ -2742,7 +2738,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}),
 			);
 		}
+	} else if (!hasExplicitModel) {
+		companyDefaultBlock = findUnavailableCompanyDefault(settings, modelRegistry);
 	}
+	const canAdoptDefaultRole = (resolved: ResolvedModelRoleValue) =>
+		(!companyDefaultBlock || (resolved.matchedPatternIndex ?? 0) < companyDefaultBlock.index) && !companyRestoreBlock;
 	let model = options.model;
 	let modelFallbackMessage: string | undefined;
 	let initialRetryFallback: InitialRetryFallbackState | undefined;
@@ -3354,14 +3354,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// oxlint-disable-next-line prefer-const -- captured by getEvalPreludes before assignment
 		let mcpNamespaces: MCPEvalNamespaceCatalog | undefined;
 		let initialEvalBoundToolNames: readonly string[] = [];
+		const piBrowser = piRoot || (options.piMode === true && options.tanFork === true);
 		const getEvalPreludes = (): readonly EvalPreludeDefinition[] => {
-			if ((restrictToolNames && !piRoot) || !toolRegistry.has("eval") || !activeToolNames.has("eval")) return [];
+			if ((restrictToolNames && !piBrowser) || !toolRegistry.has("eval") || !activeToolNames.has("eval")) return [];
 			const builtins: EvalPreludeDefinition[] = [];
 			if (cfgBrowserEnabled.get(settings)) {
 				browserPrelude ??= createBrowserPrelude(toolSession);
 				builtins.push(browserPrelude);
 			}
-			if (piRoot) return getEnabledEvalPreludes(builtins);
+			if (options.piMode) return getEnabledEvalPreludes(builtins);
 			if (cfgComputerEnabled.get(settings)) {
 				if (!computerPrelude) {
 					const { createComputerPrelude } = require("./tools/computer") as typeof import("./tools/computer");
@@ -3520,18 +3521,32 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 		// Keep the manager off the PI root (including native resources). Only a
 		// document worker asks for it; the executor mints its read-only proxies.
+		let researchMcpManager: MCPManager | undefined;
 		if (piRoot && options.enableMCP !== false && mcpServers?.length !== 0) {
-			let research: Promise<MCPManagerApi> | undefined;
-			toolSession.researchMCP = () =>
-				(research ??= (async () => {
-					if (options.mcpManager) return scopeMCPManager(options.mcpManager, mcpServers);
-					const manager = new MCPManager(sessionManager.getCwd(), undefined, mcpIdleStopMs);
-					manager.setAuthStorage(authStorage);
-					disposeCallbacks.add(() => manager.disconnectAll());
-					const result = await manager.discoverAndConnect(mcpDiscoverOptions);
-					logMCPLoadErrors(result.errors);
-					return scopeMCPManager(manager, mcpServers);
-				})());
+			let research: MCPManagerApi | undefined;
+			toolSession.researchMCP = async () => {
+				if (!research) {
+					if (options.mcpManager) {
+						research = scopeMCPManager(options.mcpManager, mcpServers);
+					} else {
+						const manager = new MCPManager(sessionManager.getCwd(), undefined, mcpIdleStopMs);
+						researchMcpManager = manager;
+						manager.setAuthStorage(authStorage);
+						research = scopeMCPManager(manager, mcpServers);
+						initialMcpDiscovery = manager
+							.discoverAndConnect({
+								...mcpDiscoverOptions,
+								enableProjectConfig: cfgMcpEnableProjectConfig.get(settings),
+								allowedServers: cfgMcpAllowedServers.get(settings),
+								extensionRoots: buildSessionExtensionRoots(),
+							})
+							.then(result => logMCPLoadErrors(result.errors));
+					}
+				}
+				// A scan dispatched during reload must not start with the old configuration.
+				await (ownedMcpReload ?? initialMcpDiscovery);
+				return research;
+			};
 		}
 		if (ownsMCPDiscovery && isMainThread()) {
 			if (deferMCPDiscoveryForUI) {
@@ -3801,7 +3816,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			!canLoadSessionExtensions ||
 			options.preloadedPreparedExtensions ||
 			options.preloadedExtensionPaths ||
-			(extensionRoots.mode === "explicit-only" && options.preloadedExtensions)
+			(isExplicitOnlyExtensionRootMode(extensionRoots.mode) && options.preloadedExtensions)
 				? [
 						...new Set([
 							...extensionPaths.map(source => resolvePath(source, cwd)),
@@ -4048,7 +4063,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			);
 			const companyPatternBlock = findUnavailableCompanySelector(
 				expandedModelPatterns.map(({ pattern }) => pattern),
-				{ settings },
+				{ settings, bareIdLookup: { getAvailable: () => availableModels } },
 			);
 			const selectablePatterns = companyPatternBlock
 				? expandedModelPatterns.slice(0, companyPatternBlock.index)
@@ -4294,6 +4309,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// Re-resolve the allowed set: extension factories and discovery
 				// refreshes above may have registered models not visible earlier.
 				const fallbackCandidates = await resolveAllowedModels(modelRegistry, settings, modelMatchPreferences);
+				companyDefaultBlock = findUnavailableCompanyDefault(settings, modelRegistry, fallbackCandidates);
 				const reResolvedRoleSpec = resolveModelRoleValue(settings.getModelRole("default"), fallbackCandidates, {
 					settings,
 					matchPreferences: modelMatchPreferences,
@@ -5336,7 +5352,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				toolCommandDocs: toolCommandPromptDocs
 					? renderToolCommandPromptDocs(toolCommandPromptDocs, routedCatalogNames)
 					: "",
-				resolvedCustomPrompt: filePrompt ?? options.customSystemPrompt,
+				resolvedCustomPrompt:
+					filePrompt ??
+					options.customSystemPrompt ??
+					(options.piShortPrompt
+						? prompt
+								.render(piSystemPrompt, {
+									filterTools: true,
+									bash: toolNames.includes("bash"),
+									read: toolNames.includes("read"),
+									edit: toolNames.includes("edit"),
+									write: toolNames.includes("write"),
+								})
+								.trim()
+						: undefined),
 				systemPromptTemplate: fileTemplate ?? options.systemPromptTemplate,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
 				modelInstructions: selectModelInstructions(agent?.state.model ?? model),
@@ -5605,7 +5634,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Read both dynamically so a `/model` switch or setting change takes
 		// effect on the next turn.
 		const convertToLlmWithBlockImages = (messages: AgentMessage[], reader: Model | undefined): Message[] => {
-			const converted = convertToLlm(messages, reader, secrets.obfuscator);
+			const replay = options.piMode
+				? messages.filter(
+						message =>
+							message.role !== "custom" ||
+							(message.customType !== "skill-notice" && message.customType !== "skillful-notice"),
+					)
+				: messages;
+			const converted = convertToLlm(replay, reader, secrets.obfuscator);
 			if (cfgImagesBlockImages.get(settings)) {
 				return replaceLlmImagesWithText(converted, "Image reading is disabled.");
 			}
@@ -5707,18 +5743,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const createTransformProviderContext = (
 			dateCwdReminder = new DateCwdReminderInjector(),
 			sent = new SentImages({ epoch: sentFormEpoch }),
+			decorateSystemPrompt = options.systemPrompt === undefined || options.parentTaskPrefix !== undefined,
 		) => {
 			return async (context: Context, transformModel: Model, signal?: AbortSignal): Promise<Context> => {
 				// First, so the obfuscator also redacts secrets a description read off an image.
 				let transformed = await imageDescriptions.transform(context, transformModel, signal);
 				// Before the obfuscator, so it also redacts the source paths the dropped recordings' notes name.
 				transformed = clampProviderContextAudio(transformed, transformModel, cfgImagesEvictionStep.get(settings));
-				const systemPromptWithNotice = providerSystemPrompt(
-					transformed.systemPrompt,
-					settings.maxContext !== undefined,
-				);
-				if (systemPromptWithNotice !== transformed.systemPrompt) {
-					transformed = { ...transformed, systemPrompt: systemPromptWithNotice };
+				if (decorateSystemPrompt) {
+					const systemPrompt = providerSystemPrompt(transformed.systemPrompt, settings.maxContext !== undefined);
+					if (systemPrompt !== transformed.systemPrompt) transformed = { ...transformed, systemPrompt };
 				}
 				transformed = obfuscateProviderContext(secrets.obfuscator, transformed);
 				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
@@ -6409,39 +6443,45 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// `/move` re-points project config and the advertised root, then every server
 		// reconnects (roots carry no `listChanged`). Serialized; the first reload also
 		// waits out startup-deferred discovery so its stale result cannot land after.
-		let ownedMcpReload: Promise<unknown> = Promise.resolve();
+		let ownedMcpReload: Promise<MCPLoadResult | undefined> | undefined;
 		const owningMcpManager = ownedMcpManager;
-		const reloadOwnedMcpServers = owningMcpManager
-			? (): Promise<MCPLoadResult | undefined> => {
-					const takesOverStartup = startDeferredMCPDiscovery && !initialMcpDiscovery && !startupMcpSuperseded;
-					startupMcpSuperseded = true;
-					const reload = async (): Promise<MCPLoadResult | undefined> => {
-						await initialMcpDiscovery;
-						// Dispose already ran its one disconnect; never spawn servers after it.
-						if (session.isDisposed) return undefined;
-						owningMcpManager.setCwd(sessionManager.getCwd());
-						const result = await reconnectMCPServers(owningMcpManager, session, {
-							...mcpDiscoverOptions,
-							enableProjectConfig: cfgMcpEnableProjectConfig.get(settings),
-							filterBrowser: session.getEvalPreludes().some(definition => definition.name === "browser"),
-							builtinTransforms: resolveMCPTransformContext(settings, {
-								evalActive: session.getActiveToolNames().includes("eval"),
-							}),
-							extensionRoots: buildSessionExtensionRoots(),
-						});
-						if (session.isDisposed) {
-							await owningMcpManager.disconnectAll();
-							return undefined;
-						}
-						logMCPLoadErrors(result.errors);
-						return result;
-					};
-					const next = ownedMcpReload.catch(() => {}).then(reload);
-					ownedMcpReload = next;
-					if (takesOverStartup) session.setPendingMCPDiscovery(next.then(() => {}));
-					return next;
-				}
-			: undefined;
+		const reloadOwnedMcpServers =
+			owningMcpManager || (toolSession.researchMCP && !options.mcpManager)
+				? (): Promise<MCPLoadResult | undefined> => {
+						const manager = owningMcpManager ?? researchMcpManager;
+						if (!manager) return Promise.resolve(undefined);
+						const takesOverStartup = startDeferredMCPDiscovery && !initialMcpDiscovery && !startupMcpSuperseded;
+						startupMcpSuperseded = true;
+						const reload = async (): Promise<MCPLoadResult | undefined> => {
+							await initialMcpDiscovery;
+							// Dispose already ran its one disconnect; never spawn servers after it.
+							if (session.isDisposed) return undefined;
+							manager.setCwd(sessionManager.getCwd());
+							const result = await reconnectMCPServers(manager, owningMcpManager ? session : undefined, {
+								...mcpDiscoverOptions,
+								enableProjectConfig: cfgMcpEnableProjectConfig.get(settings),
+								...(owningMcpManager && {
+									filterBrowser: session.getEvalPreludes().some(definition => definition.name === "browser"),
+									builtinTransforms: resolveMCPTransformContext(settings, {
+										evalActive: session.getActiveToolNames().includes("eval"),
+									}),
+								}),
+								extensionRoots: buildSessionExtensionRoots(),
+								allowedServers: cfgMcpAllowedServers.get(settings),
+							});
+							if (session.isDisposed) {
+								await manager.disconnectAll();
+								return undefined;
+							}
+							logMCPLoadErrors(result.errors);
+							return result;
+						};
+						const next = ownedMcpReload ? ownedMcpReload.catch(() => {}).then(reload) : reload();
+						ownedMcpReload = next;
+						if (takesOverStartup) session.setPendingMCPDiscovery(next.then(() => {}));
+						return next;
+					}
+				: undefined;
 		// Owned only when this session created the manager; subagents receive a
 		// parent's manager via `options.mcpManager` and MUST NOT disconnect it.
 		// Settings can opt into a synchronous startup reader while other setup yields.
@@ -6480,7 +6520,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			initialRetryFallback,
 			deferRetryFallbackValidation: options.deferRetryFallbackValidation,
 			prewalk,
-			suppressAutoPrewalk: options.suppressAutoPrewalk,
+			suppressAutoPrewalk: options.piMode || options.suppressAutoPrewalk,
 			awaitingAssignment: options.awaitingAssignment,
 			planYolo: options.planYolo,
 			serviceTierByFamily: initialServiceTierByFamily,
@@ -6585,7 +6625,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			transformProviderContext,
 			sentImages,
 			persistentThinking,
-			createAdvisorTransformProviderContext: () => createTransformProviderContext(),
+			createAdvisorTransformProviderContext: () => createTransformProviderContext(undefined, undefined, true),
 			imageDescriptions,
 			onPayload,
 			onResponse,
@@ -6633,7 +6673,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					toolSession.enableMCP = enableMCP;
 				}
 			},
-			disconnectOwnedMcpManager: ownedMcpManager ? () => ownedMcpManager.disconnectAll() : undefined,
+			disconnectOwnedMcpManager: async () => {
+				await (ownedMcpManager ?? researchMcpManager)?.disconnectAll();
+			},
 			reloadOwnedMcpServers,
 			ttsrManager,
 			secrets,
@@ -6961,7 +7003,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					options.preloadedCustomToolPaths && path.resolve(scopeCwd) === path.resolve(cwd)
 						? options.preloadedCustomToolPaths
 						: await discoverCustomToolPaths([], scopeCwd, agentDir, {
-								ambient: roots.mode !== "explicit-only",
+								ambient: !isExplicitOnlyExtensionRootMode(roots.mode),
 								extensionRoots: roots,
 							});
 				const loaded = await loadCustomTools(
@@ -7113,7 +7155,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				let governed: Set<string> | undefined;
 				let enabled: Set<string> | undefined;
 				// --pi and explicit-only sessions never import ambient modules, even after config edits.
-				if (options.piMode !== true && roots.mode !== "explicit-only") {
+				if (options.piMode !== true && !isExplicitOnlyExtensionRootMode(roots.mode)) {
 					for (const configured of roots.configured) seenConfiguredExtensions.add(configured);
 					resetCapabilities();
 					const startupScopeKey = path.resolve(cwd);
@@ -7412,20 +7454,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// indicator AND typically finish before LSP servers would have stabilized — warming them just spends
 		// CPU parsing big `initialize` responses concurrently with the LLM stream consumer, jittering
 		// perceived latency.
-		// Turning `lsp.lazy` off mid-session kicks off the same warmup once.
-		// `lsp.enabled: false` skips discovery and warmup entirely; `lspServers` stays undefined.
+		// Enabling LSP mid-session fills the same array that /status already holds.
 		let lspServers: CreateAgentSessionResult["lspServers"];
-		if (enableLsp && cfgLspEnabled.get(settings) && options.hasUI) {
-			const lspSourcePolicy = cfgOperatorLspSources.get(settings);
-			const startupLspServers = discoverStartupLspServers(
-				cwd,
-				lspSourcePolicy,
-				cfgLspLazy.get(settings) ? "available" : "connecting",
-			);
+		if (enableLsp && options.hasUI) {
+			const startupLspServers: LspStartupServerInfo[] = [];
 			lspServers = startupLspServers;
 			let lspWarmupStarted = false;
-			const startLspWarmup = () => {
-				if (lspWarmupStarted || startupLspServers.length === 0) return;
+			const updateLspStartup = () => {
+				if (lspWarmupStarted || !cfgLspEnabled.get(settings)) return;
+				const lspSourcePolicy = cfgOperatorLspSources.get(settings);
+				if (startupLspServers.length === 0) {
+					startupLspServers.push(...discoverStartupLspServers(cwd, lspSourcePolicy, "available"));
+				}
+				if (cfgLspLazy.get(settings) || startupLspServers.length === 0) return;
 				lspWarmupStarted = true;
 				for (const server of startupLspServers) server.status = "connecting";
 				void (async () => {
@@ -7459,13 +7500,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				})();
 			};
-			if (cfgLspLazy.get(settings)) {
-				cfgLspLazy.listen(session, lazy => {
-					if (!lazy) startLspWarmup();
-				});
-			} else {
-				startLspWarmup();
-			}
+			cfgLspEnabled.listen(session, updateLspStartup);
+			cfgLspLazy.listen(session, updateLspStartup);
+			updateLspStartup();
 		}
 
 		const startMemoryBackend = async () => {

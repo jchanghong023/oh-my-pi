@@ -57,7 +57,9 @@ export class TodoHudModel {
 
 	/** The window to show, or undefined while hidden or empty (reactive). */
 	readonly window: Accessor<TodoWindow | undefined> = computed(() =>
-		this.hidden() ? undefined : todoWindow(this.phases(), this.expanded(), this.descriptions()),
+		this.hidden()
+			? undefined
+			: todoWindow(this.phases(), this.expanded(), this.descriptions(), this.compactDisplay()),
 	);
 }
 
@@ -102,13 +104,15 @@ export function todoWindow(
 	allPhases: readonly TodoPhase[],
 	expanded: boolean,
 	descriptions: readonly string[],
+	compact = false,
 ): TodoWindow | undefined {
 	const phases = allPhases.filter(phase => phase.tasks.length > 0);
 	if (phases.length === 0) return undefined;
 	const matched = (todo: TodoItem): boolean =>
 		descriptions.length > 0 && todoMatchesAnyDescription(todo.content, descriptions);
 	const multi = phases.length > 1;
-	const active = activeIndex(phases);
+	const current = compact && !expanded ? nextTodo(phases, matched) : undefined;
+	const active = current ? phases.findIndex(phase => phase.tasks.includes(current)) : activeIndex(phases);
 	const base = expanded ? 0 : active;
 	const end = expanded ? phases.length : Math.min(phases.length, base + 1 + FOLLOWING_STAGES);
 	const stages: TodoStageView[] = [];

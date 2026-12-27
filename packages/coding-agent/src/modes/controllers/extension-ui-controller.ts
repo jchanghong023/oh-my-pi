@@ -1032,8 +1032,12 @@ export class ExtensionUiController {
 			);
 			const media = formMedia(form, this.ctx.sessionManager.getCwd());
 			const timeout = dialogOptions.timeout;
+			const questionCount = model.fields.reduce(
+				(count, field, index) => count + (field.name && model.reachable(index) ? 1 : 0),
+				0,
+			);
 			const unmount = this.#mountAsk(
-				form.fields.length,
+				questionCount,
 				() =>
 					HtmlFormDialog({
 						model,

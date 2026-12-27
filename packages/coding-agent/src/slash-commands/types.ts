@@ -100,6 +100,8 @@ export interface SlashCommandRuntime {
 	) => Promise<"connected" | "connecting" | "disconnected" | undefined>;
 	/** The host's live MCP manager (ACP keeps one for client-declared servers that live in no config file). */
 	mcpManager?: MCPManager | undefined;
+	/** Apply ACP MCP config changes; a single disabled server can be disconnected in place. */
+	reloadMcpServers?: (disabledServer?: string) => Promise<void>;
 	notifyTitleChanged?: () => Promise<void> | void;
 	notifySessionPinChanged?: (sessionId: string, pinned: boolean) => Promise<void> | void;
 	/**
