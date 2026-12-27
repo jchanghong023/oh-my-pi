@@ -137,11 +137,17 @@ OMP 的原生 addon 与 WASM grammar MUST 跟随 `OMP_CONFIG_ROOT`、profile 与
 
 ### Requirement: 会话所有权租约由 daemon 协调
 
-OMP MUST 通过 omp daemon 的 profile 级会话租约协调跨进程的会话 ID 所有权和活动项目移动。租约按 profile 与 `session:<id>` 区分；daemon 可用时，重复索取 MUST 被拒绝，项目移动 MUST 先冻结相关写入者再发布新路径，连接丢失或 broker 报错时写入 MUST 失败关闭，MUST NOT 退化为无保护写入。没有可达 daemon 时，索取只在本进程 realm 内生效，并在 daemon 出现后补登记；此时 MUST NOT 声称具备跨进程保护。OMP MUST NOT 创建、探测或降级到磁盘上的会话所有权租约目录，既有此类目录 MUST 被忽略。
+OMP MUST 通过 omp daemon 协调跨进程的会话 ID 所有权和活动项目移动。同一 daemon 下，所有 profile 共用 `session:<id>` 租约；一个会话 ID 同时只能由一个持有者占用，即使各 profile 的会话目录不同。不同 `OMP_CONFIG_ROOT` 各自使用独立的 daemon，不支持跨配置根共用同一会话目录（例如将 `PI_CODING_AGENT_DIR` 指向同一目录）。这种配置下不保证跨进程写入互斥，也不要求 OMP 自动检测或拒绝启动。
+
+daemon 可用时，其他持有者重复索取同一会话 ID MUST 被拒绝，项目移动 MUST 先冻结相关写入者再发布新路径，连接丢失或 broker 报错时写入 MUST 失败关闭，MUST NOT 退化为无保护写入。没有可达 daemon 时，索取只在本进程 realm 内生效，并在 daemon 出现后补登记；此时 MUST NOT 声称具备跨进程保护。OMP MUST NOT 创建、探测或降级到磁盘上的会话所有权租约目录，既有此类目录 MUST 被忽略。
 
 #### Scenario: daemon 可用时两个进程竞争同一会话
-- **WHEN** 同一 profile 的两个 omp 进程先后写入同一会话 ID
+- **WHEN** 同一 daemon 下、同一 profile 的两个 omp 进程先后写入同一会话 ID
 - **THEN** 第一个进程持有 daemon 租约；第二个进程的索取被拒绝并按既有规则移到新的会话文件，不会混写同一日志。
+
+#### Scenario: 不同 profile 显式指定相同的会话 ID
+- **WHEN** 一个 profile 的未保存草稿已占用某个会话 ID，另一个连接到同一 daemon 的 profile 通过 `--session-id` 指定该 ID
+- **THEN** 第二次启动提示该 ID 已被占用，即使两个 profile 使用独立的会话目录。
 
 #### Scenario: 没有可达 daemon
 - **WHEN** daemon 不可达而进程写入会话

@@ -31,7 +31,7 @@ In the tables below, `[value]` is optional, `<value>` is required, and `a|b` mea
 | `/session delete` | Delete the current session and return to the picker. |
 | `/session pin [account]` | Use one stored account for the current provider in this session. |
 | `/move [path]` | Move the session to a different directory. |
-| `/wt [branch]` | Move the session into a new git worktree, uncommitted changes included. Alias: `/worktree`. |
+| `/wt [branch]` | Move the session to the branch's existing worktree or create a checkout. Local changes stay where they are. Alias: `/worktree`. |
 | `/add-dir <path>` | Add a second workspace directory to the session. |
 | `/remove-dir <path>` | Remove an added workspace directory. |
 | `/dirs` | List the session's workspace directories. |

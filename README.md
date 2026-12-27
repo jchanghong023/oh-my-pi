@@ -38,9 +38,9 @@ The most capable agent surface that ships. Continuously tuned by real-world use 
 
 ## Install
 
-**Windows x64 · Linux glibc x64 (this fork)**
+**Windows x64 with AVX2 · Linux glibc x64 (this fork)**
 
-This fork publishes standalone binaries for Windows x64 and Linux glibc x64 only, from the CNB release repository `jchanghong/bin`. Install without Bun:
+This fork publishes standalone binaries from the CNB release repository `jchanghong/bin`. On Windows the CPU (or virtual CPU) must support x86-64-v3, including AVX2; there is no Windows baseline binary on CNB. Linux requires glibc; Alpine and other musl systems are not supported. Install without Bun:
 
 ```sh
 # Linux glibc x64
@@ -52,7 +52,11 @@ curl -fsSL https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.s
 & ([scriptblock]::Create((irm https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.ps1))) -Binary
 ```
 
-The install scripts check the downloaded binary's SHA-256 from the CNB release before replacing the installed one. On Windows, a running OMP in the install directory is closed only after you agree; elsewhere it keeps running the old executable until restart. Alpine and other musl systems are not supported. `--source` (PowerShell: `-Source`) installs with Bun ≥ 1.4.4 instead: without `--ref` it installs the npm package, and with `--ref <tag|commit|branch>` (`-Ref`) it builds this fork at that revision. Pin a binary release by adding `--ref <tag>` to that command (PowerShell: `-Binary -Ref <tag>`). This fork does not check for or install updates at startup; run `omp update --check` to check and `omp update` to install.
+To use another public CNB repository, set `PI_UPDATE_REPOSITORY` to `owner/repository` or `owner/repository@tag` before running the installer: `export PI_UPDATE_REPOSITORY='owner/repository@tag'` on Linux, or `$env:PI_UPDATE_REPOSITORY = 'owner/repository@tag'` in PowerShell. The default tag is `omp`; `--ref <tag>` (PowerShell: `-Binary -Ref <tag>`) overrides the tag, not the repository. This fork's installer ignores the old `PI_BUILD_URL` variable.
+
+> **Trust boundary:** The standalone installer and `omp update` skip certificate verification for CNB release requests. They check the binary against the SHA-256 supplied by the release metadata before running it. This can catch corruption but does not authenticate the publisher: an attacker able to intercept these requests could substitute both the binary and its checksum. Use a release source and network you trust.
+
+On Windows, a running OMP in the install directory is closed only after you agree; on Linux it keeps running the old executable until restart. `--source` (PowerShell: `-Source`) installs with Bun ≥ 1.4.4 instead: without `--ref` it installs the npm package, and with `--ref <tag|commit|branch>` (`-Ref`) it builds this fork at that revision. This fork does not check for or install updates at startup; run `omp update --check` to check and `omp update` to install.
 
 **Homebrew, Bun, Nix, mise (upstream)**
 
@@ -117,9 +121,9 @@ curl -fsSL https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.s
 & ([scriptblock]::Create((irm https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.ps1))) -Uninstall
 ```
 
-The uninstaller removes what the install scripts installed: the standalone binary (`~/.local/bin/omp`, or `$PI_INSTALL_DIR/omp`; on Windows `%LOCALAPPDATA%\omp\omp.exe` and the user `PATH` entry the installer added and recorded ownership for) or the bun global package. `PATH` entries from older installs or added by hand are left in place, as is an entry whose ownership could not be recorded. It also removes an npm global install of `@oh-my-pi/pi-coding-agent`. For a Homebrew install it prints `brew uninstall omp` for you to run.
+The uninstaller removes the standalone binary (`~/.local/bin/omp`, or `$PI_INSTALL_DIR/omp`; on Windows, `%LOCALAPPDATA%\omp\omp.exe` by default). That run leaves Bun and npm global packages alone. If no standalone installation is found, the command can remove Bun and npm global installations of `@oh-my-pi/pi-coding-agent`, even if installed separately. Do not rerun it after removing the standalone binary if you want to keep a global package. Windows removes the installer-added user `PATH` entry only if the install directory is removed and ownership was recorded. For a Homebrew install, use `brew uninstall omp`.
 
-omp keeps its state in `~/.omp` (`$HOME/$PI_CONFIG_DIR` when that is set, plus `$XDG_*_HOME/omp` if you ran `omp config init-xdg`): sessions, settings, credentials, caches, and the git worktrees omp created. The uninstaller keeps that state unless you confirm its prompt, which only interactive runs show (PowerShell, or `sh install.sh --uninstall`); `curl … | sh` runs never prompt, so they never delete it on their own. Pass `--purge` (PowerShell: `-Purge`) to delete that state without a prompt. If `OMP_CONFIG_ROOT` is set to a valid path, the uninstaller skips state cleanup even with that option and prints the path it is keeping. Shell completion files and `PATH` lines you added yourself stay in place.
+OMP stores sessions, settings, credentials, caches and its Git worktrees in `~/.omp` (`$HOME/$PI_CONFIG_DIR` if set; on Linux also in `$XDG_*_HOME/omp` if you ran `omp config init-xdg`). These are kept unless you confirm the interactive prompt or pass `--purge` (PowerShell: `-Purge`). A `curl … | sh` run does not prompt. Purging deletes the **entire state directories, including nested directories**. If you keep a separate `OMP_CONFIG_ROOT` inside one of them, set it in the shell running the uninstaller to skip state cleanup, or back it up before purging. On Windows, if the state directory or any parent is a link (including a junction), the uninstaller refuses the purge and keeps the data even if the program was already removed. Shell completion files and manually added `PATH` entries stay in place.
 
 ### Shell completions
 
@@ -144,8 +148,8 @@ The [settings reference](docs/settings.md) and [keyboard shortcuts reference](do
 | --- | --- |
 | `startup.setupWizard` | Defaults to `false`. Run `omp setup` to open the setup wizard manually. |
 | Updates | No check or installation runs at startup; `update.auto` is not supported. In ordinary mode, use `omp update --check` to check and `omp update` to install. Both commands are disabled in company intranet mode (`OMP_OFFLINE`). |
-| `display.toolActivity` | Defaults to `compact`: a clean transcript with live activity, thinking summaries and recent file diffs. `clean` hides tool activity and thinking in the transcript, `concise` shows one status row per tool call, and `detailed` shows full tool cards. Old `hidden` values are read as `clean`. |
-| `Ctrl+Shift+O` / `/display` | Use the default shortcut to cycle through all four modes or choose one with `/display`. To restore full tool cards, run `/display detailed`. In `compact`, `Ctrl+O` expands or collapses the current turn's file diff rather than expanding tool cards. |
+| `display.toolActivity` | In a text terminal, defaults to `compact`: a clean transcript with live activity, thinking summaries and recent file diffs. `clean` hides tool activity and thinking in the transcript, `concise` shows one status row per tool call, and `detailed` shows full tool cards. Old `hidden` values are read as `clean`. |
+| `Ctrl+Shift+O` / `/display` | In a text terminal, cycle through all four modes or choose one with `/display`. In `compact`, `Ctrl+O` expands or collapses the current turn's file diff instead of tool cards. Tern's native interface offers only `detailed`, `concise`, and `clean`; it uses `detailed` when the preference is automatic or `compact`, without changing the saved preference. `/display compact` is unavailable there. |
 | `async.maxJobs` | At most **32** concurrently running background jobs per main session, shared with all descendants. You can lower this setting but not raise it. |
 | `/maxconcurrency` | Show or temporarily set this session's subagent concurrency limit (1–100); `/maxconcurrency reset` restores the configured value. Raising it above 32 also raises this session's shared background-job budget to match. |
 | `tui.titleState` | Defaults to `true` in ordinary mode and `false` in company intranet mode. |

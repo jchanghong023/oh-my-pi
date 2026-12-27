@@ -20,14 +20,14 @@ You do not need to configure roles to start. Once a provider is authenticated, o
 | Action | In a session | From the shell |
 |---|---|---|
 | Open the model hub (models, roles, cycle order, fallbacks) | `/model` or `Alt+M` | — |
-| Switch model for this session only | `/switch <model>` or `Alt+P` | `omp --model <selector>` |
+| Switch model for this session only | `/switch <model>` or `Ctrl+T` | `omp --model <selector>` |
 | Cycle through your role models | `Ctrl+P` / `Shift+Ctrl+P` | — |
-| Change thinking effort | `/effort <level>` or `Shift+Tab` | `omp --thinking <level>` |
+| Change thinking effort | `/effort <level>` or `Alt+E` (`F6` also works on macOS) | `omp --thinking <level>` |
 | Switch a saved model preset | `/modelpreset switch <name>` | `omp --preset <name>` |
 
 ## Switch models in a session
 
-Use `/switch` (or `Alt+P`) to change the active model for the current conversation without rewriting your saved role assignments. `/switch` accepts an exact `provider/model-id`, a fuzzy name like `opus`, a role alias like `@slow`, and an optional thinking suffix:
+Use `/switch` (or `Ctrl+T`) to change the active model for the current conversation without rewriting your saved role assignments. `/switch` accepts an exact `provider/model-id`, a fuzzy name like `opus`, a role alias like `@slow`, and an optional thinking suffix:
 
 ```text
 /switch openai-codex/gpt-6.1-sol:high
@@ -49,7 +49,7 @@ If a model supports an opt-in larger context window, toggle it for the session w
 
 ## Set thinking effort
 
-For reasoning-capable models, set how much thinking budget omp requests with `/effort` or cycle through available levels with `Shift+Tab`:
+For reasoning-capable models, set how much thinking budget omp requests with `/effort` or cycle through available levels with `Alt+E`:
 
 ```text
 /effort high

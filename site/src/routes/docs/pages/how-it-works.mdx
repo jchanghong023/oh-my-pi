@@ -53,7 +53,7 @@ Everything the model sees on a turn sits in its **context window**: the system p
 As a session grows, two mechanisms keep context focused:
 
 - **Output spilling:** Very long command or read outputs are summarized in context while the full text is saved to a session-local `local://` file that omp (or you, with `/local`) can inspect on demand.
-- **Compaction:** Before the window fills, omp summarizes older turns into a compact checkpoint and keeps recent turns intact. By default, auto-compaction triggers at the model's window minus its reserve, capped at **690,000 tokens** on million-token models so latency and cost stay predictable.
+- **Compaction:** Before the window fills, omp summarizes older turns into a compact checkpoint and keeps recent turns intact. By default, auto-compaction triggers at **80% of the active context window**.
 
 You can also compact manually with `/compact`, move a distilled summary into a clean session with `/handoff`, or enable an optional cross-session [memory](/docs/memory) backend (`memory.backend`, off by default) when you want omp to retain facts across sessions.
 
@@ -71,7 +71,7 @@ omp does not lock you to one provider or one model. You can sign in to multiple 
 - `commit` handles commit generation; `advisor` powers the inline reviewer model.
 - Specialized roles (`web`, `image`, `speech`, `dictation`, `judge`, `memory`) route non-chat capabilities.
 
-Switch models anytime with `/model` (persisted default) or `/switch` (current session only), adjust reasoning effort with `/effort` or `Shift+Tab`, save role combinations with `/modelpreset`, and configure fallback chains so rate limits or outages do not break a run.
+Switch models anytime with `/model` (persisted default) or `/switch` (current session only), adjust reasoning effort with `/effort` or `Alt+E`, save role combinations with `/modelpreset`, and configure fallback chains so rate limits or outages do not break a run.
 
 See [Providers](/docs/providers), [Models & roles](/docs/roles), [Speed, usage & cost](/docs/usage), and [Prewalk](/docs/prewalk).
 

@@ -74,7 +74,7 @@ tools:
 defaultThinkingLevel: medium
 ```
 
-A profile is a separate setup with its own settings, sign-ins, and sessions. It replaces the global scope; it does not inherit from it. Put the flag before the command to inspect one: `omp --profile work config list`.
+A profile keeps its own settings, sessions, and caches. It replaces the global settings scope rather than inheriting it. Profiles under the same configuration root [share saved model-provider logins](/docs/secrets#where-credentials-live-and-encryption-at-rest), but not other private keys or independent MCP authorizations. Put the flag before the command to inspect a profile's settings: `omp --profile work config list`.
 
 ## Which value wins
 
@@ -160,7 +160,7 @@ Defaults below are the built-in values. `omp config get <key>` shows what is in 
 | Setting | Default | What it does |
 |---|---|---|
 | `compaction.enabled` | `true` | Compacts the conversation automatically when it gets large. See [Context & compaction](/docs/context). |
-| `compaction.thresholdPercent` | `-1` | Percent of the context window that triggers compaction. `-1` lets omp decide. |
+| `compaction.thresholdPercent` | `80` | Percent of the context window that triggers compaction. Set `-1` to use the context window minus its reserve, subject to fixed and per-model overrides. |
 | `memory.backend` | `off` | Where omp keeps memory across sessions. See [Memory](/docs/memory). |
 | `contextFiles.extra` | `[]` | Extra instruction file names to load, such as `AGENTS.local.md`. See [Context files](/docs/context-files). |
 

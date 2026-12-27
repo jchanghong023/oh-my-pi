@@ -60,7 +60,7 @@ If the original session is saved on disk, the rewind confirmation toast offers a
 
 ### What pressing `Enter` does
 
-- **User message**: moves the active endpoint to just before that message and restores its text and image attachments into an empty composer. Submitting creates a new sibling branch beside the original turn.
+- **User message**: moves the active endpoint to just before that message. If the composer is empty, omp fills it with the selected prompt and its images. If you already have text or images in the composer, omp keeps your draft instead. Submitting creates a new sibling branch beside the original turn.
 - **Assistant message or other entry**: lands immediately on that entry with an empty composer so your next prompt continues from there.
 - **Past `ask` question answer**: reopens the original question form; submitting a new answer creates a sibling branch while keeping the old answer intact.
 - **Current endpoint**: closes the navigator with **Already at this point** (except a current-leaf `ask` answer, which can still be re-answered).

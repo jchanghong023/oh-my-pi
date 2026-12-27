@@ -74,12 +74,13 @@ Compare @src/auth/refresh.ts with @test/auth/refresh.test.ts. The attached scree
 
 Tool cards are the audit trail between your prompt and the final answer.
 
-- Press `Ctrl+O` to expand or collapse tool output and full diffs.
-- Press `Ctrl+Shift+O` to cycle `display.toolActivity` through three modes:
-  - `detailed` (default): full tool cards with arguments and output previews.
-  - `concise`: one status row per call showing time, status, tool, and intent.
-  - `hidden`: hides model tool calls and results for a prose-only transcript.
-- Press `Ctrl+T` to show or hide thinking blocks. This changes display only, not reasoning effort.
+- In this fork's text terminal, press `Ctrl+Shift+O` to cycle modes, or use `/display` to choose one:
+  - `compact` (default): keeps the transcript clean and shows live activity and the current turn's recent file changes above the input. `Ctrl+O` expands or collapses those changes; `F4` opens individual tool records.
+  - `detailed`: shows full tool cards with arguments and output previews. `Ctrl+O` expands or collapses tool output.
+  - `concise`: shows one status row per call with time, status, tool, and intent.
+  - `clean`: hides tool activity and thinking in the transcript.
+- Tern's native interface cycles through `detailed`, `concise`, and `clean` only. It uses `detailed` when the preference is automatic or `compact`, without changing the saved preference.
+- Press `Alt+P` to show or hide thinking blocks. This changes display only, not reasoning effort.
 - Press `Alt+O` to pick an on-screen link by hint tag, or press `Alt+O` twice to open the fullscreen link browser. Run `/open` to open the last link from the conversation in your browser.
 - Run `/git` to inspect repository diffs and stage changes, or `/hub` (`Alt+A`) to watch live subagents.
 
@@ -158,9 +159,9 @@ Use your defaults until a task calls for a change. The status line always shows 
 | Control | What it does |
 | --- | --- |
 | `/model` or `Alt+M` | Open the model hub to inspect or update persistent role assignments. |
-| `/switch [model]` or `Alt+P` | Temporarily switch models for this session without changing saved roles (accepts `provider/id`, fuzzy names, `@role`, `:level`). |
+| `/switch [model]` or `Ctrl+T` | Temporarily switch models for this session without changing saved roles (accepts `provider/id`, fuzzy names, `@role`, `:level`). |
 | `Ctrl+P` / `Ctrl+Shift+P` | Cycle forward or backward through your configured model cycle order. |
-| `/effort [level]` or `Shift+Tab` | Set or cycle thinking effort for this session. |
+| `/effort [level]` or `Alt+E` (`F6` also works on macOS) | Set or cycle thinking effort for this session. |
 | `/modelpreset [save\|switch\|delete\|list] [name]` | Save or apply a named bundle of role models and thinking level. |
 | `/force <tool-name> [prompt]` | Pin the next model call to one active tool from `/tools`, then return to normal turns. |
 

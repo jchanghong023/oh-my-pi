@@ -35,9 +35,9 @@
 
 ## 安装
 
-**Windows x64 · Linux glibc x64（本 fork）**
+**支持 AVX2 的 Windows x64 · Linux glibc x64（本 fork）**
 
-本 fork 只为 Windows x64 和 Linux glibc x64 发布独立版，来自 CNB 发布仓库 `jchanghong/bin`，无需预装 Bun：
+本 fork 在 CNB 仓库 `jchanghong/bin` 发布独立版。Windows 的 CPU（虚拟机则是虚拟 CPU）必须支持 x86-64-v3 指令集，包括 AVX2；CNB 没有 Windows 基础指令集版。Linux 需要 glibc，不支持 Alpine 等 musl 系统。安装独立版无需预装 Bun：
 
 ```sh
 # Linux glibc x64
@@ -49,7 +49,11 @@ curl -fsSL https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.s
 & ([scriptblock]::Create((irm https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.ps1))) -Binary
 ```
 
-安装脚本会按 CNB 发布中的 SHA-256 校验下载的二进制，确认后才替换现有安装；Windows 上安装目录内有 OMP 在运行时，只有你同意才结束进程，其他平台继续运行的程序保留旧可执行文件直到重启。不支持 Alpine 等 musl 系统。传入 `--source`（PowerShell：`-Source`）改为用 Bun ≥ 1.4.4 安装：不带 `--ref` 时安装 npm 包，带 `--ref <tag|commit|branch>`（`-Ref`）时按该版本构建本 fork。固定独立版时在上述命令后加 `--ref <tag>`（PowerShell：`-Binary -Ref <tag>`）。本 fork 不会在启动时检查或安装更新；用 `omp update --check` 检查，`omp update` 安装。
+要从其他公开 CNB 仓库安装，先把 `PI_UPDATE_REPOSITORY` 设为 `owner/repository` 或 `owner/repository@tag`：Linux 运行 `export PI_UPDATE_REPOSITORY='owner/repository@tag'`，PowerShell 运行 `$env:PI_UPDATE_REPOSITORY = 'owner/repository@tag'`，再执行安装命令。省略标签时默认用 `omp`；`--ref <tag>`（PowerShell：`-Binary -Ref <tag>`）只覆盖标签，不切换仓库。本 fork 的安装器不再读取旧变量 `PI_BUILD_URL`。
+
+> **关于下载信任：** 独立版安装器和 `omp update` 请求 CNB 发布时不验证证书。运行候选程序前，会用发布信息里的 SHA-256 校验下载内容。这能发现损坏，但不能确认发布者身份：能拦截请求的人可以同时替换程序和校验值。请在可信的网络上使用可信的发布来源。
+
+Windows 安装目录内有 OMP 在运行时，只有你同意才结束进程；Linux 上已运行的程序继续使用旧文件，直到重启。传入 `--source`（PowerShell：`-Source`）改为用 Bun ≥ 1.4.4 安装：不带 `--ref` 时安装 npm 包，带 `--ref <tag|commit|branch>`（`-Ref`）时按该版本构建本 fork。本 fork 不会在启动时检查或安装更新；用 `omp update --check` 检查，`omp update` 安装。
 
 **Homebrew、Bun、Nix、mise（上游）**
 
@@ -114,9 +118,9 @@ curl -fsSL https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.s
 & ([scriptblock]::Create((irm https://cnb.cool/jchanghong/oh-my-pi/-/git/raw/main/scripts/install.ps1))) -Uninstall
 ```
 
-安装脚本当初装了什么，卸载程序就清什么：独立二进制（`~/.local/bin/omp`，或 `$PI_INSTALL_DIR/omp`；Windows 上是 `%LOCALAPPDATA%\omp\omp.exe`，以及安装程序为该目录加进用户 `PATH` 并记录归属的条目），或者 bun 全局包。旧版本或手工添加的 `PATH` 条目、以及未能记录归属的条目都会保留。npm 全局安装的 `@oh-my-pi/pi-coding-agent` 也会一并移除。Homebrew 安装的，卸载程序会打印 `brew uninstall omp`，由你自己执行。
+这条命令卸载独立版（`~/.local/bin/omp` 或 `$PI_INSTALL_DIR/omp`；Windows 默认是 `%LOCALAPPDATA%\omp\omp.exe`）时，不会同时卸载 Bun 或 npm 全局包。如果找不到独立版，同一条命令仍可能删除 Bun 或 npm 全局安装的 `@oh-my-pi/pi-coding-agent`，不区分是否另行安装。若要保留全局包，请勿在卸载独立版后重跑这条命令。Windows 只在安装目录已移除、且安装器记录了 `PATH` 条目归属时清理那条记录。通过 Homebrew 安装的请用 `brew uninstall omp`。
 
-omp 默认把状态放在 `~/.omp`（如果设置了 `$HOME/$PI_CONFIG_DIR`，就是那个目录；如果运行过 `omp config init-xdg`，还会用到 `$XDG_*_HOME/omp`）：会话、设置、凭据、缓存，还有 omp 创建的 git worktree。这些状态默认保留，只有你在提示里确认，才会删除；提示只在交互式运行时出现（PowerShell，或 `sh install.sh --uninstall`）。`curl … | sh` 这类运行从不弹提示，因此不会自行删掉状态。要跳过确认并删除状态，请加上 `--purge`（PowerShell：`-Purge`）。如果 `OMP_CONFIG_ROOT` 指定了有效路径，即使加上该选项，卸载程序也会跳过状态清理，并显示保留的路径。你自己添加的 shell 补全文件和 `PATH` 条目会原样保留。
+OMP 默认把会话、设置、凭据、缓存和创建的 Git 工作树保存在 `~/.omp`（若设了 `PI_CONFIG_DIR`，则为 `$HOME/$PI_CONFIG_DIR`；Linux 上运行过 `omp config init-xdg` 时还包括 `$XDG_*_HOME/omp`）。这些资料默认保留，只有你在交互提示里确认，或传入 `--purge`（PowerShell：`-Purge`）时才删除。`curl … | sh` 不会弹提示。清理会删除**整个状态目录，包括嵌套目录**。如果其中有单独使用的 `OMP_CONFIG_ROOT`，请在运行卸载的终端也设置该变量以跳过状态清理，或者提前备份。Windows 上状态目录或任一上级目录是链接（包括目录联接）时，不会清理资料，即使程序已经卸载。你自己添加的 shell 补全文件和 `PATH` 条目会保留。
 
 ### Shell 补全
 
@@ -141,11 +145,11 @@ omp completions fish > ~/.config/fish/completions/omp.fish
 | --- | --- |
 | `startup.setupWizard` | 默认 `false`。运行 `omp setup` 手动打开设置向导。 |
 | 更新 | 启动时不检查也不安装更新，不支持 `update.auto`。普通模式下可用 `omp update --check` 检查、用 `omp update` 安装；公司内网模式（`OMP_OFFLINE`）不提供这两个命令。 |
-| `display.toolActivity` | 默认 `compact`：聊天正文保持简洁，另显示实时活动、思考摘要和最近的文件差异。`clean` 隐藏正文中的工具活动和思考，`concise` 每次工具调用只显示一行状态，`detailed` 显示完整工具卡片。旧值 `hidden` 按 `clean` 处理。 |
-| `Ctrl+Shift+O` / `/display` | 默认快捷键在四种模式间循环，也可用 `/display` 直接选择。要恢复完整工具卡片，运行 `/display detailed`。在 `compact` 模式下，`Ctrl+O` 展开或收起当前轮次的文件差异，而不是展开工具卡片。 |
+| `display.toolActivity` | 普通文本终端默认 `compact`：聊天正文保持简洁，另显示实时活动、思考摘要和最近的文件差异。`clean` 隐藏正文中的工具活动和思考，`concise` 每次工具调用只显示一行状态，`detailed` 显示完整工具卡片。旧值 `hidden` 按 `clean` 处理。 |
+| `Ctrl+Shift+O` / `/display` | 普通文本终端可在四种模式间循环，也可用 `/display` 直接选择。在 `compact` 下，`Ctrl+O` 展开或收起当前轮次的文件差异，而不是工具卡片。Tern 原生界面只提供 `detailed`、`concise`、`clean`；自动选择或已保存 `compact` 时使用 `detailed`，不改写已保存的偏好，也不支持 `/display compact`。 |
 | `async.maxJobs` | 每个主会话最多同时运行 **32** 个后台任务，与其所有派生任务共享额度。可以调低该设置，不能调高。 |
 | `/maxconcurrency` | 查看或临时设置当前会话的子代理并发上限（1～100），`/maxconcurrency reset` 恢复配置值。调到 32 以上时，当前会话共享的后台任务额度同步提高。 |
-| `tui.titleState` | 普通模式默认 `true`，公司内网模式默认 `false`。 |
+| `tui.titleState` | 普通模式默认开启标题栏里的会话状态；公司内网模式始终关闭，不能通过配置开启。它和 `terminal.programStatus` 不同，后者可显式开启，通过 OSC 7501 向支持的终端报告程序状态。 |
 | `advisor.immuneTurns` | 顾问冷却默认 **10** 步（主智能体步数），不是上游的 3 步。冷却期间，一般问题不会打断主智能体，阻断级问题仍可打断。 |
 | `secrets.enabled` | 默认 `off`：粘贴到提示里的密码或密钥可能以明文发出。要遮蔽粘贴时检测到的密钥，在 `/settings` 中把 **Hide Secrets** 设为 `auto` 或 `on`。 |
 | `lsp.enabled` | 默认 `false`。要借助语言服务器查找定义或重命名符号等，在 `/settings` 中开启 **LSP**。 |

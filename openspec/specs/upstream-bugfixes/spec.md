@@ -631,20 +631,20 @@ ACP 显式关闭时 MUST 只清理由该连接的 `session/new` 创建、仍对�
 
 ### Requirement: 相对 resume 路径的 profile 归属按 `--cwd` 目标解析
 
-从任意工作目录启动时，`--cwd <root> --resume <相对路径>` 的自动 profile 归属判定 MUST 使用与会话打开相同的目标目录解析。在上游修复前，用户 MUST 使用绝对 `--resume` 路径，或从 `--cwd` 根目录启动，使两次解析一致，避免选中错误的 profile。
+从任意工作目录启动时，`--cwd <root> --resume <相对路径>` 的自动 profile 归属判定 MUST 使用与会话打开相同的目标目录解析。
 
 #### Scenario: 从外部目录以相对路径恢复会话
 
 - **WHEN** 在另一目录运行 `omp --cwd <root> --resume profiles/work/agent/sessions/s.jsonl`，且继承 `OMP_PROFILE=home`
-- **THEN** pinned v19.4.10 的 profile 归属判定按启动目录解析，可能选中 `home` 的设置与凭据，或误报 `--profile` 冲突；使用绝对 `--resume` 路径或从 `<root>` 启动不受影响。
+- **THEN** 自动选择 `work`，显式指定 `--profile work` 时也不会误报冲突。
 
 ##### 缺陷记录
 
 - 基线：`ef465a626f142ab7c31f812dae4a510193e31a6c`（v19.4.10）。
 - 症状：从外部目录以 `--cwd` 加相对 `--resume` 启动时，自动的 profile 归属可能指向错误的 profile，导致使用其设置与凭据或误报冲突。
 - 根因：pinned `packages/coding-agent/src/cli.ts:528` 对原始（可能相对的）参数直接调用 `profileOwningPath(extracted.resume)`；`main.ts:1775` 先以 `applyStartupCwd` 应用 `--cwd`，`main.ts:1344` 才用 `SessionManager.open(sessionArg, ...)` 打开会话，因此相对路径只在 opener 中按目标 cwd 解析。基线 `67e3ac158b31c811b126d7e0e201ce62c60001b7` 与 fork HEAD `be9394ba54059f6f324cfc7f5de37b2cd2813a24` 中 `profileOwningPath` 出现次数为 0，缺陷由 pinned 新功能引入，不破坏 fork 既有契约。
-- 本地修复：未做。针对该上游问题的草稿补丁已撤回。
-- 验证：仅静态对照 pinned 的两条路径；未运行 CLI，未观察实际错误 profile 或冲突。变通为绝对 `--resume` 路径，或从 `--cwd` 根目录启动。
+- 本地修复：在 `a5437f9f4403f4ea4347352bea1a2b22e7a82cd5` 基线上，启动阶段按 `--cwd` 目标解析相对会话路径，再判定归属。
+- 验证：`profile-cli.test.ts` 通过隔离子进程覆盖自定义 `OMP_CONFIG_ROOT` 下继承其他环境和显式指定正确环境两种启动。
 - 上游状态：未提交；缺陷在 pinned release 中仍存在。
 - v19.4.10 复核：仅记录上游缺陷，本合并未加入本地修复。
 - 移除条件：上游在调用 `profileOwningPath` 前按 `--cwd` 目标解析相对 `--resume`，且 profile 归属与 `SessionManager.open` 的解析一致，并有覆盖从外部目录启动该组合的回归用例。
@@ -787,6 +787,7 @@ OMP 在 Git 工作区的子目录中加载 GitHub `@` 提及时，MUST 以当前
 - 症状：从 Git 工作区的子目录打开 OMP 后，GitHub 提及预加载期间，Windows 删除或移动该子目录可能因 `EBUSY` 失败。
 - 根因：提及预加载确认当前目录属于 Git 工作区后，仍在子目录内启动后台 `gh repo view`，导致 Windows 在进程运行期间锁住该目录。
 - 本地修复：GitHub 提及的仓库解析、索引刷新和实时查询使用当前 Git 工作区的根目录；显式调用的 GitHub 工具不变。
+- 本地补正（`a5437f9f4403f4ea4347352bea1a2b22e7a82cd5`）：首次切换子目录时重新识别远端并定期更新，插入带仓库限定的链接。`unified-mentions.test.ts` 和 `issue-pr-protocol.test.ts` 覆盖更换远端后同号 PR 的补全和读取；未重测 Windows 目录占用。
 - 验证：Windows 清理诊断捕获到工作目录为目标子目录的 `gh` 进程，以及删除空目录时的 `EBUSY`。修复后，`unified-mentions.test.ts` 53 通过，覆盖子目录预加载和索引结果；`extension-session-modes.test.ts` 18 通过，包含原先清理失败的两例。
 - 上游状态：本地修复未提交上游。
 - 本轮复核：v19.4.4（`a9fcb2a51bc7`）的 `GithubMentionPart` 仍以当前子目录运行提及查询；保留 `f93c82eedf` 随合并引入的工作区根目录解析。仅源码对照，未重新运行验证。
@@ -943,3 +944,136 @@ Windows 加载 OMP 原生模块时 MUST 只使用一组最多 4 个调度线程�
 - 验证：Windows 真实 SDK 与本地模型下，修复前 A、B 首轮请求数为 1、0，B 报所有权错误；修复后为 1、1，分别使用 `ChatWorker`、`ChatWorker-2`。十个已打开的父会话并发派发，十个请求同时在途，十个独立标识、十个归属；混合批量、Vibe 与 Task 竞争、启动异常释放均通过。`sdk-session-context.test.ts`、`task/speculative-launch.test.ts`、`task/task-batch.test.ts` 覆盖回归。格式化与静态检查通过；24 个定向文件 448 项通过，另 1 项配置重载断言失败，绕过代理启动单独读取 `retry.modelFallback` 亦返回 `true`。
 - 上游状态：本变更未提交上游。
 - 移除条件：上游覆盖共享注册表下的新建冲突、释放和身份隔离，移除本地差异后上述验收仍通过。
+
+### Requirement: Team 满额时保留顺序续派
+
+OMP MUST 在工作名额用尽时保留已接收的续派，并在有名额时按序送达。
+
+#### Scenario: 工作者结束前已收到下一项
+
+- **WHEN** 并发上限为一，工作者在首轮结束前收到续派
+- **THEN** 待首轮释放名额后自动继续，不因满额丢弃消息或允许后来的消息插队。
+
+##### 缺陷记录
+
+- 基线：`a5437f9f4403f4ea4347352bea1a2b22e7a82cd5`。
+- 症状：同时运行的工作者达到上限后，已排队的消息无法继续。
+- 根因：前一轮未释放名额即尝试续派，把满额当成启动失败。
+- 本地修复：`vibe/runtime.ts` 在释放后调度续派，名额被占时保留等待并告知用户。
+- 验证：`vibe/team-mode-flows.test.ts` 覆盖单名额、竞争名额及后续消息顺序。
+- 上游状态：基线仍存在；未向上游提交。
+- 移除条件：上游能在相同限额下按序续派，移除本地改动后回归仍通过。
+
+### Requirement: Cursor 改动预览反映最终保存内容
+
+OMP MUST 以写后格式化完成的文件为准展示 Cursor 改动。
+
+#### Scenario: 写入后格式化恢复原文
+
+- **WHEN** 格式化后文件与原文相同
+- **THEN** 不显示不存在的差异，不替换上一批有效改动。
+
+##### 缺陷记录
+
+- 基线：`a5437f9f4403f4ea4347352bea1a2b22e7a82cd5`。
+- 症状：普通转录或紧凑预览可能显示磁盘上不存在的改动。
+- 根因：Cursor 按提交文本计算差异，写入工具还会格式化文件。
+- 本地修复：`cursor.ts` 依据写入工具的最终文本展示。
+- 验证：`modes/compact-file-diff.test.ts` 使用真实写入工具和格式化器检查文件与预览。
+- 上游状态：基线仍存在；未向上游提交。
+- 移除条件：上游同时保证写后内容和无改动时的预览准确，去掉本地改动后上述场景通过。
+
+### Requirement: 参数分隔符后的帮助字样作为正文
+
+OMP MUST 将 `--` 后的 `--help` 和 `-h` 作为用户提供的内容。
+
+#### Scenario: 正文含帮助选项且启动参数冲突
+
+- **WHEN** 执行 `omp --pi --no-tools -- --help`
+- **THEN** 报告启动参数冲突并退出，不展示帮助来掩盖冲突。
+
+##### 缺陷记录
+
+- 基线：`a5437f9f4403f4ea4347352bea1a2b22e7a82cd5`。
+- 症状：本应原样传入的文字使启动提前显示帮助。
+- 根因：共用帮助检测遍历到了分隔符之后。
+- 本地修复：`packages/utils/src/cli.ts` 的帮助检测在分隔符处停止。
+- 验证：`cli-help.test.ts`、`cli-argv-routing.test.ts` 覆盖原样传入及冲突退出码。
+- 上游状态：基线仍存在；未向上游提交。
+- 移除条件：上游区分帮助参数和正文，去掉本地改动后相同测试通过。
+
+### Requirement: 会话中启用语言服务时同步更新可用状态
+
+OMP MUST 在运行中启用语言服务后刷新状态，并尊重延迟启动设置。
+
+#### Scenario: 启动时关闭，稍后开启
+
+- **WHEN** 在同一会话开启语言服务，随后关闭延迟启动
+- **THEN** 状态列表出现可用服务，并开始预热。
+
+##### 缺陷记录
+
+- 基线：`a5437f9f4403f4ea4347352bea1a2b22e7a82cd5`。
+- 症状：开启后状态仍为空，也不会按设置预热。
+- 根因：服务列表和预热仅在初始启用时初始化。
+- 本地修复：`sdk.ts` 在启用时填充状态所持列表，关闭延迟启动时触发预热。
+- 验证：`sdk-tool-activation.test.ts` 覆盖从关闭到可用再到就绪；未连接真实语言服务器。
+- 上游状态：基线仍存在；未向上游提交。
+- 移除条件：上游支持同一会话内启用与预热，移除本地差异后场景仍通过。
+
+### Requirement: 提交预演不得推送已有提交
+
+`omp commit --dry-run` MUST 保持远端不变，即使同时指定 `--push` 且本地无待提交文件。
+
+#### Scenario: 工作目录干净但本地分支领先
+
+- **WHEN** 用户用 `--dry-run --push` 预演提交
+- **THEN** 不推送本地分支；不带 `--dry-run` 的显式推送仍可执行。
+
+##### 缺陷记录
+
+- 基线：`a5437f9f4403f4ea4347352bea1a2b22e7a82cd5`。
+- 症状：用户预演时，已有本地提交可能被意外发布。
+- 根因：两条提交路径在没有文件时直接按推送选项执行，绕过预演判断。
+- 本地修复：`commit/agentic/index.ts` 和 `commit/pipeline.ts` 的无文件路径也遵守预演模式。
+- 验证：`commit-extension-providers.test.ts`、`commit-execute.test.ts` 用临时本地仓库验证两种预演均不更新远端，普通推送可更新。
+- 上游状态：基线仍存在；未向上游提交。
+- 移除条件：上游所有无变更分支都不在预演时推送，移除本地改动后测试仍通过。
+
+### Requirement: 拒绝计划模式时保留任务
+
+OMP MUST 在无法进入计划模式时保留用户草稿，不得直接执行附带任务。
+
+#### Scenario: 在受限模式提交计划命令
+
+- **WHEN** 以 `--no-tools` 或 `--pi` 启动后提交 `/plan <任务>`
+- **THEN** 明确说明不能进入计划模式，任务不发送，完整草稿保留。
+
+##### 缺陷记录
+
+- 基线：`a5437f9f4403f4ea4347352bea1a2b22e7a82cd5`。
+- 症状：计划模式被拒后，附带任务仍可能在普通模式发出。
+- 根因：命令在申请切换后继续派发，没有判断是否成功进入计划模式。
+- 本地修复：`interactive-mode.ts`、`builtin-modes.ts` 在进入失败时停止派发并保留输入。
+- 验证：`interactive-mode-default-plan-mode.test.ts` 与 `goal-mode-integration.test.ts` 覆盖 PI 拒绝和正常计划路径。
+- 上游状态：基线的 `--no-tools` 已有此问题；未向上游提交。
+- 移除条件：上游拒绝进入时不再发送任务，去除本地差异后两种受限模式均能保留草稿。
+
+### Requirement: 前台求值不占用后台任务名额
+
+OMP MUST 在求值实际转入后台时才占用后台额度。
+
+#### Scenario: 求值开始后后台名额已满
+
+- **WHEN** 前台 Eval 运行期间其余后台作业占满名额
+- **THEN** 本次求值留在前台运行，不中断，也不超额转入后台。
+
+##### 缺陷记录
+
+- 基线：`a5437f9f4403f4ea4347352bea1a2b22e7a82cd5`。
+- 症状：仍在前台执行的求值会使其他后台作业提前被拒。
+- 根因：后台任务统计包含尚未转入后台的 Eval。
+- 本地修复：`async/job-manager.ts` 和 `tools/eval.ts` 区分前台求值，在转入后台时核对剩余名额。
+- 验证：已运行作业和并发相关定向测试；未在真实终端实测多个入口同时竞争最后一个名额。
+- 上游状态：基线仍存在；未向上游提交。
+- 移除条件：上游前台求值不占后台名额且转入时遵守限额，去掉本地差异后回归仍通过。
