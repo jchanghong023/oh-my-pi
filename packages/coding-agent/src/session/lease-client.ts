@@ -504,10 +504,14 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 	else if (!ids.every(id => heldKeys.has(`session:${id}`))) {
 		try {
 			const client = enrolledBridge(target);
-			const result = client?.request({ method: "probe", params: { profile, ids } });
-			if (Array.isArray(result)) remote = result;
-			// Losing the socket location is not proof that the daemon's leases expired.
-			else if (!target.tcp && !target.socket) failed = true;
+			// Enrollment that timed out closes the bridge and stalls the endpoint; the daemon never answered.
+			if (!client && stalled(target.endpoint)) failed = true;
+			else {
+				const result = client?.request({ method: "probe", params: { profile, ids } });
+				if (Array.isArray(result)) remote = result;
+				// Losing the socket location is not proof that the daemon's leases expired.
+				else if (!target.tcp && !target.socket) failed = true;
+			}
 		} catch {
 			failed = true;
 		}

@@ -21,6 +21,10 @@
 - Shared model logins honor the default profile's relocated agent directory without moving other profiles' data.
 - Runtime logging preserves warning and error delivery when lower-priority messages back up. Rotation keeps the latest complete records and safely reclaims abandoned temporary files from exited local writers.
 
+### Changed
+
+- `isUnexpectedSocketCloseMessage` also recognizes a dropped connection worded as `connection lost after …, no response received` ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz)).
+
 ## [19.8.15] - 2026-12-27
 
 ### Added

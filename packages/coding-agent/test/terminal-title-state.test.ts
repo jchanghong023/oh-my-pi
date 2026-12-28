@@ -15,6 +15,7 @@ import {
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleState,
 	setTerminalTitleStateEnabled,
+	setTerminalTitleStateShownByTerminal,
 	type TerminalTitleSpinnerStyle,
 	type TerminalTitleState,
 } from "@oh-my-pi/pi-coding-agent/utils/title-generator";
@@ -99,9 +100,9 @@ describe("disposeTerminalTitleState", () => {
 	let prevHeadless = false;
 	let ttyDescriptor: PropertyDescriptor | undefined;
 	let windowsTitleMock: WindowsConsoleTitleMock;
-	// WSL and VS Code keep the working title static; hide the host's markers so the spinner ticks.
-	const wslEnvKeys = ["WSL_DISTRO_NAME", "WSL_INTEROP", "TERM_PROGRAM", "VSCODE_PID"] as const;
-	let savedWslEnv: Record<string, string | undefined> = {};
+	// WSL, VS Code, and company-intranet mode keep the working title static.
+	const titleEnvKeys = ["WSL_DISTRO_NAME", "WSL_INTEROP", "TERM_PROGRAM", "VSCODE_PID", "OMP_OFFLINE"] as const;
+	let savedTitleEnv: Record<string, string | undefined> = {};
 
 	/** Titles observed through either sink (OSC writes plus the native title mock). */
 	const titles = () => [
@@ -121,8 +122,8 @@ describe("disposeTerminalTitleState", () => {
 
 	beforeEach(() => {
 		vi.useFakeTimers();
-		savedWslEnv = Object.fromEntries(wslEnvKeys.map(key => [key, Bun.env[key]]));
-		for (const key of wslEnvKeys) delete Bun.env[key];
+		savedTitleEnv = Object.fromEntries(titleEnvKeys.map(key => [key, Bun.env[key]]));
+		for (const key of titleEnvKeys) delete Bun.env[key];
 		prevHeadless = setTerminalHeadless(false);
 		ttyDescriptor = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
 		Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
@@ -139,6 +140,8 @@ describe("disposeTerminalTitleState", () => {
 		setTerminalTitleSpinnerStyle("braille");
 		setTerminalTitleSpinnerInterval(DEFAULT_SPINNER_INTERVAL_MS);
 		setTerminalTitlePrefix("");
+		setTerminalTitleStateShownByTerminal(false);
+		setTerminalTitleStateEnabled(true);
 		setSessionTerminalTitle("my-project");
 		setTerminalTitleState("idle");
 		reset();
@@ -153,28 +156,22 @@ describe("disposeTerminalTitleState", () => {
 		else Reflect.deleteProperty(process.stdout, "isTTY");
 		setTerminalHeadless(prevHeadless);
 		vi.useRealTimers();
-		for (const key of wslEnvKeys) {
-			const value = savedWslEnv[key];
+		for (const key of titleEnvKeys) {
+			const value = savedTitleEnv[key];
 			if (value === undefined) delete Bun.env[key];
 			else Bun.env[key] = value;
 		}
+		setTerminalTitleStateEnabled(true);
 	});
 
 	it("keeps an intranet title static despite explicitly enabling run state, and still allows renaming", () => {
-		const previous = Bun.env.OMP_OFFLINE;
 		Bun.env.OMP_OFFLINE = "1";
-		try {
-			setTerminalTitleStateEnabled(true);
-			setSessionTerminalTitle("Named by the user");
-			setTerminalTitleState("working");
-			setTerminalTitleState("attention");
-			expect(titles()).toEqual(["π: my-project", "π: Named by the user"]);
-			expect(ticked(1_000)).toEqual([]);
-		} finally {
-			if (previous === undefined) delete Bun.env.OMP_OFFLINE;
-			else Bun.env.OMP_OFFLINE = previous;
-			setTerminalTitleStateEnabled(true);
-		}
+		setTerminalTitleStateEnabled(true);
+		setSessionTerminalTitle("Named by the user");
+		setTerminalTitleState("working");
+		setTerminalTitleState("attention");
+		expect(titles()).toEqual(["π: my-project", "π: Named by the user"]);
+		expect(ticked(1_000)).toEqual([]);
 	});
 
 	it("stops the spinner so no further OSC-title write fires on a tick after dispose", () => {
@@ -267,6 +264,21 @@ describe("disposeTerminalTitleState", () => {
 		expect(titles()).toHaveLength(1);
 		vi.advanceTimersByTime(1000);
 		expect(titles()).toHaveLength(2);
+	});
+
+	it("leaves the run state to a terminal that shows it, and takes it back when the terminal stops", () => {
+		setTerminalTitleState("working");
+		setTerminalTitleStateShownByTerminal(true);
+		expect(titles().at(-1)).toBe("π: my-project");
+		// No spinner frames rewrite the tab's label, and a wait on the user adds no `!`.
+		expect(ticked(4000)).toEqual([]);
+		setTerminalTitleState("attention");
+		expect(titles()).toEqual([]);
+
+		setTerminalTitleStateShownByTerminal(false);
+		expect(titles()).toEqual(["π ! my-project"]);
+		setTerminalTitleState("working");
+		expect(ticked(400).length).toBeGreaterThan(0);
 	});
 
 	it("pins a static ':' working separator and schedules no timer at interval 0", () => {

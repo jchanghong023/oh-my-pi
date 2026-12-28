@@ -1,10 +1,10 @@
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { stencilCloudTunnelUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
-import { resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
+import { isUnexpectedSocketCloseMessage, resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
 import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
 import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
-import { ConfigurationError } from "../error";
+import { ConfigurationError, ConnectionLostBeforeResponseError } from "../error";
 import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import { piNativeTunnelUrl } from "../providers/pi-native-client";
@@ -48,6 +48,36 @@ function lazyTunnelFetch(direct: FetchImpl, target: TunnelFetchModule.TunnelFetc
 function deltaTunnelUrl(model: Model<Api>): string | undefined {
 	if (model.transport === "pi-native") return piNativeTunnelUrl(model);
 	return resolveCatalogPolicy(model).supportsDeltaTunnel === true ? stencilCloudTunnelUrl(model.baseUrl) : undefined;
+}
+
+/** Bytes `fetch` sends for `body`, or `undefined` when only reading it would tell. */
+function requestBodyBytes(body: RequestInit["body"]): number | undefined {
+	if (typeof body === "string") return Buffer.byteLength(body);
+	return body instanceof ArrayBuffer || ArrayBuffer.isView(body) ? body.byteLength : undefined;
+}
+
+/**
+ * Calls `fetch` with the request untouched. A socket closed before the response
+ * headers rejects with how long the request ran and how large its body was,
+ * keeping Bun's error as `cause`. Once headers arrive `fetch` has resolved, so a
+ * later drop fails the body read with its own error.
+ */
+async function fetchNamingLostConnection(
+	fetch: FetchImpl,
+	input: string | URL | Request,
+	init: RequestInit | undefined,
+): Promise<Response> {
+	const startedAt = performance.now();
+	try {
+		return await fetch(input, init);
+	} catch (error) {
+		if (!(error instanceof Error) || !isUnexpectedSocketCloseMessage(error.message)) throw error;
+		throw new ConnectionLostBeforeResponseError(error, {
+			bodyBytes: requestBodyBytes(init?.body),
+			bodySent: undefined,
+			elapsedMs: performance.now() - startedAt,
+		});
+	}
 }
 
 /** Stamped on a fetch already built by {@link transportFetch}. */
@@ -96,7 +126,9 @@ function limitHttpBody(send: FetchImpl, budget: RequestBudget): FetchImpl {
  * The one fetch every inference request goes through. Per call it applies, in
  * order: the inference User-Agent default, `NODE_EXTRA_CA_CERTS`, the
  * proxy, and `PI_REQ_DEBUG` request/response recording — then
- * calls `fetchImpl` (or the model's default fetch) exactly once.
+ * calls `fetchImpl` (or the model's default fetch) exactly once. A connection
+ * the default fetch loses before the response is reported with the request's
+ * elapsed time and body size.
  *
  * A request whose signal already aborted is refused with the signal's reason,
  * as `fetch` refuses it, before `beforeDispatch` and without calling
@@ -145,6 +177,7 @@ export function transportFetch(
 	const direct =
 		fetchImpl ??
 		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
+	const http: FetchImpl = fetchImpl ?? ((input, init) => fetchNamingLostConnection(direct, input, init));
 	const proxyUrl = directGateway ? undefined : getProxyForProvider(model.provider);
 	// Cowork uses node:https, which does not read the standard proxy variables.
 	const proxyFallback = direct === lazyCoworkFetch ? "standard" : undefined;
@@ -152,12 +185,12 @@ export function transportFetch(
 	const tunnelUrl = !directGateway && !budget && deltaTunnel ? deltaTunnelUrl(model) : undefined;
 	const base =
 		deltaTunnel && tunnelUrl
-			? lazyTunnelFetch(direct, {
+			? lazyTunnelFetch(http, {
 					url: tunnelUrl,
 					sessionId: deltaTunnel.sessionId,
 					lane: model.transport === "pi-native" ? model.provider : undefined,
 				})
-			: direct;
+			: http;
 
 	const fetch: TransportFetch = async (input, init) => {
 		// A wrapper above the transport (body compression) can still be preparing
@@ -205,7 +238,7 @@ export function transportFetch(
 		}
 		return result;
 	};
-	if (base.preconnect) fetch.preconnect = base.preconnect;
+	if (direct.preconnect) fetch.preconnect = direct.preconnect;
 	const result: TransportFetch = budget
 		? wrapFetchForRequestCompression(limitHttpBody(fetch, budget), model, undefined, budget)
 		: fetch;

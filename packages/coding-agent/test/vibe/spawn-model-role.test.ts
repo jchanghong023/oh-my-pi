@@ -171,7 +171,10 @@ describe("vibe worker spawn options", () => {
 		{ mode: undefined, workers: { fast: "sonic", good: "task" } },
 		{ mode: "requirements", workers: { scan: "scan" } },
 		{ mode: "solution", workers: { scout: "scout", reviewer: "reviewer" } },
-		{ mode: "team", workers: { fast: "sonic", good: "task", scout: "scout", reviewer: "reviewer", tester: "tester" } },
+		{
+			mode: "team",
+			workers: { fast: "sonic", good: "task", scout: "scout", reviewer: "reviewer", tester: "tester" },
+		},
 	])("advertises and dispatches only the $mode worker profiles", async ({ mode, workers }) => {
 		const jobs = new AsyncJobManager({ onJobComplete: () => {} });
 		try {

@@ -6,6 +6,10 @@
 
 - 受限会话回退到独立摘要时保留扩展提供的压缩重点和上下文；普通会话接近窗口上限时沿用原有输出额度。
 
+### Fixed
+
+- Fixed an issue where cancelling conversation compaction could still trigger a follow-up summary request ([#24620](https://github.com/can1357/oh-my-pi/pull/24620) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.8.15] - 2026-12-27
 
 ### Added
