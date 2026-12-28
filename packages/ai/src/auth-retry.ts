@@ -32,6 +32,8 @@ import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./error/rate-lim
  * returns `undefined`, cycles, or hits {@link AUTH_RETRY_MAX_ATTEMPTS}.
  */
 export interface ApiKeyResolveContext {
+	/** A logical model's current same-provider target, including on sibling-account retries. */
+	route?: { modelId: string; baseUrl: string };
 	/** True when the resolver should rotate to a sibling credential. */
 	lastChance: boolean;
 	/** The auth error that triggered this re-resolution, or `undefined` on the initial resolve. */

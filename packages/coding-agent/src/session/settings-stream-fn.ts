@@ -13,7 +13,13 @@
  * response-cache hits across advisor calls.
  */
 import { fitOutputTokensToContextWindow, type StreamFn, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import { type Model, providerHasInFlightLimit, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
+import {
+	type Model,
+	providerHasInFlightLimit,
+	type SimpleStreamOptions,
+	streamRequestModels,
+	streamSimple,
+} from "@oh-my-pi/pi-ai";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { serverSideFallbackModels } from "@oh-my-pi/pi-catalog/compat/server-side-fallback";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -139,7 +145,10 @@ export function createSettingsAwareStreamFn(
 	// per-message counts are reused across requests: its prices (images,
 	// replayed thinking and reasoning) belong to that model and request state.
 	const tokenizers = new Map<string, Tokenizer>();
-	return (model, context, streamOptions) => {
+	const send: StreamFn = (model, context, streamOptions) => {
+		// Fit the original prompt and output budget against each actual target, not the picker row.
+		if (model.resolveRequestModels)
+			return streamRequestModels(model.resolveRequestModels(), context, streamOptions, send);
 		const openrouterRoutingPreset = cfgProvidersOpenrouterVariant.get(settings);
 		const openrouterVariant =
 			openrouterRoutingPreset && openrouterRoutingPreset !== "default" ? openrouterRoutingPreset : undefined;
@@ -263,4 +272,5 @@ export function createSettingsAwareStreamFn(
 		};
 		return base(model, context, merged);
 	};
+	return send;
 }

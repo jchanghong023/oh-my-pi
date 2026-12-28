@@ -9,6 +9,7 @@ import {
 	vertexUrlTemplateValues,
 } from "@oh-my-pi/pi-catalog/hosts";
 import {
+	clampThinkingLevelForModel,
 	defaultSupportedEffort,
 	GOOGLE_THINKING_BUDGETS,
 	mapEffortToAnthropicAdaptiveEffort,
@@ -559,6 +560,18 @@ export function stream<TApi extends Api>(
 	context: Context,
 	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
+	if (model.resolveRequestModels) {
+		return streamRequestModels(model.resolveRequestModels(), context, options, (target, ctx, opts) => {
+			// Keep native options, but the live target owns the wire id and effort.
+			const native = {
+				...mapOptionsForApi(target, opts),
+				...options,
+				reasoning: opts.reasoning,
+				requestModelId: resolveWireModelId(target, opts.reasoning),
+			};
+			return stream(target, ctx, native);
+		});
+	}
 	return withThinkingLoopGuard(model, context, options, (ctx, opts) => streamUnguarded(model, ctx, opts));
 }
 
@@ -918,9 +931,81 @@ export function streamSimple<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
+	if (model.resolveRequestModels) {
+		return streamRequestModels(model.resolveRequestModels(), context, options);
+	}
 	return withThinkingLoopGuard(model, context, withInferenceSessionId(options), (ctx, opts) =>
 		streamSimpleAttempt(model, ctx, opts),
 	);
+}
+
+/** Each target gets the normal credential loop. Only a start event can be discarded on failover. */
+export function streamRequestModels(
+	targets: readonly Model[],
+	context: Context,
+	requested: SimpleStreamOptions | StreamOptions | undefined,
+	send: (
+		target: Model,
+		context: Context,
+		options: SimpleStreamOptions,
+	) => AssistantMessageEventStream | Promise<AssistantMessageEventStream> = streamSimple,
+): AssistantMessageEventStream {
+	const options = withInferenceSessionId(requested);
+	const outer = new AssistantMessageEventStream();
+	void (async () => {
+		if (!targets.length) throw new AIError.ConfigurationError("No model available for this selection");
+		next: for (const [index, target] of targets.entries()) {
+			options.signal?.throwIfAborted();
+			const key = options.apiKey;
+			const route = { modelId: target.id, baseUrl: target.baseUrl };
+			const reasoning =
+				options.disableReasoning || options.forceReasoningOff
+					? undefined
+					: clampThinkingLevelForModel(
+							target,
+							options.reasoning ?? (target.thinking?.unverified ? undefined : Effort.Max),
+						);
+			let start: Extract<AssistantMessageEvent, { type: "start" }> | undefined;
+			let committed = false;
+			const canRetry = () =>
+				!committed && index + 1 < targets.length && !options.signal?.aborted && !options.requestBudget?.rejected;
+			try {
+				const inner = await send(target, context, {
+					...options,
+					reasoning,
+					apiKey: isApiKeyResolver(key) ? ctx => key({ ...ctx, route }) : key,
+				});
+				outer.forwardLocalWorkFrom(inner);
+				for await (const event of inner) {
+					if (!committed && event.type === "start") {
+						start = event;
+						continue;
+					}
+					if (event.type === "error" && event.reason === "error" && canRetry() && !event.error.content.length) {
+						const id = AIError.classifyMessage(event.error);
+						if (
+							!AIError.is(id, AIError.Flag.Abort) &&
+							!AIError.is(id, AIError.Flag.UserInterrupt) &&
+							!AIError.isContextOverflow(event.error, target.contextWindow ?? undefined) &&
+							!AIError.isSignedContentRejection(target.api, event.error)
+						)
+							continue next;
+					}
+					if (start) outer.push(start);
+					start = undefined;
+					committed = true;
+					outer.push(event);
+					if (outer.done) return;
+				}
+				outer.end(await inner.result());
+				return;
+			} catch (error) {
+				if (!canRetry() || !(AIError.isProviderRetryableError(error) || AIError.isAuthRetryableError(error)))
+					throw error;
+			}
+		}
+	})().catch(error => outer.fail(error));
+	return outer;
 }
 
 /** One {@link streamSimple} request, inside the loop guard that wraps it. */

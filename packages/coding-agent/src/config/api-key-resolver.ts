@@ -9,7 +9,7 @@ import type { AuthApiKeyOptions, AuthStorage } from "@oh-my-pi/pi-ai/auth-storag
 import type { Api, Model } from "@oh-my-pi/pi-ai/types";
 
 /** Model slice accepted by the model-form `resolver(model, sessionId)` overload. */
-export type ApiKeyResolverModel = Pick<Model<Api>, "provider" | "baseUrl" | "id">;
+export type ApiKeyResolverModel = Pick<Model<Api>, "provider" | "baseUrl" | "id" | "resolveRequestModels">;
 
 export interface ApiKeyResolverOptions {
 	/** Session id for credential stickiness; read at resolve time by the caller. */
@@ -58,23 +58,20 @@ export function createApiKeyResolver(
 	provider: string,
 	options: ApiKeyResolverOptions = {},
 ): ApiKeyResolver {
-	const { sessionId, baseUrl, modelId } = options;
+	const { sessionId } = options;
 	// One resolver serves many requests, and they fail out of order, so the
 	// token a 401 rejected is looked up from the bearer that request sent.
 	const provenance = createOAuthProvenance();
 	const resolveKey = async (request: AuthApiKeyOptions): Promise<ApiKeyResolution> => {
-		const resolved = await registry.getApiKeyWithCredentialForProvider(provider, sessionId, {
-			baseUrl,
-			modelId,
-			...request,
-		});
+		const resolved = await registry.getApiKeyWithCredentialForProvider(provider, sessionId, request);
 		provenance.record(resolved);
 		return resolved;
 	};
-	return async ({ lastChance, error, signal, previousKey, serviceTier }) => {
+	return async ({ lastChance, error, signal, previousKey, serviceTier, route }) => {
+		const { baseUrl, modelId } = route ?? options;
 		const rejectedAccessToken = provenance.accessFor(previousKey);
 		if (error === undefined) {
-			return resolveKey({ serviceTier });
+			return resolveKey({ baseUrl, modelId, serviceTier });
 		}
 		if (lastChance) {
 			// Account constraint (401 / usage / account-rate-limit): rotate to a
@@ -90,9 +87,11 @@ export function createApiKeyResolver(
 				signal,
 				apiKey: previousKey,
 			});
-			return resolveAfterRotation(rotation, error, () => resolveKey({ serviceTier }));
+			return resolveAfterRotation(rotation, error, () => resolveKey({ baseUrl, modelId, serviceTier }));
 		}
 		return resolveKey({
+			baseUrl,
+			modelId,
 			forceRefresh: true,
 			signal,
 			refreshReason: refreshReasonFor(error),

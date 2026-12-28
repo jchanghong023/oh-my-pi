@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi 
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type Api, Effort, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
+import { type Api, complete, Effort, type FetchImpl, type Model, streamSimple } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { closeModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -53,6 +53,7 @@ import { getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/se
 import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
@@ -61,6 +62,9 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries, removeWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
+import { chatSse } from "../../ai/test/helpers/tai12";
+import { captureFetch, sseResponse, userContext } from "../../ai/test/helpers/uai9";
+import { createModeHarness } from "./helpers/tcodingagen19";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
@@ -695,6 +699,215 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			modelPattern: "openai/gpt-4o-mini",
 		});
 		expect(session.configWarnings.filter(warning => warning.includes("discovered-only-model"))).toEqual([]);
+	});
+
+	describe("opencode-go/free", () => {
+		const free = "opencode-go/free";
+		const a = "step-5-preview-free";
+		const b = "glm-5.3-flash";
+		const c = "deepseek-v4-pro";
+		const row = (id: string, release_date?: string, price = 0) => ({
+			id,
+			release_date,
+			type: "chat",
+			go: { monthly_usage: null },
+			cost: { text: { input: { price }, output: { price } } },
+		});
+
+		async function catalog() {
+			const data = [row(b, "2026-01-01"), row(c, "2026-03-01", 1), row(a, "2026-02-01")];
+			const env = authed(["opencode-go"], {
+				fetch: async input => {
+					if (String(input) !== "https://opencode.ai/inference/go/v1/models")
+						throw new Error(`Unexpected URL: ${input}`);
+					return Response.json({ data });
+				},
+			});
+			const refresh = () => env.modelRegistry.refreshProvider("opencode-go", "online");
+			await refresh();
+			return { ...env, data, refresh };
+		}
+
+		test("uses the normal picker for temporary, default and role selections", async () => {
+			const { modelRegistry } = await catalog();
+			const h = await createModeHarness({ session: () => ({ modelRegistry }), setToolUIContext: () => {} });
+			const { mode, term, session } = h;
+			try {
+				await mode.init({ suppressWelcomeIntro: true });
+				void mode.getUserInput();
+				await term.settle();
+				mode.showModelSelector({ temporaryOnly: true });
+				await term.waitFor(rows => rows.some(row => row.includes("Switch Model")));
+				term.type(free);
+				await term.waitFor(rows => rows.some(row => row.includes("thinking High")));
+				term.press("left");
+				term.press("enter");
+				await term.waitFor(() => mode.statusLine.facts().model?.id === "free");
+				expect(session.thinkingLevel).toBe(Effort.Medium);
+				expect(session.settings.getModelRole("default")).not.toBe(free);
+
+				mode.showModelSelector();
+				await term.waitFor(rows => rows.some(row => row.includes("All models")));
+				term.type(free);
+				term.press("enter");
+				term.press("enter");
+				await term.waitFor(() => session.settings.getModelRole("default") === free);
+				term.press("escape");
+				term.press("escape");
+				term.press("escape");
+				await term.waitFor(rows => !rows.some(row => row.includes("All models")));
+				mode.showModelSelector();
+				await term.waitFor(rows => rows.some(row => row.includes("All models")));
+				term.press("up");
+				await term.waitFor(rows => rows.some(row => row.includes("DEFAULT") && row.includes(free)));
+				term.press("enter");
+				term.press("down");
+				term.press("enter");
+				await term.waitFor(rows => rows.some(row => row.includes("Assigning SMOL")));
+				term.type(free);
+				term.press("enter");
+				await term.waitFor(() => session.settings.getModelRole("smol") === free);
+			} finally {
+				await h.dispose();
+			}
+		});
+
+		test.each([
+			[free, true, [a, b, c], "stop"],
+			[free, false, [a, b], "error"],
+			[`opencode-go/${a}`, true, [a, c], "stop"],
+		] satisfies [string, boolean, string[], string][])(
+			"routes %s before upstream fallback (configured: %s)",
+			async (primary, configured, expected, stop) => {
+				const { authStorage, modelRegistry } = await catalog();
+				const settings = withRoles(
+					{ default: primary },
+					{
+						"retry.modelFallback": true,
+						"retry.fallbackChains": { default: configured ? [`opencode-go/${c}`] : [] },
+						"retry.baseDelayMs": 5,
+					},
+				);
+				const { session } = await start({ authStorage, modelRegistry, settings, hasUI: true });
+				const calls: string[] = [];
+				const fetch: FetchImpl = async (input, init) => {
+					const request = input instanceof Request ? input : new Request(String(input), init);
+					const { model } = (await request.json()) as { model: string };
+					calls.push(model);
+					return model === c
+						? chatSse()
+						: Response.json({ error: { message: "model unavailable" } }, { status: 400 });
+				};
+				session.agent.streamFn = (model, context, options) => streamSimple(model, context, { ...options, fetch });
+				await session.prompt("Answer briefly.");
+				expect(calls).toEqual(expected);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: stop });
+				expect(settings.getModelRole("default")).toBe(primary);
+			},
+		);
+
+		const failFirst = (success: () => Response) =>
+			captureFetch(({ body }) =>
+				body && typeof body === "object" && "model" in body && body.model === a
+					? Response.json({ error: { message: "unavailable" } }, { status: 400 })
+					: success(),
+			);
+
+		test("fits the smaller target and applies its own maximum unless an effort was picked", async () => {
+			const { authStorage, modelRegistry, data, refresh } = await catalog();
+			Object.assign(data[0], { context_length: 32_000, max_completion_tokens: 24_000 });
+			await refresh();
+			const settings = withRoles({ default: free });
+			const { session } = await start({ authStorage, modelRegistry, settings });
+			const { requests, fetch } = failFirst(() =>
+				sseResponse([
+					{ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] },
+					{ choices: [], usage: { prompt_tokens: 15000, completion_tokens: 10, total_tokens: 15010 } },
+					"[DONE]",
+				]),
+			);
+			const send = createSettingsAwareStreamFn(settings);
+			const run = async () => {
+				const stream = await send(session.model!, userContext("x".repeat(60_000)), {
+					apiKey: "test",
+					reasoning: session.agent.state.thinkingLevel,
+					fetch,
+				});
+				return stream.result();
+			};
+			const result = await run();
+			expect(result.usage).toMatchObject({ output: 10, cost: { total: 0 } });
+			expect(requests[0].body).toMatchObject({ model: a, reasoning_effort: "high" });
+			expect(requests[1].body).toMatchObject({ model: b, reasoning_effort: "max" });
+			const body = requests[1].body as { max_tokens?: number; max_completion_tokens?: number };
+			expect(body.max_tokens ?? body.max_completion_tokens).toBeLessThan(17_000);
+			session.setThinkingLevel(Effort.High);
+			await run();
+			expect(requests.at(-1)?.body).toMatchObject({ model: b, reasoning_effort: "high" });
+		});
+
+		test("does not replay partial output on another free model", async () => {
+			const { modelRegistry } = await catalog();
+			const fetch = vi.fn(
+				async () =>
+					new Response(
+						'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\ndata: {"error":{"message":"stream failed","code":403}}\n\n',
+						{ headers: { "Content-Type": "text/event-stream" } },
+					),
+			);
+			const stream = streamSimple(
+				modelRegistry.find("opencode-go", "free")!,
+				{ messages: [] },
+				{ apiKey: "test", fetch },
+			);
+			const text: string[] = [];
+			for await (const event of stream) if (event.type === "text_delta") text.push(event.delta);
+			expect(text).toEqual(["partial"]);
+			expect((await stream.result()).stopReason).toBe("error");
+			expect(fetch).toHaveBeenCalledTimes(1);
+		});
+
+		test("rotates accounts before switching targets and follows refreshed pricing on the next request", async () => {
+			const { modelRegistry, data, refresh } = await catalog();
+			const selected = modelRegistry.find("opencode-go", "free")!;
+			const calls: string[] = [];
+			const run = () =>
+				streamSimple(
+					selected,
+					{ messages: [{ role: "user", content: "Hi", timestamp: 1 }] },
+					{
+						apiKey: ctx => (ctx.lastChance ? "second" : "first"),
+						fetch: async (input, init) => {
+							const request = input instanceof Request ? input : new Request(String(input), init);
+							const { model } = (await request.json()) as { model: string };
+							calls.push(`${model}:${request.headers.get("authorization")}`);
+							return model === a ? Response.json({ error: { message: "denied" } }, { status: 403 }) : chatSse();
+						},
+					},
+				).result();
+			expect((await run()).stopReason).toBe("stop");
+			expect(calls).toEqual([`${a}:Bearer first`, `${a}:Bearer second`, `${b}:Bearer first`]);
+			const { fetch, requests } = failFirst(chatSse);
+			const direct = () => complete(selected, userContext("Hi"), { apiKey: "test", fetch });
+			expect((await direct()).model).toBe(b);
+			data.splice(0, data.length, row(a, undefined, 1), row("replacement"));
+			await refresh();
+			calls.length = 0;
+			expect((await run()).stopReason).toBe("stop");
+			expect(calls).toEqual(["replacement:Bearer first"]);
+			expect((await direct()).model).toBe("replacement");
+			data.pop();
+			await refresh();
+			expect(modelRegistry.find("opencode-go", "free")).toBeUndefined();
+			await expect(run()).rejects.toThrow("No model available");
+			await expect(direct()).rejects.toThrow("No model available");
+			expect(requests.map(request => request.body)).toMatchObject([
+				{ model: a },
+				{ model: b },
+				{ model: "replacement" },
+			]);
+			expect(calls).toEqual(["replacement:Bearer first"]);
+		});
 	});
 
 	test("rehydrates credential-scoped caches after credentials change", async () => {

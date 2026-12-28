@@ -1868,6 +1868,8 @@ export interface Model<TApi extends Api = Api> {
 	 * everything local (selection, caching, usage attribution) keys on `id`.
 	 */
 	requestModelId?: string;
+	/** Live, ordered same-provider targets for a logical chat model. Not part of a saved selection. */
+	resolveRequestModels?: () => readonly Model[];
 	/**
 	 * Fast lane served under its own wire ids rather than a request field
 	 * (Devin's `-fast` / `-priority` / `-lightning` uids). Discovery folds the
@@ -1988,6 +1990,8 @@ export interface Model<TApi extends Api = Api> {
 	 * are unknown; any non-zero rate is always treated as fixed pricing.
 	 */
 	pricingStatus?: Exclude<ModelPricingStatus, "fixed">;
+	/** Official OpenCode Go release date; present only for verified free chat rows, empty when undated. */
+	openCodeGoFreeReleaseDate?: string;
 	/** Premium Copilot requests charged per user-initiated request (defaults to 1). */
 	premiumMultiplier?: number;
 	/** Speech runners: voice sent when the caller names none (gateways may reject a voiceless request). */

@@ -972,6 +972,13 @@ function collapseWithTable<TSpec extends VariantSpecLike>(
 			...(cursorMaxMode === undefined ? {} : { cursorMaxMode }),
 			...(cursorMaxModeRoutes === undefined ? {} : { cursorMaxModeRoutes }),
 		};
+		// A quote for the first member alone cannot cover a different thinking tier.
+		if (
+			collapsed.openCodeGoFreeReleaseDate !== undefined &&
+			(usedAbsentEffortRoute || memberSpecs.some(member => member.openCodeGoFreeReleaseDate === undefined))
+		) {
+			delete collapsed.openCodeGoFreeReleaseDate;
+		}
 		if (memberSpecs.some(spec => spec.isProviderDefault === true)) {
 			collapsed.isProviderDefault = true;
 		}

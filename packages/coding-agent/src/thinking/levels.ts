@@ -207,6 +207,8 @@ export function newSessionThinkingLevel(
 	if (configuredDefault === AUTO_THINKING || configuredDefault === Effort.Persistent) {
 		return automaticThinkingLevel(model, configuredDefault);
 	}
+	// Leave an unpinned effort to the serving model, which can change between attempts.
+	if (model?.resolveRequestModels) return undefined;
 	return model?.thinking?.defaultLevel ?? configuredDefault;
 }
 

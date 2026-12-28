@@ -727,7 +727,9 @@ export class ModelControls {
 	#reapplyThinkingLevel(fallback?: ThinkingLevel, applyCeiling: boolean = false): void {
 		const level = this.#autoThinking
 			? AUTO_THINKING
-			: automaticThinkingLevel(this.#model, this.#thinkingLevel ?? fallback);
+			: this.#model?.resolveRequestModels
+				? undefined
+				: automaticThinkingLevel(this.#model, this.#thinkingLevel ?? fallback);
 		if (applyCeiling) this.setThinkingLevelWithinCeiling(level);
 		else this.setThinkingLevel(level);
 	}

@@ -39,7 +39,7 @@ const ZEN_V1 = `${ZEN}/v1`;
 const GATEWAYS = { "opencode-go": opencodeGoModelManagerOptions, "opencode-zen": opencodeZenModelManagerOptions };
 
 type Gateway = keyof typeof GATEWAYS;
-type Row = string | { id: string; name?: string; context_length?: number; type?: string };
+type Row = string | { id: string; name?: string; context_length?: number; [key: string]: unknown };
 
 const ids = (models: readonly { id: string }[]) => models.map(model => model.id).sort();
 const descriptor = (provider: Gateway) => MODELS_DEV_PROVIDER_DESCRIPTORS.find(item => item.providerId === provider);
@@ -471,6 +471,83 @@ describe("Shared models.dev catalog fallback", () => {
 });
 
 describe("OpenCode provider discovery", () => {
+	test("uses only verified free Go chat rows across authoritative discovery, cache, and refresh", async () => {
+		await withTempDir(async dir => {
+			const text = { input: { price: 0, cache: { read: 0 } }, output: { price: 0 } };
+			const free = { type: "chat", cost: { text }, go: { monthly_usage: null } };
+			const dated = { ...free, release_date: "2026-12-01" };
+			const newest = { ...dated, id: "verified-chat", release_date: "2026-12-22" };
+			const paid = { ...newest, cost: { text: { ...text, output: { price: 1 } } } };
+			const roster: Row[] = [
+				{ ...dated, id: "tied-chat" },
+				{ ...dated, id: "beam-contributor" },
+				{ ...free, id: "undated-chat", cost: { text: { ...text, output: { price: 0, overrides: [] } } } },
+				newest,
+				{ ...newest, id: "retired", status: "unavailable" },
+				{ ...paid, id: "conflicting" },
+				{ ...newest, id: "conflicting" },
+				{ ...newest, id: "tiered", cost: { text: { ...text, output: { price: 0, overrides: [{ price: 1 }] } } } },
+				{ ...paid, id: "priced-free" },
+				{ ...newest, id: "cache-charge", cost: { text: { ...text, input: { price: 0, cache: { write: 1 } } } } },
+				{ ...newest, id: "image-charge", cost: { text, image: { input: { price: 1 } } } },
+				{ ...newest, id: "unknown-rate", cost: { text: { input: { price: 0 } } } },
+				{ ...newest, id: "string-rate", cost: { text: { ...text, output: { price: "0" } } } },
+				{ ...newest, id: "malformed-cache", cost: { text: { ...text, input: { price: 0, cache: 0 } } } },
+				{ ...newest, id: "go-allowance", go: { monthly_usage: 0 } },
+				{ ...newest, id: "unknown-allowance", go: {} },
+				{ ...newest, id: "unknown-kind", type: undefined },
+				{ ...newest, id: "free-embedding", type: "embedding" },
+				{ ...newest, id: "free-judge", type: "decision" },
+				{ ...newest, id: "mixed-variant" },
+				{ ...paid, id: "mixed-variant-thinking" },
+				"subq-savant-1.4-free",
+			];
+			const cacheDbPath = path.join(dir, "models.db");
+			const manager = (rows: readonly Row[]) => ({ ...gateway("opencode-go", rows), cacheDbPath });
+			const resolved = await resolveProviderModels(manager(roster), "online");
+			const candidates = (models: readonly Model[]) =>
+				Object.fromEntries(
+					models
+						.filter(model => model.openCodeGoFreeReleaseDate !== undefined)
+						.map(model => [model.id, model.openCodeGoFreeReleaseDate]),
+				);
+			const expected = {
+				"verified-chat": "2026-12-22",
+				"beam-contributor": "2026-12-01",
+				"tied-chat": "2026-12-01",
+				"undated-chat": "",
+			};
+			expect(candidates(resolved.models)).toEqual(expected);
+			expect(ids(resolved.models)).toContain("priced-free");
+			expect(ids(resolved.models)).toContain("subq-savant-1.4-free");
+			expect(ids(resolved.models)).not.toContain("free");
+
+			const cached = await resolveProviderModels(manager([]), "offline");
+			expect(candidates(cached.models)).toEqual(expected);
+
+			const updated = await resolveProviderModels(manager([paid, { ...free, id: "undated-chat" }]), "online");
+			expect(candidates(updated.models)).toEqual({ "undated-chat": "" });
+			expect(ids(updated.models)).not.toContain("beam-contributor");
+			expect(candidates((await resolveProviderModels(manager([]), "offline")).models)).toEqual({
+				"undated-chat": "",
+			});
+		});
+	});
+
+	test("does not infer Go eligibility from the same billing fields on Zen", async () => {
+		const { byId } = await discover("opencode-zen", [
+			{
+				id: "zen-chat",
+				type: "chat",
+				release_date: "2026-12-01",
+				cost: { text: { input: { price: 0, cache: { read: 0 } }, output: { price: 0 } } },
+				go: { monthly_usage: null },
+			},
+		]);
+		expect(byId.get("zen-chat")).toBeDefined();
+		expect(byId.get("zen-chat")?.openCodeGoFreeReleaseDate).toBeUndefined();
+	});
+
 	test("seeds exactly one Zen Jev judge row beside the served roster", async () => {
 		const sol = { id: "gpt-5.6-sol", name: "GPT-5.6 Sol", context_length: 400_000 };
 		const { specs } = await discover("opencode-zen", [sol]);

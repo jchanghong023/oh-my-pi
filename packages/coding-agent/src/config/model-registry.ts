@@ -53,6 +53,7 @@ import {
 import { providerBaseUrl } from "@oh-my-pi/pi-catalog/compat/providers";
 import { hasVertexUrlTemplate, vertexUrlTemplateValues } from "@oh-my-pi/pi-catalog/hosts";
 import { getBundledModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/bundled";
+import { getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { applyCatalogMetrics, CatalogMetricsIndex, catalogMetricsOf } from "@oh-my-pi/pi-catalog/identity/metrics";
 import {
 	areModelCacheRowsAbsent,
@@ -860,17 +861,46 @@ export class ModelRegistry {
 	/** Final pass: learned thinking capabilities, catalog metrics, then implicit local providers last. */
 	#finalizeModels(models: Model<Api>[]): Model<Api>[] {
 		let learned = models;
+		let hasFree = false;
 		for (let index = 0; index < models.length; index++) {
 			const model = models[index];
+			hasFree ||= model.openCodeGoFreeReleaseDate !== undefined;
 			if (this.#staticCatalogOnly || (!model.thinking?.unverified && !model.thinking?.dialectUnverified)) continue;
 			const projected = withThinkingCapability(model, this.#cacheDbPath);
 			if (projected === model) continue;
 			if (learned === models) learned = models.slice();
 			learned[index] = projected;
 		}
-		return this.#orderImplicitProvidersLast(
+		const catalog = this.#orderImplicitProvidersLast(
 			this.#dropUnaddressableModels(applyCatalogMetrics(learned, this.#catalogMetrics)),
 		);
+		if (!hasFree) return catalog;
+
+		// Keep the ordinary picker/settings identity. A running session may outlive this catalog.
+		const candidates = (rows: Model[]) =>
+			rows
+				.filter(
+					(model): model is Model & { openCodeGoFreeReleaseDate: string } =>
+						model.openCodeGoFreeReleaseDate !== undefined && modelKind(model) === "chat",
+				)
+				.sort((a, b) => b.openCodeGoFreeReleaseDate.localeCompare(a.openCodeGoFreeReleaseDate));
+		const [first] = candidates(catalog);
+		if (!first) return catalog;
+		const highest = !first.thinking?.unverified && getSupportedStandardEfforts(first).at(-1);
+		const pricing = { cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, pricingStatus: "free" } as const;
+		const free: Model = {
+			...first,
+			...pricing,
+			id: "free",
+			name: "Free (latest)",
+			isProviderDefault: false,
+			openCodeGoFreeReleaseDate: undefined,
+			contextPromotionTarget: undefined,
+			thinking: highest && first.thinking ? { ...first.thinking, defaultLevel: highest } : first.thinking,
+			resolveRequestModels: () =>
+				candidates(this.getProviderModels(first.provider, "chat")).map(target => ({ ...target, ...pricing })),
+		};
+		return [...catalog, free];
 	}
 
 	/**
@@ -6271,6 +6301,11 @@ export class ModelRegistry {
 		// A disabled provider gets no credential, so no request reaches it however
 		// its model was obtained.
 		if (this.#isProviderDisabled(model.provider)) return undefined;
+		if (model.resolveRequestModels) {
+			const [first] = model.resolveRequestModels();
+			if (!first) return undefined;
+			model = first;
+		}
 		if (model.provider === COMPANY_PROVIDER_ID) {
 			const localCompany = this.#localCompanyEligibility();
 			if (localCompany !== undefined) {
@@ -6383,6 +6418,7 @@ export class ModelRegistry {
 		if (typeof target === "string") {
 			return createApiKeyResolver(this, target, options);
 		}
+		target = target.resolveRequestModels?.()[0] ?? target;
 		return createApiKeyResolver(this, target.provider, {
 			...options,
 			baseUrl: target.baseUrl,

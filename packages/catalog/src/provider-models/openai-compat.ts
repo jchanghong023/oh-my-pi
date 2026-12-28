@@ -2338,6 +2338,36 @@ function openCodeBaseModelId(id: string): string | null {
 	return suffix ? id.slice(0, -suffix.length) : null;
 }
 
+/** A Go cost leg is unambiguous only when its rate and every advertised surcharge are zero. */
+function isZeroOpenCodeGoRate(rate: unknown): boolean {
+	if (!isRecord(rate) || rate.price !== 0) return false;
+	return Object.entries(rate).every(([key, value]) => {
+		if (key === "overrides") return Array.isArray(value) && value.length === 0;
+		if (key !== "cache") return value === 0;
+		return isRecord(value) && Object.values(value).every(price => price === 0);
+	});
+}
+
+/** Live billing evidence, not display pricing (which may fall back to bundled or unknown rates). */
+function openCodeGoFreeReleaseDate(entry: OpenAICompatibleModelRecord): string | undefined {
+	if (entry.type !== "chat" || entry.status === "unavailable") return undefined;
+	if (!isRecord(entry.go) || entry.go.monthly_usage !== null) return undefined;
+	const cost = entry.cost;
+	if (!isRecord(cost) || !isRecord(cost.text) || !("input" in cost.text) || !("output" in cost.text)) {
+		return undefined;
+	}
+	for (const modality of Object.values(cost)) {
+		if (!isRecord(modality)) return undefined;
+		const rates = Object.values(modality);
+		if (rates.length === 0 || !rates.every(isZeroOpenCodeGoRate)) return undefined;
+	}
+
+	const releaseDate = entry.release_date;
+	if (typeof releaseDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(releaseDate)) return "";
+	const date = new Date(releaseDate);
+	return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === releaseDate ? releaseDate : "";
+}
+
 function openCodeModelManagerOptions(
 	providerId: "opencode-go" | "opencode-zen",
 	config?: ProviderConfig,
@@ -2396,6 +2426,8 @@ function openCodeModelManagerOptions(
 		},
 		...(apiKey && {
 			fetchDynamicModels: async () => {
+				// Discovery keeps the last occurrence of an id. Every occurrence must agree it is free.
+				const excluded = providerId === "opencode-go" ? new Set<string>() : undefined;
 				const discovered = await fetchOpenAICompatibleModels<Api>({
 					api: "openai-completions",
 					provider: providerId,
@@ -2406,6 +2438,8 @@ function openCodeModelManagerOptions(
 					mapModel: (entry, defaults) => {
 						const reference = references.get(defaults.id);
 						const name = toModelName(entry.name, reference?.name ?? defaults.name);
+						const releaseDate = excluded && openCodeGoFreeReleaseDate(entry);
+						if (releaseDate === undefined) excluded?.add(defaults.id);
 						// Decision models answer only on System One and reject chat completions.
 						if (entry.type === "decision") {
 							return {
@@ -2423,13 +2457,15 @@ function openCodeModelManagerOptions(
 						const api = resolveApi(defaults.id, defaults.api);
 						const baseUrl = openCodeBaseUrlForApi(api, basePath);
 						const lineage = museSparkLineageSpec(defaults.id);
-						if (!reference && !lineage) return { ...defaults, name, api, baseUrl };
+						const free = releaseDate !== undefined && { openCodeGoFreeReleaseDate: releaseDate };
+						if (!reference && !lineage) return { ...defaults, name, api, baseUrl, ...free };
 						return {
 							...(reference ?? defaults),
 							id: defaults.id,
 							name,
 							api,
 							baseUrl,
+							...free,
 							// Bare gateway ids often lack metadata: keep the reviewed lineage controls.
 							...(lineage && {
 								provider: providerId,
@@ -2450,6 +2486,11 @@ function openCodeModelManagerOptions(
 					fetch: config?.fetch,
 				});
 				if (!discovered) return null;
+				if (excluded?.size) {
+					for (const model of discovered) {
+						if (excluded.has(model.id)) delete model.openCodeGoFreeReleaseDate;
+					}
+				}
 				// Seeds follow a configured base URL; Go's Jev row keeps its System One endpoint.
 				const defaultSystemOne = openCodeSystemOneBaseUrl(defaultBasePath);
 				// Chat seeds only fill the bundle: the live listing decides which chat models are served.
