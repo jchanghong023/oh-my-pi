@@ -7,7 +7,7 @@
  * under the agent cache on first discovery; `/skill:<name>` and `skill://` then
  * read them through the ordinary filesystem skill paths.
  *
- * `jch-grill-me` and `jch-run-csh-serial` are manual-only via frontmatter.
+ * Manual-only skills opt out of model invocation via frontmatter.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -16,6 +16,7 @@ import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import { registerProvider } from "../capability";
 import { type Skill, type SkillFrontmatter, skillCapability } from "../capability/skill";
 import type { LoadContext, LoadResult } from "../capability/types";
+import reviewDecideSkill from "../prompts/skills/jch-review-decide/SKILL.md" with { type: "text" };
 import webApiSkill from "../prompts/skills/jch-web-api/SKILL.md" with { type: "text" };
 import codebaseDesignDesignItTwice from "../spec-driven/vendor/resources/jch/skills/jch-codebase-design/DESIGN-IT-TWICE.md" with { type: "text" };
 import codebaseDesignDeepening from "../spec-driven/vendor/resources/jch/skills/jch-codebase-design/DEEPENING.md" with { type: "text" };
@@ -29,7 +30,8 @@ import { createSourceMeta } from "./helpers";
 export const BUNDLED_JCH_SKILL_PROVIDER = "bundled-jch";
 
 const DISPLAY_NAME = "JCH Skills";
-const DESCRIPTION = "Bundled JCH design interview, deep-module design, serial C Shell execution, and web API analysis";
+const DESCRIPTION =
+	"Bundled JCH interviews, review decisions, module design, serial C Shell execution, and web API analysis";
 const PRIORITY = 1;
 
 const SKILLS = Object.entries({
@@ -40,6 +42,7 @@ const SKILLS = Object.entries({
 		"DESIGN-IT-TWICE.md": codebaseDesignDesignItTwice,
 		LICENSE: codebaseDesignLicense,
 	},
+	"jch-review-decide": { "SKILL.md": reviewDecideSkill },
 	"jch-run-csh-serial": { "SKILL.md": runCshSerialSkill },
 	"jch-web-api": { "SKILL.md": webApiSkill },
 });

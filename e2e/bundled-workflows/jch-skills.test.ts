@@ -4,9 +4,111 @@ import { type Context, test } from "../helpers/suite";
 import { terminal } from "../helpers/terminal";
 import { submit } from "../restricted-document-planning/terminal-input";
 import { localModel, tool } from "./model-fixture";
-import { prompt } from "./openspec.test";
+import { messageText, prompt } from "./openspec.test";
+
+const reviewCommand = "/skill:jch-review-decide";
+const editor = `// 需求：保存和导出分别按操作是否成功提示结果。空标题显示“未命名”。
+export const save = (ok: boolean) => ok ? "保存成功" : "保存成功";
+export const exportFile = (ok: boolean) => ok ? "导出成功" : "导出成功";
+export const title = (name: string) => name || "未命名";
+export const close = () => "立即关闭";
+export const remove = () => "直接删除";
+`;
+
+async function reviewSession(t: Context) {
+	const file = Bun.file(path.join(t.cwd, "editor.ts"));
+	await Bun.write(file, editor);
+	const client = await rpc(t, ["--tools", "read,edit,write"]);
+	return async (input: string) => {
+		const messages = await prompt(t, client, input);
+		const text = messageText(messages.findLast(message => message.role === "assistant")).trim();
+		t.capture("决策回复", text);
+		t.equal(await file.text(), editor);
+		t.check(
+			!messages.some(m => m.role === "toolResult" && ["write", "edit"].includes(m.toolName ?? "")),
+			"只读决策",
+			text,
+		);
+		return text;
+	};
+}
 
 export default [
+	test(
+		"jch-review-decide 没有意见时只请求补充，全部误报时直接结束",
+		async (t: Context) => {
+			const turn = await reviewSession(t);
+			const request = await turn(reviewCommand);
+			t.check(
+				/提供|发送|发来|贴|给我|发给/.test(request) && /意见|审查|评审/.test(request),
+				"请用户提供意见",
+				request,
+			);
+			const result = await turn("R7：editor.ts 空标题不会显示未命名。");
+			t.check(/没有|无需|无须|不需要/.test(result) && !/R7|\n|[?？]/.test(result), "只说明没有待改项", result);
+		},
+		{ kind: "model" },
+	),
+	test(
+		"jch-review-decide 从多轮前文提取意见并自动决定",
+		async (t: Context) => {
+			const turn = await reviewSession(t);
+			await turn("先只回复收到。第一批审查意见：A12 editor.ts 保存失败也提示成功。");
+			await turn("先只回复收到。第二批审查意见：B34 editor.ts 导出失败也提示成功；C56 空标题没有默认值。");
+			const result = await turn(reviewCommand);
+			t.equal(result.split("\n").length, 2);
+			t.check(
+				/A12.*保存/.test(result) && /B34.*导出/.test(result) && !/C56|[?？]/.test(result),
+				"只列两项真实缺陷",
+				result,
+			);
+		},
+		{ kind: "model" },
+	),
+	test(
+		"jch-review-decide 合并大批意见，仅逐条讨论产品取舍，按最新决定输出",
+		async (t: Context) => {
+			const turn = await reviewSession(t);
+			await turn("先只回复收到。旧审查意见 OLD9：editor.ts 建议增加打印功能。");
+			const ids = Array.from({ length: 40 }, (_, index) => `R${101 + index}`);
+			const question = await turn(
+				`${reviewCommand} editor.ts 的审查意见：\n${ids.map(id => `${id} 保存失败仍提示成功`).join("\n")}
+导出失败也显示成功。
+F8 空标题没有显示未命名。
+T9 建议仅为排版把所有单行函数拆成多行。
+P1 建议关闭未保存的文档时增加确认弹窗。
+P2 建议删除文档时增加确认弹窗。`,
+			);
+			const first = question.includes("P1") ? "P1" : "P2";
+			const second = first === "P1" ? "P2" : "P1";
+			function checkQuestion(text: string, index: number, id: string) {
+				t.check(text.includes(`${index}/2`) && text.includes(id), "显示当前人工决策进度和问题", text);
+				t.check(/不改/.test(text) && /建议|推荐/.test(text) && /确认|弹窗/.test(text), "解释取舍并给出建议", text);
+				t.check(text.match(/[?？]/g)?.length === 1, "一次只问一题", text);
+			}
+			checkQuestion(question, 1, first);
+			t.check(!question.includes(second), "不提前展示第二题", question);
+			const detail = await turn("还没决定。用日常操作举例说明这条会多做什么。");
+			t.check(!detail.includes(second) && /确认|点击|点一下|弹窗/.test(detail), "追问不跳题", detail);
+			checkQuestion(await turn("这条改。"), 2, second);
+			const result = await turn(`我改主意了，${first} 不改，${second} 改。`);
+			const lines = result.split(/\r?\n/);
+			const save = lines.find(line => line.includes("保存") && line.includes(ids[0]));
+			t.check(save && ids.every(id => save.includes(id)), "重复意见合并且保留所有来源", result);
+			t.check(
+				lines.some(line => line.includes("导出") && !line.includes("R101")),
+				"无编号问题独立保留",
+				result,
+			);
+			t.check(
+				result.includes(second) && !result.includes(first) && !/OLD9|F8|[?？]/.test(result),
+				"只采纳最新决定",
+				result,
+			);
+			t.equal(lines.length, result.includes("T9") ? 4 : 3);
+		},
+		{ kind: "model", timeoutMs: 240_000 },
+	),
 	test("无项目或用户技能时可手动调用访谈和 C Shell 技能，并发现代码组织技能", async (t: Context) => {
 		const model = await localModel(t);
 		const client = await rpc(t, [...model.args, "--tools", "read"], { env: model.env });

@@ -339,13 +339,19 @@ describe("manual skill visibility", () => {
 });
 
 describe("bundled JCH skill discovery", () => {
-	it("advertises design and web API skills but keeps the interview and C Shell skills manual", async () => {
+	it("advertises design and web API skills but keeps interviews, review decisions and C Shell manual", async () => {
 		await using project = await TempDir.create(path.join(isolatedHome, "jch-discovery-"));
 		restoreBundledSkills?.();
 		try {
 			const { skills } = await loadCustom([], { cwd: project.path() });
 			const bundled = skills.filter(skill => skill._source?.provider === "bundled-jch");
-			expect(names(bundled)).toEqual(["jch-codebase-design", "jch-grill-me", "jch-run-csh-serial", "jch-web-api"]);
+			expect(names(bundled)).toEqual([
+				"jch-codebase-design",
+				"jch-grill-me",
+				"jch-review-decide",
+				"jch-run-csh-serial",
+				"jch-web-api",
+			]);
 			const { systemPrompt } = await buildSystemPrompt({
 				cwd: project.path(),
 				contextFiles: [],
@@ -357,6 +363,7 @@ describe("bundled JCH skill discovery", () => {
 			expect(prompt).toContain("jch-codebase-design");
 			expect(prompt).toContain("jch-web-api");
 			expect(prompt).not.toContain("jch-grill-me");
+			expect(prompt).not.toContain("jch-review-decide");
 			expect(prompt).not.toContain("jch-run-csh-serial");
 		} finally {
 			restoreBundledSkills = stubBundledSkills();
