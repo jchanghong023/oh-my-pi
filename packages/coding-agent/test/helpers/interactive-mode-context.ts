@@ -409,7 +409,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		ensureWorkingRow: vi.fn(() => {
 			working ??= "turn";
 		}),
-		maintenanceInterruptKey: () => "escape",
+		viewInterruptKey: () => "escape",
 		session,
 		get viewSession() {
 			return viewSession ?? this.session;

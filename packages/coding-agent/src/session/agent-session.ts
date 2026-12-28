@@ -133,6 +133,7 @@ import {
 	isInteractiveHost,
 	isRecord,
 	Laps,
+	isProjectTrusted,
 	logger,
 	normalizePathForComparison,
 	postmortem,
@@ -14078,7 +14079,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			cwd: this.sessionManager.getCwd(),
 			sessionManager: this.sessionManager,
 			modelRegistry: this.#modelRegistry,
-			isProjectTrusted: () => true,
+			isProjectTrusted,
 			// Used only when the session has no extension runner. `createAgentSession` always builds
 			// one (carrying the real identity), so only hand-constructed sessions land here.
 			agent: TOP_LEVEL_AGENT,
@@ -15737,6 +15738,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	async withdrawQueuedInput(): Promise<RestoredQueuedMessage[]> {
+		const { steering, followUp } = this.clearQueue({ forInterrupt: true });
+		return [...steering, ...followUp];
+	}
 	/** Number of messages that can wake a session, plus advisor cards parked for abort replay.
 	 *  Untriggered hidden next-turn context rides with the next prompt, so it is not queued work for
 	 *  hasPendingMessages()/RPC or the empty-submit abort gate. */

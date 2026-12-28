@@ -57,6 +57,10 @@ export const launchHelp = {
 			description: 'Agent name matched by rule `agents` scoping (default "main"); changes nothing else',
 		}),
 		"allow-home": Flags.boolean({ description: "Allow starting in ~ without auto-switching to a temp dir" }),
+		"untrusted-project": Flags.boolean({
+			description:
+				"Ignore all configuration, prompts and code the project supplies to omp, and disable LSP; start outside the project and pass --cwd. Relative --config and --extension paths resolve against the active profile's agent directory, so prefer absolute ones",
+		}),
 		profile: Flags.string({
 			description: "Isolate sessions, settings, and caches; share local model logins with default",
 		}),

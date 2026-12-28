@@ -24,7 +24,7 @@ export function canRetryInterruptedTail({
 /** What the working rows read from the app. */
 export interface WorkingHost {
 	readonly status: StatusHudModel;
-	/** The interrupt key id (the row's stop control), undefined when Esc would not cancel. */
+	/** The bound key the stop control names, undefined when the interrupt would not stop the viewed run. */
 	interruptKey(): string | undefined;
 	/** The session title seeding the accent, undefined when accents are off or the session is unnamed. */
 	accentTitle(): string | undefined;
@@ -82,6 +82,8 @@ export class WorkingRows {
 		const shimmer = spec.shimmer ?? this.#host.shimmer();
 		const trailer = spec.trailer ?? (kind === "turn" ? () => this.#host.trailer() : undefined);
 		this.#spec = {
+			// The viewed session's runs can stop by click without a key; other maintenance opts in.
+			stoppable: kind !== "maintenance",
 			...spec,
 			...(accent ? { accent } : {}),
 			...(shimmer ? { shimmer } : {}),
@@ -108,7 +110,7 @@ export class WorkingRows {
 			this.show("turn", {
 				label: () => (typeof this.#message === "function" ? this.#message() : this.#message),
 				startedAt: this.#host.runStartedAt() ?? Date.now(),
-				...(this.#host.interruptKey() ? { interruptKey: this.#host.interruptKey() } : {}),
+				interruptKey: this.#host.interruptKey(),
 			});
 		}
 		this.applyPending();

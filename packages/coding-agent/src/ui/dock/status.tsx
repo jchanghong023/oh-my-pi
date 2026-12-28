@@ -50,6 +50,7 @@ export function backgroundSpec(run: BackgroundRun): WorkingSpec {
 		label: `${run.label}…`,
 		startedAt: run.startedAt,
 		variant: { kind: "compaction" },
+		stoppable: true,
 		...(run.interruptKey !== undefined ? { interruptKey: run.interruptKey } : {}),
 	};
 }
@@ -68,7 +69,7 @@ export class StatusHudModel {
 	readonly traySeat = signal(false);
 	/** The todo HUD, shown in the activity line natively and folded in on short terminals. */
 	readonly todo: TodoHudModel | undefined;
-	/** A click on a working row's stop control (the interrupt key's handler). */
+	/** A click on a working row's stop control. */
 	onInterrupt: (() => void) | undefined;
 
 	constructor(todo?: TodoHudModel) {

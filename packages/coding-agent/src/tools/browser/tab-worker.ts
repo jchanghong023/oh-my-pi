@@ -241,7 +241,7 @@ import { type FormSummary, summarizeForms } from "./forms";
 import { listPageDialogs, type PageDialog, PageDialogWatcher, pageDialogNotice } from "./page-dialogs";
 import { normalizeSelectOptions, type SelectOptionInput, type SelectResult } from "./select-options";
 import {
-	captureScreenshotBuffer,
+	captureScreenshotBuffers,
 	emitScreenshotDiff,
 	type DiffScreenshotOptions,
 	type DiffScreenshotResult,
@@ -254,7 +254,6 @@ import {
 	ScreenshotHistory,
 	type ScreenshotOptions,
 	type ScreenshotRun,
-	type PageCapture,
 	screenshotArea,
 	staleCaptureNotice,
 	screenshotMime,
@@ -1113,7 +1112,8 @@ function createRunPage(page: Page, signal: AbortSignal): Page {
  * `tab.fill()`: focus, clear any existing value, then type, or set the value of a
  * colour, date, time or range input directly. `queryGuard` runs the handle's reads (`text()`, `value()`, …)
  * when they must not run under `guard`, which marks an action for the tab's next look. `notice` shows the caller a
- * guarded `type()`'s or `fill()`'s warning at once ({@link fillViaHandle}), which also resolves the call.
+ * guarded `type()`'s or `fill()`'s warning at once ({@link fillViaHandle}), which also resolves the call, and says when
+ * the page formatted the value.
  */
 export function toActionableHandle(
 	handle: ElementHandle,
@@ -1208,7 +1208,7 @@ export function toActionableHandle(
 					originals,
 					"handle.type()",
 					signal,
-					() => typeIntoElement(handle, text, "handle.type()", signal, options),
+					() => typeIntoElement(handle, text, "handle.type()", signal, options, notice),
 					invalidate,
 				),
 			),
@@ -1221,7 +1221,7 @@ export function toActionableHandle(
 					originals,
 					"handle.fill()",
 					signal,
-					() => fillViaHandle(handle, value, "handle.fill()", signal),
+					() => fillViaHandle(handle, value, "handle.fill()", signal, notice),
 					invalidate,
 				),
 			),
@@ -3536,8 +3536,9 @@ export class WorkerCore {
 					async sig => {
 						const handle = await this.#resolveActionHandle(selector, actionOpMs, sig);
 						try {
+							const label = `tab.type(${JSON.stringify(selector)})`;
 							return reportFill(
-								await typeIntoElement(handle, text, `tab.type(${JSON.stringify(selector)})`, sig),
+								await typeIntoElement(handle, text, label, sig, undefined, notice => this.#notice(notice)),
 							);
 						} finally {
 							await disposeActionHandle(handle, sig);
@@ -3552,9 +3553,8 @@ export class WorkerCore {
 					async sig => {
 						const handle = await this.#resolveActionHandle(selector, actionOpMs, sig);
 						try {
-							return reportFill(
-								await fillViaHandle(handle, value, `tab.fill(${JSON.stringify(selector)})`, sig),
-							);
+							const label = `tab.fill(${JSON.stringify(selector)})`;
+							return reportFill(await fillViaHandle(handle, value, label, sig, notice => this.#notice(notice)));
 						} finally {
 							await disposeActionHandle(handle, sig);
 						}
@@ -4364,7 +4364,6 @@ export class WorkerCore {
 		validateScreenshotOptions(opts);
 		screenshotQuality(opts);
 		const threshold = screenshotThreshold(opts.threshold);
-		const changeDetection = opts.ifChanged === true || opts.threshold !== undefined;
 		const captureFormat = opts.format ?? "png";
 		const captureMime = screenshotMime(captureFormat);
 		const annotationTargets: ScreenshotAnnotationTarget[] = [];
@@ -4391,26 +4390,19 @@ export class WorkerCore {
 			: async (): Promise<void> => {};
 		const resolveSelector = async (selector: string): Promise<ElementHandle | null> =>
 			parseAriaRefSelector(selector) !== null
-				? await this.#resolveAriaRef(selector)
-				: asElementHandle(await untilAborted(signal, () => page.$(normalizeSelector(selector))));
-		let captured: { comparison: PageCapture; image: PageCapture };
-		try {
-			captured = await whileDrawing(page, signal, async () => {
-				const comparison = await captureScreenshotBuffer(page, opts, signal, resolveSelector, "png");
-				const image =
-					captureFormat === "png"
-						? comparison
-						: await captureScreenshotBuffer(page, opts, signal, resolveSelector, captureFormat);
-				return { comparison, image };
-			});
-		} finally {
-			await cleanupAnnotations();
-		}
-		const { comparison, image } = captured;
+				? await this.#resolveAriaRef(selector, signal)
+				: asElementHandle(
+						await untilAbortedOrReleased(signal, page.$(normalizeSelector(selector)), async late => {
+							await late?.dispose().catch(() => undefined);
+						}),
+					);
+		const { image, comparison } = await whileDrawing(page, signal, () =>
+			captureScreenshotBuffers(page, opts, signal, resolveSelector),
+		).finally(cleanupAnnotations);
 		const area = screenshotArea(opts);
 		if (image.stale) this.#notice(staleCaptureNotice(area));
 		let changeResult: ScreenshotChangeResult | undefined;
-		if (changeDetection) {
+		if (comparison) {
 			// A stale capture shows the viewport, so it is compared with captures of that.
 			const scope = screenshotScope(comparison.stale ? {} : opts);
 			changeResult = await this.#screenshotHistory.record(scope, comparison.bytes, threshold);
@@ -4444,11 +4436,11 @@ export class WorkerCore {
 	): Promise<DiffScreenshotResult> {
 		const page = this.#requirePage();
 		return await emitScreenshotDiff(baselinePath, opts, { session, output, screenshots, signal }, async () => {
-			const { bytes, stale } = await whileDrawing(page, signal, () =>
-				captureScreenshotBuffer(page, {}, signal, async () => null, "png"),
+			const { image } = await whileDrawing(page, signal, () =>
+				captureScreenshotBuffers(page, {}, signal, async () => null),
 			);
-			if (stale) this.#notice(staleCaptureNotice("viewport"));
-			return bytes;
+			if (image.stale) this.#notice(staleCaptureNotice("viewport"));
+			return image.bytes;
 		});
 	}
 

@@ -21,7 +21,7 @@ Drive browser tabs from JavaScript or Python Eval. Options, browser modes and li
     `select(selector, …values)` (for `<select>`; `fill` does not handle them; returns the chosen `{value, label, index}`), `uploadFile(selector, …paths)`,
     `scroll(dx, dy)`, `drag(from, to)`, `clickAt(x, y)`.
   - Wait for the expected change with `waitForSelector`, `waitForUrl` or `waitForText`, NEVER a fixed sleep. Verify the result before retrying an action.
-  - Frames: `frame(selectorOrNameOrUrl)` returns a handle with `click`, `fill`, `type`, `press`, `text`, `evaluate`, `waitForSelector`.
+  - Frames: `frame(selectorOrNameOrUrl)` (any part of the URL, or a `*` glob) returns a handle with `click`, `fill`, `type`, `press`, `text`, `evaluate`, `waitForSelector`.
   - Dialogs: alerts are accepted automatically; confirms and prompts wait for `handleDialog`.
   - Downloads: start `waitForDownload()` and the click that downloads in one `tab.run`.
   - Page JavaScript: `tab.evaluate(fnOrExpression)` runs in the page; a string is an expression (no top-level `return`), so pass a function to use `return`.

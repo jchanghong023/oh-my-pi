@@ -5,6 +5,7 @@
  */
 import * as path from "node:path";
 import {
+	configBaseDir,
 	getActiveProfile,
 	getAgentDir,
 	getDefaultProfileAgentDir,
@@ -528,7 +529,7 @@ async function loadExtensionModules(ctx: LoadContext): Promise<LoadResult<Extens
 		if (path.isAbsolute(expanded)) {
 			return expanded;
 		}
-		return path.resolve(ctx.cwd, expanded);
+		return path.resolve(configBaseDir(ctx.cwd), expanded);
 	};
 
 	const createExtensionModule = (extPath: string, level: "user" | "project"): ExtensionModule => ({

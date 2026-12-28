@@ -6,7 +6,7 @@
  * - Natively (role `omp.working`): a `starburst` spinner (a countdown ring
  *   while a retry waits), the elapsed time, a `·`, the label shimmering, a
  *   spacer, an indeterminate bar while compacting, and the stop control
- *   (`kbd` + Stop/Cancel) whose click sends `interrupt`.
+ *   (Stop/Cancel, after its `kbd` when a key interrupts too) whose click sends `interrupt`.
  * - In a text terminal (`src/ui/styles/dock/working.ts`): a blank row, then
  *   the interrupt key where a spinner would stand (the status line already
  *   spins) and the label shimmering; maintenance runs (compaction, a retry
@@ -64,10 +64,10 @@ export interface WorkingSpec {
 	/** Epoch ms the work started: the elapsed origin and the retry countdown's start. */
 	readonly startedAt: number;
 	readonly variant?: WorkingVariant;
-	/** Key that interrupts (`escape`); undefined hides the key hint. */
+	/** The bound key that stops this run, if any. */
 	readonly interruptKey?: string;
-	/** Show a native Stop control even when the interrupt key is unbound. */
-	readonly interruptWithPointer?: true;
+	/** Offer the stop control to the pointer even with no {@link interruptKey}. */
+	readonly stoppable?: boolean;
 	/** The session accent; an accessor follows a rename or an accent toggle mid-run. */
 	readonly accent?: Reactive<WorkingAccent | undefined>;
 	/** Default `classic`. */
@@ -76,9 +76,14 @@ export interface WorkingSpec {
 	readonly trailer?: () => string | undefined;
 }
 
+/** Whether the row offers a pointer stop control. */
+export function isWorkingStoppable(spec: WorkingSpec): boolean {
+	return spec.interruptKey !== undefined || spec.stoppable === true;
+}
+
 export interface WorkingRowProps {
 	readonly spec: WorkingSpec;
-	/** A click on the stop control (natively) — the interrupt key's handler. */
+	/** A click on the native stop control. */
 	readonly onInterrupt?: () => void;
 	/** Wall clock (ms); the native elapsed age and countdown read it. */
 	readonly now?: () => number;
@@ -197,7 +202,7 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 			)}
 			<row key="fill" grow={1} />
 			{variant?.kind === "compaction" && <progress key="progress" value={null} />}
-			{(spec.interruptKey !== undefined || spec.interruptWithPointer) && (
+			{isWorkingStoppable(spec) && (
 				<row
 					key="stop"
 					role="omp.working.stop"

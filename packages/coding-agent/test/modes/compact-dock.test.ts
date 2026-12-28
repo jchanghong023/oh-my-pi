@@ -1156,6 +1156,7 @@ describe("CompactDock lifecycle", () => {
 		context.hud.status.row.set({ kind: "working", spec });
 		const omp = dock.render(120).find(row => row.tag === "omp");
 		expect(omp?.text).toContain("Opening worktree on feature");
+		expect(omp?.action).toBeUndefined();
 	});
 
 	it("shows compaction in the OMP row and exposes the stop action", () => {
@@ -1171,11 +1172,6 @@ describe("CompactDock lifecycle", () => {
 		const omp = dock.render(120).find(row => row.tag === "omp");
 		expect(omp?.text).toContain("正在压缩上下文");
 		expect(omp?.action).toBe("interrupt");
-		context.hud.status.row.set({ kind: "working", spec: { ...spec, interruptKey: undefined } });
-		const unbound = dock.render(120).find(row => row.tag === "omp");
-		expect(unbound?.action).toBe("interrupt");
-		expect(unbound?.text).not.toContain("Esc");
-
 		context.clearWorking("compaction");
 		context.hud.status.row.set(undefined);
 		dock.observe({ type: "manual_compaction_end", aborted: true });
@@ -1205,16 +1201,35 @@ describe("CompactDock lifecycle", () => {
 		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain("等待输入");
 	});
 
+	it("offers pointer-only compaction Stop in a focused subagent", () => {
+		const { dock, context } = makeDock({
+			prepare: context => {
+				Object.assign(context, { focusedAgentId: "child" });
+			},
+		});
+		const spec = {
+			label: "Compacting context…",
+			startedAt: Date.now(),
+			variant: { kind: "compaction" as const },
+			stoppable: true,
+		};
+		context.showWorking("compaction", spec);
+		context.hud.status.row.set({ kind: "working", spec });
+		const omp = dock.render(120).find(row => row.tag === "omp");
+		expect(omp?.action).toBe("interrupt");
+		expect(omp?.text).not.toContain("Esc");
+	});
+
 	it("keeps background compaction and its cancel key visible when switching modes mid-turn", () => {
 		const { dock, context } = makeDock({ runActive: true });
 		context.setToolActivity("detailed");
 		dock.setActive(false);
 		context.showWorking("turn", { label: "Working…", startedAt: Date.now() });
-		context.hud.status.background.run.set({
+		const background = {
 			label: "Creating handoff summary in the background",
 			startedAt: Date.now(),
-			interruptKey: "escape",
-		});
+		};
+		context.hud.status.background.run.set({ ...background, interruptKey: "escape" });
 
 		context.setToolActivity("compact");
 		dock.setActive(true);
@@ -1222,6 +1237,11 @@ describe("CompactDock lifecycle", () => {
 			text: expect.stringMatching(/正在压缩上下文.*Esc 取消/),
 			action: "interrupt",
 		});
+
+		context.hud.status.background.run.set(background);
+		const unbound = dock.render(120).find(row => row.tag === "omp");
+		expect(unbound?.action).toBe("interrupt");
+		expect(unbound?.text).not.toContain("Esc");
 	});
 
 	it("names the paused run's advisor wait instead of the model stage", () => {

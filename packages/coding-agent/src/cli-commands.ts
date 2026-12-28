@@ -507,6 +507,10 @@ function hoistManagementCommand(argv: readonly string[], subIndex: number): Reso
 		if (arg === PROFILE_BOOTSTRAP_BOUNDARY_ARG) continue;
 		const eq = arg.startsWith("--") ? arg.indexOf("=") : -1;
 		const name = eq === -1 ? arg : arg.slice(0, eq);
+		// Dropping this one would run the subcommand with the trust the user withheld.
+		if (name === "--untrusted-project") {
+			return { error: `--untrusted-project is not supported by \`omp ${sub}\`` };
+		}
 		if (name === "--max-context" || name === "--pi" || name === "--welink" || name === "--yellow-welink") {
 			return { error: `${name} is a session launch option and cannot be used with '${sub}'.` };
 		}

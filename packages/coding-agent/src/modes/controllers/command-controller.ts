@@ -139,7 +139,6 @@ import {
 	type TerminalLaunchResult,
 } from "../../subprocess/terminal-launch";
 import { resolveCliEntryCmd } from "../../subprocess/worker-client";
-import { appInterruptKeys } from "../../config/keybindings/matchers";
 import { buildHotkeysMarkdown } from "../../ui/keys/hotkeys";
 import { actionKey } from "../../ui/keys/hints";
 import { ContextViewerModel, contextHead } from "../../ui/overlays/panels/context-viewer";
@@ -2460,15 +2459,15 @@ export class CommandController {
 			this.ctx.hud.status.background.run.set({
 				label,
 				startedAt,
-				interruptKey: appInterruptKeys(this.ctx.keybindings)[0],
+				interruptKey: this.ctx.keybindings.keysFor("app.interrupt")[0],
 			});
 		} else {
 			manualSpec = {
 				label: `${label}…`,
 				startedAt,
 				variant: { kind: "compaction" },
-				interruptKey: this.ctx.maintenanceInterruptKey(),
-				interruptWithPointer: true,
+				interruptKey: this.ctx.viewInterruptKey(),
+				stoppable: true,
 			};
 			this.ctx.eventController.setManualCompactionSpec(session, manualSpec);
 			if (this.ctx.viewSession === session) {

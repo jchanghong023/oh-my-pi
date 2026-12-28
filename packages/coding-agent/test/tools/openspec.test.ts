@@ -316,7 +316,7 @@ it.each(["OpenSpec root", "working directory"] as const)(
 		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {}, uiContext });
 		const tool = session.getToolByName("openspec")!;
 		await expect(tool.execute("new-change", { action: "new_change", change: "new-change" })).rejects.toThrow(
-			"OpenSpec targets changed",
+			changed === "working directory" ? /working directory changed/ : /OpenSpec targets changed/,
 		);
 		await expect(fs.access(path.join(cwd, "openspec/changes/new-change"))).rejects.toHaveProperty("code", "ENOENT");
 		await expect(fs.access(kit.dir.join("openspec/changes/new-change"))).rejects.toHaveProperty("code", "ENOENT");

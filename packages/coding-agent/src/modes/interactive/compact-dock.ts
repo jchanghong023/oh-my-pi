@@ -25,7 +25,7 @@ import { formatThinkingForDisplay, hasDisplayableThinking } from "../../session/
 import { isUnansweredAskTimeout } from "../../tools/details/ask";
 import { type CoordinationDetails, isOpenWaitDetails, type JobSnapshot } from "../../tools/details/wait";
 import { backgroundSpec } from "../../ui/dock/status";
-import { type WorkingSpec, workingLabel } from "../../ui/dock/working";
+import { isWorkingStoppable, type WorkingSpec, workingLabel } from "../../ui/dock/working";
 import { keyLabel } from "../../ui/keys/hints";
 import { activityClock, activitySummary } from "../../ui/overlays/pickers/agent-hub-model";
 import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
@@ -1161,9 +1161,7 @@ export class CompactDock {
 				tone: maintenance.variant?.kind === "retry" ? "warning" : "accent",
 				detailTone: "muted",
 				animated: activity.running,
-				...(!this.ctx.focusedAgentId && this.ctx.viewSession === this.ctx.session
-					? { action: "interrupt" as const }
-					: {}),
+				...(isWorkingStoppable(maintenance) ? { action: "interrupt" as const } : {}),
 			};
 		}
 		const wait = this.#asyncWait;

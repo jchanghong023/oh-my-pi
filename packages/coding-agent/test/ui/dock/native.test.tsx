@@ -144,7 +144,7 @@ describe("working row", () => {
 					label: "Compacting context…",
 					startedAt: NOW,
 					variant: { kind: "compaction" },
-					interruptWithPointer: true,
+					stoppable: true,
 				}}
 				now={() => NOW}
 			/>
