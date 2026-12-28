@@ -2,7 +2,7 @@ import { scheduler } from "node:timers/promises";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { isSqliteBusyError, logger, postmortem } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
-import { normalizeOAuthCredentialExpiry, offlineOAuthRefresh, refreshProviderOAuthToken } from "../registry/oauth";
+import { normalizeOAuthCredentialExpiry, refreshProviderOAuthToken } from "../registry/oauth";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
 import { raceSignal } from "./abort";
@@ -765,23 +765,6 @@ export class OAuthRefresher {
 
 			let refreshed: OAuthCredentials;
 			try {
-				// Company-intranet mode never starts an exchange: serve an unexpired
-				// stored row, and fail non-definitively when the grant needs renewal.
-				// Report it as satisfying the request so skew-based callers accept the
-				// token they already hold.
-				//
-				// A forced or rejected refresh must not hand back the very token the
-				// caller wants replaced: `#storedIsNewer` already adopted a peer row
-				// that changed its access token, so one that still matches is what the
-				// caller observed (MCP's direct `refreshStored`, an auth-recovery 401).
-				// Report the blocked exchange instead of replaying it as `refreshed: true`.
-				const rejectedCurrent =
-					options.rejectedAccess !== undefined
-						? current.access === options.rejectedAccess
-						: options.forceRefresh === true &&
-							(options.observedCredential === undefined || current.access === options.observedCredential.access);
-				const offline = offlineOAuthRefresh(provider, current, rejectedCurrent ? "auth-recovery" : undefined);
-				if (offline) return { result: { credential: offline, refreshed: true, removed: false } };
 				refreshed = await Promise.race([options.refresh(current, refreshAbort.signal), backstopReached.promise]);
 			} catch (error) {
 				if (!options.isDefinitiveFailure?.(error)) return { failure: error };
@@ -1173,11 +1156,6 @@ export class OAuthRefresher {
 		reason: OAuthRefreshReason | undefined,
 		timeoutMs: number | undefined,
 	): Promise<OAuthCredentials> {
-		// Company-intranet mode gates the override and store hooks here too: none
-		// of them promises an intranet-only exchange, and a broker row cannot be
-		// renewed locally at all.
-		const offline = offlineOAuthRefresh(provider, credential, reason);
-		if (offline) return offline;
 		let refreshPromise: Promise<OAuthCredentials>;
 		// Caller override > store-level hook > local per-provider refresh.
 		// `RemoteAuthCredentialStore` exposes the hook so a broker-backed gateway

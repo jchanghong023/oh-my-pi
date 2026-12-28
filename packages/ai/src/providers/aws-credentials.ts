@@ -19,7 +19,6 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { $env, isEnoent, logger } from "@oh-my-pi/pi-utils";
-import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import * as AIError from "../error";
 import type { FetchImpl } from "../types";
 import { raceWithSignal } from "../utils/abort";
@@ -96,7 +95,7 @@ export async function resolveAwsCredentials(opts: CredentialResolveOptions = {})
 	const cacheKey = credentialCacheKey(profile, region, loadSharedConfig);
 
 	const hit = cache.get(cacheKey);
-	if (hit && hit.expiresAt - (isCompanyOffline() ? 0 : REFRESH_SKEW_MS) > Date.now()) return hit.creds;
+	if (hit && hit.expiresAt - REFRESH_SKEW_MS > Date.now()) return hit.creds;
 
 	// Single-flight: N concurrent cold calls must not each spawn credential_process/SSO/IMDS fetches.
 	// The shared resolution is deliberately detached from any caller's signal — aborting one
@@ -182,16 +181,6 @@ async function readIniFile(p: string): Promise<AwsIniFile | undefined> {
 }
 
 // ---------- Profile / SSO / role chaining ----------
-
-/** SSO and STS mint AWS credentials at public endpoints, unlike the local metadata sources. */
-function assertPublicAwsCredentialExchangeAllowed(kind: AIError.AwsCredentialsErrorKind): void {
-	if (isCompanyOffline()) {
-		throw new AIError.AwsCredentialsError(
-			"OMP_OFFLINE disables public AWS credential exchange. Supply existing AWS credentials to continue.",
-			kind,
-		);
-	}
-}
 
 /** Shared-config view and resolution context threaded through role-chain recursion. */
 interface ProfileResolveContext {
@@ -283,7 +272,6 @@ async function assumeRoleFromProfile(
 	ctx: ProfileResolveContext,
 	seen: Set<string>,
 ): Promise<ResolvedCredentials> {
-	assertPublicAwsCredentialExchangeAllowed("assume-role");
 	const roleArn = merged.role_arn;
 	const region = ctx.region;
 
@@ -455,7 +443,6 @@ async function readSsoCredentials(
 		}
 	}
 	if (!startUrl || !ssoRegion) return undefined;
-	assertPublicAwsCredentialExchangeAllowed("sso-role");
 
 	const cached = await loadSsoCachedToken(startUrl, sessionName);
 	if (!cached?.token.accessToken) {
@@ -912,7 +899,6 @@ async function readWebIdentityCredentials(
 	const tokenFile = $env.AWS_WEB_IDENTITY_TOKEN_FILE;
 	const roleArn = $env.AWS_ROLE_ARN;
 	if (!tokenFile || !roleArn) return undefined;
-	assertPublicAwsCredentialExchangeAllowed("web-identity");
 	return assumeRoleWithWebIdentity(
 		{ roleArn, tokenFile, sessionName: $env.AWS_ROLE_SESSION_NAME },
 		region,
@@ -1014,11 +1000,6 @@ async function readContainerCredentials(
 			);
 		}
 	}
-	const offline = isCompanyOffline();
-	if (offline && !isLocalOrMetadataHost(endpoint.hostname)) {
-		assertPublicAwsCredentialExchangeAllowed("container");
-	}
-
 	let authorization = $env.AWS_CONTAINER_AUTHORIZATION_TOKEN;
 	const authorizationTokenFile = $env.AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE;
 	if (!authorization && authorizationTokenFile) {
@@ -1034,8 +1015,6 @@ async function readContainerCredentials(
 	}
 	const response = await fetchImpl(endpoint, {
 		headers: authorization ? { authorization } : undefined,
-		// Do not let a local credential endpoint redirect an intranet request to the public network.
-		redirect: offline ? "manual" : undefined,
 		signal,
 	});
 	if (!response.ok) {

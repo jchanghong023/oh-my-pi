@@ -1442,8 +1442,6 @@ export interface UsageApi {
 		provider?: Provider;
 		/** A periodic status refresh: only cached data for on-demand providers. */
 		background?: boolean;
-		/** Read local usage snapshots without probing providers or resolving live request keys. */
-		cachedOnly?: boolean;
 		baseUrlResolver?: (provider: Provider) => string | undefined;
 		signal?: AbortSignal;
 		/**

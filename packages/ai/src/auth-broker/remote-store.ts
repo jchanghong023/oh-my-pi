@@ -8,7 +8,7 @@
  * every gateway client's 30-day sticky row resident.
  */
 import * as os from "node:os";
-import { getAppName, getInstallId, isCompanyOffline, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { getAppName, getInstallId, logger, postmortem } from "@oh-my-pi/pi-utils";
 import { credentialDataMatches, resolveCredentialIdentityKey } from "../auth/sqlite-credential-store";
 import type { AuthCredentialStore } from "../auth/store";
 import {
@@ -23,7 +23,6 @@ import {
 	type StoredCredentialBlock,
 } from "../auth/types";
 import * as AIError from "../error";
-import { offlineOAuthRefresh, throwOfflineOAuthExchange } from "../registry/oauth";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
 import type { ClientUsageIdentity, ObservedUsageEntry, UsageReport } from "../usage";
@@ -1368,7 +1367,6 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		this.#noteActivity();
 		this.#invalidateUsageCache();
 		this.#forgetKnownUsage(provider);
-		if (isCompanyOffline()) return;
 		try {
 			await this.#client.notifyUsageStale(provider, signal);
 		} catch (err) {
@@ -1418,14 +1416,12 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	 * the `refresh` slot.
 	 */
 	async refreshOAuthCredential(
-		provider: Provider,
+		_provider: Provider,
 		credentialId: number,
-		credential: OAuthCredential,
+		_credential: OAuthCredential,
 		signal?: AbortSignal,
 		reason?: OAuthRefreshReason,
 	): Promise<OAuthCredentials> {
-		const offline = offlineOAuthRefresh(provider, credential, reason);
-		if (offline) return offline;
 		this.#noteActivity();
 		const refreshed = await this.#refreshThroughBroker(credentialId, signal, reason);
 		if (!this.#streamingActive) {
@@ -1456,7 +1452,6 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		reason?: OAuthRefreshReason,
 	): Promise<RemoteOAuthCredential> {
 		const local = () => this.#snapshot.credentials.find(candidate => candidate.id === credentialId);
-		if (isCompanyOffline()) throwOfflineOAuthExchange(local()?.provider ?? "auth broker");
 		const before = JSON.stringify(local()?.credential);
 		let { entry } = await this.#client.refreshCredential(credentialId, signal, reason);
 		const current = JSON.stringify(local()?.credential);
@@ -1666,10 +1661,8 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		const existing = this.#usageInflight.get(provider) ?? this.#usageInflight.get(undefined);
 		if (existing) return existing;
 		const epoch = this.#usageCacheEpoch;
-		const pending = isCompanyOffline()
-			? this.#client.fetchCachedUsage(provider)
-			: this.#client.fetchUsage({ provider, maxAccountsPerProvider: this.#maxBrokerUsageAccounts(provider) });
-		const inflight = pending
+		const inflight = this.#client
+			.fetchUsage({ provider, maxAccountsPerProvider: this.#maxBrokerUsageAccounts(provider) })
 			.then(body => {
 				if (epoch !== this.#usageCacheEpoch) {
 					if (this.#usageInflight.get(provider) === inflight) this.#usageInflight.delete(provider);

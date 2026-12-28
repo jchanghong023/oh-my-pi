@@ -95,24 +95,25 @@ const workforceAdc = (refreshToken: string) => ({
 });
 
 describe("Vertex credential exchange in company intranet mode", () => {
-	it("does not send an ADC refresh token but uses an explicit access token", async () => {
+	it("prefers an explicit access token over ADC", async () => {
 		Bun.env.OMP_OFFLINE = "1";
 		await writeAdc(authorizedUser);
 		const { fetch, calls } = recordingFetch(() => json({ access_token: "unexpected", expires_in: 3600 }));
-		await expect(getVertexAccessToken({ fetch })).rejects.toThrow(/OMP_OFFLINE/);
 		Bun.env.GOOGLE_CLOUD_ACCESS_TOKEN = "provided-access";
 		expect(await getVertexAccessToken({ fetch })).toBe("provided-access");
 		expect(calls).toEqual([]);
 	});
 
-	it("reuses an unexpired access token even inside the ordinary refresh window", async () => {
+	it("renews a cached token inside the ordinary refresh window", async () => {
 		Bun.env.GOOGLE_VERTEX_REFRESH_SKEW_MS = "60000";
 		await writeAdc(authorizedUser);
-		const { fetch, calls } = recordingFetch(() => json({ access_token: "cached-access", expires_in: 30 }));
+		let token = "cached-access";
+		const { fetch, calls } = recordingFetch(() => json({ access_token: token, expires_in: 30 }));
 		expect(await getVertexAccessToken({ fetch })).toBe("cached-access");
 		Bun.env.OMP_OFFLINE = "1";
-		expect(await getVertexAccessToken({ fetch })).toBe("cached-access");
-		expect(calls.map(call => call.url)).toEqual([TOKEN_URL]);
+		token = "renewed-access";
+		expect(await getVertexAccessToken({ fetch })).toBe("renewed-access");
+		expect(calls.map(call => call.url)).toEqual([TOKEN_URL, TOKEN_URL]);
 	});
 });
 

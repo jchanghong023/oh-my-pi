@@ -18,7 +18,6 @@
  */
 import { authProviders } from "@oh-my-pi/pi-catalog/compat/auth";
 import { logger } from "@oh-my-pi/pi-utils";
-import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import type {
 	AuthCredentialStore,
 	CredentialRefreshLeaseFence,
@@ -428,10 +427,8 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 	}
 
 	async markCredentialSuspect(credentialId: number, opts?: { signal?: AbortSignal }): Promise<void> {
-		// A broker refresh is a remote/public exchange the intranet forbids. A
-		// local row has no broker copy to re-issue; callers re-read the store.
-		if (isLocalId(credentialId) || isCompanyOffline()) return;
-		await this.#broker.markCredentialSuspect(credentialId, opts);
+		// A local row has no broker copy to re-issue; the caller re-reads the store next.
+		if (!isLocalId(credentialId)) await this.#broker.markCredentialSuspect(credentialId, opts);
 	}
 }
 

@@ -345,6 +345,24 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 		]);
 	});
 
+	test("intranet mode recovers a rejected login through the broker without exposing its refresh token", async () => {
+		vi.spyOn(getProviderDefinition("anthropic")!, "refreshToken").mockImplementation(async current => ({
+			...current,
+			access: "renewed",
+			refresh: "rotated",
+			expires: Date.now() + 3_600_000,
+		}));
+		await withEnv({ OMP_OFFLINE: "1" }, async () => {
+			const store = await openRemote({ seed: true, streamSnapshots: false });
+			await store.markCredentialSuspect(store.snapshot.credentials[0].id);
+			expect(store.listAuthCredentials("anthropic")[0].credential).toMatchObject({
+				access: "renewed",
+				refresh: REMOTE_REFRESH_SENTINEL,
+			});
+			expect(fx.store.getOAuth("anthropic")).toMatchObject({ access: "renewed", refresh: "rotated" });
+		});
+	});
+
 	test("a broker-refreshed Kiro login keeps the routing fields its API key needs", async () => {
 		vi.spyOn(getProviderDefinition("kiro")!, "refreshToken").mockImplementation(async current => ({
 			...current,
@@ -492,50 +510,6 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 		expect(store.getCache("oversized")).toBeNull();
 		expect(store.getCache("third")).toBe(payload);
 	});
-});
-
-test("offline OAuth recovery is blocked without blocking broker reads", async () => {
-	const now = Date.now();
-	const credential = {
-		type: "oauth" as const,
-		access: "saved",
-		refresh: REMOTE_REFRESH_SENTINEL,
-		expires: now + 300_000,
-	};
-	const snapshot: SnapshotResponse = {
-		generation: 1,
-		generatedAt: now,
-		serverNowMs: now,
-		refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: 0 },
-		credentials: [{ id: 1, provider: "anthropic", credential, identityKey: null, rotatesInMs: null }],
-	};
-	const client = {
-		fetchSnapshot: vi.fn(async () => ({ status: 200, snapshot, generation: 1 })),
-		refreshCredential: vi.fn(async () => {
-			throw new Error("unexpected OAuth exchange");
-		}),
-	};
-	const store = new RemoteAuthCredentialStore({
-		client: client as unknown as AuthBrokerClient,
-		initialSnapshot: snapshot,
-		streamSnapshots: false,
-		backgroundIdleMs: 0,
-	});
-	try {
-		await withEnv({ OMP_OFFLINE: "1" }, async () => {
-			await store.refreshSnapshot();
-			expect(client.fetchSnapshot).toHaveBeenCalled();
-			expect(store.listAuthCredentials("anthropic")[0]?.credential).toMatchObject({ access: "saved" });
-			expect(await store.refreshOAuthCredential("anthropic", 1, credential)).toMatchObject({ access: "saved" });
-			await expect(store.markCredentialSuspect(1)).rejects.toThrow("OMP_OFFLINE");
-			await expect(
-				store.refreshOAuthCredential("anthropic", 1, credential, undefined, "auth-recovery"),
-			).rejects.toThrow("OMP_OFFLINE");
-			expect(client.refreshCredential).not.toHaveBeenCalled();
-		});
-	} finally {
-		store.close();
-	}
 });
 
 test("pollExternalChanges detects a replaced credential even when the broker generation repeats", async () => {
