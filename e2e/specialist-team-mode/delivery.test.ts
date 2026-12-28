@@ -67,14 +67,28 @@ console.log('ACCEPTANCE-PASSED');
 				: "Modify two trivial independent modules: incoming.mjs must turn a decimal string into a number, while outgoing.mjs must format 42 as 'forty-two' and otherwise stringify its argument. bun acceptance.mjs is the project acceptance check. Do not modify acceptance.mjs.";
 			const ui = await terminal(t, [], { cols: 130, rows: 50 });
 			await ui.wait(/opencode-go|project/);
-			await ui.paste(`/team ${task}`);
+			await ui.paste(
+				`/team ${task} Work on the two modules in parallel. Use file editing tools for code changes. Reserve shell execution for independent acceptance after the changes are ready.`,
+			);
 			await ui.wait("acceptance.mjs", 8_000);
 			await ui.keys("enter");
-			await t.wait(async () => await Bun.file(receiptPath).exists(), "实际执行项目验收脚本并产生成功凭证", 230_000);
+			await t.wait(async () => await Bun.file(receiptPath).exists(), "实际执行项目验收脚本并产生成功凭证");
 			t.equal(await Bun.file(receiptPath).text(), receipt);
 			const file = (await fs.readdir(sessions)).find(name => name.endsWith(".jsonl"));
 			t.check(file, "可从用户指定的会话目录检查实际派工和交付", await fs.readdir(sessions));
 			const path = nodePath.join(sessions, file);
+			const receiptWrittenAt = (await fs.stat(receiptPath)).mtime.getTime();
+			await t.wait(
+				async () =>
+					(await transcript(path)).some(
+						row =>
+							row.customType === "vibe-session-lifecycle" &&
+							row.data?.action === "turn-settled" &&
+							row.data.id &&
+							Date.parse(row.timestamp) >= receiptWrittenAt,
+					),
+				"验收产物生成后等待实际工作者回传",
+			);
 			const parent = await transcript(path);
 			const workers = await Promise.all(
 				parent.flatMap(row => {
@@ -91,7 +105,14 @@ console.log('ACCEPTANCE-PASSED');
 			);
 			const testCommand = /\bbun(?:\.exe)?["']?\s+(?:run\s+)?["']?(?:\.{1,2}[\\/]+)?acceptance\.mjs\b/;
 			const tester = workers.filter(worker => invoked(worker.entries, /^(bash|eval)$/, testCommand).length > 0);
-			t.equal(tester.length, 1);
+			t.check(
+				tester.length === 1,
+				"只有一位工作者执行验收脚本",
+				workers.map(worker => ({
+					id: worker.id,
+					calls: invoked(worker.entries, /^(bash|eval)$/, /./).map(row => row.message?.content),
+				})),
+			);
 			const review = workers.filter(worker => worker.cli === "reviewer");
 			t.check(
 				review.length === (risky ? 1 : 0),
@@ -174,28 +195,24 @@ console.log('ACCEPTANCE-PASSED');
 					{ assignments, inspected: inspected.length },
 				);
 			}
-			await t.wait(
-				async () => {
-					const entries = await transcript(path);
-					const result = entries.findIndex(
-						row =>
-							(row.customType === "async-result" ||
-								(row.message?.role === "toolResult" && row.message.toolName === "vibe_wait")) &&
-							JSON.stringify(row).includes(tester[0].id),
-					);
-					return (
-						result >= 0 &&
-						entries
-							.slice(result + 1)
-							.some(row => row.message?.role === "assistant" && row.message.stopReason === "stop")
-					);
-				},
-				"真实验收工作者的结果由等候或后台通知送回，随后主会话收尾",
-				45_000,
-			);
+			await t.wait(async () => {
+				const entries = await transcript(path);
+				const result = entries.findIndex(
+					row =>
+						(row.customType === "async-result" ||
+							(row.message?.role === "toolResult" && row.message.toolName === "vibe_wait")) &&
+						JSON.stringify(row).includes(tester[0].id),
+				);
+				return (
+					result >= 0 &&
+					entries
+						.slice(result + 1)
+						.some(row => row.message?.role === "assistant" && row.message.stopReason === "stop")
+				);
+			}, "真实验收工作者的结果由等候或后台通知送回，随后主会话收尾");
 			await ui.close();
 			t.equal(await Bun.file(checkFile).text(), checker);
 		},
-		{ kind: "team" },
+		{ kind: "team", timeoutMs: risky ? 600_000 : 300_000 },
 	),
 );

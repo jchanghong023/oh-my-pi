@@ -406,26 +406,33 @@ export class IndexedSessionStorage implements SessionStorage {
 	): Promise<void> {
 		await this.#awaitPath(sessionPath);
 		const sessionEntry = this.#index.get(sessionPath);
-		if (!sessionEntry) throw enoent(sessionPath);
 		// Capture the transcript before removal. History/stats are purged once
 		// the transcript is gone (on a successful remove, or after a partial
 		// remove that already dropped the transcript), so a remove that failed
 		// before touching it does not drop rows for a live session. An
 		// unreadable transcript still deletes; its id cannot be resolved.
 		let content: string | undefined;
-		try {
-			content = await this.readText(sessionPath);
-		} catch {}
+		if (sessionEntry) {
+			try {
+				content = await this.readText(sessionPath);
+			} catch {}
+		}
 
 		const windows = path.sep === "\\";
-		const rawDir = sessionPath.slice(0, -6);
+		const rawDir = sessionPath.slice(0, -".jsonl".length);
 		const artifactsDir = windows ? rawDir.replaceAll("\\", "/") : rawDir;
+		// A reopened index may only contain artifacts after a partial delete.
+		// Only an absent transcript with a nonempty stem defines a cleanup scope.
+		if (!sessionEntry && (!sessionPath.endsWith(".jsonl") || !artifactsDir || artifactsDir.endsWith("/"))) {
+			throw enoent(sessionPath);
+		}
 		const prefix = artifactsDir.endsWith("/") ? artifactsDir : `${artifactsDir}/`;
-		const paths = [sessionPath];
+		const paths = sessionEntry ? [sessionPath] : [];
 		for (const key of this.#index.keys()) {
 			const candidate = windows ? key.replaceAll("\\", "/") : key;
 			if (candidate.startsWith(prefix)) paths.push(key);
 		}
+		if (paths.length === 0) throw enoent(sessionPath);
 
 		for (const path of paths) await this.#awaitPath(path);
 
@@ -435,17 +442,19 @@ export class IndexedSessionStorage implements SessionStorage {
 			if (entry) previous.set(path, entry);
 			this.#index.delete(path);
 		}
+		const mtimeMs = this.#allocMtimeMs();
 		for (const [path, entry] of previous) {
-			this.#pushFrame(path, { mtimeMs: sessionEntry.mtimeMs, previous: entry, removal: true });
+			this.#pushFrame(path, { mtimeMs, previous: entry, removal: true });
 		}
 
 		let removeError: Error | undefined;
 		try {
 			await this.#enqueuePaths(paths, () => this.#backend.remove(paths), { trackDrain: false });
-			for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
+			for (const path of previous.keys()) this.#dropFrame(path, mtimeMs);
 		} catch (err) {
-			for (const [path] of previous) this.#failFrame(path, sessionEntry.mtimeMs);
+			for (const path of previous.keys()) this.#failFrame(path, mtimeMs);
 			removeError = toError(err);
+			if (!sessionEntry) throw removeError;
 			// A backend that removes the transcript before artifacts or metadata
 			// (SQL deletes one path at a time; Redis deletes file keys before
 			// metadata) can fail with the transcript already gone. A later retry
@@ -461,6 +470,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		// Best-effort: a busy dashboard store never fails the delete itself.
 		try {
 			purgeDeletedSessionRows(sessionPath, {
+				sessionId: sessionEntry ? undefined : null,
 				content,
 				historyDbPath: options?.historyDbPath,
 				statsDbPath: options?.statsDbPath,

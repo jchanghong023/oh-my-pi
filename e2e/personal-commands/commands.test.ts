@@ -163,7 +163,7 @@ export default [
 		});
 		await initializeRepo(t, { "annotated.txt": `${oldLine}\n` });
 		await Bun.write(path.join(t.cwd, "annotated.txt"), `${newLine}\n`);
-		const ui = await openEditor(t, ["--no-session"]);
+		const ui = await openEditor(t, ["--no-session", "--no-title"]);
 		await ui.wait("Plain Fixture");
 		await submit(ui, "/annotate code-review");
 		await ui.wait("Review uncommitted changes");
@@ -186,6 +186,52 @@ export default [
 				prompt.includes(`+${newLine}`),
 			"继续交互标注审查时模型收到文件批注及原始差异，而不只是统计",
 			prompt,
+		);
+	}),
+	test("分支审查给出的 Git 范围可执行且不包含基准分支独有改动", async (t: Context) => {
+		let range = "";
+		await localModel(t, request => {
+			const review = request.messages
+				.filter(message => message.role === "user")
+				.map(message => modelText(message.content))
+				.join("\n");
+			const refs = review.match(/Reviewing changes between `([^`]+)` and `([^`]+)`/);
+			const template = review.match(/git diff -M (<base>\S+<head>) -- <paths>/);
+			if (refs && template) range = template[1].replace("<base>", refs[1]).replace("<head>", refs[2]);
+			return { content: "Branch review received." };
+		});
+		await initializeRepo(t, { "a.txt": "original\n" });
+		await git(t, t.cwd, "branch", "main");
+		for (const branch of ["main", "source-branch"]) {
+			await git(t, t.cwd, "checkout", branch);
+			await Bun.write(path.join(t.cwd, "a.txt"), `${branch} change\n`);
+			await git(
+				t,
+				t.cwd,
+				"-c",
+				"user.name=OMP Acceptance",
+				"-c",
+				"user.email=omp@example.invalid",
+				"commit",
+				"-am",
+				branch,
+			);
+		}
+		const ui = await openEditor(t, ["--no-session", "--no-title"]);
+		await ui.wait("Plain Fixture");
+		await submit(ui, "/review");
+		await ui.wait("Review against a base branch");
+		await ui.keys("enter");
+		await ui.wait("Select base branch to compare against");
+		await ui.type("main");
+		await ui.keys("enter");
+		await ui.wait("Branch review received.");
+		t.check(range, "获得分支审查命令的范围参数", range);
+		const diff = await git(t, t.cwd, "diff", "-M", range, "--", "a.txt");
+		t.check(
+			diff.includes("-original") && diff.includes("+source-branch change") && !diff.includes("main change"),
+			"审查命令只返回当前分支相对共同祖先的修改",
+			diff,
 		);
 	}),
 	test("审查未提交改动只让主模型分派文件，由审查员读取所分配的差异", async (t: Context) => {

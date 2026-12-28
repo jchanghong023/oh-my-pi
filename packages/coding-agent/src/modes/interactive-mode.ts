@@ -5531,6 +5531,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.session.setGoalModeState({ enabled: sessionContext.mode === "goal", mode: "active", goal });
 			const restored = await this.session.goalRuntime.onThreadResumed({
 				preserveActiveGoal: options?.preserveActiveGoal,
+				reviewRequestedFor: sessionContext.modeData?.reviewRequestedFor,
 			});
 			this.goalModeEnabled = restored?.enabled === true;
 			this.goalModePaused = restored?.enabled !== true && restored?.goal.status === "paused";

@@ -104,7 +104,7 @@ export class VibeSpawnTool implements AgentTool<typeof vibeSpawnSchema, VibeTool
 		readonly session: ToolSession,
 		mode?: WorkModeId,
 	) {
-		this.description = prompt.render(vibeSpawnDescription, { specialist: mode !== undefined });
+		this.description = prompt.render(vibeSpawnDescription, { specialist: mode !== undefined, team: mode === "team" });
 		this.summary =
 			mode === undefined
 				? "Start a persistent fast/good worker session"

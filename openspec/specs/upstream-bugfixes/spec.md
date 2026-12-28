@@ -92,11 +92,11 @@ v19.6.0（`f8e5b80af1229795be26731e0904864a0090f3de`）复核：仅对批量粘�
 
 - 基线：`67e3ac158b31c811b126d7e0e201ce62c60001b7`（v19.4.9；`packages/coding-agent/src/session/indexed-session-storage.ts` 与该基线零差异）。
 - 症状：Windows 上用 SQL/Redis 存储删除会话时，transcript 被删但其 artifacts 未被删除，永久留存在 SQL 表/Redis 与进程索引中；transcript 已消失后重试删除会提前 ENOENT 退出，孤儿无法经正常路径清除。`session-delete-purge-order.test.ts` 两用例失败（artifact 删除失败注入未触发、Redis strings 残留 1）。
-- 根因：`deleteSessionWithArtifacts` 收集 artifact 路径时用硬编码 `/` 前缀做 `startsWith`，而索引 key 是 `path.join` 拼装的 Windows 反斜杠路径，比较恒不匹配，artifact 从未进入待删列表。
-- 本地修复：`packages/coding-agent/src/session/indexed-session-storage.ts` 比较前将前缀与 key 两侧的 `\` 统一替换为 `/`，待删列表保留原始 key 供后端删除。
+- 根因：附件前缀按 `/` 匹配，漏掉 Windows 索引的反斜杠路径。日志先于附件删除，中途失败后重新打开存储，删除入口因找不到日志提前返回，不再查找残留附件。
+- 本地修复：`packages/coding-agent/src/session/indexed-session-storage.ts` 统一路径分隔符后按完整目录前缀匹配，保留后端原始键；日志缺失时仍清理该会话的残留附件，不删除同名前缀的相邻会话。
 - 回归验证：Windows 单文件重跑 `session-delete-purge-order.test.ts` 7/7、`sql-session-storage.test.ts` 17/17、`redis-session-storage.test.ts` 9/9。
 - 上游状态：未提交。
-- 移除条件：上游删除路径收集按平台分隔符匹配（或索引 key 统一规范化），且 Windows 上删除会话后 artifact 行/string 均被清除。
+- 移除条件：上游在 Windows 正确匹配附件目录，且附件清理中断、日志已删除后重新打开存储并重试仍能清除残留，不影响相邻会话。
 
 ##### Undo after rewinding can drop an unanswered prompt
 

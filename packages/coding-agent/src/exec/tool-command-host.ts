@@ -8,6 +8,7 @@ import { InternalUrlRouter } from "../internal-urls";
 import type { Tool, ToolSession } from "../tools";
 import { mcpCommandTools, resolveMCPCommand } from "../tools/mcp-commands";
 import { specialToolCommands } from "../tools/resolve";
+import { committedTodoPhases } from "../tools/todo";
 import {
 	dispatchToolCommand,
 	mcpCommandMemberSummary,
@@ -117,10 +118,12 @@ function commandTransportActive(session: ToolSession): boolean {
 	return session.toolCommands !== undefined && session.isToolActive?.("bash") === true;
 }
 
-/**
- * Mounted tools outside every MCP command, the `mcp-<base>` MCP commands, and special commands
- * while `bash` is active in a session with tool-command state; `[]` otherwise.
- */
+/** Todo stays top-level for prewalk, but shell updates must reach the same session checklist. */
+function shellTodo(state: ToolCommandState): Tool | undefined {
+	return state.builtInNames.has("todo") && state.isActive("todo") ? state.tools.get("todo") : undefined;
+}
+
+/** Commands installed in the embedded shell while the transport is active. */
 export function toolCommandNames(session: ToolSession): string[] {
 	const state = session.toolCommands;
 	if (!state || !commandTransportActive(session)) return [];
@@ -128,6 +131,7 @@ export function toolCommandNames(session: ToolSession): string[] {
 	const grouped = new Set(commands.flatMap(command => mcpCommandTools(command).map(tool => tool.name)));
 	const names = new Set<string>();
 	for (const name of state.mountedNames) if (!grouped.has(name)) names.add(name);
+	if (shellTodo(state)) names.add("todo");
 	for (const command of commands) names.add(command.name);
 	for (const special of specialToolCommands(session)) names.add(special.name);
 	return [...names];
@@ -261,6 +265,11 @@ export function createToolCommandHandler(options: {
 					context,
 				);
 				dispatch = outcome.dispatch;
+				// Only the outer Bash result is recorded. Preserve committed checklist edits on resume.
+				if (tool.name === "todo" && tool === shellTodo(dispatchState)) {
+					const phases = committedTodoPhases(outcome.result);
+					if (phases) session.commitTodoPhases?.(phases);
+				}
 				throwIfAborted(signal);
 				return renderToolResult(outcome.result);
 			},
@@ -284,10 +293,10 @@ export function createToolCommandHandler(options: {
 		const name = request.name;
 
 		const state = session.toolCommands;
-		const special = commandTransportActive(session)
-			? specialToolCommands(session).find(tool => tool.name === name)
-			: undefined;
-		const tool = special ?? (state ? resolveMountedToolCommand(state, name) : undefined);
+		const active = commandTransportActive(session);
+		const special = active ? specialToolCommands(session).find(tool => tool.name === name) : undefined;
+		const mounted = state && resolveMountedToolCommand(state, name);
+		const tool = special ?? mounted ?? (active && state && name === "todo" ? shellTodo(state) : undefined);
 		if (state && tool) return runTool(tool, special ? specialCommandState(state, special) : state, request, index);
 
 		const command = state ? mountedMCPCommands(state).find(candidate => candidate.name === name) : undefined;

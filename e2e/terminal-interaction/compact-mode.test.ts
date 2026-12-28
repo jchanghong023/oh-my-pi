@@ -768,13 +768,23 @@ export default [
 				},
 			]);
 			await model.answer("Fixture Bash returned");
-			if (/todo: command not found/.test(model.lastToolResult)) {
-				t.block("当前入口只把 todo 提供为顶层工具，Bash 未派发该命令，无法据此判断面板刷新。");
-			}
 			t.check(!model.lastToolResult.includes("[exit code "), "Bash 成功派发待办", model.lastToolResult);
 			const final = await ui.wait("Fixture Bash returned");
-			has(t, final, "Nested Bash task", "Follow-up task");
+			const panel = final.split("\n").filter(line => /[├└]─\s+\S+\s/.test(line));
+			for (const item of ["Nested Bash task", "Follow-up task"]) {
+				t.check(
+					panel.some(line => line.includes(item)),
+					`${mode} 待办面板显示 ${item}，而非只在命令转录中出现`,
+					final,
+				);
+			}
 			await ui.close();
+			if (mode === "compact") {
+				const reopened = await launch(t, { file: history.file, config: { display: { toolActivity: mode } } });
+				await reopened.ui.wait("Fixture Bash returned");
+				await reopened.ui.wait(/[├└]─\s+\S+\s+Follow-up task/);
+				await reopened.ui.close();
+			}
 		}
 	}),
 

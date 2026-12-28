@@ -159,6 +159,7 @@ export async function compressMessages(
 		const limit = sharedGateway ? new ContextLimit(settings.maxContext) : undefined;
 		const tokenizer = new Tokenizer(model);
 		let summary: string | undefined;
+		let rejectedEncodings: RequestBudget["rejectedEncodings"];
 		let chunks = 0;
 		const pending = [parts];
 		while (pending.length > 0) {
@@ -188,7 +189,7 @@ export async function compressMessages(
 		async function summarize(model: Model, context: Context): Promise<string | typeof SPLIT_INPUT | undefined> {
 			signal?.throwIfAborted();
 			const output = Math.min(OUTPUT_TOKENS, model.maxTokens || OUTPUT_TOKENS);
-			const requestBudget: RequestBudget | undefined = limit ? { httpOnly: true } : undefined;
+			const requestBudget: RequestBudget | undefined = limit ? { httpOnly: true, rejectedEncodings } : undefined;
 			const fitted: SimpleStreamOptions = { ...options, maxTokens: output, requestBudget };
 			if (limit) {
 				try {
@@ -229,6 +230,7 @@ export async function compressMessages(
 			}
 			const response = await stream.result();
 			signal?.throwIfAborted();
+			rejectedEncodings = requestBudget?.rejectedEncodings;
 			if (response.stopReason !== "stop") {
 				return requestBudget?.rejected ||
 					AIError.isContextOverflow(response) ||

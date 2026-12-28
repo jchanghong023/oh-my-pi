@@ -703,7 +703,12 @@ async function runTestCommand(testCommand: TestCommand, junitPath: string, runs:
 			if (exitCode === 0) {
 				return;
 			}
-			if (!timedOut && BUN_CRASH_EXITS[exitCode] && attempt < MAX_CHUNK_ATTEMPTS) {
+			if (
+				testCommand.parallel !== undefined &&
+				!timedOut &&
+				BUN_CRASH_EXITS[exitCode] &&
+				attempt < MAX_CHUNK_ATTEMPTS
+			) {
 				console.log(
 					`==> ${testCommand.label}: bun crashed (exit ${exitCode}); retrying (attempt ${attempt + 1}/${MAX_CHUNK_ATTEMPTS})`,
 				);
@@ -837,6 +842,9 @@ async function snapshotProcessTree(rootPid: number): Promise<string> {
 	return `${lines.join("\n")}\n`;
 }
 
+// Interpret these only for `bun test` commands (those with `parallel`).
+// The Rust launcher can return the same codes from Cargo; retrying it would
+// replace its log.
 // Exit codes that mean the bun process itself died to a runtime fault
 // (128 + fatal signal) rather than reporting failing tests (which exit 1).
 // Bun's panic handler exits via SIGTRAP (133) on macOS; raw SIGILL/SIGBUS/
@@ -1265,9 +1273,12 @@ async function runTestCommandsInParallel(
 			const startedAt = performance.now();
 			let attempt = 1;
 			let result = await runAttempt(testCommand, junitPath);
-			// Bun-crash retry: a 128+signal exit means the runtime died (GC
-			// segfault/abort), not that tests failed — rerun in a fresh heap.
-			while (!result.timedOut && BUN_CRASH_EXITS[result.exitCode] && attempt < MAX_CHUNK_ATTEMPTS) {
+			while (
+				testCommand.parallel !== undefined &&
+				!result.timedOut &&
+				BUN_CRASH_EXITS[result.exitCode] &&
+				attempt < MAX_CHUNK_ATTEMPTS
+			) {
 				const retry = `↻ ${testCommand.label} — bun crashed (exit ${result.exitCode}); retrying (attempt ${attempt + 1}/${MAX_CHUNK_ATTEMPTS})\n`;
 				if (logTypeScript && !writeTsLog(retry)) break;
 				attempt += 1;

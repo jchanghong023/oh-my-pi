@@ -181,6 +181,45 @@ describe("deleteSessionWithArtifacts purge order", () => {
 		expect(stores()).toEqual({ history: ["other prompt"], stats: [keepPath] });
 	});
 
+	it("retries orphan-only SQL cleanup without deleting neighboring sessions", async () => {
+		const { sessionPath, keepPath, dbs, content, stores } = await setup();
+		const artifactsDir = sessionPath.slice(0, -".jsonl".length);
+		const artifactPath = path.join(artifactsDir, "nested.jsonl");
+		{
+			using stats = new Database(dbs.statsDbPath);
+			stats.run("INSERT INTO messages (session_file) VALUES (?)", [artifactPath]);
+		}
+		// A same-path file in a different backing store must not supply the SQL session's id.
+		await Bun.write(sessionPath, content);
+		const neighborPath = `${artifactsDir}-next.jsonl`;
+		const neighborArtifact = path.join(`${artifactsDir}-next`, "artifact.txt");
+		const failDeletePath: { current: string | undefined } = { current: undefined };
+		const { raw, storage } = await createFailingSqlStorage(failDeletePath);
+		await storage.writeText(artifactPath, "orphan");
+		await storage.writeText(neighborPath, "neighbor");
+		await storage.writeText(neighborArtifact, "neighbor artifact");
+
+		const malformedPath = path.join(path.dirname(sessionPath), ".jsonl");
+		expect(isEnoent(await storage.deleteSessionWithArtifacts(malformedPath, dbs).catch(err => err))).toBe(true);
+
+		failDeletePath.current = artifactPath;
+		await expect(storage.deleteSessionWithArtifacts(sessionPath, dbs)).rejects.toThrow("sql delete failed");
+		expect(await storage.readText(artifactPath)).toBe("orphan");
+		expect(stores()).toEqual({ history: [marker, "other prompt"], stats: [sessionPath, keepPath, artifactPath] });
+
+		failDeletePath.current = undefined;
+		await storage.deleteSessionWithArtifacts(sessionPath, dbs);
+		expect(storage.existsSync(artifactPath)).toBe(false);
+		expect(stores()).toEqual({ history: [marker, "other prompt"], stats: [keepPath] });
+		expect(await storage.readText(neighborPath)).toBe("neighbor");
+		expect(await storage.readText(neighborArtifact)).toBe("neighbor artifact");
+		expect(await raw.unsafe("SELECT path FROM omp_session_files ORDER BY path")).toEqual([
+			{ path: neighborPath },
+			{ path: neighborArtifact },
+		]);
+		expect(isEnoent(await storage.deleteSessionWithArtifacts(sessionPath, dbs).catch(err => err))).toBe(true);
+	});
+
 	it("keeps history, stats and a live session when SQL removal fails before deleting the transcript row", async () => {
 		const { sessionPath, keepPath, dbs, content, stores } = await setup();
 		const artifactPath = path.join(sessionPath.slice(0, -".jsonl".length), "artifact.txt");

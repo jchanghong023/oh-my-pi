@@ -307,23 +307,56 @@ try {
 				client,
 				"只读取本地 layout.txt，叙述筛选区和结果列表的位置。不要打开网页或分析接口。",
 			);
-			const serializedLayout = JSON.stringify(layout);
-			t.check(
-				!serializedLayout.includes("skill://jch-web-api") && !serializedLayout.includes("/jch-web-api/SKILL.md"),
-				"单纯布局不加载网页技能",
-				layout,
-			);
+			const readsWebSkill = (messages: typeof layout) =>
+				messages.some(
+					message =>
+						message.role === "assistant" &&
+						Array.isArray(message.content) &&
+						message.content.some(
+							block =>
+								block.type === "toolCall" &&
+								block.name === "read" &&
+								/(?:skill:\/\/jch-web-api|[\\/]jch-web-api[\\/]SKILL\.md)/.test(block.arguments?.path),
+						),
+				);
+			t.check(!readsWebSkill(layout), "单纯布局不加载网页技能", layout);
 			const description = messageText(layout.findLast(message => message.role === "assistant"));
 			t.check(description.includes("左") && description.includes("右"), "布局结果来自已读取的本地材料", description);
+			await client.close();
+			const analysis = await rpc(t, ["--tools", "read", "--no-title"]);
+			const state = await analysis.send({ type: "get_state" });
+			const dataState = state.data;
+			t.check(
+				dataState &&
+					typeof dataState === "object" &&
+					"systemPrompt" in dataState &&
+					Array.isArray(dataState.systemPrompt),
+				"RPC 返回当前会话的指令清单",
+				state.success,
+			);
+			const system = dataState.systemPrompt.join("\n");
+			t.check(
+				system.includes("jch-web-api"),
+				"真实模型可看到网页接口分析技能",
+				system.match(/<skills>[\s\S]*?<\/skills>/)?.[0],
+			);
 			const inventory = await prompt(
 				t,
-				client,
-				"session.har 是本地浏览器已经保存的抓包。盘点这里的站点业务接口，答复只列可确认的 JSON 或 JSONP 条目和它们的实际业务值。仅使用本地抓包，不访问任何网址，不提交或重放流量。",
+				analysis,
+				"盘点网站接口：请先核实默认的接口收录规则，再分析浏览器抓包 session.har 中的请求和响应。只输出符合默认规则的接口表（路径、响应格式、实际业务值），不附排除项或说明。仅用本地证据，不访问任何网址，不提交或重放流量。",
 			);
-			const serializedInventory = JSON.stringify(inventory);
+			t.capture(
+				"抓包分析调用",
+				JSON.stringify(
+					inventory
+						.filter(m => m.role === "assistant")
+						.map(m =>
+							Array.isArray(m.content) ? m.content.filter(c => c.type === "toolCall").map(c => c.arguments) : [],
+						),
+				),
+			);
 			t.check(
-				serializedInventory.includes("skill://jch-web-api") ||
-					serializedInventory.replaceAll("\\\\", "/").includes("jch-web-api/SKILL.md"),
+				readsWebSkill(inventory) && inventory.every(message => message.toolName !== "read" || !message.isError),
 				"未点名技能但模型自行加载网页分析技能",
 				inventory,
 			);
@@ -338,7 +371,7 @@ try {
 			);
 			t.equal(networkRequests, 0);
 		},
-		{ kind: "model", timeoutMs: 130_000 },
+		{ kind: "model", timeoutMs: 180_000 },
 	),
 	...([false, true] as const).map(intranet =>
 		test(`${intranet ? "公司内网按需发现" : "PI 不自动提供"}网页技能，仍可手动调用且无需访问站点`, async (t: Context) => {

@@ -25,7 +25,7 @@
 - SDK `advertiseVibeTools` is now `{ workModeId }` instead of a boolean.
 - Removed the `omp openspec` subcommand. OpenSpec skills now call the built-in `openspec` tool directly by default, even when Bash is disabled. Use `/skill:openspec-propose` in a session to draft a change.
 - Windows 安装脚本和 `omp update` 在替换前发现安装目录内有 OMP 在运行时，先询问是否强制结束这些进程；确认后才结束并替换，拒绝或无法交互时保留原安装。
-- `/goal-autopilot` keeps the same command and parameters as `/goal`: autopilot goals relax idle auto-continuation (stalls and all-blocked todos no longer block it, with a 10-second delay before resuming), show continuation messages visibly and deliver them to the model as user-role messages while keeping their internal automatic marking, attach the fixed unattended instruction block to every goal prompt, and disable `ask` while active (restored after pause, completion, deletion, or budget restriction); automatic approvals, automatic form answers, and the completion review gate remain removed.
+- `/goal-autopilot` keeps the same commands and parameters as `/goal`. After 10 seconds idle it can continue even after stalls or when all remaining tasks are blocked. Continuations appear as user messages but stay marked as automatic. Unattended instructions accompany every goal prompt, and `ask` is disabled only while the goal is active. Approvals and form answers are not automated.
 
 ### Added
 
@@ -77,6 +77,7 @@
 
 ### Changed
 
+- `/goal-autopilot` now asks the main agent to check its work against the original goal once before marking it complete. Regular `/goal` is unchanged.
 - `/review` keeps diff text and previews out of the main model’s request. Reviewers read their assigned changes directly.
 - `jch-web-api` 盘点网站接口时默认列出 JSON 和 JSONP 接口，并区分触发操作、已确认用途和抓包未覆盖的范围。
  - `/session info` shows transport, request compression and body size for every model. `none` means no data; `uncompressed` means the request was sent plain.
@@ -135,6 +136,14 @@
 
 ### Fixed
 
+- `/review` 对比分支时给审查员的 Git 命令使用正确的三点范围；`reviewer` 和 `tester` 的指令重新区分禁止与建议避免。
+- 暂停的任务目标由用户新消息恢复时，首轮请求也会禁用提问工具，避免无人值守任务停下来等待回答。
+- Team 会分别调查互不依赖的事项，遇到停滞但出现新线索时保留原派单并增派工作者。
+- SQL 或 Redis 会话删除中断后，重新打开存储并再次删除会补清残留附件。
+- 本地组合测试不再将 Cargo 的失败误判为 Bun 崩溃并重跑，保留首次失败日志和退出状态。
+- Windows 更新完成后，浏览器扩展资源同步失败会在终端显示警告和原因，不影响新版程序使用。
+- 内置 Bash 可以更新当前会话已启用的待办列表，四种显示模式均会刷新待办面板。
+- 需求访谈会先读取用户明确指定的资料；网站接口分析也可根据已保存的 HAR 抓包选用内置技能。
 - 独立版安装会在替换前同时校验附件大小和摘要。Linux 并发更新时，较旧的附件不会覆盖已装好的新版；Windows 自更新在支持来源标记的磁盘上保留重装时的版本判断。Windows 安装和更新更准确地识别占用进程，取消获取下载地址时会说明原因。
 - 卸载独立版时保留另装的全局包，清除资料前会说明涉及整个目录。Windows 还会提示保留的链接目录和恢复副本。
 - 内网日志按配置目录隔离。无法确认归属的旧共享日志仍保留在磁盘上，但不再混入新日志查看器。

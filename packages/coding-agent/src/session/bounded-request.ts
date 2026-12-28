@@ -240,6 +240,7 @@ export function streamBoundedRequest(
 		let context = initial;
 		let lastBytes = Infinity;
 		let incremental: boolean | undefined;
+		let rejectedEncodings: RequestBudget["rejectedEncodings"];
 		// Image-only fitting does not consume the chance to summarize text. Never send a failed
 		// projection back to the same compressor on each local fitting pass.
 		let triedSummary = false;
@@ -251,7 +252,10 @@ export function streamBoundedRequest(
 		}
 		for (let attempt = 0; attempt < 8; attempt++) {
 			options.signal?.throwIfAborted();
-			const requestBudget: RequestBudget = { httpOnly: source === undefined || limit.httpOnly };
+			const requestBudget: RequestBudget = {
+				httpOnly: source === undefined || limit.httpOnly,
+				rejectedEncodings,
+			};
 			let started: AssistantMessageEvent | undefined;
 			let failure: Extract<AssistantMessageEvent, { type: "error" }> | undefined;
 			let delivered = false;
@@ -288,6 +292,7 @@ export function streamBoundedRequest(
 			if (source) limit.httpOnly = requestBudget.httpOnly;
 			const rejection = requestBudget.rejected;
 			options.signal?.throwIfAborted();
+			rejectedEncodings = requestBudget.rejectedEncodings;
 			if (incremental !== rejection.incremental) {
 				lastBytes = Infinity;
 				triedSummary = false;

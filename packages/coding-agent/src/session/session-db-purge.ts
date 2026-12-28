@@ -14,8 +14,8 @@ import { readSessionHeaderIdSync, sessionIdFromContent } from "./session-header-
  *
  * Best-effort: purge failures are swallowed so a session delete never fails
  * because a dashboard store was busy or missing. Callers that remove the
- * transcript first must pass `sessionId` or `content`; the live header is
- * read only when neither was supplied.
+ * transcript first should pass `sessionId` or `content`, or set `sessionId`
+ * to `null` to purge only path-based statistics.
  */
 
 const SESSION_SUFFIX = ".jsonl";
@@ -157,8 +157,8 @@ function deleteStatsRowsForSession(db: Database, sessionPath: string): number {
 }
 
 export interface PurgeDeletedSessionRowsOptions {
-	/** Skip the header read when the caller already knows the session id. */
-	sessionId?: string;
+	/** Skip reading the header: pass the known id, or `null` to purge only statistics. */
+	sessionId?: string | null;
 	/** Skip the header read when the caller already holds the transcript. */
 	content?: string;
 	/** Override the resolved `history.db` path (tests). */
@@ -177,9 +177,8 @@ export interface PurgeDeletedSessionRowsOptions {
  * Purge `history.db` / `stats.db` rows for the session at `sessionPath`, and
  * its rows in `options.recapJournalPath` when the session journals there.
  * Resolves the session id from `options.sessionId`, else `options.content`,
- * else a live transcript read. Callers that have already unlinked the
- * transcript must pass `sessionId` or `content` — a read of a deleted file
- * cannot recover the id. Never throws: a missing file, an unreadable store,
+ * else a live transcript read. A null `sessionId` skips history and recaps
+ * without reading the filesystem. Never throws: a missing file, an unreadable store,
  * or a busy/locked db leaves the rows behind like before.
  *
  * Under the test runner the stores resolve to the real user files, so the
@@ -193,7 +192,7 @@ export function purgeDeletedSessionRows(sessionPath: string, options?: PurgeDele
 	const recapJournalPath = options?.recapJournalPath;
 	if (testDefaultPaths && recapJournalPath === undefined) return;
 	const sessionId = options?.sessionId ?? (options?.content ? sessionIdFromContent(options.content) : undefined);
-	const resolvedId = sessionId ?? readSessionHeaderIdSync(sessionPath);
+	const resolvedId = options?.sessionId === null ? undefined : (sessionId ?? readSessionHeaderIdSync(sessionPath));
 	const historyDbPaths = testDefaultPaths ? [] : [options?.historyDbPath ?? getHistoryDbPath()];
 	if (recapJournalPath !== undefined) historyDbPaths.push(recapJournalPath);
 	for (const historyDbPath of historyDbPaths) {

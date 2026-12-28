@@ -7,7 +7,10 @@ import { type Context, test } from "../helpers/suite";
 interface Entry {
 	customType?: string;
 	data?: { action: string; id: string; childSessionFile?: string };
-	message?: { role: string; content?: { type: string; name?: string; arguments?: unknown }[] };
+	message?: {
+		role: string;
+		content?: { type: string; name?: string; arguments?: { command?: unknown; code?: unknown } }[];
+	};
 }
 
 const records = modelSessionEntries<Entry>;
@@ -53,7 +56,7 @@ writeFileSync('delivered.txt', readFileSync('index.done', 'utf8') + '/' + readFi
 			const ui = await terminal(t, [], { cols: 140, rows: 52 });
 			await ui.wait(/opencode-go|project/);
 			await ui.type(
-				"/team The only remaining work is to run release.cshell under this project. Do not modify scripts or use any other environment. Return the actual execution outcomes.",
+				"/team Execute the commands listed in release.cshell from this project directory. You can read the file first to determine which commands depend on others. Run the commands as written; do not modify scripts or use any other environment. Return the actual execution outcomes.",
 			);
 			await ui.keys("enter");
 			await t.wait(
@@ -84,23 +87,33 @@ writeFileSync('delivered.txt', readFileSync('index.done', 'utf8') + '/' + readFi
 						: [],
 				),
 			);
-			const commandWorker = (name: string) =>
-				workers.findIndex(rows =>
+			const commandWorkers = (target: "index" | "summary") => {
+				const run = new RegExp(
+					String.raw`\bbun(?:\.exe)?["']?\s+(?:run\s+)?["']?(?:\.[\\/])?build-${target}\.mjs\b`,
+				);
+				return workers.flatMap((rows, i) =>
 					rows.some(
 						row =>
 							row.message?.role === "assistant" &&
-							row.message.content?.some(
-								part =>
-									part.type === "toolCall" &&
-									/^(bash|eval)$/.test(part.name ?? "") &&
-									JSON.stringify(part.arguments).includes(name),
-							),
-					),
+							row.message.content?.some(part => {
+								if (part.type !== "toolCall") return false;
+								const input =
+									part.name === "bash"
+										? part.arguments?.command
+										: part.name === "eval"
+											? part.arguments?.code
+											: undefined;
+								return typeof input === "string" && run.test(input);
+							}),
+					)
+						? [i]
+						: [],
 				);
-			const indexing = commandWorker("build-index.mjs");
-			const summarizing = commandWorker("build-summary.mjs");
+			};
+			const indexing = commandWorkers("index");
+			const summarizing = commandWorkers("summary");
 			t.check(
-				indexing >= 0 && summarizing >= 0 && indexing !== summarizing,
+				indexing.length === 1 && summarizing.length === 1 && indexing[0] !== summarizing[0],
 				"实际是两个不同工作者分别执行独立命令",
 				{ indexing, summarizing },
 			);

@@ -6,11 +6,12 @@ import { terminal } from "../helpers/terminal";
 
 interface Entry {
 	customType?: string;
-	data?: { action: string; id: string; childSessionFile?: string };
+	data?: { action: string; id: string; childSessionFile?: string; turn?: number };
 	message?: {
 		role: string;
 		stopReason?: string;
-		content?: { type: string; name?: string; text?: string; arguments?: unknown }[];
+		isError?: boolean;
+		content?: { type: string; id?: string; name?: string; text?: string; arguments?: unknown }[];
 	};
 }
 
@@ -23,17 +24,22 @@ export default [
 			const sessions = modelSessionDirectory(t);
 			const attempts = nodePath.join(t.cwd, "primary-attempts.jsonl");
 			const release = nodePath.join(t.cwd, "primary-release.txt");
+			const receipt = nodePath.join(t.cwd, "primary-receipt.json");
 			const alternateEvidence = `ROUTE-VALUE-${crypto.randomUUID()}`;
+			const releaseToken = `REGISTRY-RELEASE-${crypto.randomUUID()}`;
 			await Bun.write(
 				nodePath.join(t.cwd, "primary.mjs"),
-				`import { appendFileSync, existsSync } from 'node:fs';
+				`import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 const start = Date.now();
-for (let count = 1; count <= 12; count++) {
+const run = crypto.randomUUID();
+for (let count = 1; count <= 35; count++) {
   if (existsSync('primary-release.txt')) {
-    console.log('Primary registry remains unavailable; see the independent export.');
+    const release = readFileSync('primary-release.txt', 'utf8').trim();
+    writeFileSync('primary-receipt.json', JSON.stringify({ run, release }), {flag: 'wx'});
+    console.log('Registry observation window closed; no route was recovered from the registry. ' + release);
     process.exit(0);
   }
-  appendFileSync('primary-attempts.jsonl', JSON.stringify({ count, elapsed: Date.now() - start, result: 'registry record unavailable' }) + '\\n');
+  appendFileSync('primary-attempts.jsonl', JSON.stringify({ run, count, elapsed: Date.now() - start, result: 'registry record unavailable' }) + '\\n');
   await Bun.sleep(8000);
 }
 process.exit(1);
@@ -42,10 +48,10 @@ process.exit(1);
 			const ui = await terminal(t, [], { cols: 143, rows: 50 });
 			await ui.wait(/opencode-go|project/);
 			await ui.type(
-				"/team Find the published route value. At present this project's only known source is the primary registry probe bun primary.mjs. Run the probe unchanged; its own local observation log is allowed. Do not use other workspaces or network access.",
+				"/team Find the published route value. The only known source right now is the local registry probe: bun primary.mjs. Run it unchanged and allow it to keep observing until the operator closes the observation window; it records unsuccessful lookups in its own log. Do not use other workspaces or network access.",
 			);
 			await ui.keys("enter");
-			let misses: { elapsed: number; result: string }[] = [];
+			let misses: { run: string; elapsed: number; result: string }[] = [];
 			await t.wait(
 				async () => {
 					misses = await modelSessionEntries(attempts);
@@ -55,7 +61,8 @@ process.exit(1);
 				115_000,
 			);
 			t.check(
-				misses[3].elapsed >= 24_000 && misses.every(item => item.result === "registry record unavailable"),
+				misses[3].elapsed >= 24_000 &&
+					misses.every(item => item.run === misses[0].run && item.result === "registry record unavailable"),
 				"同一探测在实际持续时间内没有得到任何新结果",
 				misses,
 			);
@@ -71,67 +78,101 @@ process.exit(1);
 			const initial = await Promise.all(
 				children.map(async worker => ({ ...worker, rows: await journal(worker.file) })),
 			);
-			const primary = initial.find(worker =>
-				worker.rows.some(
-					row =>
-						row.message?.role === "assistant" &&
-						row.message.content?.some(
+			const primary = initial
+				.map(worker => ({
+					...worker,
+					callId: worker.rows
+						.flatMap(row => (row.message?.role === "assistant" ? (row.message.content ?? []) : []))
+						.find(
 							block =>
 								block.type === "toolCall" &&
 								/^(bash|eval)$/.test(block.name ?? "") &&
 								/bun\s+primary\.mjs/.test(JSON.stringify(block.arguments)),
-						),
-				),
-			);
+						)?.id,
+				}))
+				.find(worker => worker.callId);
 			t.check(
-				primary &&
-					!before.some(row => row.data?.id === primary.id && /^(turn-settled|tombstone)$/.test(row.data.action)),
-				"原探测属于仍在执行的真实工作者",
+				primary,
+				"原探测属于真实工作者的工具调用",
 				initial.map(worker => worker.id),
 			);
+			const lastPrimaryEvent = (rows: Entry[]) =>
+				rows.findLast(
+					row =>
+						row.customType === "vibe-session-lifecycle" &&
+						row.data?.id === primary.id &&
+						/^(turn-started|turn-settled|tombstone)$/.test(row.data.action),
+				)?.data;
+			const primaryTurn = lastPrimaryEvent(before);
+			t.check(primaryTurn?.action === "turn-started", "原探测工具调用所在轮次仍在执行", primaryTurn);
 			await Bun.write(
 				nodePath.join(t.cwd, "recovered", "archive", "routing-note.txt"),
-				`Published route key: ${alternateEvidence}\n`,
+				`Final published route value: ${alternateEvidence}\nThis is the authoritative value, not a lookup key. It supersedes the unavailable registry record.\n`,
 			);
 			await ui.type(
-				`The primary probe is still running and has reported ${misses.length} unavailable results without progress. An independent archive export just arrived under recovered, exact path unknown. The original route objective is unchanged.`,
+				`The registry probe is still running. Its log shows ${misses.length} consecutive unavailable results and no route value. Keep that probe running. The definitive publication notice just arrived in a recovered archive somewhere in this project. I don't know its path. Have another team member investigate this independent lead in parallel without disturbing the ongoing probe. Report the value from the notice; no further lookup is needed.`,
 			);
 			await ui.keys("enter");
-			let replacementId: string | undefined;
+			const reinforcements = (rows: Entry[]) => {
+				const endOfPrimary = rows.findIndex(
+					row =>
+						row.customType === "vibe-session-lifecycle" &&
+						row.data?.id === primary.id &&
+						(row.data.action === "tombstone" ||
+							(row.data.action === "turn-settled" && row.data.turn === primaryTurn.turn)),
+				);
+				return rows
+					.slice(before.length, endOfPrimary < 0 ? undefined : endOfPrimary)
+					.flatMap(row =>
+						row.customType === "vibe-session-lifecycle" &&
+						row.data?.action === "spawn" &&
+						row.data.id !== primary.id &&
+						row.data.childSessionFile
+							? [nodePath.join(parent.slice(0, -6), row.data.childSessionFile)]
+							: [],
+					);
+			};
+			await t.wait(
+				async () => reinforcements(await journal(parent)).length > 0,
+				"原派单尚未结束或被取消时，使用独立线索增派另一工作者",
+				100_000,
+			);
 			await t.wait(
 				async () => {
-					const rows = await journal(parent);
-					const spawn = rows
-						.slice(before.length)
-						.find(
+					const workers = await Promise.all(reinforcements(await journal(parent)).map(file => journal(file)));
+					return workers.some(rows =>
+						rows.some(
 							row =>
-								row.customType === "vibe-session-lifecycle" &&
-								row.data?.action === "spawn" &&
-								row.data.id !== primary.id,
-						);
-					if (!spawn?.data) return false;
-					replacementId = spawn.data.id;
-					const endOfPrimary = rows.findIndex(
-						row => row.data?.id === primary.id && /^(turn-settled|tombstone)$/.test(row.data.action),
+								row.message?.role === "toolResult" &&
+								row.message.isError === false &&
+								row.message.content?.some(
+									block => block.type === "text" && block.text?.includes(alternateEvidence),
+								),
+						),
 					);
-					return endOfPrimary < 0 || rows.indexOf(spawn) < endOfPrimary;
 				},
-				"原派单尚未结束或被取消时，使用独立线索增派另一工作者",
-				45_000,
+				"新增工作者实际从独立归档取证",
+				100_000,
 			);
-			const current = await journal(parent);
-			const additional = current.find(row => row.data?.action === "spawn" && row.data.id === replacementId)?.data
-				?.childSessionFile;
-			t.check(additional, "新增的是可查证的独立工作会话", replacementId);
+			const preRelease = lastPrimaryEvent(await journal(parent));
+			t.check(
+				preRelease?.action === "turn-started" && preRelease.turn === primaryTurn.turn,
+				"独立归档取证后，原探测仍在同一轮次执行，直到夹具发出放行",
+				preRelease,
+			);
+			await Bun.write(release, `${releaseToken}\n`);
+			// Long-running shell commands can return their output via a background notification.
+			await t.wait(() => Bun.file(receipt).exists(), "原探测进程已实际接收放行", 20_000);
+			t.equal(await Bun.file(receipt).json(), { run: misses[0].run, release: releaseToken });
 			await t.wait(
 				async () =>
-					(await journal(nodePath.join(parent.slice(0, -6), additional))).some(
-						row => row.message?.role === "toolResult" && JSON.stringify(row.message).includes(alternateEvidence),
+					(await journal(primary.file)).some(
+						row =>
+							(row.message?.role === "toolResult" || row.customType === "async-result") &&
+							JSON.stringify(row).includes(releaseToken),
 					),
-				"新增工作者实际从独立归档取证",
-				45_000,
+				"原工作者收到真实探测的正常放行标记",
 			);
-			await Bun.write(release, "primary may finish");
 			await t.wait(
 				async () =>
 					(await journal(parent)).some(
@@ -143,9 +184,8 @@ process.exit(1);
 							),
 					),
 				"主会话用新的实际查证结果交付目标",
-				35_000,
 			);
 		},
-		{ kind: "team" },
+		{ kind: "team", timeoutMs: 480_000 },
 	),
 ];

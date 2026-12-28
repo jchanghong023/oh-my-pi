@@ -5,6 +5,8 @@ export const REQUEST_SIZE_EXCEEDED = "--max-context: request body exceeds";
 
 export interface RequestBudget {
 	httpOnly: boolean;
+	/** `<origin> <encoding>` refusals carried over while fitting this logical request. */
+	rejectedEncodings?: Set<string>;
 	/** Armed after provider admission. Commit only when the selected body or frame fits. */
 	beforePromptDispatch?: () => void;
 	/** Size of the smallest eligible body for a local refusal, or a lower bound for an unread streaming tail. */

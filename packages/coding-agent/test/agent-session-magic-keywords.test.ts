@@ -100,7 +100,9 @@ describe("AgentSession magic keyword settings", () => {
 		expect(noticeText(jevify, "jevify-notice")).toContain("judge(state, questions)");
 
 		// Scout disabled during the session.
-		const workflow = await promptMessages("please jchw this", undefined, s => cfgTaskDisabledAgents.set(s, ["scout"]));
+		const workflow = await promptMessages("please jchw this", undefined, s =>
+			cfgTaskDisabledAgents.set(s, ["scout"]),
+		);
 		const notice = noticeText(workflow, "workflow-notice");
 		expect(notice.toLowerCase()).not.toContain("scout");
 		expect(notice).toContain("Explore inline FIRST");

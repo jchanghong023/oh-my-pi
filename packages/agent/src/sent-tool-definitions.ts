@@ -32,15 +32,20 @@ export class SentToolDefinitions {
 	 * request declared tools, `standby` (minus active names) stands in, so the first declaration
 	 * already holds tools that may activate later.
 	 */
-	withInactiveTools(context: Context, standby?: readonly Tool[]): Context {
+	withInactiveTools(context: Context, standby?: readonly Tool[], exclusions?: readonly string[]): Context {
 		const inactiveTools = context.tools?.length
-			? this.#inactiveFor(context.messages, context.tools, standby)
+			? this.#inactiveFor(context.messages, context.tools, standby, exclusions)
 			: undefined;
 		if (!inactiveTools && !context.inactiveTools) return context;
 		return { ...context, inactiveTools };
 	}
 
-	#inactiveFor(messages: readonly Message[], active: readonly Tool[], standby?: readonly Tool[]): Tool[] | undefined {
+	#inactiveFor(
+		messages: readonly Message[],
+		active: readonly Tool[],
+		standby?: readonly Tool[],
+		exclusions?: readonly string[],
+	): Tool[] | undefined {
 		let declared: readonly string[] | undefined;
 		for (let index = messages.length - 1; index >= 0; index--) {
 			const message = messages[index];
@@ -53,13 +58,13 @@ export class SentToolDefinitions {
 		const inactive: Tool[] = [];
 		if (declared) {
 			for (const name of declared) {
-				if (activeNames.has(name)) continue;
+				if (activeNames.has(name) || exclusions?.includes(name)) continue;
 				const tool = this.#byName.get(name) ?? standby?.find(candidate => candidate.name === name);
 				if (tool) inactive.push(tool);
 			}
 		} else if (standby) {
 			for (const tool of standby) {
-				if (!activeNames.has(tool.name)) inactive.push(tool);
+				if (!activeNames.has(tool.name) && !exclusions?.includes(tool.name)) inactive.push(tool);
 			}
 		}
 		return inactive.length > 0 ? inactive : undefined;

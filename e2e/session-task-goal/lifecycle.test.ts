@@ -188,11 +188,21 @@ export default [
 		const background = await ui.wait("Background update handled without goal resumption.");
 		t.check(background.includes("目标已暂停"), "后台通知及其回复不能解除暂停", background);
 		t.equal(model.calls.length, 4);
+		await Bun.write(path.join(t.cwd, "resume.txt"), "Resume evidence BK-884.");
+		await submit(ui, "/force:ask");
+		await ui.wait("Next turn forced to use ask.");
 		await submit(ui, "User starts a new round BK-882.");
 		const resumed = await model.call(4, PRIMARY, "User starts a new round BK-882.");
 		await ui.wait("目标执行中");
-		say(resumed, "New user-directed work has finished BK-883.");
-		const review = await model.call(5, REVIEWER, "BK-883");
+		toolCall(resumed, "read", { path: "resume.txt" }, "call_read_on_resume");
+		const followUp = await model.call(5, PRIMARY, "Resume evidence BK-884.");
+		t.check(
+			tools(followUp).includes("read") && followUp.body.tool_choice !== "none",
+			"恢复时失效的强制提问不会禁用下一轮工具",
+			followUp.body.tool_choice,
+		);
+		say(followUp, "New user-directed work has finished BK-883.");
+		const review = await model.call(6, REVIEWER, "BK-883");
 		t.check(
 			review.requestText.includes(objective) && !review.requestText.includes("BK-881"),
 			"恢复验收使用原目标，只看用户新轮次",
@@ -201,7 +211,7 @@ export default [
 		verdict(review, "pass");
 		await ui.wait("目标已完成");
 		await submit(ui, "Check the selected roster after the completed goal.");
-		const completed = await model.call(6, PRIMARY, "Check the selected roster after the completed goal.");
+		const completed = await model.call(7, PRIMARY, "Check the selected roster after the completed goal.");
 		t.check(tools(completed).includes("ask"), "完成后恢复用户原本选用的 ask", tools(completed));
 		say(completed, "Completed tool roster checked.");
 		await ui.wait("Completed tool roster checked.");

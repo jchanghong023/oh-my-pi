@@ -16,6 +16,7 @@ export default [
 			const unexpectedContinuation = Promise.withResolvers<void>();
 			const sessions = nodePath.join(t.dir, "transcript");
 			await Bun.write(nodePath.join(t.cwd, "fixture.txt"), "cobalt fixture evidence");
+			await Bun.write(nodePath.join(t.cwd, "acceptance.txt"), "cobalt acceptance passed");
 			const unattended = (await Bun.file(nodePath.join(t.root, unattendedFile)).text()).trim();
 			const fixture = await provider(t, chat => {
 				const nth = timeline.push({ at: Date.now(), chat });
@@ -32,8 +33,15 @@ export default [
 					case 6:
 						return reply("COBALT-READ-SECOND");
 					case 7:
-						return reply("", [call("complete", "goal", { op: "complete" })]);
+						return reply("", [
+							call("review", "goal", { op: "complete" }),
+							call("duplicate", "goal", { op: "complete" }),
+						]);
 					case 8:
+						return reply("", [call("verify", "read", { path: "acceptance.txt" })]);
+					case 9:
+						return reply("", [call("complete", "goal", { op: "complete" })]);
+					case 10:
 						return reply("COBALT-COMPLETE");
 					default:
 						unexpectedContinuation.resolve();
@@ -51,7 +59,7 @@ export default [
 			await ui.wait("COBALT-TEXT-FIRST");
 			t.step("由端到端请求时间确认文本、重复读操作之后仍执行真实续跑");
 			await ui.wait("COBALT-COMPLETE", 65_000);
-			t.equal(timeline.length, 8);
+			t.equal(timeline.length, 10);
 			for (const [end, next] of [
 				[0, 1],
 				[1, 2],
@@ -84,16 +92,33 @@ export default [
 				);
 			}
 			t.check(
-				timeline.slice(0, 7).every(({ chat }) => !tools(chat).includes("ask")),
+				timeline.slice(0, 9).every(({ chat }) => !tools(chat).includes("ask")),
 				"active 禁用 ask 而不禁用 goal/read",
 				timeline.map(({ chat }) => tools(chat)),
 			);
-			t.check(tools(timeline[7].chat).includes("ask"), "首次完成后立即恢复 ask，无复核轮", tools(timeline[7].chat));
-			const completion = timeline[7].chat.messages.find(message => message.tool_call_id === "complete");
+			for (const id of ["review", "duplicate"]) {
+				const result = timeline[7].chat.messages.find(message => message.tool_call_id === id);
+				t.check(
+					result && text(result).includes(objective) && text(result).includes("Status: active"),
+					"同批完成申请均保留原目标供自查",
+					result,
+				);
+			}
+			const evidence = timeline[8].chat.messages.find(message => message.tool_call_id === "verify");
+			t.check(evidence && text(evidence).includes("cobalt acceptance passed"), "自查期间可补验实际文件", evidence);
+			const final = timeline[9].chat;
+			t.check(tools(final).includes("ask"), "复核后正式完成才恢复 ask", tools(final));
+			const reports = final.messages.filter(
+				message => message.role === "tool" && text(message).includes("Goal achieved."),
+			);
+			t.equal(
+				reports.map(message => message.tool_call_id),
+				["complete"],
+			);
 			t.check(
-				completion && /Status: complete\b/.test(text(completion)) && /Tokens:/.test(text(completion)),
-				"真实 goal 工具完成并返回预算用量",
-				completion,
+				/Status: complete\b/.test(text(reports[0])) && /Tokens:/.test(text(reports[0])),
+				"完成并返回预算用量",
+				reports,
 			);
 			const visible = await ui.screen();
 			t.check(visible.includes("无人值守执行"), "TUI 转录可见自动续跑内容，而非只在协议中出现", visible);
@@ -131,6 +156,47 @@ export default [
 		},
 		{ timeoutMs: 72_000 },
 	),
+
+	test("无人值守自查进度随原目标恢复，同名替换重置，普通目标无需自查", async (t: Context) => {
+		const results: Chat[] = [];
+		let attempt = 0;
+		const fixture = await provider(
+			t,
+			chat => {
+				const last = chat.messages.findLast(message => message.role === "tool" || message.role === "user");
+				if (last?.role === "tool" && last.tool_call_id === `finish-${attempt}`) {
+					results.push(chat);
+					return reply(`ATTEMPT-RESULT-${results.length}`);
+				}
+				return reply("", [call(`finish-${++attempt}`, "goal", { op: "complete" })]);
+			},
+			{ goal: { continuationModes: [] } },
+		);
+		const ui = await terminal(t, fixture.args, { env: fixture.env, cols: 140, rows: 55 });
+		await ui.wait(/⬢ fixture/);
+		async function submit(input: string, expected: string) {
+			await ui.type(input);
+			await ui.keys("enter");
+			await ui.wait(expected);
+		}
+		async function finish(input: string, status: "active" | "complete") {
+			await submit(input, `ATTEMPT-RESULT-${results.length + 1}`);
+			const chat = results.at(-1)!;
+			const result = chat.messages.findLast(message => message.role === "tool")!;
+			t.check(text(result).includes(`Status: ${status}`), `完成请求后状态为 ${status}`, result);
+			t.equal(tools(chat).includes("ask"), status === "complete");
+		}
+		await finish(`/goal-autopilot ${objective}`, "active");
+		await finish(`/goal-autopilot set ${objective}`, "active");
+		await submit("/goal-autopilot pause", "Goal mode paused.");
+		await submit("/goal-autopilot resume", "Goal mode resumed.");
+		await submit("/goal-autopilot budget 1", "Goal budget set to 1.");
+		await submit("/goal-autopilot show", "Status: budget-limited");
+		await submit("/goal-autopilot budget 10000", "Goal budget set to 10000.");
+		await finish("All original checks passed.", "complete");
+		await finish(`/goal-autopilot ${objective}`, "active");
+		await finish(`/goal set ${objective}`, "complete");
+	}),
 
 	...(["goal", "goal-autopilot"] as const).map(command =>
 		test(`/${command}：空菜单、预算、暂停替换拒绝、恢复和确认删除`, async (t: Context) => {

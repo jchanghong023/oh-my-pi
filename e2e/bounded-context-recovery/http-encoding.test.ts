@@ -21,8 +21,16 @@ function anthropicReply() {
 	});
 }
 
-export default (["accept-gzip", "fallback-fits", "fallback-oversize"] as const).map(mode =>
-	test(`HTTP ${mode === "accept-gzip" ? "按 gzip 实际上传字节控制，可容纳超原文上限正文" : mode === "fallback-fits" ? "拒绝 gzip 后可重发符合预算的原文" : "拒绝 gzip 后不会重发已知超限的原文"}`, async (t: Context) => {
+const scenarios = [
+	["按 gzip 实际上传字节控制，可容纳超原文上限正文", "accept-gzip"],
+	["拒绝 gzip 后可重发符合预算的原文", "fallback-fits"],
+	["拒绝 gzip 后不会重发已知超限的原文", "fallback-oversize"],
+	["拒绝 gzip 后原文遇到 413，缩减时不再重发 gzip", 413],
+	["拒绝 gzip 后原文遇到体积限制 403，缩减时不再重发 gzip", 403],
+] as const;
+
+export default scenarios.map(([title, mode]) =>
+	test(`HTTP ${title}`, async (t: Context) => {
 		const uploads: { encoding: string; bytes: number; plainBytes: number; carriesInstruction: boolean }[] = [];
 		const server = Bun.serve({
 			hostname: "127.0.0.1",
@@ -45,6 +53,9 @@ export default (["accept-gzip", "fallback-fits", "fallback-oversize"] as const).
 						{ type: "error", error: { type: "invalid_request_error", message: "Unsupported Content-Encoding" } },
 						{ status: 415 },
 					);
+				}
+				if (typeof mode === "number" && uploads.length === 2) {
+					return new Response("Request body too large", { status: mode });
 				}
 				return anthropicReply();
 			},
@@ -84,10 +95,8 @@ export default (["accept-gzip", "fallback-fits", "fallback-oversize"] as const).
 			["--model", model, ...startup.slice(2), ...lean, "--max-context", "200k", "--no-session"],
 			{ env },
 		);
-		const symbolCount = mode === "fallback-fits" ? 55_000 : 125_000;
+		const symbolCount = mode === "fallback-fits" || typeof mode === "number" ? 55_000 : 125_000;
 		await prompt(t, client, "encoding", `${".".repeat(symbolCount)} ${marker}`);
-		// A retry can repeat the same small compressed body. The contract limits every actual upload,
-		// not the decompressed size of an intermediate retry.
 		if (mode === "fallback-oversize") {
 			t.step("编码被拒后持续执行，直到能安全改发原文；不允许传输超过 100000 字节的请求");
 			await t.wait(
@@ -107,11 +116,12 @@ export default (["accept-gzip", "fallback-fits", "fallback-oversize"] as const).
 		if (mode === "accept-gzip") {
 			t.equal(uploads.length, 1);
 			t.check(uploads[0]!.plainBytes > 100_000, "压缩前原文超过上限", uploads);
-		} else if (mode === "fallback-fits") {
+		} else if (mode === "fallback-fits" || typeof mode === "number") {
 			t.equal(
 				uploads.map(frame => frame.encoding),
-				["gzip", "identity"],
+				typeof mode === "number" ? ["gzip", "identity", "identity"] : ["gzip", "identity"],
 			);
+			if (typeof mode === "number") t.check(uploads[2]!.bytes < uploads[1]!.bytes, "按网关限制缩减原文", uploads);
 			t.equal(uploads[1]?.plainBytes, uploads[0]?.plainBytes);
 		} else {
 			t.check(uploads[0]!.plainBytes > 100_000, "被拒的首个请求原文确实超限", uploads);

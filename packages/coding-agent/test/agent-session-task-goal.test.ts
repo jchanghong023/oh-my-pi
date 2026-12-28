@@ -669,7 +669,10 @@ describe("AgentSession task-goal lifecycle", () => {
 		let calls = 0;
 		const firstStarted = Promise.withResolvers<void>();
 		const thirdStarted = Promise.withResolvers<void>();
-		const { session } = h.create({
+		const ask = stubTool("ask");
+		const { session, mock } = h.create({
+			tools: [ask],
+			toolRegistry: new Map([[ask.name, ask]]),
 			mock: {
 				handler: async () => {
 					calls++;
@@ -708,10 +711,88 @@ describe("AgentSession task-goal lifecycle", () => {
 		await interrupted.catch(() => {});
 		await session.waitForIdle();
 		expect(session.taskGoalState?.phase).toBe("paused");
+		await waitFor("ask to return while paused", () => session.getActiveToolNames().includes("ask"));
 
 		await session.resume();
 		await waitFor("the acceptance after the explicit resume", () => reviews === 2);
 		expect(session.taskGoalState?.phase).toBe("pending");
+		expect(mock.calls).toHaveLength(4);
+		expect(mock.calls[3]!.context.tools?.some(tool => tool.name === "ask")).toBe(false);
+	});
+
+	it.each([false, true])("keeps the request roster provisional for queued input (recall: %s)", async recall => {
+		const review = spyReview(async () => undefined);
+		const backgroundStarted = Promise.withResolvers<void>();
+		const releaseBackground = Promise.withResolvers<void>();
+		const prepared = Promise.withResolvers<void>();
+		const releasePrepared = Promise.withResolvers<void>();
+		const input = "Resume work on the goal.";
+		const remaining = "A second background notification.";
+		const tools = [stubTool("ask"), stubTool("verify")];
+		const { session, mock } = h.create({
+			tools,
+			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
+			mock: {
+				responses: [
+					{ content: ["Initial reply."] },
+					async () => {
+						backgroundStarted.resolve();
+						await releaseBackground.promise;
+						return { content: ["Background reply."] };
+					},
+					{ content: ["Follow-up reply."] },
+				],
+			},
+			settings: { "compaction.enabled": false, "retry.enabled": false },
+		});
+		session.enableTaskGoal();
+		session.setFollowUpMode("all", false);
+		await session.setTaskGoal("Finish the objective.");
+		await waitFor("the initial review", () => session.taskGoalState?.phase === "pending");
+		expect(session.pauseTaskGoal()).toBe(true);
+		session.agent.addBeforeModelCall(async context => {
+			if (!userTexts(context.messages).includes(input)) return;
+			prepared.resolve();
+			await releasePrepared.promise;
+		});
+		const queued: AgentMessage[] = [];
+		const background = session.sendUserMessage("A background notification.", { attribution: "agent" });
+		try {
+			await backgroundStarted.promise;
+			await session.sendUserMessage(input, {
+				deliverAs: "followUp",
+				attribution: "user",
+				onPromptQueued: messages => queued.push(...messages),
+			});
+			await session.sendUserMessage(remaining, { deliverAs: "followUp", attribution: "agent" });
+			releaseBackground.resolve();
+			await prepared.promise;
+			expect(session.taskGoalState?.phase).toBe("paused");
+			if (recall) expect(session.withdrawUndeliveredQueuedMessages(queued)).toBe(true);
+		} finally {
+			releaseBackground.resolve();
+			releasePrepared.resolve();
+			await background;
+		}
+
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(3);
+		expect(mock.calls[1]!.context.tools?.some(tool => tool.name === "ask")).toBe(true);
+		const delivered = mock.calls[2]!.context;
+		const sentTools = delivered.tools?.map(tool => tool.name);
+		const sentUsers = userTexts(delivered.messages);
+		expect(sentUsers).toContain(remaining);
+		if (recall) {
+			expect(sentUsers).not.toContain(input);
+			expect(sentTools).toContain("ask");
+			expect(session.taskGoalState?.phase).toBe("paused");
+			expect(review).toHaveBeenCalledTimes(1);
+		} else {
+			expect(sentUsers).toContain(input);
+			expect(sentTools).not.toContain("ask");
+			await waitFor("the review after delivered input", () => session.taskGoalState?.phase === "pending");
+			expect(review).toHaveBeenCalledTimes(2);
+		}
 	});
 
 	it("keeps a goal paused when an older queued skill runs and resumes on a new skill invocation", async () => {

@@ -3,6 +3,7 @@ import { type Context, test } from "../helpers/suite";
 import {
 	AUTHORIZATION,
 	goalFixture,
+	messageText,
 	PRIMARY,
 	REVIEWER,
 	say,
@@ -160,8 +161,26 @@ export default [
 				await ui.wait("Queued goal #1.");
 				await submit(ui, `/goal-queue ${C}`);
 				await ui.wait("Queued goal #2.");
-				toolCall(first, "goal", { op: "complete" }, "call_goal_complete_a");
-				const finishA = await model.call(1, PRIMARY, "Status: complete");
+				let next = 1;
+				async function complete(request: typeof first, id: string) {
+					if (autopilot) {
+						toolCall(request, "goal", { op: "complete" }, `call_goal_review_${id}`);
+						request = await model.call(next++, PRIMARY, "Status: active");
+						const review = request.body.messages.findLast(message => message.role === "tool");
+						t.check(
+							review && messageText(review).includes("Status: active") && !tools(request).includes("ask"),
+							`${id} 首次申请后仍在自查`,
+							review,
+						);
+						if (id === "a") t.check(!request.requestText.includes(B), "自查阶段不交付 B", users(request));
+					}
+					toolCall(request, "goal", { op: "complete" }, `call_goal_complete_${id}`);
+					const finish = await model.call(next++, PRIMARY, "Status: complete");
+					const result = finish.body.messages.findLast(message => message.role === "tool");
+					t.check(result && messageText(result).includes("Status: complete"), `${id} 已完成`, result);
+					return finish;
+				}
+				const finishA = await complete(first, "a");
 				finishA.write({ content: "Finishing A's public reply." });
 				await ui.wait("Finishing A's public reply.");
 				await submit(ui, "/goal-queue");
@@ -169,7 +188,7 @@ export default [
 				const draft = "User note stays ahead of the automatic queue.";
 				await ui.paste(draft);
 				await ui.wait(draft);
-				t.equal(model.calls.length, 2);
+				t.equal(model.calls.length, next);
 				t.check(
 					!finishA.requestText.includes(B) && !finishA.requestText.includes(C),
 					"完成工具调用后的最终回复期间仍隔离 B、C",
@@ -184,27 +203,25 @@ export default [
 				);
 				const screen = await ui.screen();
 				t.check(screen.includes(draft), "完成 A 后不覆盖未提交草稿", screen);
-				t.equal(model.calls.length, 2);
+				t.equal(model.calls.length, next);
 				await ui.keys("enter");
-				const note = await model.call(2, PRIMARY, draft);
+				const note = await model.call(next++, PRIMARY, draft);
 				t.equal(users(note).at(-1), draft);
 				t.check(!tools(note).includes("goal"), "A 收尾完成后用户输入仍是普通消息", tools(note));
 				say(note, "User note processed before any handoff.");
-				const b = await model.call(3, PRIMARY, B);
+				const b = await model.call(next++, PRIMARY, B);
 				t.equal(users(b).at(-1), B);
 				t.check(tools(b).includes("goal"), "B 按上游目标模式启动，不降级为普通消息", tools(b));
 				t.equal(tools(b).includes("ask"), !autopilot && tools(note).includes("ask"));
 				t.equal(b.requestText.includes(UNATTENDED), autopilot);
-				toolCall(b, "goal", { op: "complete" }, "call_goal_complete_b");
-				say(await model.call(4, PRIMARY, "Status: complete"), "B is done.");
-				const c = await model.call(5, PRIMARY, C);
+				say(await complete(b, "b"), "B is done.");
+				const c = await model.call(next++, PRIMARY, C);
 				t.equal(users(c).at(-1), C);
-				toolCall(c, "goal", { op: "complete" }, "call_goal_complete_c");
-				say(await model.call(6, PRIMARY, "Status: complete"), "C is done.");
+				say(await complete(c, "c"), "C is done.");
 				await ui.wait("C is done.");
 				await submit(ui, "/goal-queue");
 				await ui.wait(EMPTY);
-				t.equal(model.calls.length, 7);
+				t.equal(model.calls.length, autopilot ? 10 : 7);
 			},
 		),
 	),

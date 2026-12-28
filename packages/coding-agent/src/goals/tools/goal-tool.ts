@@ -9,6 +9,7 @@ import type {
 
 import { prompt } from "@oh-my-pi/pi-utils";
 
+import goalAutopilotReview from "../../prompts/goals/goal-autopilot-review.md" with { type: "text" };
 import goalDescription from "../../prompts/tools/goal.md" with { type: "text" };
 
 import type { ToolSession } from "../../tools";
@@ -104,8 +105,7 @@ export class GoalTool implements AgentTool<typeof goalSchema, GoalToolDetails> {
 			const dropped = await runtime.dropGoal();
 			response = buildGoalToolResponse(dropped ?? null);
 		} else {
-			const completed = await runtime.completeGoalFromTool();
-			response = buildGoalToolResponse(completed, { includeCompletionReport: true });
+			response = buildGoalToolResponse(await runtime.completeGoalFromTool(), { includeCompletionReport: true });
 		}
 		let text: string;
 		if (response.goal) {
@@ -116,7 +116,9 @@ export class GoalTool implements AgentTool<typeof goalSchema, GoalToolDetails> {
 			if (response.remainingTokens !== null) {
 				text += `\nRemaining tokens: ${response.remainingTokens}`;
 			}
-			if (response.completionBudgetReport) {
+			if (params.op === "complete" && response.goal.status === "active") {
+				text += `\n\n${prompt.render(goalAutopilotReview)}`;
+			} else if (response.completionBudgetReport) {
 				text += `\n\n${response.completionBudgetReport}`;
 			}
 		} else {

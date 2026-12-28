@@ -306,7 +306,8 @@ export function wrapFetchForRequestCompression(
 		let smallestOversizedBody = Infinity;
 		let rejected: { encoding: RequestBodyEncoding; status: number } | undefined;
 		for (const encoding of policy.encodings) {
-			if (rejectedEncodings.has(`${origin} ${encoding}`)) continue;
+			const key = `${origin} ${encoding}`;
+			if (rejectedEncodings.has(key) || budget?.rejectedEncodings?.has(key)) continue;
 			const level = (budget ? BOUNDED_COMPRESSION_LEVEL : COMPRESSION_LEVEL)[encoding];
 			let compressed: Uint8Array;
 			try {
@@ -349,6 +350,8 @@ export function wrapFetchForRequestCompression(
 			if (suspect === "proxy" && encodingUnrelatedRefusals.has(refusal)) return response;
 
 			await response.body?.cancel().catch(() => {});
+			// Even a locally fitting plain fallback can hit a tighter remote limit.
+			if (budget) (budget.rejectedEncodings ??= new Set()).add(key);
 			// A fitting alternate encoding can rescue a body that cannot be resent plain.
 			if (budget && originalBytes > REQUEST_BODY_LIMIT) {
 				rejected ??= { encoding, status: response.status };

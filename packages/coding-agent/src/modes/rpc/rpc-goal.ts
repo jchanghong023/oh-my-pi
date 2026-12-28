@@ -715,7 +715,10 @@ export class RpcGoalController {
 			return;
 		}
 		this.#session.setGoalModeState({ enabled: context.mode === "goal", mode: "active", goal });
-		const restored = await runtime.onThreadResumed({ preserveActiveGoal: options?.preserveActiveGoal });
+		const restored = await runtime.onThreadResumed({
+			preserveActiveGoal: options?.preserveActiveGoal,
+			reviewRequestedFor: context.modeData?.reviewRequestedFor,
+		});
 		if (!restored?.goal) return;
 		const enabledTools = this.#session.getEnabledToolNames();
 		this.#goalToolAddedByMode = !enabledTools.includes("goal");

@@ -16,6 +16,7 @@ interface ChatMessage {
 
 interface ChatRequest {
 	model: string;
+	tool_choice?: unknown;
 	messages: ChatMessage[];
 	tools?: Array<{ function: { name: string } }>;
 }

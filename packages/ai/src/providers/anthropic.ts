@@ -2820,6 +2820,8 @@ const streamAnthropicOnce = (
 					break;
 				} catch (streamError) {
 					capture?.discard();
+					// The bounded caller must fit a new projection before this request can be replayed.
+					if (options?.requestBudget?.rejected) throw streamError;
 					const localAbortReason = activeAbortTracker.getLocalAbortReason();
 					if (transport) {
 						throw AIError.status(streamError) !== undefined ? streamError : (localAbortReason ?? streamError);

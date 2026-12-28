@@ -880,6 +880,7 @@ const POST_PROMPT_DRAIN_TIMEOUT_MS = 5_000;
  * before the turn that delivers them starts, so a burst arriving together takes one turn.
  */
 const IDLE_DELIVERY_WINDOW_MS = 1_000;
+const TASK_GOAL_EXCLUDED_TOOLS = ["ask"] as const;
 const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
 /**
  * How long the first turn waits for deferred UI/RPC MCP startup (the sdk's startup barrier
@@ -1646,6 +1647,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#taskGoalPauseEpoch = 0;
 	/** Submission epoch per user message; absent means initiated after the last pause. */
 	readonly #taskGoalInputEpoch = new WeakMap<AgentMessage, number>();
+	/** A live steer can appear again in a request but may only resume the goal on its first delivery. */
+	readonly #taskGoalDeliveredInputs = new WeakSet<AgentMessage>();
 	/** A delivered set keeps its identity even after replacement, so it never enters persisted history. */
 	readonly #taskGoalSetVersions = new WeakMap<AgentMessage, string>();
 	/** Non-turn asides never lift a manual pause. */
@@ -3804,6 +3807,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#agentKind = config.agentKind ?? "main";
 		if (this.#agentKind === "main") {
 			this.agent.setOnInputMessagesDispatched(messages => this.#onInputMessagesDispatched(messages));
+			this.agent.setRequestToolExclusions(inputs => {
+				const phase = this.#taskGoal?.state?.phase;
+				if (phase === undefined || phase === "complete") return undefined;
+				if (phase !== "paused") return TASK_GOAL_EXCLUDED_TOOLS;
+				// The roster is captured before the provider's recall checkpoint. Preview
+				// the mask here, but lift the pause only when the input is dispatched.
+				if (
+					this.#taskGoalEnabled &&
+					(this.#taskGoalFinalReply !== false || this.#activeAgentPromptGeneration === this.#promptGeneration) &&
+					inputs.some(
+						message =>
+							this.#isTaskGoalUserInput(message) &&
+							!this.#taskGoalDeliveredInputs.has(message) &&
+							(this.#taskGoalInputEpoch.get(message) ?? this.#taskGoalPauseEpoch) >= this.#taskGoalPauseEpoch,
+					)
+				) {
+					return TASK_GOAL_EXCLUDED_TOOLS;
+				}
+				return undefined;
+			});
 		}
 		// A subagent's streamed text reaches no output sink until the run settles
 		// (the parent sees only the yield), so a failed turn's partial prose is
@@ -3893,11 +3916,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return this.#emitSessionEvent({ type: "goal_updated", goal: event.goal, state: event.state });
 				}
 			},
-			persist: (mode, state) => {
+			persist: (mode, state, reviewRequestedFor) => {
 				if (mode === "none") {
 					this.sessionManager.appendModeChange("none");
 				} else if (state) {
-					this.sessionManager.appendModeChange(mode, { goal: state.goal });
+					this.sessionManager.appendModeChange(mode, {
+						goal: state.goal,
+						...(reviewRequestedFor === state.goal.id && { reviewRequestedFor }),
+					});
 				}
 			},
 			sendHiddenMessage: async message => {
@@ -6014,6 +6040,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#onInputMessagesDispatched(messages: readonly AgentMessage[]): void {
+		if (this.#taskGoalEnabled && this.#taskGoal?.state) {
+			for (const message of messages) {
+				if (!this.#isTaskGoalUserInput(message)) continue;
+				// The next request can fold in a steer already acknowledged live.
+				// Drop the preceding reply there too, but never lift the pause twice.
+				if (typeof this.#taskGoalFinalReply === "string") this.#taskGoalFinalReply = null;
+				if (this.#taskGoalDeliveredInputs.has(message)) continue;
+				this.#taskGoalDeliveredInputs.add(message);
+				const epoch = this.#taskGoalInputEpoch.get(message);
+				if (epoch !== undefined && epoch < this.#taskGoalPauseEpoch) continue;
+				this.#noteTaskGoalUserTurn();
+			}
+		}
 		if (this.#reportOnlyPrompt || process.env.OMP_OFFLINE !== undefined) return;
 		let report = false;
 		for (const message of messages) {
@@ -6070,10 +6109,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			!(event.message.role === "user" && (event.message.synthetic || event.message.attribution === "agent"))
 		) {
 			resumeComputerUseForOwner(this.#eval.getKernelOwnerId());
-			this.#noteTaskGoalUserMessage(event.message);
-		} else if (event.type === "message_start" && event.message.role === "developer" && event.message.userInitiated) {
-			// The shortcut's hidden directive is not a visible user message.
-			this.#noteTaskGoalUserTurn();
 		}
 		if (event.type === "tool_execution_end" && this.#isTerminalYieldToolResult(event)) {
 			const alreadyTerminated = this.#synchronouslyTerminatedYieldToolCallIds.delete(event.toolCallId);
@@ -8509,25 +8544,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Track this user message's submission epoch (or exclude one that never lifts a pause). */
 	#markTaskGoalInput(message: AgentMessage, setVersion?: string, pauseEpoch = this.#taskGoalPauseEpoch): void {
-		if (!isUserAuthoredMessage(message) || (message.role === "user" && message.attribution === "agent")) return;
+		if (!this.#isTaskGoalUserInput(message)) return;
 		if (setVersion !== undefined) this.#taskGoalSetVersions.set(message, setVersion);
 		else this.#taskGoalInputEpoch.set(message, pauseEpoch);
 	}
 
-	/** A genuine user-authored message reached the transcript. */
-	#noteTaskGoalUserMessage(message: AgentMessage): void {
-		if (
-			this.#scheduledPromptMessages.has(message) ||
-			this.#taskGoalSetVersions.has(message) ||
-			this.#taskGoalNonResumeMessages.has(message)
-		) {
-			return;
-		}
-		if (typeof this.#taskGoalFinalReply === "string") this.#taskGoalFinalReply = null;
-		const epoch = this.#taskGoalInputEpoch.get(message);
-		if (epoch !== undefined && epoch < this.#taskGoalPauseEpoch) return;
-		this.#taskGoalInputEpoch.delete(message);
-		this.#noteTaskGoalUserTurn();
+	#isTaskGoalUserInput(message: AgentMessage): boolean {
+		const userAuthored =
+			message.role === "developer"
+				? message.userInitiated === true // The manual shortcut uses a hidden directive.
+				: isUserAuthoredMessage(message) &&
+					!(message.role === "user" && (message.synthetic || message.attribution === "agent"));
+		return (
+			userAuthored &&
+			!this.#scheduledPromptMessages.has(message) &&
+			!this.#taskGoalSetVersions.has(message) &&
+			!this.#taskGoalNonResumeMessages.has(message)
+		);
 	}
 
 	/** A user-directed turn, unlike a background wake, lifts a manual pause. */

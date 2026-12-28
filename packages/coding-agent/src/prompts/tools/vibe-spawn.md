@@ -16,4 +16,9 @@ Only the designated independent acceptance session may run tests or acceptance c
 
 Returns session id immediately. On worker completion, turn result—activity trace + worker response—delivered automatically. Do not wait unless blocked; direct other sessions.
 
-Session persists after turn; remembers whole conversation. Same-workstream follow-up: `vibe_send`; NEVER spawn second session.
+Session persists after turn; remembers whole conversation.
+{% if team %}
+Follow-up to the same assignment: `vibe_send`; NEVER spawn a duplicate. Independent investigation or reinforcement: `vibe_spawn`, even toward the same goal; leave existing assignments intact.
+{% else %}
+Same-workstream follow-up: `vibe_send`; NEVER spawn second session.
+{% endif %}

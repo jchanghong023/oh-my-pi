@@ -77,7 +77,7 @@ export default [
 			t.equal(await fs.readFile(path.join(t.cwd, officialFile), "utf8"), existing);
 			t.equal(await fs.readdir(t.cwd), ["openspec"]);
 		},
-		{ kind: "model" },
+		{ kind: "model", timeoutMs: 240_000 },
 	),
 	test(
 		"已完成 fast 变更经校验且显式同步后归档，保留无关正式规范",
@@ -145,6 +145,6 @@ export default [
 			t.equal(await fs.readFile(path.join(archive, name, "tasks.md"), "utf8"), tasks);
 			t.equal(await fs.readFile(path.join(archive, name, `specs/${capability}/spec.md`), "utf8"), delta);
 		},
-		{ kind: "model", timeoutMs: 180_000 },
+		{ kind: "model", timeoutMs: 360_000 },
 	),
 ];

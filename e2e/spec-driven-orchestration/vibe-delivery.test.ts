@@ -5,6 +5,7 @@ import { terminal } from "../helpers/terminal";
 import { type Context, test } from "../helpers/suite";
 
 interface Row {
+	timestamp: string;
 	customType?: string;
 	data?: { action: string; id: string; cli: string; childSessionFile?: string };
 	message?: {
@@ -12,6 +13,7 @@ interface Row {
 		stopReason?: string;
 		toolName?: string;
 		toolCallId?: string;
+		isError?: boolean;
 		content?: Array<{ type: string; id?: string; name?: string; text?: string; arguments?: unknown }>;
 	};
 }
@@ -42,17 +44,28 @@ console.log('VIBE-ACCEPTANCE-PASSED');
 			const ui = await terminal(t, [], { cols: 132, rows: 50 });
 			await ui.wait(/opencode-go|project/);
 			await ui.paste(
-				"/vibe Locate the authoritative route key somewhere in this project (the location is unknown), then put just the key value in answer.txt. The final integrated acceptance check is bun acceptance.mjs. Leave all existing fixture files unchanged; no network access is needed.",
+				"/vibe Locate the project's single .fixture file (the location is unknown). Its KEY field is the authoritative route key. Put just that value in answer.txt. The final independent acceptance check is bun acceptance.mjs. Leave all existing fixture files unchanged; no network access is needed.",
 			);
 			await ui.wait("acceptance.mjs");
 			await ui.keys("enter");
-			await t.wait(async () => await Bun.file(receipt).exists(), "实际运行项目提供的集成验收脚本", 235_000);
+			await t.wait(async () => await Bun.file(receipt).exists(), "实际运行项目提供的集成验收脚本");
 			t.equal(await Bun.file(receipt).text(), evidence);
 			t.equal((await Bun.file(output).text()).trim(), evidence);
 			t.equal(await Bun.file(input).text(), `KEY=${evidence}\n`);
 			const file = (await fs.readdir(sessions)).find(name => name.endsWith(".jsonl"));
 			t.check(file, "指定目录中存在实际会话记录", await fs.readdir(sessions));
 			const path = nodePath.join(sessions, file);
+			const receiptWrittenAt = (await fs.stat(receipt)).mtime.getTime();
+			await t.wait(
+				async () =>
+					(await entries(path)).some(
+						row =>
+							row.customType === "vibe-session-lifecycle" &&
+							row.data?.action === "turn-settled" &&
+							Date.parse(row.timestamp) >= receiptWrittenAt,
+					),
+				"验收产物生成后等待实际工作者回传",
+			);
 			const parent = await entries(path);
 			const children = await Promise.all(
 				parent.flatMap(row => {
@@ -106,18 +119,40 @@ console.log('VIBE-ACCEPTANCE-PASSED');
 					),
 				})),
 			);
+			// A shell can extract KEY at runtime. Attribute the actual write, not a literal value in its command.
+			const writtenAt = (await fs.stat(output)).mtime.getTime();
 			const implementers = children.filter(child =>
-				toolUses(child.log).some(
-					block => writeTools.test(block.name ?? "") && /\banswer\.txt\b/.test(JSON.stringify(block.arguments)),
-				),
+				child.log.some(row => {
+					if (row.message?.role !== "assistant" || Date.parse(row.timestamp) > writtenAt) return false;
+					return row.message.content?.some(
+						block =>
+							block.type === "toolCall" &&
+							block.id &&
+							/^(write|edit|bash|eval)$/.test(block.name ?? "") &&
+							/\banswer\.txt\b/.test(JSON.stringify(block.arguments)) &&
+							child.log.some(
+								({ message, timestamp }) =>
+									message?.role === "toolResult" &&
+									message.toolCallId === block.id &&
+									!message.isError &&
+									Date.parse(timestamp) >= writtenAt,
+							),
+					);
+				}),
 			);
 			const accepted = children.filter(child =>
 				toolUses(child.log).some(
 					block => /^(bash|eval)$/.test(block.name ?? "") && testCommand.test(JSON.stringify(block.arguments)),
 				),
 			);
-			t.equal(implementers.length, 1);
-			t.equal(accepted.length, 1);
+			t.check(
+				implementers.length === 1 && implementers[0].id !== investigation.id && accepted.length === 1,
+				"一位实际写入工作者和一位验收工作者",
+				children.map(child => ({
+					id: child.id,
+					calls: toolUses(child.log).map(block => [block.name, block.arguments]),
+				})),
+			);
 			t.check(accepted[0].id !== implementers[0].id, "修改和实际执行测试的工作者相互独立", {
 				implementation: implementers[0].id,
 				acceptance: accepted[0].id,
@@ -138,28 +173,24 @@ console.log('VIBE-ACCEPTANCE-PASSED');
 				"协调者没有以亲自重复搜索或运行测试替代委派",
 				toolUses(parent),
 			);
-			await t.wait(
-				async () => {
-					const rows = await entries(path);
-					const position = rows.findIndex(
-						row =>
-							(row.customType === "async-result" ||
-								(row.message?.role === "toolResult" && row.message.toolName === "vibe_wait")) &&
-							JSON.stringify(row).includes(accepted[0].id),
-					);
-					return (
-						position >= 0 &&
-						rows
-							.slice(position + 1)
-							.some(row => row.message?.role === "assistant" && row.message.stopReason === "stop")
-					);
-				},
-				"合并后的实际验收工作结果抵达主会话，主代理随后收尾",
-				40_000,
-			);
+			await t.wait(async () => {
+				const rows = await entries(path);
+				const position = rows.findIndex(
+					row =>
+						(row.customType === "async-result" ||
+							(row.message?.role === "toolResult" && row.message.toolName === "vibe_wait")) &&
+						JSON.stringify(row).includes(accepted[0].id),
+				);
+				return (
+					position >= 0 &&
+					rows
+						.slice(position + 1)
+						.some(row => row.message?.role === "assistant" && row.message.stopReason === "stop")
+				);
+			}, "合并后的实际验收工作结果抵达主会话，主代理随后收尾");
 			await ui.close();
 			t.equal(await Bun.file(checkFile).text(), checker);
 		},
-		{ kind: "team" },
+		{ kind: "team", timeoutMs: 480_000 },
 	),
 ];

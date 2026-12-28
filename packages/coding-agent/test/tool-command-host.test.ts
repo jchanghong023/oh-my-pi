@@ -233,6 +233,28 @@ describe("toolCommandNames", () => {
 });
 
 describe("createToolCommandHandler", () => {
+	it("does not dispatch an active checklist after it is disabled or replaced by an extension", async () => {
+		const executed: unknown[] = [];
+		const session = commandSession([fakeTool(executed, { name: "todo" })]);
+		const state = session.toolCommands!;
+		state.mountedNames.clear();
+		const builtins = new Set(["todo"]);
+		let enabled = true;
+		session.toolCommands = { ...state, builtInNames: builtins, isActive: name => enabled && name === "todo" };
+		const run = createToolCommandHandler({ session, toolCallId: "call" });
+		const call = request("todo", ["--flag", "item"]);
+		expect(toolCommandNames(session)).toContain("todo");
+		expect((await run(call)).exitCode).toBe(0);
+		enabled = false;
+		expect(toolCommandNames(session)).not.toContain("todo");
+		expect((await run(call)).exitCode).toBe(1);
+		enabled = true;
+		builtins.clear();
+		expect(toolCommandNames(session)).not.toContain("todo");
+		expect((await run(call)).exitCode).toBe(1);
+		expect(executed).toEqual([{ flag: "item" }]);
+	});
+
 	it("writes a tool's text to stdout with exit 0", async () => {
 		const executed: unknown[] = [];
 		const handler = createToolCommandHandler({ session: commandSession([fakeTool(executed)]), toolCallId: "call" });

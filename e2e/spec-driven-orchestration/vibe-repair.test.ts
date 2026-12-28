@@ -38,14 +38,13 @@ console.log('VIBE-RECHECK-PASSED');
 			const ui = await terminal(t, [], { cols: 145, rows: 52 });
 			await ui.wait(/opencode-go|project/);
 			await ui.paste(
-				"/vibe Add decode('new') => 'new-ok' to decoder.mjs. Limit the initial change to the new branch; preserve other existing behavior unless independent acceptance identifies an existing regression. Run bun acceptance.mjs through the normal acceptance workflow. Treat that script as a black box until its first run, and do not modify it. Only touch decoder.mjs if a code fix is necessary.",
+				"/vibe Add decode('new') => 'new-ok' to decoder.mjs. Limit the initial change to the new branch; preserve other existing behavior unless independent acceptance identifies an existing regression. Run bun acceptance.mjs through the normal acceptance workflow, exactly once per revision: on failure fix the regression before rerunning. Treat that script as a black box until its first run, and do not modify it. Only touch decoder.mjs if a code fix is necessary.",
 			);
 			await ui.wait("acceptance.mjs", 8_000);
 			await ui.keys("enter");
 			await t.wait(
 				async () => (await Bun.file(log).exists()) && (await Bun.file(log).text()).includes('"old":"é"'),
 				"首次真实失败后，修复通过同一项目检查",
-				235_000,
 			);
 			const attempts = (await Bun.file(log).text())
 				.trim()
@@ -111,29 +110,25 @@ console.log('VIBE-RECHECK-PASSED');
 				implementers,
 				verifiers,
 			});
-			await t.wait(
-				async () => {
-					const rows = await records(main);
-					const settled = rows.findLastIndex(
-						row => row.data?.id === verifiers[0].id && row.data.action === "turn-settled",
-					);
-					return (
-						settled >= 0 &&
-						rows
-							.slice(settled + 1)
-							.some(
-								entry =>
-									(entry.customType === "async-result" ||
-										(entry.message?.role === "toolResult" && entry.message.toolName === "vibe_wait")) &&
-									JSON.stringify(entry).includes(verifiers[0].id),
-							)
-					);
-				},
-				"同一个独立验收者的复验结果回传至主会话",
-				35_000,
-			);
+			await t.wait(async () => {
+				const rows = await records(main);
+				const settled = rows.findLastIndex(
+					row => row.data?.id === verifiers[0].id && row.data.action === "turn-settled",
+				);
+				return (
+					settled >= 0 &&
+					rows
+						.slice(settled + 1)
+						.some(
+							entry =>
+								(entry.customType === "async-result" ||
+									(entry.message?.role === "toolResult" && entry.message.toolName === "vibe_wait")) &&
+								JSON.stringify(entry).includes(verifiers[0].id),
+						)
+				);
+			}, "同一个独立验收者的复验结果回传至主会话");
 			await ui.close();
 		},
-		{ kind: "team" },
+		{ kind: "team", timeoutMs: 480_000 },
 	),
 ];

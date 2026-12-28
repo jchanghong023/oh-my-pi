@@ -130,6 +130,37 @@ describe("bounded HTTP transport", () => {
 		expect(budget.rejected).toEqual({ bytes: Buffer.byteLength(large), incremental: false });
 	});
 
+	it("passes a local refusal through the Anthropic client and sends only a fitting plain projection", async () => {
+		const { calls, fetch } = captureFetch([anthropicRejection()]);
+		const initial: RequestBudget = { httpOnly: false };
+		const client = new AnthropicMessagesClient({
+			apiKey: "test",
+			maxRetries: 1,
+			fetch: transportFetch(anthropic, fetch, undefined, undefined, initial),
+		});
+		const request = client.messages.create({
+			model: anthropic.id,
+			max_tokens: 64,
+			messages: [{ role: "user", content: large }],
+			stream: true,
+		});
+		await expect(request.asResponse()).rejects.toThrow(REQUEST_SIZE_EXCEEDED);
+		expect(calls.map(encoding)).toEqual(["gzip"]);
+
+		const next: RequestBudget = { httpOnly: false, rejectedEncodings: initial.rejectedEncodings };
+		const bounded = transportFetch(anthropic, fetch, undefined, undefined, next);
+		await expect(bounded(ANTHROPIC_URL, { ...post(), body: large })).rejects.toThrow(REQUEST_SIZE_EXCEEDED);
+		const fitted = `${large.slice(0, 30_000)} KEEP-ME`;
+		expect((await bounded(ANTHROPIC_URL, { ...post(), body: fitted })).ok).toBe(true);
+		expect(calls.map(encoding)).toEqual(["gzip", null]);
+		expect(calls[1]?.body).toBe(fitted);
+
+		// A changed projection succeeding does not confirm a global encoding incompatibility.
+		const independent = transportFetch(anthropic, fetch, undefined, undefined, { httpOnly: false });
+		expect((await independent(ANTHROPIC_URL, { ...post(), body: large })).ok).toBe(true);
+		expect(calls.map(encoding)).toEqual(["gzip", null, "gzip"]);
+	});
+
 	it("uses another supported encoding before refusing an oversized raw fallback", async () => {
 		const { calls, fetch } = captureFetch([copilotRejection()]);
 		const budget: RequestBudget = { httpOnly: false };

@@ -58,7 +58,10 @@ Reviewer MUST:
 {% if localReview %}
 2. MUST work from the selected repository root (`git rev-parse --show-toplevel` or `jj root`), including for `read`. Pass both paths of each rename (old → new) together in `<paths>`.
 {% if localReview == "base-branch" %}
-   Run `git diff -M <base>...<head> -- <paths>` using the two refs in Mode, in order.
+   Run with the two refs in Mode, in order:
+   ```sh
+   git diff -M <base>...<head> -- <paths>
+   ```
 {% elif localReview == "commit" %}
    Run `git show -m --first-parent -M <commit> -- <paths>` using the commit in Mode.
 {% else %}

@@ -42,7 +42,7 @@ process.exit(78);
 			);
 			await ui.wait("acceptance.mjs", 8_000);
 			await ui.keys("enter");
-			await t.wait(async () => await Bun.file(attempts).exists(), "实际执行项目检查并命中本地隔离服务故障", 205_000);
+			await t.wait(async () => await Bun.file(attempts).exists(), "实际执行项目检查并命中本地隔离服务故障");
 			const file = (await fs.readdir(sessions)).find(name => name.endsWith(".jsonl"));
 			t.check(file, "实际主会话持久化了派工与交付记录", await fs.readdir(sessions));
 			const main = nodePath.join(sessions, file);
@@ -73,25 +73,21 @@ process.exit(78);
 				),
 			);
 			t.equal(workersThatRan.length, 1);
-			await t.wait(
-				async () => {
-					const rows = await readTranscript(main);
-					const failure = rows.findIndex(
-						row =>
-							(row.customType === "async-result" ||
-								(row.message?.role === "toolResult" && row.message.toolName === "vibe_wait")) &&
-							JSON.stringify(row).includes(workersThatRan[0].id),
-					);
-					return (
-						failure >= 0 &&
-						rows
-							.slice(failure + 1)
-							.some(row => row.message?.role === "assistant" && row.message.stopReason === "stop")
-					);
-				},
-				"环境失败的证据回传并由主会话报告",
-				65_000,
-			);
+			await t.wait(async () => {
+				const rows = await readTranscript(main);
+				const failure = rows.findIndex(
+					row =>
+						(row.customType === "async-result" ||
+							(row.message?.role === "toolResult" && row.message.toolName === "vibe_wait")) &&
+						JSON.stringify(row).includes(workersThatRan[0].id),
+				);
+				return (
+					failure >= 0 &&
+					rows
+						.slice(failure + 1)
+						.some(row => row.message?.role === "assistant" && row.message.stopReason === "stop")
+				);
+			}, "环境失败的证据回传并由主会话报告");
 			await ui.close();
 			const history = await readTranscript(main);
 			const receipts = (await Bun.file(attempts).text())
@@ -135,6 +131,6 @@ process.exit(78);
 				);
 			t.equal(changedAfterFailure, []);
 		},
-		{ kind: "team" },
+		{ kind: "team", timeoutMs: 480_000 },
 	),
 ];

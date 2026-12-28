@@ -175,7 +175,6 @@ export async function prepareModel(t: Context, bundledSkills = false): Promise<s
 			"opencode",
 			"omp-managed",
 			"skillshare",
-			"bundled-jch",
 		);
 	}
 	const modelRoles = Object.fromEntries(
@@ -247,6 +246,8 @@ export async function prepareModel(t: Context, bundledSkills = false): Promise<s
 			"async.printWake": true,
 			"launch.enabled": false,
 			...(bundledSkills && {
+				skillful: true,
+				"skills.manualSkills": [],
 				"skills.enabled": true,
 				"skills.enableSkillCommands": true,
 				"skills.customDirectories": [],

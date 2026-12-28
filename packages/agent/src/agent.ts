@@ -556,6 +556,7 @@ export class Agent {
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
 	#onModelCallDispatch?: () => void;
 	#onInputMessagesDispatched?: (messages: readonly AgentMessage[]) => void;
+	#getRequestToolExclusions?: (inputs: readonly AgentMessage[]) => readonly string[] | undefined;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
@@ -1731,6 +1732,13 @@ export class Agent {
 		this.#onInputMessagesDispatched = fn;
 	}
 
+	/** Preview tool exclusions for a request's pending inputs without committing their delivery. */
+	setRequestToolExclusions(
+		fn: ((inputs: readonly AgentMessage[]) => readonly string[] | undefined) | undefined,
+	): void {
+		this.#getRequestToolExclusions = fn;
+	}
+
 	/**
 	 * Install or replace the host pre-model-call gate; pass `undefined` to
 	 * remove it. Gates are sampled when a run starts: installing the first
@@ -2538,12 +2546,12 @@ export class Agent {
 		};
 
 		let claimedToolChoice: ToolChoice | undefined;
-		const getToolChoice = (): ToolChoiceDirective | undefined => {
+		const getToolChoice = (tools = this.#state.tools): ToolChoiceDirective | undefined => {
 			claimedToolChoice = undefined;
 			const deferred = this.#deferredToolChoice;
 			if (deferred !== undefined) {
 				this.#deferredToolChoice = undefined;
-				const active = refreshToolChoiceForActiveTools(deferred, this.#state.tools);
+				const active = refreshToolChoiceForActiveTools(deferred, tools);
 				if (active !== undefined) {
 					claimedToolChoice = deferred;
 					return active;
@@ -2554,13 +2562,14 @@ export class Agent {
 			const queued = this.#getToolChoice?.();
 			if (queued !== undefined) {
 				if (isSoftToolRequirement(queued)) {
-					return (this.#state.tools ?? []).some(tool => tool.name === queued.toolName) ? queued : undefined;
+					return tools.some(tool => tool.name === queued.toolName) ? queued : undefined;
 				}
-				const active = refreshToolChoiceForActiveTools(queued, this.#state.tools);
+				const active = refreshToolChoiceForActiveTools(queued, tools);
 				if (active !== undefined) claimedToolChoice = queued;
+				else this.#onToolChoiceUnavailable?.();
 				return active;
 			}
-			return refreshToolChoiceForActiveTools(options?.toolChoice, this.#state.tools);
+			return refreshToolChoiceForActiveTools(options?.toolChoice, tools);
 		};
 
 		let requestModel: Model | undefined;
@@ -2597,6 +2606,7 @@ export class Agent {
 			onSseEvent: this.#onSseEvent,
 			getApiKey: this.getApiKey,
 			getToolContext: this.#getToolContext,
+			getRequestToolExclusions: this.#getRequestToolExclusions,
 			syncContextBeforeModelCall: async (context, signal) => {
 				await this.#runBeforeModelCallHooks(signal, context);
 				if (this.#listeners.size > 0) {

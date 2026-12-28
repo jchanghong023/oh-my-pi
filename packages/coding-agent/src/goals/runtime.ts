@@ -11,7 +11,7 @@ export interface GoalRuntimeHost {
 	setState(state: GoalModeState | undefined): void;
 	getCurrentUsage(): GoalTokenUsage;
 	emit(event: GoalRuntimeEvent): void | Promise<void>;
-	persist(mode: "goal" | "goal_paused" | "none", state?: GoalModeState): void;
+	persist(mode: "goal" | "goal_paused" | "none", state?: GoalModeState, reviewRequestedFor?: string): void;
 	sendHiddenMessage(message: {
 		customType: string;
 		content: string;
@@ -128,6 +128,8 @@ export class GoalRuntime {
 	#turnSnapshot: GoalTurnSnapshot | undefined;
 	#wallClock: GoalWallClockSnapshot;
 	#budgetReportedFor: string | undefined;
+	#reviewRequestedFor: string | undefined;
+	#reviewTurnId: string | undefined;
 	#accountingTail: Promise<void> = Promise.resolve();
 
 	constructor(host: GoalRuntimeHost) {
@@ -180,7 +182,7 @@ export class GoalRuntime {
 	): Promise<void> {
 		this.#host.setState(state ? cloneState(state) : undefined);
 		if (options?.persist) {
-			this.#host.persist(options.persist, state);
+			this.#host.persist(options.persist, state, this.#reviewRequestedFor);
 		}
 		if (options?.emit !== false) {
 			await this.#host.emit({ type: "goal_updated", goal: state ? cloneGoal(state.goal) : null, state });
@@ -272,9 +274,14 @@ export class GoalRuntime {
 		});
 	}
 
-	async onThreadResumed(options?: { preserveActiveGoal?: boolean }): Promise<GoalModeState | undefined> {
+	async onThreadResumed(options?: {
+		preserveActiveGoal?: boolean;
+		reviewRequestedFor?: unknown;
+	}): Promise<GoalModeState | undefined> {
 		const state = this.#getStateClone();
 		if (!state) return undefined;
+		this.#reviewRequestedFor = options?.reviewRequestedFor === state.goal.id ? state.goal.id : undefined;
+		this.#reviewTurnId = undefined;
 		if (options?.preserveActiveGoal && state.enabled && state.goal.status === "active") {
 			this.#markActiveAccounting(state.goal, true);
 			await this.#commitState(state, { emit: true });
@@ -558,6 +565,7 @@ export class GoalRuntime {
 		});
 	}
 
+	/** An active result requests self-review; only a later model turn can finish that goal. */
 	async completeGoalFromTool(): Promise<Goal> {
 		return await this.#withAccounting(async () => {
 			await this.#flushUsageLocked("suppressed");
@@ -570,6 +578,17 @@ export class GoalRuntime {
 			}
 			if (state.goal.status === "dropped") {
 				throw new Error("cannot complete a dropped goal");
+			}
+			if (state.goal.origin === "goal-autopilot") {
+				if (state.goal.status !== "active") throw new Error(`Cannot complete a ${state.goal.status} goal.`);
+				if (this.#reviewRequestedFor !== state.goal.id) {
+					this.#reviewRequestedFor = state.goal.id;
+					this.#reviewTurnId = this.#turnSnapshot?.turnId;
+					this.#host.persist("goal", state, this.#reviewRequestedFor);
+					return state.goal;
+				}
+				// Calls emitted together cannot have seen each other's results.
+				if (this.#reviewTurnId && this.#reviewTurnId === this.#turnSnapshot?.turnId) return state.goal;
 			}
 			state.enabled = false;
 			state.goal.status = "complete";

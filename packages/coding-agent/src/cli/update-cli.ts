@@ -30,6 +30,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { acquireFileLock, type FileLockHandle, tryAcquireFileLock } from "@oh-my-pi/pi-utils/file-lock";
+import { createDiagnosticRedactor } from "@oh-my-pi/pi-utils/logger/redact";
 import { interceptSigint } from "@oh-my-pi/pi-utils/postmortem";
 import { windowsSystemProgram } from "@oh-my-pi/pi-utils/windows-system-program";
 import { $ } from "bun";
@@ -1195,20 +1196,25 @@ function formatVerificationFailure(result: InstalledVersionVerification, expecte
 	return `could not verify updated version${result.path ? ` at ${result.path}` : ""}`;
 }
 
+function warnRelaySyncFailure(launcher: string, error: string, exitCode?: number): void {
+	const message = "Browser Relay sync after update failed";
+	const status = exitCode === undefined ? "" : ` (exit ${exitCode})`;
+	const detail = createDiagnosticRedactor()(error).trim();
+	// The standalone updater may run before file logging is initialized.
+	console.warn(chalk.yellow(`Warning: ${message}${status}${detail ? `\n${detail}` : ""}`));
+	logger.warn(message, { launcher, exitCode, error: detail });
+}
+
 /** Publish extension assets from a verified launcher, not from the process that updated it. */
 export async function syncRelayAfterVerifiedUpdate(launcher: string | undefined): Promise<void> {
 	if (!launcher) return;
 	try {
 		const result = await $`${launcher} browser-relay sync`.quiet().nothrow();
 		if (result.exitCode !== 0) {
-			logger.warn("browser relay sync after update failed", {
-				launcher,
-				exitCode: result.exitCode,
-				error: result.stderr.toString().trim(),
-			});
+			warnRelaySyncFailure(launcher, result.stderr.toString(), result.exitCode);
 		}
 	} catch (error) {
-		logger.warn("browser relay sync after update failed", { launcher, error: String(error) });
+		warnRelaySyncFailure(launcher, String(error));
 	}
 }
 

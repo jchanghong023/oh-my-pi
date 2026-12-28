@@ -635,6 +635,8 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		await expectAsk(false);
 		const goalTool = session.agent.state.tools.find(tool => tool.name === "goal");
 		if (!goalTool) throw new Error("Expected goal tool to be active");
+		await goalTool.execute("call-review", { op: "complete" });
+		await expectAsk(false);
 		await goalTool.execute("call-complete", { op: "complete" });
 		await expectAsk(true);
 		expect(session.getGoalModeState()?.goal.status).toBe("complete");
