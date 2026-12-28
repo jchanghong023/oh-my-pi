@@ -41,12 +41,8 @@ async function setupModels(temp: TempDir, url: URL, includeLocal = false): Promi
 }
 
 function spawnCli(temp: TempDir, ...args: string[]) {
-	return spawnCliWithEnv(temp, {}, "--no-tools", ...args);
-}
-
-function spawnCliWithEnv(temp: TempDir, env: Record<string, string>, ...args: string[]) {
 	const home = temp.join("home");
-	return Bun.spawn([process.execPath, cliEntry, "--no-title", "--no-lsp", "--no-extensions", ...args], {
+	return Bun.spawn([process.execPath, cliEntry, "--no-title", "--no-lsp", "--no-extensions", "--no-tools", ...args], {
 		cwd: temp.path(),
 		env: {
 			PATH: Bun.env.PATH,
@@ -55,7 +51,6 @@ function spawnCliWithEnv(temp: TempDir, env: Record<string, string>, ...args: st
 			TMPDIR: Bun.env.TMPDIR,
 			NO_COLOR: "1",
 			PI_TEST_RUNTIME: "1",
-			...env,
 		},
 		stdin: "pipe",
 		stdout: "pipe",
@@ -63,151 +58,7 @@ function spawnCliWithEnv(temp: TempDir, env: Record<string, string>, ...args: st
 	});
 }
 
-test("intranet authentication rejection fails without sending the turn to a fallback provider", async () => {
-	using tempDir = TempDir.createSync("@omp-company-auth-");
-	const requests: string[] = [];
-	using server = Bun.serve({
-		hostname: "127.0.0.1",
-		port: 0,
-		fetch(request) {
-			const pathname = new URL(request.url).pathname;
-			requests.push(pathname);
-			return Response.json(
-				{ type: "error", error: { type: "authentication_error", message: "Invalid company token" } },
-				{ status: 401 },
-			);
-		},
-	});
-	await setupModels(tempDir, server.url);
-	const claudeDir = tempDir.join("claude");
-	await Bun.write(
-		path.join(claudeDir, "settings.json"),
-		JSON.stringify({
-			env: { ANTHROPIC_BASE_URL: `${server.url.origin}/company`, ANTHROPIC_AUTH_TOKEN: "test-token" },
-		}),
-	);
-	await Bun.write(
-		tempDir.join("home", ".omp", "agent", "config.yml"),
-		JSON.stringify({
-			retry: { enabled: true, modelFallback: true, fallbackChains: { default: ["other/default-model"] } },
-			compaction: { enabled: false },
-		}),
-	);
-	const proc = spawnCliWithEnv(
-		tempDir,
-		{ CLAUDE_CONFIG_DIR: claudeDir, OMP_OFFLINE: "1" },
-		"--no-tools",
-		"--no-session",
-		"-p",
-		"Continue the task.",
-	);
-	try {
-		proc.stdin.end();
-		const [exitCode, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
-		expect(exitCode).toBe(1);
-		expect(stderr).toMatch(/401|authentication/i);
-		expect(requests).toEqual(["/company/v1/chat/completions"]);
-	} finally {
-		proc.kill();
-		await proc.exited;
-	}
-}, 30_000);
-
-test("intranet chat reuses Claude credentials and replays streamed reasoning with the tool result", async () => {
-	using temp = TempDir.createSync("omp-company-chat-");
-	const requests: { path: string; auth: string | null; body: Record<string, unknown> }[] = [];
-	using server = Bun.serve({
-		hostname: "127.0.0.1",
-		port: 0,
-		async fetch(request) {
-			requests.push({
-				path: new URL(request.url).pathname,
-				auth: request.headers.get("authorization"),
-				body: (await request.json()) as Record<string, unknown>,
-			});
-			const first = requests.length === 1;
-			const deltas = first
-				? [
-						{ role: "assistant", reasoning: "Check file." },
-						{
-							tool_calls: [
-								{ index: 0, id: "call_1", type: "function", function: { name: "read", arguments: '{"path":' } },
-							],
-						},
-						{ tool_calls: [{ index: 0, function: { arguments: '"sample.txt"}' } }] },
-					]
-				: [{ role: "assistant", content: "Read complete." }];
-			const choices = [
-				...deltas.map(delta => ({ index: 0, delta, finish_reason: null })),
-				{ index: 0, delta: {}, finish_reason: first ? "tool_calls" : "stop" },
-			];
-			const events = choices.map(choice => `data: ${JSON.stringify({ model: "dsv41", choices: [choice] })}`);
-			return new Response(`${events.join("\n\n")}\n\ndata: [DONE]\n\n`, {
-				headers: { "content-type": "text/event-stream" },
-			});
-		},
-	});
-	const claudeDir = temp.join("claude");
-	await Bun.write(temp.join("sample.txt"), "fixture-829");
-	await Bun.write(
-		path.join(claudeDir, "settings.json"),
-		JSON.stringify({
-			env: { ANTHROPIC_BASE_URL: `${server.url.origin}/company/v1/`, ANTHROPIC_AUTH_TOKEN: "fixture-token" },
-		}),
-	);
-	const proc = spawnCliWithEnv(
-		temp,
-		{ CLAUDE_CONFIG_DIR: claudeDir, OMP_OFFLINE: "1" },
-		"--tools",
-		"read",
-		"--no-session",
-		"-p",
-		"Read sample.txt.",
-	);
-	try {
-		proc.stdin.end();
-		const [code, stdout, stderr] = await Promise.all([
-			proc.exited,
-			new Response(proc.stdout).text(),
-			new Response(proc.stderr).text(),
-		]);
-		expect(code, stderr).toBe(0);
-		expect(stdout).toContain("Read complete.");
-		expect(requests).toHaveLength(2);
-		for (const request of requests) {
-			expect(request).toMatchObject({
-				path: "/company/v1/chat/completions",
-				auth: "Bearer fixture-token",
-				body: { model: "Deepseek-v4.1-Flash", reasoning_effort: "high", stream: true },
-			});
-			expect(request.body.thinking).toBeUndefined();
-		}
-		expect(requests[1].body.messages).toEqual(
-			expect.arrayContaining([
-				expect.objectContaining({ role: "assistant", reasoning: "Check file." }),
-				expect.objectContaining({
-					role: "tool",
-					tool_call_id: "call_1",
-					content: expect.stringContaining("fixture-829"),
-				}),
-			]),
-		);
-	} finally {
-		proc.kill();
-		await proc.exited;
-	}
-}, 30_000);
-
-type SavedVibeMode = "active" | "exited";
-
-async function writeTranscript(
-	file: string,
-	cwd: string,
-	id: string,
-	model: string,
-	withReply = false,
-	mode?: SavedVibeMode,
-): Promise<void> {
+async function writeTranscript(file: string, cwd: string, id: string, model: string, withReply = false): Promise<void> {
 	const timestamp = "2026-06-01T00:00:00.000Z";
 	const [provider, modelId] = model.split("/");
 	const user = { role: "user", content: "Remember ZEBRA-42.", timestamp: Date.parse(timestamp) };
@@ -235,18 +86,6 @@ async function writeTranscript(
 			timestamp: Date.parse(timestamp),
 		};
 		entries.push({ type: "message", id: "assistant", parentId: "user", timestamp, message: assistant });
-	}
-	if (mode) {
-		entries.push({
-			type: "mode_change",
-			id: "work-mode",
-			parentId: withReply ? "assistant" : "user",
-			timestamp,
-			mode: "vibe",
-		});
-	}
-	if (mode === "exited") {
-		entries.push({ type: "mode_change", id: "mode-exit", parentId: "work-mode", timestamp, mode: "none" });
 	}
 	await Bun.write(file, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
 }
@@ -320,39 +159,6 @@ describe("headless startup resume", () => {
 				}
 			} finally {
 				server.stop(true);
-			}
-		},
-		30_000,
-	);
-});
-
-describe("headless Vibe resume", () => {
-	test.each(["active", "exited"] as const)(
-		"still sends a prompt after resuming %s Vibe in print mode",
-		async mode => {
-			using temp = TempDir.createSync("@omp-work-mode-legacy-");
-			const requests: string[] = [];
-			using server = Bun.serve({
-				hostname: "127.0.0.1",
-				port: 0,
-				async fetch(request) {
-					requests.push(await request.text());
-					return Response.json({ error: { message: "Loopback provider" } }, { status: 400 });
-				},
-			});
-			await setupModels(temp, server.url, true);
-			const file = temp.join("saved.jsonl");
-			await writeTranscript(file, temp.path(), "saved", "local/renamed-model", true, mode);
-			const proc = spawnCliWithEnv(temp, {}, "--resume", file, "--print", "Continue.");
-			try {
-				proc.stdin.end();
-				await proc.exited;
-				expect(requests).toHaveLength(1);
-				expect(requests[0]).toContain("Remember ZEBRA-42.");
-				expect(requests[0]).toContain("Continue.");
-			} finally {
-				proc.kill();
-				await proc.exited;
 			}
 		},
 		30_000,

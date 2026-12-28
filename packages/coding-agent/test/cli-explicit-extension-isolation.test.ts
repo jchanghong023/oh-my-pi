@@ -79,35 +79,6 @@ test("trusted extension allowlists are canonical and cannot be expanded by retar
 
 const piTools = ["read", "bash", "edit", "write", "task", "wait", "eval"];
 
-test("rejects a trusted extension at the CLI entry before opening a --pi session", async () => {
-	const cli = path.join(import.meta.dir, "../src/cli.ts");
-	const extension = tempDir.join("must-not-load.ts");
-	const marker = tempDir.join("trusted-loaded");
-	await Bun.write(
-		extension,
-		`import { writeFileSync } from "node:fs";
-writeFileSync(${JSON.stringify(marker)}, "loaded");
-export default function () {}`,
-	);
-	const child = Bun.spawn([process.execPath, cli, "--pi", "-p", "inspect logs", "--trusted-extension", extension], {
-		cwd: tempDir.path(),
-		env: {
-			...process.env,
-			HOME: tempDir.path(),
-			USERPROFILE: tempDir.path(),
-			PI_CODING_AGENT_DIR: tempDir.join("agent"),
-			PI_TEST_RUNTIME: "1",
-		},
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	const [exit, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
-	expect(exit).toBe(2);
-	expect(stderr).toContain("--pi");
-	expect(stderr).toContain("--trusted-extension");
-	expect(await Bun.file(marker).exists()).toBe(false);
-});
-
 test("--pi keeps package rules and manual skills without executing extensions or exposing skill bodies to the model", async () => {
 	await using kit = new LeanSessionKit("cli-pi-package-", { keys: ["openai"] });
 	const cwd = kit.dir.join("project");

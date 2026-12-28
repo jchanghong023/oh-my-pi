@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import * as path from "node:path";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { resolveCliArgv } from "@oh-my-pi/pi-coding-agent/cli-commands";
 
@@ -83,28 +82,4 @@ describe("resolveCliArgv", () => {
 		}
 		expect(resolveCliArgv(["--plan", "acp"])).toEqual({ argv: ["launch", "--plan", "acp"] });
 	});
-});
-
-test.each([
-	[["--pi", "--max-context", "--", "update", "--check"], /--max-context requires a token limit/],
-	[["--print", "--mode", "json", "--max-context", "--", "update"], /--max-context requires a token limit/],
-	[["--pi", "--no-tools", "--", "--help"], /--pi fixes the tool surface/],
-	[["acp", "--welink=false"], /--welink does not accept a value/],
-] as const)("reports usage before executing for %j", async (input, diagnostic) => {
-	const cli = path.resolve(import.meta.dir, "../src/cli.ts");
-	const proc = Bun.spawn([process.execPath, cli, ...input], {
-		// Even if dispatch regresses, do not run an online update.
-		env: { ...process.env, OMP_OFFLINE: "1" },
-		stdin: "ignore",
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	const [stdout, stderr, code] = await Promise.all([
-		new Response(proc.stdout).text(),
-		new Response(proc.stderr).text(),
-		proc.exited,
-	]);
-	expect(code).toBe(2);
-	expect(stdout).toBe("");
-	expect(stderr).toMatch(diagnostic);
 });

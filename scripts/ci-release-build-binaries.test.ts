@@ -9,7 +9,6 @@ import { detectHostMusl, resolveLocalHostAddon } from "./host-detect";
 import { hasVersionStampSlot, stampNativeVersion } from "./stamp-native-version";
 
 const root = path.resolve(import.meta.dir, "..");
-const builder = "scripts/ci-release-build-binaries.ts";
 
 async function dryRun(args: string[], releaseTargets = "") {
 	const child = Bun.spawn([process.execPath, ...args, "--dry-run"], {
@@ -25,31 +24,6 @@ async function dryRun(args: string[], releaseTargets = "") {
 	return { exitCode, plans, stderr, stdout };
 }
 
-const matrix = [
-	["darwin-arm64", "bun-darwin-arm64", "omp-darwin-arm64", "darwin-arm64:default"],
-	["darwin-x64", "bun-darwin-x64", "omp-darwin-x64", "darwin-x64:baseline"],
-	["linux-x64", "bun-linux-x64-baseline", "omp-linux-x64", "linux-x64:baseline"],
-	["linux-arm64", "bun-linux-arm64", "omp-linux-arm64", "linux-arm64:default"],
-	["linux-musl-x64", "bun-linux-x64-baseline-musl", "omp-linux-musl-x64", "linux-x64:baseline"],
-	["linux-musl-arm64", "bun-linux-arm64-musl", "omp-linux-musl-arm64", "linux-arm64:default"],
-	["win32-x64", "bun-windows-x64-baseline", "omp-windows-x64.exe", "win32-x64:baseline"],
-	["win32-arm64", "bun-windows-arm64", "omp-windows-arm64.exe", "win32-arm64:default"],
-];
-
-it.each(matrix)("plans the GitHub matrix target %s from RELEASE_TARGETS", async (id, target, binary, native) => {
-	expect(await dryRun([builder], id)).toMatchObject({
-		exitCode: 0,
-		plans: [[target, `packages/coding-agent/binaries/${binary}`, native]],
-	});
-});
-
-it("plans the Metaharness ARM64 guest from the explicit target list", async () => {
-	expect(await dryRun([builder, "--targets", "linux-arm64"], "win32-x64")).toMatchObject({
-		exitCode: 0,
-		plans: [["bun-linux-arm64", "packages/coding-agent/binaries/omp-linux-arm64", "linux-arm64:default"]],
-	});
-});
-
 for (const [platform, target, binary, native] of [
 	["linux", "bun-linux-x64-baseline", "omp-linux-x64", "linux-x64:baseline"],
 	["win32", "bun-windows-x64", "omp-windows-x64.exe", "win32-x64:modern"],
@@ -63,48 +37,8 @@ for (const [platform, target, binary, native] of [
 	});
 }
 
-it("rejects an unsupported target instead of partially building the request", async () => {
-	const result = await dryRun([builder, "--targets=linux-arm64,freebsd-x64"]);
-	expect(result.exitCode).not.toBe(0);
-	expect(result.stderr).toContain("Unknown release target(s): freebsd-x64");
-	expect(result.plans).toEqual([]);
-});
-
-it("rejects an x64 variant override for an ARM64 target", async () => {
-	const result = await dryRun([builder, "--targets", "linux-arm64", "--x64-variant", "modern"]);
-	expect(result.exitCode).not.toBe(0);
-	expect(result.stderr).toContain("--x64-variant is not supported for linux-arm64");
-	expect(result.plans).toEqual([]);
-});
-
-it("lists every matrix target in an untargeted dry run", async () => {
-	expect(await dryRun([builder])).toMatchObject({
-		exitCode: 0,
-		plans: matrix.map(([, target, binary, native]) => [target, `packages/coding-agent/binaries/${binary}`, native]),
-	});
-});
-
-it.each([
-	["linux-x64", "linux-musl-x64"],
-	["linux-arm64", "linux-musl-arm64"],
-])("rejects %s and %s before planning either binary", async (gnu, musl) => {
-	const result = await dryRun([builder, "--targets", `${gnu},${musl}`]);
-	expect(result.exitCode).not.toBe(0);
-	expect(result.stderr).toContain(`Release targets ${gnu} and ${musl} share the same native addon filename`);
-	expect(result.plans).toEqual([]);
-});
-
-it("plans GNU and musl together when they use different addon filenames", async () => {
-	expect(await dryRun([builder, "--targets", "linux-x64,linux-musl-arm64"])).toMatchObject({
-		exitCode: 0,
-		plans: [
-			["bun-linux-x64-baseline", "packages/coding-agent/binaries/omp-linux-x64", "linux-x64:baseline"],
-			["bun-linux-arm64-musl", "packages/coding-agent/binaries/omp-linux-musl-arm64", "linux-arm64:default"],
-		],
-	});
-});
-
-const supportsSdk = (process.platform === "win32" || process.platform === "linux") && process.arch === "x64";
+// The Windows SDK cases live in e2e/fork-release-tooling; Linux also checks the libc variant.
+const supportsSdk = process.platform === "linux" && process.arch === "x64";
 
 it.skipIf(!supportsSdk)(
 	"packages tracked SDK inputs with the release addon, manifest, and verifiable checksum",
@@ -172,8 +106,7 @@ it.skipIf(!supportsSdk)(
 		const commit = await run("git", "rev-parse", "HEAD");
 
 		const canonical = resolveLocalHostAddon(process).filename;
-		const variant = process.platform === "win32" ? "modern" : "baseline";
-		const addonPath = work.join("release-native", `pi_natives.${process.platform}-x64-${variant}.node`);
+		const addonPath = work.join("release-native", "pi_natives.linux-x64-baseline.node");
 		await Bun.write(addonPath, "PI_NATIVES_VERSION_STAMP:3.4.5".padEnd(64, "\0"));
 		const zip = work.join("output", "sdk.zip");
 		const pack = () => run(process.execPath, "--no-install", "scripts/pack-sdk.ts", zip);
@@ -197,12 +130,7 @@ it.skipIf(!supportsSdk)(
 
 		const unpacked = work.join("unpacked");
 		await fs.mkdir(unpacked);
-		if (process.platform === "win32") {
-			const tar = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe");
-			await run(tar, "-xf", zip, "-C", unpacked);
-		} else {
-			await run("unzip", "-q", zip, "-d", unpacked);
-		}
+		await run("unzip", "-q", zip, "-d", unpacked);
 
 		expect(await Bun.file(path.join(unpacked, "omp-sdk.json")).json()).toEqual({
 			format: 1,
@@ -211,7 +139,7 @@ it.skipIf(!supportsSdk)(
 			bun: Bun.version,
 			platform: process.platform,
 			arch: "x64",
-			...(process.platform === "linux" ? { libc: detectHostMusl() ? "musl" : "glibc" } : {}),
+			libc: detectHostMusl() ? "musl" : "glibc",
 			addons: [canonical],
 		});
 		expect(await Bun.file(path.join(unpacked, "packages/natives/native", canonical)).exists()).toBe(true);
@@ -246,9 +174,8 @@ for (const [label, wrongVersion, diagnostic] of [
 			if (wrongVersion) {
 				const manifest = await Bun.file(path.join(root, "packages/natives/package.json")).json();
 				const stale = manifest.version === "0.0.0" ? "0.0.1" : "0.0.0";
-				const variant = process.platform === "win32" ? "modern" : "baseline";
 				await fs.writeFile(
-					path.join(native, `pi_natives.${process.platform}-x64-${variant}.node`),
+					path.join(native, "pi_natives.linux-x64-baseline.node"),
 					`PI_NATIVES_VERSION_STAMP:${stale}`.padEnd(64, "\0"),
 				);
 			}

@@ -232,39 +232,6 @@ describe("global --profile flag", () => {
 		expect(stdout).not.toContain("SENTINEL=default");
 	}, 30_000);
 
-	it("uses the selected profile's config overlay instead of the inherited profile's", async () => {
-		using root = TempDir.createSync("omp-profile-cli-overlays-");
-		const config = root.join("home", ".test-config", "profiles");
-		await Promise.all([
-			Bun.write(path.join(config, "personal", "agent", ".env"), "PI_CONFIG_FILES=personal.yml\n"),
-			Bun.write(path.join(config, "work", "agent", ".env"), "PI_CONFIG_FILES=work.yml\n"),
-			Bun.write(root.join("personal.yml"), "compaction:\n  enabled: true\n"),
-			Bun.write(root.join("work.yml"), "compaction:\n  enabled: false\n"),
-		]);
-		const [stdout, stderr, exit] = await spawnProfileCli(
-			[cliEntry, "--profile", "work", "config", "get", "compaction.enabled", "--json"],
-			root.path(),
-			{ OMP_PROFILE: "personal" },
-		);
-		expect(exit, stderr).toBe(0);
-		expect(JSON.parse(stdout)).toMatchObject({ key: "compaction.enabled", value: false });
-	}, 30_000);
-
-	it("reports the profile selection phase and correction without echoing an invalid name", async () => {
-		using root = TempDir.createSync("omp-profile-cli-diagnostic-");
-		const invalid = `private-pasted-text/${"a".repeat(500)}`;
-		const [stdout, stderr, exit] = await spawnProfileCli(
-			[cliEntry, "--profile", invalid, "config", "get", "compaction.enabled", "--json"],
-			root.path(),
-		);
-		expect(exit, stderr).toBe(1);
-		expect(stdout).toBe("");
-		expect(stderr.match(/Invalid OMP profile/g)).toHaveLength(1);
-		expect(stderr).toContain("Startup phase: profile selection");
-		expect(stderr).toContain('Use a name like "work"');
-		expect(stderr).not.toContain("private-pasted-text");
-	}, 30_000);
-
 	it("handles an invalid OMP_PROFILE at dispatch instead of crashing the module import", async () => {
 		using root = TempDir.createSync("omp-profile-cli-env-bad-");
 		const [stdout, stderr, exit] = await runProbe(["--version"], '"HANDLED"', { OMP_PROFILE: ".." }, root.path());

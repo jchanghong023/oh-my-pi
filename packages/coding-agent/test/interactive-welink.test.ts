@@ -1151,19 +1151,6 @@ describe("WeLink while main waits on background work", () => {
 	);
 });
 
-it("rejects --welink without the company environment, even alongside --offline", async () => {
-	const cli = path.resolve(import.meta.dir, "../src/cli.ts");
-	const proc = Bun.spawn([process.execPath, cli, "--offline", "--welink"], {
-		env: { ...process.env, OMP_OFFLINE: "0" },
-		stdin: "ignore",
-		stdout: "ignore",
-		stderr: "pipe",
-	});
-	const diagnostic = await new Response(proc.stderr).text();
-	expect(await proc.exited).not.toBe(0);
-	expect(diagnostic).toContain("OMP_OFFLINE=1");
-});
-
 it("rejects inline WeLink values even when an extension declares a flag of the same name", () => {
 	const extensionFlags = new Map([["welink", { type: "string" } as const]]);
 	for (const flag of ["--welink=false", "--welink=0", "--welink=", "--welink=true"]) {

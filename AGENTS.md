@@ -38,12 +38,16 @@ OMP_FORCE_RUST_TASKS=1 bun run test    # 全量本地 TS + Rust 测试（nextest
 - 变量逐条生效；PowerShell 需先 `$env:OMP_FORCE_RUST_TASKS=1`。
 - `bun run test` 是全量本地 TS + Rust，不是 fork 改动范围。
 - 禁止 `tsc`；Rust 测试须走 `bun run test:rs`，禁止裸 `cargo test`。
-- TUI 显示和交互测试优先复用现有进程内真实 `InteractiveMode` 测试（`test/helpers/mode-terminal.ts`、`test/interactive-terminal-e2e.test.ts`），用 `bun test` 运行；Windows 同样适用。
+- Fork 测试优先写端到端测试（E2E），而非单元测试（UT）。验证用户行为，NEVER 直接测试内部函数或为 E2E 已覆盖的行为重复新增 UT。纯内部重构未改变用户行为时，无需新增测试。保留上游及其他层次的有效测试。
+- TUI 显示和交互按下述 E2E 规则验收。现有进程内 `InteractiveMode` 测试（`test/helpers/mode-terminal.ts`、`test/interactive-terminal-e2e.test.ts`）可用 `bun test` 补充验证，不能替代 E2E。
 - 审查终端显示效果时，必须用 `packages/coding-agent/test/fixtures/tui-replay/tool-coverage/` 下的原始会话回放数据生成并实际查看渲染画面，禁止只看文字输出或测试结果。以电脑端 120×40、160×60 为主，100×30 检查兼容性，不针对极窄、极矮窗口专门优化。
   生成回放（仓库根目录，PowerShell）：`$env:OMP_COMPACT_CAPTURE = "$env:TEMP\omp-preview"; bun test packages/coding-agent/test/compact-tui-replay.test.ts -t "session.jsonl at (120x40|160x60|100x30)"`
   打开回放：`Start-Process "$env:TEMP\omp-preview\session-120x40.html"`，逐帧查看相关场景或用「保存 PNG」导出后查看；其他尺寸替换文件名中的 `120x40`。
 - 只有需要验证真实 PTY/ConPTY 行为（尺寸、粘贴、鼠标等），且现有测试覆盖不到时，才先用 `bun run dev` 启动，再用 `tui-test` 做本机验收；不得为此编译完整二进制。
 - `tui-test` 是可选的本机验收工具，不是强制测试入口。
+- 新增、修改或修复 Windows 用户可感知的 Fork 行为时，MUST 同步修改 `e2e/<现行规格路径>/*.test.ts` 中的对应用例；没有对应用例时 MUST 新增。核对正常、异常及边界结果。终端用独立源码进程和 Windows 真实终端；其他行为走公开命令、协议或交付入口。NEVER 用内部调用或提示词断言代替结果。
+- 真实模型只用 `opencode-go/free`（包括子代理和所有角色），禁用其他备用模型，无可用免费候选时报阻断。仅在缺少外部依赖、需要可控响应或需避免真实副作用时模拟外部边界。账号变更使用独立临时配置根；NEVER 触及真实收件人、发布目标或日常安装。
+- 日常按受影响范围运行 `bun run e2e terminal-interaction`、`bun run e2e terminal-interaction/compact-mode` 或 `bun run e2e terminal-interaction/compact-mode -t "展开差异"`。上游合并后做完整 Fork 验收或明确要求完整验收时，才在 Windows 运行 `bun run e2e`（占用 `debug1`、`debug2`，消耗模型额度）。不接入常规全量测试或 GitHub CI。
 
 ## Default Context
 
