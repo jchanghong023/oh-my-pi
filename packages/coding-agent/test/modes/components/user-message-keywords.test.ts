@@ -47,20 +47,18 @@ function bubbleText(model: Parameters<typeof bubbleRaw>[0]): string {
 
 describe("user message magic-keyword highlighting", () => {
 	it("gradient-paints a magic keyword in the sent message bubble", () => {
-		const raw = bubbleRaw({ text: "please orchestrate the rollout" });
+		const raw = bubbleRaw({ text: "jcho jchw" });
 		// Visible text is preserved.
-		expect(Bun.stripANSI(raw)).toContain("please orchestrate the rollout");
+		expect(Bun.stripANSI(raw)).toContain("jcho jchw");
 		// The keyword is gradient-painted per character: the word no longer survives
 		// as a contiguous run in the styled rows.
-		expect(raw).not.toContain("orchestrate");
+		expect(raw).not.toContain("jcho");
+		expect(raw).not.toContain("jchw");
 	});
 
-	it.each(["ship the `orchestrate` helper", "intro\n```\norchestrate\n```"])(
-		"does not paint a keyword inside code: %p",
-		text => {
-			expect(bubbleRaw({ text })).toContain("orchestrate");
-		},
-	);
+	it.each(["ship the `jcho` helper", "intro\n```\njcho\n```"])("does not paint a keyword inside code: %p", text => {
+		expect(bubbleRaw({ text })).toContain("jcho");
+	});
 });
 
 describe("user message bubble", () => {

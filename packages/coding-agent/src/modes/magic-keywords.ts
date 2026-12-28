@@ -63,12 +63,12 @@ export const CHILLAX_NOTICE: string = chillaxNotice.trim();
 /** Hidden notice for "jevify": bulk classification through the eval kernel's `judge()`. */
 export const JEVIFY_NOTICE: string = jevifyNotice.trim();
 
-/** Hidden notice for "orchestrate", naming only the tools the session actually exposes. */
+/** Hidden notice for "jcho", naming only the tools the session actually exposes. */
 export function renderOrchestrateNotice({ tools }: Pick<MagicKeywordContext, "tools">): string {
 	return prompt.render(orchestrateNotice, { tools }).trim();
 }
 
-/** Hidden notice for "workflowz", shaped by the active tools and task/eval capabilities. */
+/** Hidden notice for "jchw", shaped by the active tools and task/eval capabilities. */
 export function renderWorkflowNotice({
 	tools,
 	scoutAvailable,
@@ -108,20 +108,20 @@ export const MAGIC_KEYWORDS = [
 	},
 	{
 		id: "orchestrate",
-		word: "orchestrate",
+		word: "jcho",
 		hue: [150, 280],
 		label: "Orchestrate Keyword",
-		description: "Let standalone orchestrate append its hidden multi-agent orchestration notice",
+		description: "Let standalone jcho append its hidden multi-agent orchestration notice",
 		// The contract is entirely about `task` subagent dispatch.
 		requires: ["task"],
 		notice: renderOrchestrateNotice,
 	},
 	{
 		id: "workflow",
-		word: "workflowz",
+		word: "jchw",
 		hue: [30, 150],
 		label: "Workflow Keyword",
-		description: "Let standalone workflowz append its hidden eval workflow notice",
+		description: "Let standalone jchw append its hidden eval workflow notice",
 		requires: ["task", "eval"],
 		notice: renderWorkflowNotice,
 	},

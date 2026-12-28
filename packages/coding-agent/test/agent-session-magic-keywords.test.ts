@@ -52,10 +52,13 @@ describe("AgentSession magic keyword settings", () => {
 		JSON.stringify(messages.flatMap(m => (m.role === "custom" && m.customType === customType ? [m.content] : [])));
 
 	it.each([
-		["please orchestrate and workflowz this", ["task", "eval"], ["orchestrate-notice", "workflow-notice"]],
-		["please workflowz this", [], []],
-		["please orchestrate this", [], []],
-		["please workflowz this", ["task"], []],
+		["jcho 编排任务", ["task"], ["orchestrate-notice"]],
+		["jchw 执行工作流", ["task", "eval"], ["workflow-notice"]],
+		["please jcho and jchw this", ["task", "eval"], ["orchestrate-notice", "workflow-notice"]],
+		["please orchestrate and workflowz this", ["task", "eval"], []],
+		["please jchw this", [], []],
+		["please jcho this", [], []],
+		["please jchw this", ["task"], []],
 		["jevify this commit", ["task"], []],
 		["jevify this commit", ["eval"], ["jevify-notice"]],
 	] as const)("%s with tools %j appends notices %j", async (text, toolNames, expected) => {
@@ -66,7 +69,7 @@ describe("AgentSession magic keyword settings", () => {
 		const { session, promptSpy } = create(["task"], "claude-sonnet-5-5");
 		const classifier = vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.High);
 		session.setThinkingLevel(AUTO_THINKING);
-		const text = "The documentation describes the orchestrate, chillax and ultrathink shortcuts.";
+		const text = "The documentation describes the jcho, chillax and ultrathink shortcuts.";
 		await session.prompt(text, {
 			inputSource: "welink",
 			expandPromptTemplates: false,
@@ -81,11 +84,11 @@ describe("AgentSession magic keyword settings", () => {
 	});
 
 	it("appends no notices when magic keywords or the matching per-keyword toggles are off", async () => {
-		const disabled = await promptMessages("please workflowz this and ultrathink through it", undefined, s =>
+		const disabled = await promptMessages("please jchw this and ultrathink through it", undefined, s =>
 			cfgMagicKeywordsEnabled.set(s, false),
 		);
 		expect(noticeTypes(disabled)).toEqual([]);
-		const toggledOff = await promptMessages("please orchestrate and workflowz this", undefined, s => {
+		const toggledOff = await promptMessages("please jcho and jchw this", undefined, s => {
 			cfgMagicKeyword.orchestrate.set(s, false);
 			cfgMagicKeyword.workflow.set(s, false);
 		});
@@ -97,9 +100,7 @@ describe("AgentSession magic keyword settings", () => {
 		expect(noticeText(jevify, "jevify-notice")).toContain("judge(state, questions)");
 
 		// Scout disabled during the session.
-		const workflow = await promptMessages("please workflowz this", undefined, s =>
-			cfgTaskDisabledAgents.set(s, ["scout"]),
-		);
+		const workflow = await promptMessages("please jchw this", undefined, s => cfgTaskDisabledAgents.set(s, ["scout"]));
 		const notice = noticeText(workflow, "workflow-notice");
 		expect(notice.toLowerCase()).not.toContain("scout");
 		expect(notice).toContain("Explore inline FIRST");

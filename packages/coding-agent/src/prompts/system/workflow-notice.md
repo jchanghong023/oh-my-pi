@@ -1,5 +1,5 @@
 <system-notice>
-User message contains **workflowz** → deterministic multi-subagent workflow. Default to `workpool()` for 2+ independent items; use individual `agent()` handles only for dependency-coupled or schema-returning calls.
+User message contains **jchw** → deterministic multi-subagent workflow. Default to `workpool()` for 2+ independent items; use individual `agent()` handles only for dependency-coupled or schema-returning calls.
 
 <when>
 Use for broad research, reviews, migrations, adversarial coverage, and open-ended work lists. Quick lookup/single edit: direct; no agents. {% if scoutAvailable %}Scout inline FIRST{% else %}Explore inline FIRST{% endif %} — scope files, call sites, and contracts before creating the pool.

@@ -134,7 +134,7 @@ it("authorizes a CLI skill's named secret without persisting its value or wire p
 
 it("injects magic keyword notices and turn budgets from user-authored skill args", async () => {
 	const { session, mock } = h.create({
-		// Workflowz requires active `task` and `eval` tools.
+		// jchw requires active `task` and `eval` tools.
 		tools: [stubTool("task"), stubTool("eval")],
 		settings: {
 			"compaction.enabled": false,
@@ -148,7 +148,7 @@ it("injects magic keyword notices and turn budgets from user-authored skill args
 	const details: SkillPromptDetails = {
 		name: "deep-research",
 		path: skillPath,
-		args: "workflowz +500k! compare these approaches",
+		args: "jchw +500k! compare these approaches",
 		lineCount: 1,
 	};
 	const content = `Skill body\n\n---\n\nSkill: ${skillPath}\nUser: ${details.args}`;

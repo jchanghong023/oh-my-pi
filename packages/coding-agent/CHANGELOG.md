@@ -4,6 +4,7 @@
 
 ### Breaking Changes
 
+- Use `jcho` for multi-agent orchestration and `jchw` for workflows. The old keywords `orchestrate` and `workflowz` no longer trigger these modes.
 - `--pi` includes `eval` and can use Tern according to your browser settings. Skills, including installed package skills, are manual-only. Extension modules, hooks, and package commands are not loaded; explicit extension or hook flags are rejected. `/requirements` remains available without browser tools.
 
 - On Windows, use `/login` → **Ascend** to save your API key. `ASCEND_API_KEY` is no longer read. The model picker follows your account’s catalog and supports images on all Qwen models. Sign-in distinguishes a rejected key from a catalog refresh failure and tells you when the key was saved.
