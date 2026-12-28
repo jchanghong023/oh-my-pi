@@ -195,11 +195,13 @@ describe("ReviewCommand", () => {
 		const uncommitted = (await review([], { selectResults: [UNCOMMITTED] })).result!;
 		expect(uncommitted).toContain("src/workspace.ts");
 		expect(uncommitted).toContain("+1/-1");
-		expect(uncommitted).toContain("MAY read full file context as needed via `read`");
+		expect(uncommitted).toContain("jj --ignore-working-copy diff --git");
+		expect(uncommitted).not.toContain("export const value");
 		expect(uncommittedDiff).toHaveBeenCalledWith([]);
 		const custom = (await review([], { editorValue: "Check workspace state transitions" })).result!;
 		expect(custom).toContain("Check workspace state transitions");
 		expect(custom).toContain("src/workspace.ts");
+		expect(custom).not.toContain("export const value");
 		expect(requireGit).not.toHaveBeenCalled();
 	});
 
@@ -280,6 +282,10 @@ describe("ReviewCommand", () => {
 				const prLookup = lookup(paths.map(file => fileDiff(file)).join("\n"), true);
 				spyOn(gh, "getOrFetchPrDiff").mockResolvedValue(prLookup);
 				const result = await command(tmpDir).execute(["https://github.com/owner/repo/pull/123"], HEADLESS);
+				expect(result).not.toContain("@@ -1 +1 @@");
+				expect(result).not.toContain("+new");
+				expect(result).toContain(`+${fileCount}/-${fileCount}`);
+				expect(result).toContain('agent: "reviewer"');
 				const rows = result!
 					.split("\n")
 					.filter(line => line.startsWith("|") && line.includes("pr://"))
@@ -551,6 +557,8 @@ describe("ReviewCommand", () => {
 			});
 			expect(menu[0]).toBe(option);
 			expect(result).toContain("MR gitlab.com/group/proj!7");
+			expect(result).toContain("mr://gitlab.com/group/proj/7/diff/1");
+			expect(result).not.toContain("export const pr");
 			expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, project: "gitlab.com/group/proj", iid: 7 });
 		});
 
@@ -636,6 +644,7 @@ describe("ReviewCommand", () => {
 			await $`git checkout -q feature`.cwd(dir).quiet();
 			const { result } = await baseBranchReview();
 			expect(result).toContain("Reviewing changes between `main` and `feature`");
+			expect(result).toContain("git diff -M <base>...<head>");
 			expect(result).toContain("a.txt");
 			expect(result).not.toContain("base-only.txt");
 		});
@@ -652,6 +661,48 @@ describe("ReviewCommand", () => {
 			expect(notices).toEqual([{ message: "No common history between main and orphan", type: "error" }]);
 		});
 
+		it("assigns changes brought in by a clean merge against its first parent", async () => {
+			await initRepo(dir);
+			await $`git checkout -q -b feature`.cwd(dir).quiet();
+			await fs.writeFile(path.join(dir, "a.txt"), "merged\n");
+			await $`git commit -qam feature`.cwd(dir).quiet();
+			await $`git checkout -q main`.cwd(dir).quiet();
+			await $`git merge -q --no-ff feature -m merge`.cwd(dir).quiet();
+			const hash = (await $`git rev-parse HEAD`.cwd(dir).quiet()).text().trim();
+			const { result } = await review([], { apiCwd: dir, selectResults: ["3. Review a specific commit", hash] });
+			expect(result).toContain("a.txt");
+			expect(result).toContain("git show -m --first-parent -M");
+			expect(result).not.toContain("+merged");
+		});
+
+		it("keeps both rename paths for a branch review", async () => {
+			await initRepo(dir);
+			await $`git checkout -q -b feature`.cwd(dir).quiet();
+			await $`git mv a.txt renamed.txt`.cwd(dir).quiet();
+			await $`git commit -qm rename`.cwd(dir).quiet();
+			const { result } = await baseBranchReview();
+			expect(result).toContain("a.txt → renamed.txt");
+			expect(result).toContain("+0/-0");
+		});
+
+		it("uses root-relative paths and net changes when launched in a subdirectory", async () => {
+			await initRepo(dir);
+			const subdir = path.join(dir, "src");
+			await fs.mkdir(subdir);
+			const file = path.join(subdir, "app.ts");
+			await fs.writeFile(file, "original\n");
+			await $`git add src/app.ts`.cwd(dir).quiet();
+			await $`git commit -qm original`.cwd(dir).quiet();
+			await fs.writeFile(file, "temporary\n");
+			await $`git add src/app.ts`.cwd(dir).quiet();
+			await fs.writeFile(file, "original\nadded\n");
+			const { result } = await review([], { apiCwd: subdir, selectResults: [UNCOMMITTED] });
+			expect(result).toContain("src/app.ts");
+			expect(result).toContain("+1/-0");
+			expect(result).toContain("git rev-parse --show-toplevel");
+			expect(result).toContain("git diff -M HEAD --");
+		});
+
 		it("picks a child repository when the session cwd is outside any checkout", async () => {
 			const repoDir = path.join(dir, "repo");
 			await fs.mkdir(path.join(dir, "notes"));
@@ -659,7 +710,9 @@ describe("ReviewCommand", () => {
 			await fs.writeFile(path.join(repoDir, "a.txt"), "two\n");
 			const { result, selects } = await review([], { apiCwd: dir, selectResults: [UNCOMMITTED, "1. repo"] });
 			expect(selects[1]?.options).toEqual(["1. repo"]);
-			expect(result).toContain("+two");
+			expect(result).toContain("a.txt");
+			expect(result).not.toContain("+two");
+			expect(result).toContain("git diff -M HEAD --");
 			expect(result).toContain(`### Repository\n\n\`${vcs.repo(repoDir)!.root()}\``);
 		});
 	});
@@ -674,6 +727,7 @@ describe("ReviewCommand", () => {
 			selectResults: ["3. Review a specific commit", "abc1234 Fix review command"],
 		});
 		expect(result).toContain("Reviewing commit `abc1234`");
+		expect(result).toContain("git show -m --first-parent -M <commit>");
 		expect(result).toContain("src/pr.ts");
 		expect(showCommit).toHaveBeenCalledWith("abc1234");
 	});

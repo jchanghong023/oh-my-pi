@@ -21,6 +21,7 @@ type RenderedAnnotation = CodeReviewAnnotation & {
 
 interface ReviewPromptFile {
 	path: string;
+	oldPath?: string;
 	diffIndex: number;
 	diffUrl?: string;
 	linesAdded: number;
@@ -50,6 +51,7 @@ function renderReviewPromptFile(
 ): ReviewPromptFile {
 	return {
 		path: file.path,
+		oldPath: file.oldPath !== file.path ? file.oldPath : undefined,
 		diffIndex: file.diffIndex,
 		diffUrl: prDiffUrl ? `${prDiffUrl}/${file.diffIndex}${prDiffQuery}` : undefined,
 		linesAdded: file.linesAdded,
@@ -98,7 +100,7 @@ export function buildCodeReviewFeedback(
 		forReviewer: review,
 		supplementalInstructions: focus,
 	});
-	return review ? buildReviewPrompt(target, formatted) : formatted;
+	return review ? buildReviewPrompt(target, formatted, "annotate") : formatted;
 }
 
 function exceedsInlineDiffLimit(target: ResolvedReviewTarget): boolean {
@@ -114,11 +116,15 @@ export function assertReviewablePatchSize(target: ResolvedReviewTarget): void {
 	}
 }
 
-/** Renders a review request from one frozen target snapshot. */
-export function buildReviewPrompt(target: ResolvedReviewTarget, additionalInstructions?: string): string {
+export function buildReviewPrompt(
+	target: ResolvedReviewTarget,
+	additionalInstructions?: string,
+	source: "review" | "annotate" = "review",
+): string {
 	assertReviewablePatchSize(target);
-	const skipDiff = exceedsInlineDiffLimit(target);
-	const linesPerFile = skipDiff ? Math.max(5, Math.floor(100 / target.snapshot.files.length)) : 0;
+	const delegateDiff = source === "review" && target.kind !== "patch";
+	const skipDiff = delegateDiff || exceedsInlineDiffLimit(target);
+	const linesPerFile = !delegateDiff && skipDiff ? Math.max(5, Math.floor(100 / target.snapshot.files.length)) : 0;
 	const prDiffQuery = target.prDiffQuery ?? "";
 	const files = target.snapshot.files.map(file =>
 		renderReviewPromptFile(file, linesPerFile, target.prDiffUrl, prDiffQuery),
@@ -135,7 +141,8 @@ export function buildReviewPrompt(target: ResolvedReviewTarget, additionalInstru
 		multiAgent: agentCount > 1,
 		skipDiff,
 		linesPerFile,
-		rawDiff: target.rawDiff.trim(),
+		rawDiff: skipDiff ? undefined : target.rawDiff.trim(),
+		localReview: delegateDiff && target.kind !== "pr" ? target.kind : undefined,
 		diffInstruction: target.diffInstruction,
 		contextInstruction: target.contextInstruction,
 		suppliedPatch: target.kind === "patch",
