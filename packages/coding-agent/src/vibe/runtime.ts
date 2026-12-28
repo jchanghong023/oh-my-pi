@@ -80,6 +80,7 @@ export const VIBE_CLI_AGENT: Record<VibeCli, string> = {
 	scan: "scan",
 	scout: "scout",
 	reviewer: "reviewer",
+	tester: "tester",
 };
 
 function reviewerOutput(record: VibeRecord) {

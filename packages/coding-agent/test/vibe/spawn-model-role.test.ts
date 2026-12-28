@@ -171,12 +171,13 @@ describe("vibe worker spawn options", () => {
 		{ mode: undefined, workers: { fast: "sonic", good: "task" } },
 		{ mode: "requirements", workers: { scan: "scan" } },
 		{ mode: "solution", workers: { scout: "scout", reviewer: "reviewer" } },
-		{ mode: "team", workers: { fast: "sonic", good: "task", scout: "scout", reviewer: "reviewer" } },
+		{ mode: "team", workers: { fast: "sonic", good: "task", scout: "scout", reviewer: "reviewer", tester: "tester" } },
 	])("advertises and dispatches only the $mode worker profiles", async ({ mode, workers }) => {
 		const jobs = new AsyncJobManager({ onJobComplete: () => {} });
 		try {
 			const parent = vibeParent(jobs, {
 				getVibeModeState: () => ({ enabled: true, workModeId: mode }),
+				settings: Settings.isolated({ modelRoles: { default: "anthropic/opus", task: "anthropic/sonnet" } }),
 				enableLsp: true,
 			});
 			const tool = createVibeTools(parent, mode).find(tool => tool instanceof VibeSpawnTool);
@@ -185,7 +186,7 @@ describe("vibe worker spawn options", () => {
 				return finishedVibeRun(options);
 			});
 
-			for (const cli of ["fast", "good", "scan", "scout", "reviewer"] as const) {
+			for (const cli of ["fast", "good", "scan", "scout", "reviewer", "tester"] as const) {
 				const args = { cli, name: `${cli}Worker`, prompt: "Inspect this project." };
 				const profile = workers[cli];
 				if (!profile) {
@@ -217,6 +218,10 @@ describe("vibe worker spawn options", () => {
 					expect(options?.allowReadOnlyMCP).toBeUndefined();
 					expect(options?.enableLsp).toBe(true);
 					if (cli === "reviewer") expect(options?.agent.tools).toContain("bash");
+					if (cli === "tester") {
+						expect(options?.modelRole).toBe("task");
+						expect(options?.modelOverride).toEqual(["anthropic/sonnet"]);
+					}
 				}
 			}
 			expect(run).toHaveBeenCalledTimes(Object.keys(workers).length);
@@ -315,6 +320,7 @@ describe("vibe worker spawn options", () => {
 			const base = { version: 1, ownerId: MAIN_AGENT_ID, parentSessionId: manager.getSessionId() };
 			const fixtures = [
 				{ id: "TeamReviewer", cli: "reviewer", agent: "reviewer" },
+				{ id: "TeamTester", cli: "tester", agent: "tester" },
 				{ id: "LegacyFast", cli: "fast", agent: "sonic" },
 				{ id: "RequirementsScan", cli: "scan", agent: "scan" },
 				{ id: "LegacyRequirementsScout", cli: "scout", agent: "scout" },
