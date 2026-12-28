@@ -6109,6 +6109,7 @@ export class SessionMaintenance {
 		options: { skipElide: boolean; hasProgress: () => boolean; pendingTokens?: number },
 	): Promise<boolean> {
 		if (signal.aborted) return false;
+		const bounded = this.#host.settings.maxContext !== undefined;
 		// Tier 0 — a snapcompact pass whose just-written frame archive is itself
 		// the over-budget cost (each pass re-renders the carried-forward text
 		// into MORE frames, so the archive grows past the recovery band and the
@@ -6120,7 +6121,7 @@ export class SessionMaintenance {
 			signal,
 			options.pendingTokens,
 		);
-		if (signal.aborted) return false;
+		if (bounded && signal.aborted) return false;
 		if (frameRescue !== undefined && options.hasProgress()) return true;
 		let elided = 0;
 		let elidedTokens = 0;
@@ -6142,7 +6143,7 @@ export class SessionMaintenance {
 					error: error instanceof Error ? error.message : String(error),
 				});
 			}
-			if (signal.aborted) return false;
+			if (bounded && signal.aborted) return false;
 			if (elided > 0 && options.hasProgress()) {
 				this.#host.emitNotice(
 					"info",
@@ -6152,6 +6153,7 @@ export class SessionMaintenance {
 				return true;
 			}
 		}
+		if (signal.aborted) return false;
 		let imagesDropped = 0;
 		try {
 			imagesDropped = (await this.#host.dropImages()).removed;
@@ -6161,7 +6163,7 @@ export class SessionMaintenance {
 				error: error instanceof Error ? error.message : String(error),
 			});
 		}
-		if (signal.aborted) return false;
+		if (bounded && signal.aborted) return false;
 		if (imagesDropped > 0 && options.hasProgress()) {
 			const elidedPart = elided > 0 ? `${this.#describeElideRescue(elided, elidedTokens, elideSink)} and ` : "";
 			this.#host.emitNotice(
@@ -7027,6 +7029,7 @@ export class SessionMaintenance {
 		} = {},
 	): Promise<CompactionCheckResult> {
 		const compactionSettings = this.#compactionSettings;
+		const bounded = this.#host.settings.maxContext !== undefined;
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
 		// automatic threshold rollover stays gated exactly as before.
 		const explicitNewContextRequest = options.explicitNewContextRequest === true;
@@ -7191,7 +7194,7 @@ export class SessionMaintenance {
 		// A shake/spotlight that falls back has already trimmed history, so the rest of
 		// the chain measures against the trigger figure minus what it freed.
 		const tryNextMethod = (signal?: AbortSignal, tokensFreed = 0) => {
-			if (signal?.aborted) return COMPACTION_CHECK_CANCELLED;
+			if (bounded && signal?.aborted) return COMPACTION_CHECK_CANCELLED;
 			return this.runAutoCompaction(reason, willRetry, {
 				...options,
 				...(reason === "threshold" &&
@@ -7288,7 +7291,7 @@ export class SessionMaintenance {
 						},
 						options.detachPostCommit === true,
 					);
-					return autoCompactionSignal.aborted ? COMPACTION_CHECK_CANCELLED : COMPACTION_CHECK_NONE;
+					return autoCompactionSignal.aborted ? this.#compactionCancellation : COMPACTION_CHECK_NONE;
 				}
 				if (this.#host.sessionId() !== startSessionId) {
 					await emitAuto(
@@ -7302,7 +7305,7 @@ export class SessionMaintenance {
 						},
 						options.detachPostCommit === true,
 					);
-					return autoCompactionSignal.aborted ? COMPACTION_CHECK_CANCELLED : COMPACTION_CHECK_NONE;
+					return autoCompactionSignal.aborted ? this.#compactionCancellation : COMPACTION_CHECK_NONE;
 				}
 				if (this.#speculation === pendingSpec) {
 					armedSpec = this.#claimArmedSpeculation(options.triggerContextTokens, options.pendingContextTokens);
@@ -7400,7 +7403,7 @@ export class SessionMaintenance {
 					},
 					options.detachPostCommit === true,
 				);
-				return autoCompactionSignal.aborted ? COMPACTION_CHECK_CANCELLED : COMPACTION_CHECK_NONE;
+				return autoCompactionSignal.aborted ? this.#compactionCancellation : COMPACTION_CHECK_NONE;
 			}
 
 			const availableModels = this.#host.modelRegistry.getAvailable();
@@ -7416,7 +7419,7 @@ export class SessionMaintenance {
 					},
 					options.detachPostCommit === true,
 				);
-				return autoCompactionSignal.aborted ? COMPACTION_CHECK_CANCELLED : COMPACTION_CHECK_NONE;
+				return autoCompactionSignal.aborted ? this.#compactionCancellation : COMPACTION_CHECK_NONE;
 			}
 
 			const pathEntries = this.#host.sessionManager.getModelBranch();
@@ -7489,7 +7492,7 @@ export class SessionMaintenance {
 				}
 				if (!preparation) {
 					const noProgressDeadEnd =
-						!autoCompactionSignal.aborted && reason !== "idle" && !frameRescueCreatedHeadroom;
+						!(bounded && autoCompactionSignal.aborted) && reason !== "idle" && !frameRescueCreatedHeadroom;
 					const implicatedFrames =
 						frameRescueResult && !frameRescueCreatedHeadroom
 							? (snapcompact.getPreservedArchive(frameRescueResult.preserveData)?.frames.length ?? 0)
@@ -7529,13 +7532,13 @@ export class SessionMaintenance {
 								...frameRescueResult,
 								preserveData: stripSnapcompactState(frameRescueResult.preserveData),
 							},
-							aborted: frameRescueResult === undefined && autoCompactionSignal.aborted,
+							aborted: bounded && frameRescueResult === undefined && autoCompactionSignal.aborted,
 							willRetry: false,
 							skipped: frameRescueResult === undefined,
 						},
 						options.detachPostCommit === true,
 					);
-					if (autoCompactionSignal.aborted) {
+					if (bounded && autoCompactionSignal.aborted) {
 						return rescueRewroteHistory
 							? { ...COMPACTION_CHECK_CANCELLED, historyRewritten: true }
 							: COMPACTION_CHECK_CANCELLED;
@@ -7644,7 +7647,7 @@ export class SessionMaintenance {
 						},
 						options.detachPostCommit === true,
 					);
-					return COMPACTION_CHECK_CANCELLED;
+					return this.#compactionCancellation;
 				}
 				if (!handoffDocument) {
 					logger.warn("Auto-handoff returned no document; trying next preferred compaction method", {
@@ -8192,7 +8195,7 @@ export class SessionMaintenance {
 				if (laterUsable) {
 					return await tryNextMethod(autoCompactionSignal);
 				}
-				if (autoCompactionSignal.aborted) return COMPACTION_CHECK_CANCELLED;
+				if (bounded && autoCompactionSignal.aborted) return COMPACTION_CHECK_CANCELLED;
 				return reason === "threshold" ? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION : COMPACTION_CHECK_NONE;
 			}
 			if (projectedAfter < candidateTokensBefore) {
@@ -8241,7 +8244,7 @@ export class SessionMaintenance {
 					},
 					options.detachPostCommit === true,
 				);
-				return COMPACTION_CHECK_CANCELLED;
+				return this.#compactionCancellation;
 			}
 			const errorMessage = error instanceof Error ? error.message : "compaction failed";
 			const contextErrorMessage =
@@ -8284,7 +8287,12 @@ export class SessionMaintenance {
 				this.#autoCompactionAbortController = undefined;
 			}
 		}
-		return autoCompactionSignal.aborted ? COMPACTION_CHECK_CANCELLED : COMPACTION_CHECK_NONE;
+		return autoCompactionSignal.aborted ? this.#compactionCancellation : COMPACTION_CHECK_NONE;
+	}
+
+	/** Ordinary compaction cancellation keeps the original no-maintenance result. */
+	get #compactionCancellation(): CompactionCheckResult {
+		return this.#host.settings.maxContext === undefined ? COMPACTION_CHECK_NONE : COMPACTION_CHECK_CANCELLED;
 	}
 
 	/**
@@ -8322,6 +8330,7 @@ export class SessionMaintenance {
 		pendingContextTokens?: number;
 	}): Promise<CompactionCheckResult> {
 		const { action, reason, willRetry, detachPostCommit, autoCompactionSignal } = args;
+		const bounded = this.#host.settings.maxContext !== undefined;
 		const emitAuto = this.#autoCompactionEmitter(args.method, args.idleTrigger);
 		if (autoCompactionSignal.aborted) {
 			await emitAuto(
@@ -8334,7 +8343,7 @@ export class SessionMaintenance {
 				},
 				detachPostCommit,
 			);
-			return COMPACTION_CHECK_CANCELLED;
+			return this.#compactionCancellation;
 		}
 
 		args.onCommitted();
@@ -8395,7 +8404,7 @@ export class SessionMaintenance {
 		// The committed entry already counts the context it commits; only a rescue tier changes that context.
 		let rescueRan = false;
 
-		if (!autoCompactionSignal.aborted && willRetry) {
+		if (!(bounded && autoCompactionSignal.aborted) && willRetry) {
 			if (this.#dropUnactionableTrailingTurn(reason)) this.#host.rebaseAfterCompaction();
 
 			// Retry only needs the rebuilt prompt to fit the window again — measured
@@ -8414,7 +8423,7 @@ export class SessionMaintenance {
 			if (!retryFits) {
 				noProgressDeadEnd = true;
 			}
-		} else if (!autoCompactionSignal.aborted && reason !== "idle") {
+		} else if (!(bounded && autoCompactionSignal.aborted) && reason !== "idle") {
 			// Mirror the shake recovery-band check: only auto-continue when compaction
 			// landed residual context under `COMPACTION_RECOVERY_BAND × threshold`.
 			// Re-firing on a history that still sits just over the line is the
@@ -8451,7 +8460,7 @@ export class SessionMaintenance {
 			}
 		}
 		const deadEndWarning =
-			noProgressDeadEnd && !autoCompactionSignal.aborted
+			noProgressDeadEnd && !(bounded && autoCompactionSignal.aborted)
 				? this.#compactionDeadEndWarning("clear large tool output")
 				: undefined;
 		if (deadEndWarning) {
@@ -8474,12 +8483,12 @@ export class SessionMaintenance {
 				action,
 				result,
 				aborted: false,
-				willRetry: willRetry && !autoCompactionSignal.aborted,
+				willRetry: willRetry && !(bounded && autoCompactionSignal.aborted),
 			},
 			detachPostCommit,
 		);
 		// The entry is already committed, but cancellation during the save or event delivery still stops the turn.
-		if (autoCompactionSignal.aborted) return { ...COMPACTION_CHECK_CANCELLED, historyRewritten: true };
+		if (bounded && autoCompactionSignal.aborted) return { ...COMPACTION_CHECK_CANCELLED, historyRewritten: true };
 
 		if (retryFits) {
 			this.#host.scheduleAgentContinue({
@@ -8540,14 +8549,14 @@ export class SessionMaintenance {
 		query: string | undefined,
 		signal: AbortSignal,
 	): Promise<CompactionResult | undefined> {
-		const available = this.#host.modelRegistry.getAvailable();
-		const resolved = resolveRoleModelFull(this.#host.settings, "smol", available, activeModel);
-		const smolModel = resolved.model;
-		if (!smolModel) {
+		const { modelRegistry, settings } = this.#host;
+		const resolved = resolveRoleModelFull(settings, "smol", modelRegistry.getAvailable(), activeModel);
+		if (!resolved.model) {
 			throw new Error("smolscan requires a configured @smol model");
 		}
+		const smolModel = settings.maxContext ? modelRegistry.fitContextWindow(resolved.model, settings) : resolved.model;
 		const sessionId = this.#host.sessionId();
-		const apiKey = await this.#host.modelRegistry.getApiKey(smolModel, sessionId);
+		const apiKey = await modelRegistry.getApiKey(smolModel, sessionId);
 		if (!apiKey) {
 			throw new Error(`smolscan: no API key available for ${smolModel.provider}/${smolModel.id}`);
 		}
@@ -8568,6 +8577,15 @@ export class SessionMaintenance {
 			saveArtifact: text => this.#host.sessionManager.saveArtifact(text),
 			signal,
 			onAttempt: message => journal?.(message),
+			...(settings.maxContext && {
+				requestBudget: { httpOnly: true },
+				completeImpl: async (model, context, options) => {
+					const stream = await this.#host.sideStreamFn(model, context, options);
+					for await (const _ of stream) {
+					}
+					return stream.result();
+				},
+			}),
 		});
 	}
 
@@ -8599,7 +8617,7 @@ export class SessionMaintenance {
 					{ type: "auto_compaction_end", action, result: undefined, aborted: true, willRetry: false },
 					detachPostCommit,
 				);
-				return COMPACTION_CHECK_CANCELLED;
+				return this.#compactionCancellation;
 			}
 			if (!result) {
 				await emitAuto(
@@ -8614,7 +8632,9 @@ export class SessionMaintenance {
 					},
 					detachPostCommit,
 				);
-				return signal.aborted ? COMPACTION_CHECK_CANCELLED : "fallback";
+				return this.#host.settings.maxContext !== undefined && signal.aborted
+					? COMPACTION_CHECK_CANCELLED
+					: "fallback";
 			}
 			return await this.#commitAutoCompactionResult({
 				summary: result.summary,
@@ -8647,7 +8667,7 @@ export class SessionMaintenance {
 					{ type: "auto_compaction_end", action, result: undefined, aborted: true, willRetry: false },
 					detachPostCommit,
 				);
-				return COMPACTION_CHECK_CANCELLED;
+				return this.#compactionCancellation;
 			}
 			await emitAuto(
 				{
@@ -8661,7 +8681,9 @@ export class SessionMaintenance {
 				},
 				detachPostCommit,
 			);
-			return signal.aborted ? COMPACTION_CHECK_CANCELLED : "fallback";
+			return this.#host.settings.maxContext !== undefined && signal.aborted
+				? COMPACTION_CHECK_CANCELLED
+				: "fallback";
 		} finally {
 			if (this.#autoCompactionAbortController === controller) {
 				this.#autoCompactionAbortController = undefined;
@@ -8717,6 +8739,7 @@ export class SessionMaintenance {
 				query: action === "spotlight" ? followupQuery : undefined,
 			});
 			const reclaimed = countShakenItems(result) > 0;
+			const bounded = this.#host.settings.maxContext !== undefined;
 			if (signal.aborted) {
 				await emitAuto(
 					{
@@ -8728,7 +8751,9 @@ export class SessionMaintenance {
 					},
 					detachPostCommit,
 				);
-				return reclaimed ? { ...COMPACTION_CHECK_CANCELLED, historyRewritten: true } : COMPACTION_CHECK_CANCELLED;
+				return bounded && reclaimed
+					? { ...COMPACTION_CHECK_CANCELLED, historyRewritten: true }
+					: this.#compactionCancellation;
 			}
 			// Detect the dead-loop reported in issues #2119/#2275: the threshold check
 			// fires, shake runs, but residual context is still above the configured
@@ -8793,7 +8818,7 @@ export class SessionMaintenance {
 					},
 					detachPostCommit,
 				);
-				if (!signal.aborted) return { tokensFreed: result.tokensFreed };
+				if (!bounded || !signal.aborted) return { tokensFreed: result.tokensFreed };
 				return reclaimed ? { ...COMPACTION_CHECK_CANCELLED, historyRewritten: true } : COMPACTION_CHECK_CANCELLED;
 			}
 			await emitAuto(
@@ -8808,7 +8833,7 @@ export class SessionMaintenance {
 				detachPostCommit,
 			);
 
-			if (signal.aborted) {
+			if (bounded && signal.aborted) {
 				return reclaimed ? { ...COMPACTION_CHECK_CANCELLED, historyRewritten: true } : COMPACTION_CHECK_CANCELLED;
 			}
 			let continuationScheduled = false;
@@ -8854,7 +8879,7 @@ export class SessionMaintenance {
 					},
 					detachPostCommit,
 				);
-				return COMPACTION_CHECK_CANCELLED;
+				return this.#compactionCancellation;
 			}
 			const message = error instanceof Error ? error.message : "shake failed";
 			await emitAuto(
@@ -8869,7 +8894,7 @@ export class SessionMaintenance {
 				},
 				detachPostCommit,
 			);
-			if (signal.aborted) return COMPACTION_CHECK_CANCELLED;
+			if (this.#host.settings.maxContext !== undefined && signal.aborted) return COMPACTION_CHECK_CANCELLED;
 			// Overflow still needs recovery even if shake threw.
 			return reason === "overflow" ? { tokensFreed: 0 } : COMPACTION_CHECK_NONE;
 		} finally {

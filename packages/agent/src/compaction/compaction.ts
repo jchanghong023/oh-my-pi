@@ -663,6 +663,10 @@ function formatAdditionalContext(context: string[] | undefined): string {
 	return `<additional-context>\n${lines}\n</additional-context>\n\n`;
 }
 
+function withAdditionalFocus(basePrompt: string, customInstructions: string | undefined): string {
+	return customInstructions ? `${basePrompt}\n\nAdditional focus: ${customInstructions}` : basePrompt;
+}
+
 /**
  * Resolves the reasoning effort to send on a compaction LLM call.
  *
@@ -1158,13 +1162,10 @@ async function summarizeConversationWindow(
 	options: SummaryOptions | undefined,
 ): Promise<string> {
 	// Use update prompt if we have a previous summary, otherwise initial prompt
-	let basePrompt = escapedPreviousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
-	if (options?.promptOverride) {
-		basePrompt = options.promptOverride;
-	}
-	if (customInstructions) {
-		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
-	}
+	const basePrompt = withAdditionalFocus(
+		options?.promptOverride || (escapedPreviousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT),
+		customInstructions,
+	);
 
 	// Build the prompt with conversation wrapped in tags
 	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
@@ -2644,14 +2645,22 @@ export async function compact(
 
 	const compressHistory = async () => {
 		if (!summaryOptions.compressMessages || signal?.aborted) return undefined;
+		await ensureExtraContext();
+		signal?.throwIfAborted();
 		const previous = createPreviousSummaryMessage(undefined);
 		const history = previous
 			? [previous, ...messagesToSummarize, ...turnPrefixMessages]
 			: [...messagesToSummarize, ...turnPrefixMessages];
+		const extraContext = formatAdditionalContext(summaryOptions.extraContext);
+		if (extraContext) history.push({ role: "user", content: extraContext, timestamp: Date.now() });
+		// The independent compressor keeps its own system prompt; the hook guides its focus.
+		const focus = summaryOptions.promptOverride
+			? withAdditionalFocus(summaryOptions.promptOverride, customInstructions)
+			: customInstructions;
 		return summaryOptions.compressMessages(
 			(summaryOptions.convertToLlm ?? defaultConvertToLlm)(history),
 			signal,
-			customInstructions,
+			focus,
 		);
 	};
 	let fallbackSummary: string | undefined;

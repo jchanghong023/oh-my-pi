@@ -1,5 +1,10 @@
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
-import { renderCompactionSummaryContext } from "@oh-my-pi/pi-agent-core/compaction";
+import {
+	collapsedExchangeNote,
+	collapsedToolCall,
+	renderCompactionSummaryContext,
+	stripThinking,
+} from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessageEvent, Context, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { createProviderErrorMessage } from "@oh-my-pi/pi-ai/providers/error-message";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -9,12 +14,63 @@ import {
 	REQUEST_SIZE_EXCEEDED,
 	type RequestBudget,
 } from "@oh-my-pi/pi-ai/utils/request-budget";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, stringifyJson } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "./agent-session";
 import { compressMessages } from "./compress-role";
 import { clipUserText, type ContextLimit } from "./context-limit";
 import { boundedImageBytes, fitBoundedContextImages } from "./provider-image-budget";
 import { textContent } from "./transcript/transcript-entry";
+
+type Summarize = (messages: Message[]) => Promise<string | undefined>;
+
+/** A full replay can elide large inputs to completed calls, never the evidence that they ran. */
+async function reduceCompletedInputs(
+	messages: Message[],
+	excess: number,
+	summarize: Summarize,
+): Promise<Message[] | undefined> {
+	let reduced: Message[] | undefined;
+	let saved = 0;
+	for (const [index, message] of messages.entries()) {
+		if (message.role !== "assistant" || messages[index + 1]?.role !== "toolResult") continue;
+		const results = new Map<string, number>();
+		for (let i = index + 1; i < messages.length; i++) {
+			const result = messages[i]!;
+			if (result.role !== "toolResult") break;
+			results.set(result.toolCallId, i);
+		}
+		let content: typeof message.content | undefined;
+		for (const [blockIndex, call] of message.content.entries()) {
+			if (call.type !== "toolCall") continue;
+			const resultIndex = results.get(call.id);
+			if (resultIndex === undefined) continue;
+			const result = messages[resultIndex]!;
+			if (result.role !== "toolResult" || result.toolName !== call.name) continue;
+			const size = Buffer.byteLength(stringifyJson(call.arguments) ?? "");
+			if (size < 1024) continue;
+			const digest = await summarize([{ ...message, content: [call], providerPayload: undefined }, result]);
+			const note = collapsedExchangeNote(call);
+			const summary = digest && renderCompactionSummaryContext(digest);
+			const text =
+				summary && Buffer.byteLength(summary) + Buffer.byteLength(note) < size ? `${note}\n${summary}` : note;
+			content ??= message.content.slice();
+			content[blockIndex] = collapsedToolCall(call);
+			reduced ??= messages.slice();
+			reduced[resultIndex] = {
+				...result,
+				providerMetadata: undefined,
+				content: [{ type: "text", text }, ...result.content],
+			};
+			saved += size - Buffer.byteLength(text);
+			if (saved >= excess) break;
+		}
+		if (content && reduced) {
+			reduced[index] = { ...message, content: stripThinking(content), providerPayload: undefined };
+			if (saved >= excess) break;
+		}
+	}
+	return reduced;
+}
 
 /** Only the suffix after the last assistant response is safe to edit on an append. */
 async function reduceRequest(
@@ -22,7 +78,7 @@ async function reduceRequest(
 	model: Model,
 	context: Context,
 	{ bytes, incremental, remote }: NonNullable<RequestBudget["rejected"]>,
-	summarize: (messages: Message[]) => Promise<string | undefined>,
+	summarize: Summarize,
 	preserveLastUser: boolean,
 ): Promise<Context | undefined> {
 	const start = incremental ? context.messages.findLastIndex(m => m.role === "assistant") + 1 : 0;
@@ -61,15 +117,57 @@ async function reduceRequest(
 			}
 		}
 	}
-	// A handoff can clip plain assistant replies without altering tool exchanges or the current request.
+	if (!incremental) {
+		const reduced = await reduceCompletedInputs(messages, excess, summarize);
+		if (reduced) return { ...context, messages: reduced };
+	}
+
+	// The last handoff message is the summarizer's focus, not the user's decision.
+	const decision = preserveLastUser
+		? messages.findLastIndex((message, i) => i < lastUser && message.role === "user")
+		: lastUser;
+	const question = messages.findLastIndex((message, i) => i < decision && message.role !== "developer");
+	const reply = messages[question];
+	const keepQuestion =
+		reply?.role === "assistant" &&
+		reply.content.some(block => block.type === "text") &&
+		!reply.content.some(block => block.type === "toolCall" || block.type === "anthropicServerTool");
+
+	// Re-measure after reducing tool output and prior replies. A byte estimate (especially for
+	// compressed HTTP) is not evidence that any part of the latest instruction must be sacrificed.
 	const candidates: { index: number; message: Exclude<Message, { role: "developer" }>; text: string; size: number }[] =
 		[];
 	let largestIndex = 0;
-	const roles = preserveLastUser ? (["assistant", "toolResult", "user"] as const) : (["toolResult", "user"] as const);
-	for (const role of roles) {
+	for (const role of ["toolResult", "assistant", "user"] as const) {
+		if (role === "user" && !incremental) {
+			if (candidates.length) break;
+			// Remove whole old exchanges (including small replies and signed turns) before
+			// cutting user text. Keep a question beside a short decision whenever possible.
+			if (lastUser > 0) {
+				const kept = messages.filter(
+					(message, i) =>
+						i >= lastUser ||
+						message.role === "developer" ||
+						message.role === "user" ||
+						(i === question && keepQuestion),
+				);
+				if (kept.length < messages.length) return { ...context, messages: kept };
+			}
+		}
 		for (const [index, message] of messages.entries()) {
 			if (message.role !== role || (preserveLastUser && index === lastUser)) continue;
-			if (message.role === "assistant" && message.content.some(block => block.type !== "text")) continue;
+			if (!incremental && index === decision) {
+				if (candidates.length) break;
+				if (keepQuestion) return { ...context, messages: messages.toSpliced(question, 1) };
+			}
+			if (
+				message.role === "assistant" &&
+				(index >= lastUser ||
+					message.content.some(
+						block => block.type !== "text" && block.type !== "thinking" && block.type !== "redactedThinking",
+					))
+			)
+				continue;
 			const text = textContent(message.content, "\n");
 			const size = Buffer.byteLength(text);
 			if (size < (message.role === "assistant" ? 1024 : 256)) continue;
@@ -104,7 +202,7 @@ async function reduceRequest(
 		const block = { type: "text" as const, text: replacement };
 		result ??= context.messages.slice();
 		if (message.role === "assistant") {
-			result[start + index] = { ...message, content: [block] };
+			result[start + index] = { ...message, providerPayload: undefined, content: [block] };
 		} else {
 			const media = typeof message.content === "string" ? [] : message.content.filter(item => item.type !== "text");
 			const content = [block, ...media];
@@ -119,27 +217,10 @@ async function reduceRequest(
 	if (result && saved > 0) return { ...context, messages: result };
 	if (!incremental && lastUser > 0) {
 		const firstUser = messages.findIndex(item => item.role === "user");
-		const latestRequest = preserveLastUser
-			? messages.findLastIndex((message, i) => i < lastUser && message.role === "user")
-			: -1;
-		const decisionIndex = latestRequest >= 0 ? latestRequest : lastUser;
-		const questionIndex = messages.findLastIndex((message, i) => i < decisionIndex && message.role !== "developer");
-		const question = messages[questionIndex];
-		const keepQuestion =
-			question?.role === "assistant" &&
-			question.content.some(block => block.type === "text") &&
-			!question.content.some(block => block.type === "toolCall" || block.type === "anthropicServerTool");
 		const kept = messages.filter(
-			(m, i) =>
-				i >= lastUser ||
-				m.role === "developer" ||
-				i === firstUser ||
-				i === latestRequest ||
-				(keepQuestion && i === questionIndex),
+			(m, i) => i >= lastUser || m.role === "developer" || i === firstUser || i === decision,
 		);
 		if (kept.length < messages.length) return { ...context, messages: kept };
-		// If the question and decision alone still do not fit, retain the user's input.
-		if (keepQuestion) return { ...context, messages: messages.toSpliced(questionIndex, 1) };
 	}
 	return undefined;
 }

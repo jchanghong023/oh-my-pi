@@ -70,7 +70,7 @@ export interface FittedOutputBudget {
  * default there so each upstream self-caps, and a fitted value would turn into
  * an explicit cap that filters upstreams). Otherwise lowers the cap to the
  * remaining room minus the fitting headway, using {@link MIN_FITTED_OUTPUT_TOKENS}
- * as a floor only up to the requested cap.
+ * as a floor. Bounded sessions never raise the caller's cap to that floor.
  * A prompt that fills the whole window still overflows and is left to the
  * caller's compaction. Near a full window the floor means a turn can stop on
  * `length` instead of failing with a 400.
@@ -87,6 +87,7 @@ export function fitOutputTokensToContextWindow(
 	context: Context,
 	maxTokens: number | undefined,
 	tokenizer: Tokenizer,
+	bounded = false,
 ): FittedOutputBudget {
 	if (maxTokens === undefined && omitsDefaultOutputCap(model.compat)) return {};
 	const requested = maxTokens ?? model.maxTokens;
@@ -95,8 +96,9 @@ export function fitOutputTokensToContextWindow(
 
 	const estimatedPromptTokens = countPromptTokens(context, tokenizer);
 	const room = contextWindow - estimatedPromptTokens - (outputFitHeadway(model) ?? OUTPUT_FIT_HEADWAY_TOKENS);
+	const floor = bounded ? Math.min(requested, MIN_FITTED_OUTPUT_TOKENS) : MIN_FITTED_OUTPUT_TOKENS;
 	return {
-		maxTokens: room >= requested ? maxTokens : Math.min(requested, Math.max(MIN_FITTED_OUTPUT_TOKENS, room)),
+		maxTokens: room >= requested ? maxTokens : Math.max(floor, room),
 		estimatedPromptTokens,
 	};
 }

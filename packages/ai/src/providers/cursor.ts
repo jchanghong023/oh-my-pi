@@ -29,6 +29,7 @@ import {
 	errorMessage,
 	isRecord,
 	logger,
+	NonRetryableFetchError,
 	parseJsonWithRepair,
 	parseStreamingJsonThrottled,
 	prompt,
@@ -96,6 +97,7 @@ import {
 	recordSizeRefusal,
 	rejectOversize,
 	REQUEST_BODY_LIMIT,
+	REQUEST_SIZE_EXCEEDED,
 	type RequestBudget,
 } from "../utils/request-budget";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
@@ -338,7 +340,10 @@ export interface CursorOptions extends StreamOptions {
 	externalToolExecutor?: boolean;
 	/** Wire model id selected after thinking-effort routing (`resolveWireModelId`). */
 	wireModelId?: string;
-	/** Run transport. `auto` starts with HTTP/2 and falls back on failed ALPN negotiation or a TLS reset. */
+	/**
+	 * Run transport. `auto` starts with HTTP/2 and falls back on negotiation or TLS failure. Bounded runs start with
+	 * per-message POSTs instead, unless an external executor can park and resume the run.
+	 */
 	transport?: "auto" | "http2" | "http1";
 	/**
 	 * Keep the thinking text Cursor streams out of the stream and the message: each thinking block stays empty and
@@ -577,13 +582,35 @@ interface CursorRunTransport extends CursorMessageWriter {
 	listen(events: CursorRunEvents): void;
 }
 
-function wrapHttp2RunTransport(request: http2.ClientHttp2Stream): CursorRunTransport {
+/** A refusal after dispatch must not arm prompt fitting: the run may already have executed tools. */
+function cursorRunUploadLimitError(bytes: number): NonRetryableFetchError {
+	return new NonRetryableFetchError(
+		`${REQUEST_SIZE_EXCEEDED} ${REQUEST_BODY_LIMIT} bytes (${bytes} bytes) while continuing a Cursor run`,
+	);
+}
+
+function wrapHttp2RunTransport(
+	request: http2.ClientHttp2Stream,
+	onUploadLimit?: (error: NonRetryableFetchError) => void,
+): CursorRunTransport {
+	let uploadedBytes = 0;
 	return {
 		get closed() {
 			return request.closed;
 		},
 		write(frame) {
-			if (!request.writableEnded) request.write(frame);
+			if (request.writableEnded) return;
+			if (onUploadLimit) {
+				if (request.closed) return;
+				const bytes = uploadedBytes + frame.byteLength;
+				if (bytes > REQUEST_BODY_LIMIT) {
+					onUploadLimit(cursorRunUploadLimitError(bytes));
+					request.close();
+					return;
+				}
+				uploadedBytes = bytes;
+			}
+			request.write(frame);
 		},
 		close() {
 			request.close();
@@ -607,6 +634,7 @@ interface CursorHttp1RunTransportOptions {
 	requestId: string;
 	signal?: AbortSignal;
 	requestBudget?: RequestBudget;
+	canRefitPrompt: boolean;
 	initialMessage: Uint8Array;
 }
 
@@ -645,7 +673,10 @@ function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): Curso
 	if (budget) {
 		signal.throwIfAborted();
 		initialBody = encodeAppend(0n, options.initialMessage);
-		if (initialBody.byteLength > REQUEST_BODY_LIMIT) rejectOversize(budget, initialBody.byteLength, false);
+		if (initialBody.byteLength > REQUEST_BODY_LIMIT) {
+			if (options.canRefitPrompt) rejectOversize(budget, initialBody.byteLength, false);
+			throw cursorRunUploadLimitError(initialBody.byteLength);
+		}
 	}
 	const pendingAppends: CursorPendingAppend[] = [];
 	let appendSeqno = 0n;
@@ -669,7 +700,7 @@ function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): Curso
 		initialBody = undefined;
 		if (budget) {
 			signal.throwIfAborted();
-			if (body.byteLength > REQUEST_BODY_LIMIT) rejectOversize(budget, body.byteLength, false);
+			if (body.byteLength > REQUEST_BODY_LIMIT) throw cursorRunUploadLimitError(body.byteLength);
 			if (append.seqno === 0n) dispatchBudgetedPrompt(budget);
 		}
 		const timeoutMs =
@@ -685,7 +716,8 @@ function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): Curso
 			await response.body?.cancel();
 			return;
 		}
-		const boundedRefusal = budget && append.seqno === 0n && response.status === 413 && !signal.aborted;
+		const boundedRefusal =
+			budget && options.canRefitPrompt && append.seqno === 0n && response.status === 413 && !signal.aborted;
 		if (boundedRefusal) recordSizeRefusal(budget, body.byteLength, false);
 		const error = await response.json().catch(() => undefined);
 		const cause = isRecord(error) ? classifyConnectError(error) : undefined;
@@ -881,10 +913,16 @@ function streamCursorWithWireMode(
 
 	(async () => {
 		const retryContext = timing?.retry;
+		const requestBudget = options?.requestBudget;
+		const canRefitPrompt = retryContext?.checkpoint === undefined;
+		const relayStates = options?.externalToolExecutor ? options.providerSessionState : undefined;
+		// Prefer separate, individually checked uploads for bounded runs, but retain the live HTTP/2 relay
+		// when an external executor needs to hand tools back to it.
 		const transportMode =
 			timing?.transport ??
 			(options?.transport === "http1" ||
-			(options?.transport !== "http2" && http2Unavailable.get(model.baseUrl || CURSOR_API_URL))
+			(options?.transport !== "http2" &&
+				((requestBudget && !relayStates) || http2Unavailable.get(model.baseUrl || CURSOR_API_URL)))
 				? "http1"
 				: "http2");
 		let startTime = timing?.startTime ?? performance.now();
@@ -1026,9 +1064,9 @@ function streamCursorWithWireMode(
 		// An external executor's run parks between its client's requests when the session can hold it
 		// (`CursorParkedRun`).
 		const relay: CursorRelayState | undefined =
-			options?.externalToolExecutor && options.providerSessionState && transportMode === "http2"
+			relayStates && transportMode === "http2"
 				? {
-						states: options.providerSessionState,
+						states: relayStates,
 						held: new Map(),
 						listed: undefined,
 						served: 0,
@@ -1108,11 +1146,13 @@ function streamCursorWithWireMode(
 			// one's route.
 			turnRecords.wireRoute ??= builtRequest.wireRoute;
 			if (builtRequest.wireRoute !== turnRecords.wireRoute) turnRecords.mixedRoutes = true;
-			const requestBudget = options?.requestBudget;
 			if (transportMode === "http2" && requestBudget) {
 				options?.signal?.throwIfAborted();
 				const bytes = CONNECT_HEADER_BYTES + requestBytes.byteLength;
-				if (bytes > REQUEST_BODY_LIMIT) rejectOversize(requestBudget, bytes, false);
+				if (bytes > REQUEST_BODY_LIMIT) {
+					if (canRefitPrompt) rejectOversize(requestBudget, bytes, false);
+					throw cursorRunUploadLimitError(bytes);
+				}
 			}
 			const requestContextTools = buildMcpToolDefinitions(
 				context.tools,
@@ -1198,7 +1238,7 @@ function streamCursorWithWireMode(
 				}
 				h2Client = client;
 				client.on("error", error => settleH2(mapH2TransportError(error, baseUrl)));
-				runTransport = wrapHttp2RunTransport(client.request(requestHeaders));
+				runTransport = wrapHttp2RunTransport(client.request(requestHeaders), requestBudget ? settleH2 : undefined);
 			} else {
 				runTransport = createHttp1RunTransport({
 					baseUrl,
@@ -1206,6 +1246,7 @@ function streamCursorWithWireMode(
 					requestId,
 					signal: options?.signal,
 					requestBudget,
+					canRefitPrompt,
 					initialMessage: requestBytes,
 				});
 			}
@@ -1372,6 +1413,7 @@ function streamCursorWithWireMode(
 				data: chunk => {
 					void debugResponseLogPromise?.then(log => log?.write(chunk));
 					for (const { flags, payload } of frameDecoder.decode(chunk)) {
+						if (requestBudget && h2Settled) break;
 						if (flags & CONNECT_END_STREAM_FLAG) {
 							// The end frame is the server's last message.
 							const endError = parseConnectEndStream(payload);
@@ -1493,7 +1535,9 @@ function streamCursorWithWireMode(
 									: !nextOptions?.externalToolExecutor ||
 										  nextModel.id !== model.id ||
 										  nextOptions.wireModelId !== wireModelId ||
-										  (nextOptions.conversationId ?? nextOptions.sessionId) !== conversationKey
+										  (nextOptions.conversationId ?? nextOptions.sessionId) !== conversationKey ||
+										  Boolean(nextOptions.requestBudget) !== Boolean(requestBudget) ||
+										  (requestBudget && nextOptions.transport === "http1")
 										? "route"
 										: collected === undefined
 											? "results"
@@ -1565,7 +1609,9 @@ function streamCursorWithWireMode(
 					relay.handedOff = Promise.withResolvers();
 					const backlog = relay.backlog;
 					relay.backlog = undefined;
-					for (const message of backlog) dispatchServerMessage(message);
+					if (!requestBudget || !h2Settled) {
+						for (const message of backlog) dispatchServerMessage(message);
+					}
 					return true;
 				};
 				while ((await Promise.race([transportSettled, relay.handedOff.promise])) === "handedOff") {

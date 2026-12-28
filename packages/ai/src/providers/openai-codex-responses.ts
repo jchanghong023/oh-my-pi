@@ -79,6 +79,7 @@ import {
 } from "../utils/idle-iterator";
 import { getProxyForUrl } from "../utils/proxy";
 import { notifyProviderResponse, requestBodySizes } from "../utils/provider-response";
+import type { RequestBudget } from "../utils/request-budget";
 import { type RequestCompressionDiagnostics, wrapFetchForRequestCompression } from "../utils/request-compression";
 import { getHeadersFromError, getRetryAfterMsFromHeaders, type HeadersLike } from "../utils/retry-after";
 import { adaptSchemaForStrict, NO_STRICT, sanitizeSchemaForOpenAIResponses, toolWireSchema } from "../utils/schema";
@@ -1719,9 +1720,12 @@ async function openInitialCodexEventStream(
 				if (!(error instanceof CodexWebSocketTransportError)) throw error;
 				if (options?.codexSocketErrorFallback && requestSetup.requestSignal.aborted) throw error;
 				if (options?.requestBudget?.httpOnly) break;
-				// Another request owns the shared socket: send this one over SSE and
-				// leave the socket and session state to that request.
-				if (error instanceof CodexWebSocketBusyError) break;
+				// Another request owns the shared socket. Check the size of this
+				// request's full replay without disturbing the active socket.
+				if (error instanceof CodexWebSocketBusyError) {
+					lockCodexHttpForOversizedReplay(requestContext, options?.requestBudget);
+					break;
+				}
 				const fatalWebSocketMessage = error.message.toLowerCase();
 				const isFatal = CODEX_WEBSOCKET_FATAL_PATTERNS.some(pattern =>
 					fatalWebSocketMessage.includes(pattern.toLowerCase()),
@@ -1846,10 +1850,12 @@ async function* streamCodexCompactionEvents(
 				) {
 					throw error;
 				}
-				const state = requestContext.websocketState;
-				if (state && !(error instanceof CodexWebSocketBusyError)) recordCodexWebSocketFailure(state, true);
-				const fallback = await openCodexSseTransport(model, requestContext, requestSetup, options, state);
-				if (state) state.lastTransport = fallback.transport;
+				if (websocketState && !(error instanceof CodexWebSocketBusyError)) {
+					recordCodexWebSocketFailure(websocketState, true);
+				}
+				lockCodexHttpForOversizedReplay(requestContext, options.requestBudget);
+				const fallback = await openCodexSseTransport(model, requestContext, requestSetup, options, websocketState);
+				if (websocketState) websocketState.lastTransport = fallback.transport;
 				yield* drainCodexCompactionEvents(fallback.eventStream, requestContext);
 				completed = true;
 				return;
@@ -1864,6 +1870,7 @@ async function* streamCodexCompactionEvents(
 					createCodexProviderStreamError(failure),
 				)
 			) {
+				lockCodexHttpForOversizedReplay(requestContext, options.requestBudget);
 				const replay = await openCodexSseTransport(model, requestContext, requestSetup, options, websocketState);
 				if (websocketState) websocketState.lastTransport = replay.transport;
 				yield* drainCodexCompactionEvents(replay.eventStream, requestContext);
@@ -1915,6 +1922,27 @@ async function* drainCodexCompactionEvents(
 		yield event;
 	}
 }
+
+function makeCodexWebSocketFrame(requestContext: CodexRequestContext, body: RequestBody): RequestBody {
+	// Connection-scoped compatibility values also ride on every response.create.
+	const clientMetadata = { ...body.client_metadata };
+	if (requestContext.responsesLite) clientMetadata[CODEX_WS_RESPONSES_LITE_CLIENT_METADATA_KEY] = "true";
+	if (requestContext.turnState.value) clientMetadata[X_CODEX_TURN_STATE_HEADER] = requestContext.turnState.value;
+	return { type: "response.create", ...body, client_metadata: clientMetadata };
+}
+
+function lockCodexHttpForOversizedReplay(requestContext: CodexRequestContext, budget: RequestBudget | undefined): void {
+	if (!budget || budget.httpOnly) return;
+	// Once the append path is unavailable, the size of the full frame, not
+	// the last delta or the compressed HTTP upload, determines the session lock.
+	serializeBoundedResponsesRequest(
+		makeCodexWebSocketFrame(requestContext, requestContext.transformedBody),
+		budget,
+		false,
+		"unknown",
+	);
+}
+
 async function openCodexWebSocketTransport(
 	model: Model<"openai-codex-responses">,
 	options: OpenAICodexResponsesOptions | undefined,
@@ -1964,13 +1992,6 @@ async function openCodexWebSocketTransport(
 	const onOwned = () => {
 		if (websocketState.acceptedSteering === steered) websocketState.acceptedSteering = undefined;
 	};
-	// Connection-scoped compatibility values also ride on every response.create.
-	const makeFrame = (body: RequestBody): RequestBody => {
-		const clientMetadata = { ...body.client_metadata };
-		if (requestContext.responsesLite) clientMetadata[CODEX_WS_RESPONSES_LITE_CLIENT_METADATA_KEY] = "true";
-		if (requestContext.turnState.value) clientMetadata[X_CODEX_TURN_STATE_HEADER] = requestContext.turnState.value;
-		return { type: "response.create", ...body, client_metadata: clientMetadata };
-	};
 	const connect = async () => {
 		try {
 			return await getOrCreateCodexWebSocketConnection(
@@ -1987,19 +2008,11 @@ async function openCodexWebSocketTransport(
 			);
 		} catch (error) {
 			if (
-				requestBudget &&
 				!requestSetup.requestSignal.aborted &&
 				error instanceof CodexWebSocketTransportError &&
 				!(error instanceof CodexWebSocketBusyError)
 			) {
-				// The failed upgrade lost any append state. Even if HTTP works now,
-				// an oversized full replay must keep later turns off WebSockets.
-				serializeBoundedResponsesRequest(
-					makeFrame(requestContext.transformedBody),
-					requestBudget,
-					false,
-					"unknown",
-				);
+				lockCodexHttpForOversizedReplay(requestContext, requestBudget);
 			}
 			throw error;
 		}
@@ -2070,7 +2083,7 @@ async function openCodexWebSocketTransport(
 				releaseReservation = websocketConnection.reserveForRequest();
 			}
 		}
-		let websocketRequest = makeFrame(chainedBody);
+		let websocketRequest = makeCodexWebSocketFrame(requestContext, chainedBody);
 		const replacementWebsocketRequest = await options?.onPayload?.(websocketRequest, model);
 		if (replacementWebsocketRequest !== undefined) {
 			websocketRequest = replacementWebsocketRequest as RequestBody;
@@ -3503,6 +3516,9 @@ class CodexStreamProcessor {
 	}
 
 	async #reopenSseStream(state: CodexWebSocketSessionState | undefined): Promise<void> {
+		if (this.runtime.transport === "websocket" && !this.requestSetup.requestSignal.aborted) {
+			lockCodexHttpForOversizedReplay(this.requestContext, this.options?.requestBudget);
+		}
 		const next = await openCodexSseTransport(this.model, this.requestContext, this.requestSetup, this.options, state);
 		this.runtime.eventStream = next.eventStream;
 		this.runtime.requestBodyForState = next.requestBodyForState;

@@ -221,6 +221,19 @@ describe("createSettingsAwareStreamFn", () => {
 		},
 	);
 
+	it("limits a small output cap only in a bounded session without changing ordinary near-window requests", () => {
+		const model = { ...getBundledModel("deepseek", "deepseek-v4-pro"), contextWindow: 30_000 };
+		const context: Context = { messages: [{ role: "user", content: "x".repeat(28_000 * 4), timestamp: 0 }] };
+		const { fn, calls } = captureBase();
+		const ordinary = createSettingsAwareStreamFn(Settings.isolated(), fn);
+		const settings = Settings.isolated();
+		settings.maxContext = 30_000;
+		const bounded = createSettingsAwareStreamFn(settings, fn);
+		for (const send of [ordinary, bounded, ordinary]) send(model, context, { maxTokens: 128 });
+		expect(calls.map(call => call.options?.maxTokens)).toEqual([1024, 128, 1024]);
+		expect(calls.map(call => !!call.options?.requestBudget)).toEqual([false, true, false]);
+	});
+
 	it("lowers the output cap so prompt plus output fits the model's context window", () => {
 		// The reported DeepSeek /btw 400: a 666k-token prompt plus the model's
 		// 384k default output cap exceeded the window. Test-env counts are bytes/4.

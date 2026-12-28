@@ -214,6 +214,7 @@ export function createSettingsAwareStreamFn(
 			context,
 			streamOptions?.maxTokens,
 			tokenizer,
+			settings.maxContext !== undefined,
 		);
 		const merged: SimpleStreamOptions = {
 			...streamOptions,

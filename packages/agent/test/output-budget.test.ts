@@ -59,13 +59,6 @@ describe("fitOutputTokensToContextWindow", () => {
 		],
 		["lowers an explicit caller cap that no longer fits", deepseek, promptOf(800_000), 200_000, 120_000 - SLACK],
 		[
-			"does not raise a small caller cap when a narrowed window appears full",
-			{ ...deepseek, contextWindow: 30_000 },
-			promptOf(28_000),
-			128,
-			128,
-		],
-		[
 			"never requests less than the floor, leaving a full window to compaction",
 			deepseek,
 			promptOf(990_000),

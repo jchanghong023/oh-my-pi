@@ -28,9 +28,12 @@ import {
 	type Model,
 	type SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import type { RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { isRecord, logger, prompt, spillUrl } from "@oh-my-pi/pi-utils";
 import smolscanMarkPrompt from "../../prompts/session/smolscan-mark.md" with { type: "text" };
 import { getEditInputPaths } from "../../tools/details/edit";
+import { NO_CONTEXT_ROOM } from "../context-limit";
 
 /** Default target token budget for `@smol` marked transcript assembly. */
 export const DEFAULT_SMOLSCAN_TARGET_TOKENS = 40_000;
@@ -95,6 +98,8 @@ export interface RunSmolscanOptions {
 	/** Callback invoked with the raw offload text when an artifact needs to be written. */
 	saveArtifact?: (text: string) => Promise<string | undefined>;
 	signal?: AbortSignal;
+	/** Bounded requests use a completion function that fits the effective context window. */
+	requestBudget?: RequestBudget;
 	completeImpl?: SmolscanCompleteFn;
 	onAttempt?: (message: AssistantMessage) => void;
 }
@@ -932,8 +937,8 @@ function renderSmolscanArtifact(turns: readonly SmolscanTurn[]): string {
  *
  * Keeps the final user turn intact at `firstKeptEntryId` and replaces all earlier turns with the
  * marked transcript inside `CompactionResult.summary`. Falls back to deterministic marks when the
- * `@smol` reply marks no cell; propagates `@smol` call failures. Returns `undefined` when there
- * are fewer than 2 turns or the call was aborted.
+ * `@smol` reply marks no cell or a bounded request cannot fit. Propagates other `@smol` call
+ * failures. Returns `undefined` when there are fewer than 2 turns or the call was aborted.
  */
 export async function runSmolscanCompaction(options: RunSmolscanOptions): Promise<CompactionResult | undefined> {
 	const targetTokens = options.targetTokens ?? DEFAULT_SMOLSCAN_TARGET_TOKENS;
@@ -964,29 +969,55 @@ export async function runSmolscanCompaction(options: RunSmolscanOptions): Promis
 	});
 
 	const complete = options.completeImpl ?? completeSimple;
-	const reply = await complete(
-		options.smolModel,
-		{ messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }] },
-		{
-			apiKey: options.apiKey,
-			reasoning: options.reasoning,
-			signal: options.signal,
-			oneOff: true,
-		},
-	);
-	options.onAttempt?.(reply);
-	if (reply.stopReason === "aborted") return undefined;
-	if (reply.stopReason === "error") {
-		throw new Error(reply.errorMessage?.trim() || "smolscan model call failed");
+	const { requestBudget, signal } = options;
+	let reply: AssistantMessage | undefined;
+	try {
+		if (requestBudget && signal?.aborted) return undefined;
+		reply = await complete(
+			options.smolModel,
+			{ messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }] },
+			{
+				apiKey: options.apiKey,
+				reasoning: options.reasoning,
+				signal,
+				oneOff: true,
+				...(requestBudget && {
+					requestBudget,
+					preferWebsockets: false,
+					deltaTunnel: false,
+					cacheRetention: "none",
+					maxHttpAttempts: 1,
+					fallbacks: [],
+				}),
+			},
+		);
+	} catch (error) {
+		if (requestBudget && signal?.aborted) return undefined;
+		const noRoom = error instanceof Error && error.message === NO_CONTEXT_ROOM;
+		if (!requestBudget || (!requestBudget.rejected && !noRoom)) throw error;
 	}
-	const text = reply.content
-		.filter((b): b is { type: "text"; text: string } => b.type === "text")
-		.map(b => b.text)
-		.join("\n");
-	let marks = parseSmolscanMarks(text, new Map(cells.map(cell => [cell.key, cell.id])));
+	let marks: Map<number, SmolscanMark> | undefined;
+	if (reply) {
+		if (!requestBudget?.rejected || requestBudget.rejected.remote) options.onAttempt?.(reply);
+		if (reply.stopReason === "aborted" || (requestBudget && signal?.aborted)) return undefined;
+		if (reply.stopReason === "error") {
+			if (
+				!requestBudget ||
+				(!requestBudget.rejected && !AIError.isContextOverflow(reply) && !AIError.isPayloadRejection(reply))
+			) {
+				throw new Error(reply.errorMessage?.trim() || "smolscan model call failed");
+			}
+		} else {
+			const text = reply.content
+				.filter((b): b is { type: "text"; text: string } => b.type === "text")
+				.map(b => b.text)
+				.join("\n");
+			marks = parseSmolscanMarks(text, new Map(cells.map(cell => [cell.key, cell.id])));
+		}
+	}
 
-	const usedFallback = marks.size === 0;
-	if (usedFallback) marks = fallbackMarks(cells, charBudget);
+	const usedFallback = !marks?.size;
+	if (!marks?.size) marks = fallbackMarks(cells, charBudget);
 
 	let artifactId = options.artifactId;
 	if (!artifactId && options.saveArtifact) {

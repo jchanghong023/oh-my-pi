@@ -1243,7 +1243,7 @@ const streamOpenAIResponsesOnce = (
 							}
 							break;
 						} catch (error) {
-							if (useWebSocket && requestBudget?.rejected?.remote) throw error;
+							if (requestBudget?.rejected?.remote) throw error;
 							if (error instanceof ResponsesWebSocketFullRequestTooLarge) {
 								webSocketLease?.session.close();
 								await selectSse(forceDisableStrictTools);

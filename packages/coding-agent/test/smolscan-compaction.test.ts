@@ -2,9 +2,21 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Agent, type AgentMessage, type SessionEntry, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import * as ai from "@oh-my-pi/pi-ai";
-import type { AssistantMessage, Context, Message, Model, ToolResultMessage, Usage, UserMessage } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	Context,
+	FetchImpl,
+	Message,
+	Model,
+	ToolResultMessage,
+	Usage,
+	UserMessage,
+} from "@oh-my-pi/pi-ai";
+import { REQUEST_BODY_LIMIT } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
 	parseSmolscanMarks,
 	runSmolscanCompaction,
@@ -13,6 +25,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const tokenizer = new Tokenizer();
 const SMOL_MODEL = getBundledModel("anthropic", "claude-haiku-4-5")!;
@@ -221,6 +234,107 @@ describe("smolscan compaction", () => {
 		await expect(run(async () => ({ ...fakeReply(""), stopReason: "error", errorMessage: "   " }))).rejects.toThrow(
 			"smolscan model call failed",
 		);
+	});
+
+	describe("bounded requests", () => {
+		afterEach(() => vi.restoreAllMocks());
+
+		function user(content: string): UserMessage {
+			return { role: "user", content, timestamp: Date.now() };
+		}
+
+		async function compactBounded(
+			maxContext: number,
+			history: Message[],
+			fetch: FetchImpl,
+			modelWindow = SMOL_MODEL.contextWindow,
+		) {
+			const auth = createInMemoryAuthStorage();
+			auth.keys.setRuntime(SMOL_MODEL.provider, "test-key");
+			const registry = new ModelRegistry(auth);
+			// An endpoint without catalog-approved request compression, with real Anthropic serialization.
+			const model = { ...SMOL_MODEL, baseUrl: "https://smolscan.invalid", contextWindow: modelWindow };
+			vi.spyOn(registry, "getAvailable").mockReturnValue([model]);
+			const settings = Settings.isolated({
+				modelRoles: { smol: `${model.provider}/${model.id}` },
+				"compaction.autoContinue": false,
+				"compaction.asyncEnabled": false,
+			});
+			settings.maxContext = maxContext;
+			const sessionManager = SessionManager.inMemory();
+			const session = new AgentSession({
+				agent: new Agent({ initialState: { model, messages: history } }),
+				settings,
+				modelRegistry: registry,
+				sessionManager,
+				sideStreamFn: (model, context, options) => ai.streamSimple(model, context, { ...options, fetch }),
+			});
+			try {
+				for (const message of history) sessionManager.appendMessage(message);
+				const result = await session.compact(undefined, { mode: "smolscan" });
+				return { result, branch: sessionManager.getBranch() };
+			} finally {
+				await session.dispose();
+				auth.close();
+			}
+		}
+
+		it.each([
+			["startup ceiling", 4_000, 8_000],
+			["model window", 8_000, 4_000],
+		] as const)("reserves output inside the %s on the actual request", async (_limit, maxContext, modelWindow) => {
+			let request: { max_tokens: number; messages: { content: { text: string }[] }[] } | undefined;
+			const { result } = await compactBounded(
+				maxContext,
+				[user("Keep the cache finding."), fakeReply("The regressions were in the cache."), user("Continue.")],
+				async (_input, init) => {
+					request = JSON.parse(String(init?.body));
+					return Response.json(
+						{ error: { type: "invalid_request_error", message: "request too large" } },
+						{ status: 413 },
+					);
+				},
+				modelWindow,
+			);
+
+			expect(request).toBeDefined();
+			const text = request!.messages[0]!.content.map(block => block.text).join("");
+			expect(request!.max_tokens).toBeGreaterThanOrEqual(1_024);
+			expect(new Tokenizer(SMOL_MODEL).countTokens(text) + request!.max_tokens).toBeLessThanOrEqual(
+				Math.min(maxContext, modelWindow),
+			);
+			expect((result.details as SmolscanCompactionDetails).smolscan.usedFallback).toBe(true);
+			expect(result.summary).toContain("The regressions were in the cache.");
+		});
+
+		it.each([
+			["window including output reserve", 1_024, ["The original cache finding."]],
+			[
+				"HTTP body",
+				120_000,
+				Array.from({ length: 20 }, (_, index) => `Turn ${index}: ${"x ".repeat(3_700)}${index}`),
+			],
+		] as const)("compacts locally without sending over the %s limit", async (limit, window, turns) => {
+			const history = [...turns.map(user), user("Continue from the latest decision.")];
+			let uploadBytes: number | undefined;
+			const { result, branch } = await compactBounded(window, history, async (_input, init) => {
+				uploadBytes = Buffer.byteLength(String(init?.body));
+				return new Response(null, { status: 413 });
+			});
+
+			expect(uploadBytes).toBeUndefined();
+			if (limit === "HTTP body") {
+				expect(turns.reduce((length, turn) => length + Buffer.byteLength(turn), 0)).toBeGreaterThan(
+					REQUEST_BODY_LIMIT,
+				);
+			}
+			expect((result.details as SmolscanCompactionDetails).smolscan.usedFallback).toBe(true);
+			expect(result.summary).toContain(turns.at(-1)!.slice(0, 16));
+			expect(branch.find(entry => entry.id === result.firstKeptEntryId)).toMatchObject({
+				type: "message",
+				message: history.at(-1),
+			});
+		});
 	});
 
 	describe("manual /compact fallback", () => {

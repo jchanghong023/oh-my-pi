@@ -15,6 +15,7 @@ import type {
 	ToolCall,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai/types";
+import { REQUEST_BODY_LIMIT, REQUEST_SIZE_EXCEEDED, type RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import * as proto from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create, encodeJsonValue, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
@@ -133,6 +134,8 @@ interface Run {
 	advertised?: string[];
 	/** MCP answers the client wrote on the stream. */
 	answers: proto.McpResult[];
+	/** Body bytes received from the client, including each Connect frame header. */
+	readonly uploadedBytes: number;
 	/** The client closed the stream before Cursor ended it. */
 	cancelled: boolean;
 	closed: Promise<void>;
@@ -187,6 +190,9 @@ async function withCursor<T>(test: (cursor: Cursor) => Promise<T>): Promise<T> {
 					headers,
 					action: request.message.value.action?.action.case,
 					answers: [],
+					get uploadedBytes() {
+						return buffered.byteLength;
+					},
 					cancelled: false,
 					closed: closed.promise,
 					send: frames => {
@@ -590,6 +596,89 @@ const read1Completed = interactionFrame({
 	case: "toolCallCompleted",
 	value: create(proto.ToolCallCompletedUpdateSchema, { callId: "call-read-1", toolCall: mcpToolCall(readArgs(1)) }),
 });
+
+it.each([0, 1])(
+	"caps a bounded HTTP/2 relay at the combined body size (%i byte over)",
+	async extraByte => {
+		await withCursor(async cursor => {
+			const options = relayOptions(new Map());
+			const firstReply = respond(cursor.baseUrl, [user], { ...options, requestBudget: { httpOnly: false } });
+			const run = await cursor.run(0);
+			await run.send(Buffer.concat(handOffFrames));
+			const first = await firstReply;
+			expect(first.stopReason).toBe("toolUse");
+			expect(toolCalls(first)).toEqual([readToolCall(1)]);
+			const prefixBytes = run.uploadedBytes;
+			// Measure the framing overhead with an equally wide protobuf payload, then target the exact limit.
+			const sample = "a".repeat(90_000);
+			const success = create(proto.McpSuccessSchema, {
+				content: [{ content: { case: "text", value: { text: sample } } }],
+			});
+			const value = create(proto.ExecClientMessageSchema, {
+				id: 2,
+				execId: "exec-2",
+				message: { case: "mcpResult", value: { result: { case: "success", value: success } } },
+			});
+			const message = create(proto.AgentClientMessageSchema, { message: { case: "execClientMessage", value } });
+			const overhead = 5 + toBinary(proto.AgentClientMessageSchema, message).byteLength - sample.length;
+			const length = REQUEST_BODY_LIMIT + extraByte - prefixBytes - overhead;
+			const result = { ...fileResult(1), content: [{ type: "text" as const, text: "a".repeat(length) }] };
+			const requestBudget: RequestBudget = { httpOnly: false };
+			const reply = respond(cursor.baseUrl, [user, first, result], { ...options, requestBudget });
+			if (!extraByte) {
+				await run.answered(1);
+				expect(run.uploadedBytes).toBe(REQUEST_BODY_LIMIT);
+				expect(mcpText(run.answers[0]!)).toHaveLength(length);
+				run.end(finished("Received the result."));
+				const response = await reply;
+				expect(response.stopReason).toBe("stop");
+				expect(text(response)).toBe("Received the result.");
+			} else {
+				const response = await reply;
+				expect(response.stopReason).toBe("error");
+				expect(response.errorMessage).toContain(REQUEST_SIZE_EXCEEDED);
+				expect(response.errorMessage).toContain(`(${REQUEST_BODY_LIMIT + 1} bytes)`);
+				await run.closed;
+				expect(run.uploadedBytes).toBe(prefixBytes);
+				expect(run.answers).toEqual([]);
+			}
+			expect(cursor.runs).toEqual([run]);
+			expect(requestBudget.rejected).toBeUndefined();
+		});
+	},
+	2_000,
+);
+
+it("does not append a bounded continuation to an unbounded parked Cursor run", async () => {
+	const states = new Map<string, ProviderSessionState>();
+	await relay(async ({ cursor, handOff }) => {
+		const { first, run } = await handOff();
+		const reply = respond(cursor.baseUrl, [user, first, fileResult(1)], {
+			...relayOptions(states),
+			requestBudget: { httpOnly: false },
+		});
+		const rebuilt = await cursor.run(1);
+		await run.closed;
+		expect(run.cancelled).toBe(true);
+		expect(run.answers).toEqual([]);
+		expect(rebuilt.action).toBe("resumeAction");
+		rebuilt.end(finished("Continued from the supplied history."));
+		expect(text(await reply)).toBe("Continued from the supplied history.");
+	}, states);
+}, 2_000);
+
+it("honors explicit HTTP/2 for a bounded Cursor run without an external executor", async () => {
+	await withCursor(async cursor => {
+		const reply = respond(cursor.baseUrl, [user], {
+			apiKey: "test-token",
+			transport: "http2",
+			requestBudget: { httpOnly: false },
+		});
+		const run = await cursor.run(0);
+		run.end(finished("Finished on Run."));
+		expect(text(await reply)).toBe("Finished on Run.");
+	});
+}, 2_000);
 
 describe("Cursor runs relayed across an external executor's requests", () => {
 	it.each<{

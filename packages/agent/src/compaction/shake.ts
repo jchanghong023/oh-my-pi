@@ -149,9 +149,17 @@ const COLLAPSED_STUB_NOTE_TOKENS = 18;
 const COLLAPSED_EXCHANGE_STUB_TOKENS = COLLAPSED_CALL_STUB_TOKENS + COLLAPSED_STUB_NOTE_TOKENS;
 
 /** The note a collapsed exchange writes into its tool result (harness voice, see #22412). */
-function collapsedExchangeNote(toolName: string, replacement: string): string {
+export function collapsedExchangeNote(tool: string | ToolCall, replacement = ""): string {
 	const recoverMatch = /— recover: ([^\s]+)/.exec(replacement);
-	return `[collapsed 1 tool call (${toolName})${recoverMatch ? ` — recover: ${recoverMatch[1]}` : ""}]`;
+	const target = typeof tool === "string" ? "" : summarizeToolArgs(tool);
+	const toolName = typeof tool === "string" ? tool : tool.name;
+	return `[collapsed 1 tool call (${toolName}${target ? `: ${target}` : ""})${recoverMatch ? ` — recover: ${recoverMatch[1]}` : ""}]`;
+}
+
+/** Keep the call ID and wire name, never replay the original input via raw syntax or a signature. */
+export function collapsedToolCall(call: ToolCall): ToolCall {
+	const { rawBlock: _raw, thoughtSignature: _sig, ...stub } = call;
+	return { ...stub, arguments: {} };
 }
 /** Default {@link ShakeConfig.toolCallArgMinTokens}. */
 const DEFAULT_TOOL_CALL_ARG_MIN_TOKENS = 200;
@@ -1633,8 +1641,7 @@ function applyCollapsedExchanges(
 			// Only the arguments are elided; the emptied call shell still ships, so
 			// `elidedOutputTokens` must not claim the stub's own cost as elided.
 			elidedTokens += Math.max(0, callTokens - COLLAPSED_CALL_STUB_TOKENS);
-			const { rawBlock: _raw, thoughtSignature: _sig, ...stub } = block;
-			return { ...stub, arguments: {} };
+			return collapsedToolCall(block);
 		});
 		assistant.elidedOutputTokens = (assistant.elidedOutputTokens ?? 0) + elidedTokens;
 		stampShakeRewrite(assistantEntry.message, now);

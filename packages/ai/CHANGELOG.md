@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- 受限请求下，Cursor 的后续上传同样遵守大小上限；OpenAI 续链被网关判定过大时不再先重发完整历史，Codex 超限重连后保持 HTTP 直到正式压缩。
+
 ## [19.8.15] - 2026-12-27
 
 ### Breaking Changes

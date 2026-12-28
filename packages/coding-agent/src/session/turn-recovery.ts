@@ -379,6 +379,7 @@ export interface TurnRecoveryHost {
 	isCompacting(): boolean;
 	abortInProgress(): boolean;
 	streamingEditAbortTriggered(): boolean;
+	refuseOverCostCap?(): boolean;
 	promptGeneration(): number;
 	promptSequence(): number;
 	/**
@@ -909,14 +910,44 @@ export class TurnRecovery {
 		this.#clearPendingRetryErrors();
 	}
 
+	/**
+	 * Settle an open bounded retry at the absolute deadline, whether it is still
+	 * waiting, about to dispatch, or returned without opening a model turn.
+	 */
+	stopBoundedRetryAtDeadline(): Promise<void> | undefined {
+		const deadline = this.limit && this.#host.agent.deadline;
+		if (deadline === undefined || this.#retryAttempt === 0 || Date.now() < deadline) return;
+		if (this.#retryCancelRequested || this.#host.abortInProgress() || this.#host.isDisposed()) return;
+
+		// Do not let the original failure route back into continuous recovery.
+		this.#retryCancelRequested = true;
+		const capped = this.#host.refuseOverCostCap?.();
+		const finalError = capped ? "Retry cancelled" : "--max-time reached while waiting to retry.";
+		if (!capped) this.#host.emitNotice?.("error", finalError, "retry-deadline");
+		return this.#closeRetrySaga({ success: false, attempt: this.#retryAttempt, finalError }, {});
+	}
+
 	/** Settles bounded recovery after routing the loop end. Successful output belongs to message_end. */
-	async settleBoundedRetry(message: AssistantMessage, continuationScheduled = false): Promise<void> {
-		if (assistantTurnProducedOutput(message)) return;
+	async settleBoundedRetry(message?: AssistantMessage, continuationScheduled = false): Promise<void> {
+		if (message && assistantTurnProducedOutput(message)) return;
+		if (this.#closingRetry || (this.#retryAttempt === 0 && !this.#retryPromise)) return;
 		if (continuationScheduled || this.#retryAttempt === 0) {
 			this.resolveRetry();
 			return;
 		}
-		await this.#closeRetrySaga({ success: false, attempt: this.#retryAttempt, finalError: message.errorMessage }, {});
+		const stoppedAtDeadline = !message && this.stopBoundedRetryAtDeadline();
+		if (stoppedAtDeadline) {
+			await stoppedAtDeadline;
+			return;
+		}
+		await this.#closeRetrySaga(
+			{
+				success: false,
+				attempt: this.#retryAttempt,
+				finalError: message ? message.errorMessage : "Retry cancelled",
+			},
+			{},
+		);
 	}
 
 	/** Persists an otherwise skipped terminal empty error turn. */
@@ -4273,9 +4304,16 @@ export class TurnRecovery {
 		if (this.#retryAbortController === retryAbortController) {
 			this.#retryAbortController = undefined;
 		}
-		if (deadline !== undefined && Date.now() >= deadline) {
-			this.#host.emitNotice?.("error", "--max-time reached while waiting to retry.", "retry-deadline");
+		if (
+			this.limit &&
+			(this.#retryCancelRequested || this.#host.abortInProgress() || this.#host.promptGeneration() !== generation)
+		) {
 			return this.#endCancelledRetry();
+		}
+		const stoppedAtDeadline = this.stopBoundedRetryAtDeadline();
+		if (stoppedAtDeadline) {
+			await stoppedAtDeadline;
+			return false;
 		}
 
 		// The identity-keyed removal above can miss when a context rebuild

@@ -3253,6 +3253,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			isCompacting: () => this.isCompacting,
 			abortInProgress: () => this.#abortInProgress,
 			streamingEditAbortTriggered: () => this.#streamingEditGuard.abortTriggered,
+			refuseOverCostCap: () => this.#refuseOverCostCap() !== undefined,
 			promptGeneration: () => this.#promptGeneration,
 			promptSequence: () => this.#promptSequence,
 			unexpectedStopAbortSignal: () => this.#postPromptTasksAbortController.signal,
@@ -6063,7 +6064,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const assistant = event.messages.findLast(
 						(message): message is AssistantMessage => message.role === "assistant",
 					);
-					if (assistant) await this.#recovery.settleBoundedRetry(assistant);
+					await this.#recovery.settleBoundedRetry(assistant);
 				}
 			}
 		} finally {
@@ -6958,6 +6959,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					goalModeEnabled: this.#goalModeState?.enabled === true,
 					goalStatus: this.#goalModeState?.goal.status,
 				});
+				if (
+					this.#recovery.limit &&
+					eventPromptGeneration === this.#promptGeneration &&
+					loopEpoch === this.#runEpoch
+				) {
+					await this.#recovery.settleBoundedRetry();
+				}
 				endLoop();
 				return;
 			}
@@ -7186,11 +7194,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (
 					compactionResult.continuationScheduled ||
 					compactionResult.automaticContinuationBlocked ||
-					compactionResult.cancelled
+					(bounded && compactionResult.cancelled)
 				) {
 					// Early return skips the error tail; still record why the goal stopped.
 					if (
-						compactionResult.cancelled ||
+						(bounded && compactionResult.cancelled) ||
 						(compactionResult.automaticContinuationBlocked &&
 							(AIError.isPayloadRejection(msg) ||
 								msg.errorRequiresCompaction === true ||
@@ -7202,12 +7210,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						continuationScheduled: compactionResult.continuationScheduled,
 						automaticContinuationBlocked: compactionResult.automaticContinuationBlocked === true,
 					});
-					if (!bounded) {
-						if (compactionResult.cancelled) {
-							await this.#recovery.onErrorSettledWithoutRetry(msg, compactionResult);
-						}
-						this.#recovery.resolveRetry();
-					}
+					if (!bounded) this.#recovery.resolveRetry();
 					await finishRecovery({ compaction: compactionResult });
 					return;
 				}
@@ -7334,14 +7337,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				compactionResult = await compactionTask;
 			}
 			if (
-				compactionResult.cancelled ||
+				(bounded && compactionResult.cancelled) ||
 				(compactionResult.automaticContinuationBlocked &&
 					(AIError.isPayloadRejection(msg) || msg.errorRequiresCompaction === true))
 			) {
 				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 			}
 			if (!bounded) await this.#recovery.onErrorSettledWithoutRetry(msg, compactionResult);
-			if (compactionResult.cancelled) {
+			if (bounded && compactionResult.cancelled) {
 				await finishRecovery({ compaction: compactionResult });
 				return;
 			}
@@ -7552,6 +7555,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			for (;;) {
 				try {
+					if (isAutomaticRetry && this.#recovery.limit) {
+						if (request.options.generation !== this.#promptGeneration) {
+							return { status: "skipped", reason: "stale-generation" };
+						}
+						if (request.options.shouldContinue?.() === false) {
+							return { status: "skipped", reason: "should-continue-false" };
+						}
+						const stoppedAtDeadline = this.#recovery.stopBoundedRetryAtDeadline();
+						if (stoppedAtDeadline) {
+							await stoppedAtDeadline;
+							return { status: "skipped", reason: "session-unavailable" };
+						}
+					}
 					if (!this.agent.state.isStreaming) onStart?.();
 					if (request.options.reportOnly) this.#reportOnlyPrompt = true;
 					// Re-running an unanswered prompt has no new message_start for user input.

@@ -9,6 +9,8 @@ import type {
 	ProviderSessionState,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai/types";
+import type { RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
+import { withTransportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
@@ -316,6 +318,25 @@ describe("openai-responses stateful chaining", () => {
 		expect(sent.map(request => request.previous_response_id)).toEqual([undefined, "resp_1", undefined]);
 		expect(JSON.stringify(sent[2]?.input)).toContain("First question");
 		expect(JSON.stringify(sent[2]?.input)).toContain("Second question");
+	});
+
+	it("surfaces a bounded HTTP append's 413 without replaying the full transcript", async () => {
+		const refusal = "Request blocked: payload too large";
+		const { sent, options, converse, run } = harness({
+			preferWebsockets: false,
+			respond: request => (request.previous_response_id ? new Response(refusal, { status: 413 }) : undefined),
+		});
+		const messages = await converse(["First question"]);
+		messages.push({ role: "user", content: "Second question", timestamp: 2000 });
+		const requestBudget: RequestBudget = { httpOnly: false };
+		const result = await run(
+			{ systemPrompt: [...systemPrompt], messages },
+			withTransportFetch(model, { fetch: options.fetch, requestBudget }),
+		);
+
+		expect(result).toMatchObject({ stopReason: "error", errorMessage: expect.stringContaining(refusal) });
+		expect(requestBudget.rejected).toMatchObject({ remote: true });
+		expect(sent.map(request => request.previous_response_id)).toEqual([undefined, "resp_1"]);
 	});
 
 	it("does not replay the full transcript after a usage-policy refusal of the chained request", async () => {

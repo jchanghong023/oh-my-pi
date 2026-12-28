@@ -16,6 +16,17 @@ import {
 	userMessage,
 } from "./helpers/uai7";
 
+function listResourcesFrame(id: number) {
+	const args = create(ListMcpResourcesExecArgsSchema, { server: "fixture" });
+	const exec = create(ExecServerMessageSchema, {
+		id,
+		execId: "fixture",
+		message: { case: "listMcpResourcesExecArgs", value: args },
+	});
+	const frame = create(AgentServerMessageSchema, { message: { case: "execServerMessage", value: exec } });
+	return cursorConnectFrame(toBinary(AgentServerMessageSchema, frame));
+}
+
 async function drain(response: AssistantMessageEventStream, onEvent?: (type: string) => void) {
 	const terminalEvents: string[] = [];
 	for await (const event of response) {
@@ -57,6 +68,80 @@ it("streams through RunSSE and sends a unary AgentClientMessage through BidiAppe
 		runSse.stop();
 	}
 });
+
+it.each([
+	{ transport: undefined, extraByte: 0 },
+	{ transport: "auto" as const, extraByte: 0 },
+	{ transport: undefined, extraByte: 1 },
+])(
+	"uses independent bounded POSTs for Cursor tool replies in mode $transport ($extraByte byte over)",
+	async ({ transport, extraByte }) => {
+		const appends: Array<{ seq: bigint; bytes: number }> = [];
+		const firstDescriptionLength = 60_000;
+		let controller: ReadableStreamDefaultController<Uint8Array>;
+		let executions = 0;
+		let payloads = 0;
+		const runSse = startCursorRunSse({
+			onAppend(request, append) {
+				appends.push({ seq: append.appendSeqno, bytes: Number(request.headers.get("content-length")) });
+				if (append.appendSeqno === 1n) controller.enqueue(listResourcesFrame(2));
+				if (append.appendSeqno === 2n) {
+					controller.enqueue(cursorTextFrame("Both tool results received"));
+					controller.enqueue(cursorTurnEndedFrame());
+					controller.close();
+				}
+			},
+			onRun(stream) {
+				controller = stream;
+				controller.enqueue(listResourcesFrame(1));
+			},
+		});
+		try {
+			const requestBudget: RequestBudget = { httpOnly: false };
+			const { result, terminalEvents } = await drain(
+				runSse.turn({
+					transport,
+					requestBudget,
+					onPayload() {
+						payloads++;
+					},
+					execHandlers: {
+						listMcpResources: async () => {
+							// The second reply has the same protobuf overhead as the first: both seqnos, both
+							// exec ids, and the two length encodings have the same widths.
+							const length =
+								++executions === 1
+									? firstDescriptionLength
+									: REQUEST_BODY_LIMIT + extraByte - (appends[1]!.bytes - firstDescriptionLength);
+							return [{ uri: "fixture://result", server: "fixture", description: "a".repeat(length) }];
+						},
+					},
+				}),
+			);
+			expect(terminalEvents).toEqual([extraByte ? "error" : "done"]);
+			if (extraByte) {
+				expect(result.errorMessage).toContain(`(${REQUEST_BODY_LIMIT + 1} bytes)`);
+				expect(appends.map(({ seq }) => seq)).toEqual([0n, 1n]);
+			} else {
+				expect(result.content).toContainEqual(
+					expect.objectContaining({ type: "text", text: "Both tool results received" }),
+				);
+				expect(appends.map(({ seq }) => seq)).toEqual([0n, 1n, 2n]);
+				expect(appends[2]!.bytes).toBe(REQUEST_BODY_LIMIT);
+			}
+			expect(requestBudget.rejected).toBeUndefined();
+			expect(appends[0]!.bytes).toBeLessThan(REQUEST_BODY_LIMIT);
+			expect(appends[1]!.bytes).toBeGreaterThan(firstDescriptionLength);
+			expect(appends[1]!.bytes).toBeLessThan(REQUEST_BODY_LIMIT);
+			expect(executions).toBe(2);
+			expect(payloads).toBe(1);
+			expect(runSse.runSseOpens).toBe(1);
+		} finally {
+			runSse.stop();
+		}
+	},
+	2_000,
+);
 
 it.each(["http1", "http2"] as const)(
 	"refuses the oversized initial Cursor upload over %s before dispatch",
@@ -112,22 +197,16 @@ it.each([true, false])(
 	2_000,
 );
 
-it("does not upload an oversized Cursor tool reply after starting generation", async () => {
+it("does not upload an oversized Cursor tool reply or refit the prompt after starting generation", async () => {
 	const appends: bigint[] = [];
+	let executions = 0;
 	const runSse = startCursorRunSse({
 		onAppend(_request, append) {
 			appends.push(append.appendSeqno);
 		},
 		onRun(controller) {
-			const args = create(ListMcpResourcesExecArgsSchema, { server: "fixture" });
-			const exec = create(ExecServerMessageSchema, {
-				id: 1,
-				execId: "fixture",
-				message: { case: "listMcpResourcesExecArgs", value: args },
-			});
-			const frame = create(AgentServerMessageSchema, { message: { case: "execServerMessage", value: exec } });
 			controller.enqueue(cursorTextFrame("partial"));
-			controller.enqueue(cursorConnectFrame(toBinary(AgentServerMessageSchema, frame)));
+			controller.enqueue(listResourcesFrame(1));
 		},
 	});
 	try {
@@ -137,15 +216,18 @@ it("does not upload an oversized Cursor tool reply after starting generation", a
 				transport: "http1",
 				requestBudget,
 				execHandlers: {
-					listMcpResources: async () => [
-						{ uri: "fixture://result", server: "fixture", description: "a".repeat(REQUEST_BODY_LIMIT) },
-					],
+					listMcpResources: async () => {
+						executions++;
+						return [{ uri: "fixture://result", server: "fixture", description: "a".repeat(REQUEST_BODY_LIMIT) }];
+					},
 				},
 			}),
 		);
 		expect(result.errorMessage).toContain(REQUEST_SIZE_EXCEEDED);
 		expect(result.content).toContainEqual(expect.objectContaining({ type: "text", text: "partial" }));
 		expect(appends).toEqual([0n]);
+		expect(executions).toBe(1);
+		expect(requestBudget.rejected).toBeUndefined();
 	} finally {
 		runSse.stop();
 	}

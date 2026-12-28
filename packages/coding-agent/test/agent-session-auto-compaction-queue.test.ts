@@ -218,6 +218,9 @@ describe("AgentSession auto-compaction queue resume", () => {
 				pi.on("todo_reminder", event => {
 					hooks.signals.push(`todo:${event.attempt}/${event.maxAttempts}`);
 				});
+				pi.on("session_stop", () => {
+					hooks.signals.push("session_stop");
+				});
 				// Handled entirely inside prompt(); starts no agent turn.
 				pi.registerCommand("noop", {
 					handler: async () => {
@@ -1107,6 +1110,58 @@ describe("AgentSession auto-compaction queue resume", () => {
 		emitTurn(assistant(text("Done."), "stop", NEAR_FULL));
 		await compactionDone.promise;
 		expect(capturedIsCompacting).toBe(true);
+	});
+
+	it.each([false, true])(
+		"runs ordinary stop maintenance after auto-compaction is cancelled (pending todo: %s)",
+		async todo => {
+			vi.useRealTimers();
+			mockSchedulerWaitWithClock();
+			seedCompactableBranch();
+			cfgCompactionMethodOrder.set(session.settings, ["soft"]);
+			cfgContextPromotionEnabled.set(session.settings, false);
+			const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+			if (todo) {
+				activateTodoTool(session, tempDir.path());
+				session.setTodoPhases([
+					{ name: "Execution", tasks: [{ content: "Finish pending task", status: "in_progress" }] },
+				]);
+			}
+
+			const gate = Promise.withResolvers<void>();
+			hooks.compactGate = gate.promise;
+			const entered = Promise.withResolvers<void>();
+			session.subscribe(event => {
+				if (event.type === "auto_compaction_start") entered.resolve();
+			});
+			emitTurn(assistant(text("Done."), "stop", NEAR_FULL));
+			try {
+				await withTimeout(entered.promise, 1_000, "Automatic compaction did not start");
+				session.abortCompaction();
+			} finally {
+				gate.resolve();
+			}
+			await session.waitForIdle();
+
+			expect(hooks.signals).toContain("compaction:end:aborted");
+			expect(hooks.signals).toContain(todo ? "todo:1/3" : "session_stop");
+			expect(continueSpy).toHaveBeenCalledTimes(todo ? 1 : 0);
+		},
+	);
+
+	it("keeps the ordinary fallback when shake already reported no usable reduction", async () => {
+		vi.useRealTimers();
+		seedCompactableBranch();
+		cfgCompactionMethodOrder.set(session.settings, ["shake", "soft"]);
+		cfgContextPromotionEnabled.set(session.settings, false);
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_end" && event.action === "shake") session.abortCompaction();
+		});
+
+		emitTurn(assistant(text("Done."), "stop", NEAR_FULL));
+		await session.waitForIdle();
+
+		expect(sessionManager.getLatestCompaction()?.summary).toBe("compacted");
 	});
 
 	it("forwards todo reminder lifecycle signals to extensions", async () => {

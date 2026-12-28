@@ -2092,6 +2092,65 @@ describe("requestCompactionV2Streaming", () => {
 		expect(attempts).toBe(1);
 	});
 
+	test.each(["native failure", "oversized text summary"])(
+		"the independent summary retains hook guidance and recalled context after a %s",
+		async route => {
+			const native = route === "native failure";
+			const model = makeOpenAiModel({ remoteCompaction: { enabled: native } });
+			const history = [{ role: "user" as const, content: "Migrate the billing database.", timestamp: 1 }];
+			const preparation = makePreparation({ messagesToSummarize: history }, { remoteEnabled: native });
+			const loadExtraContext = vi.fn(async () => ["The last dry run used snapshot 417."]);
+			const promptOverride = "Preserve the rollback procedure.";
+			const customInstructions = "Keep the approval rationale.";
+
+			const result = await compact(preparation, model, "test-key", customInstructions, undefined, {
+				promptOverride,
+				extraContext: ["The extension recorded that writes must stay disabled during rollback."],
+				loadExtraContext,
+				requestBudget: { httpOnly: true },
+				buildProviderContext: async () => {
+					throw new Error("native context unavailable");
+				},
+				completeImpl: async (_model, _context, options) => {
+					if (native) throw new Error("Native failure should go directly to the compressor");
+					return rejectOversize(options!.requestBudget!, 100_001, false);
+				},
+				compressMessages: async (messages, _signal, focus) => {
+					const transcript = JSON.stringify(messages);
+					expect(transcript).toContain(history[0]!.content);
+					expect(transcript).toContain("writes must stay disabled during rollback");
+					expect(transcript.match(/snapshot 417/g)).toHaveLength(1);
+					expect(focus).toContain(promptOverride);
+					expect(focus).toContain(customInstructions);
+					return "Roll back to snapshot 417 with writes disabled.";
+				},
+			});
+
+			expect(result.summary).toContain("Roll back to snapshot 417 with writes disabled.");
+			expect(loadExtraContext).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	test("cancels before the independent summary when recall is aborted after native failure", async () => {
+		const { model, preparation } = protocolCase("v1");
+		const controller = new AbortController();
+		const compressMessages = vi.fn(async () => "Should not summarize after cancellation.");
+
+		await expect(
+			compact(preparation, model, "test-key", undefined, controller.signal, {
+				buildProviderContext: async () => {
+					throw new Error("native context unavailable");
+				},
+				loadExtraContext: async () => {
+					controller.abort(new Error("recall cancelled"));
+					return undefined;
+				},
+				compressMessages,
+			}),
+		).rejects.toThrow("recall cancelled");
+		expect(compressMessages).not.toHaveBeenCalled();
+	});
+
 	test("a byte-refused text summary folds smaller windows when no compress role is available", async () => {
 		const model = makeModel("openai-responses", { remoteCompaction: { enabled: false } });
 		const messages = [

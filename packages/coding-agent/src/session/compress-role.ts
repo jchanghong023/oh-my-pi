@@ -199,7 +199,7 @@ export async function compressMessages(
 				}
 			} else {
 				if (countContextOverrun(context, model, tokenizer) !== undefined) return SPLIT_INPUT;
-				fitted.maxTokens = fitOutputTokensToContextWindow(model, context, output, tokenizer).maxTokens;
+				fitted.maxTokens = fitOutputTokensToContextWindow(model, context, output, tokenizer, true).maxTokens;
 			}
 			const efforts = getSupportedStandardEfforts(model);
 			const defaultEffort = efforts.find(effort => effort !== Effort.Minimal) ?? efforts[0];

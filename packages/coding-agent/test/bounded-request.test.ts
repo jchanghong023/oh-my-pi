@@ -348,6 +348,104 @@ describe("bounded conversation transport", () => {
 		},
 	);
 
+	test("keeps the full latest instruction when a prior reply alone makes HTTP replay too large", async () => {
+		await using kit = new LeanSessionKit();
+		const settings = Settings.isolated();
+		settings.maxContext = 200_000;
+		const session = await kit.start({ settings });
+		const limit = new ContextLimit(settings.maxContext);
+		limit.httpOnly = true;
+		using socket = wsSession("full-instruction");
+		const { apiKey, sessionId, providerSessionState } = socket;
+		const fetch = captureFetch();
+		const latest = `${"new requirements ".repeat(65)}Do not change production.${" example ".repeat(120)}`;
+		const old = createAssistantMessage(large);
+		old.content.unshift({ type: "thinking", thinking: "Earlier analysis" });
+		const context = prompt("Review the deployment.");
+		context.messages.push(old, ...prompt(latest).messages);
+		const result = await streamBoundedRequest(
+			session,
+			limit,
+			{ ...model, baseUrl: "https://instruction-gateway.invalid/v1" },
+			context.messages,
+			context,
+			{ apiKey, sessionId, providerSessionState, fetch },
+			createSettingsAwareStreamFn(settings),
+		).result();
+		expect(result.stopReason).toBe("stop");
+		expect(fetch.requests).toHaveLength(1);
+		const body = JSON.stringify(fetch.requests[0]!.body);
+		expect(Buffer.byteLength(body)).toBeLessThanOrEqual(100_000);
+		expect(body).toContain(latest);
+		expect(body).toContain("Review the deployment.");
+		expect(body).not.toContain(large);
+		expect(old.content[1]).toEqual({ type: "text", text: large });
+	});
+
+	test.each([false, true])(
+		"retains completed writes without resending large inputs (summary: %s)",
+		async summarize => {
+			await using kit = new LeanSessionKit();
+			const settings = Settings.isolated();
+			settings.maxContext = 200_000;
+			const session = await kit.start({ settings });
+			const limit = new ContextLimit(settings.maxContext);
+			limit.httpOnly = true;
+			using socket = wsSession("completed-writes");
+			const { apiKey, sessionId, providerSessionState } = socket;
+			const fetch = captureFetch();
+			const context = prompt("Write both files, then report their status.");
+			const first = toolCall("call_a", "write", { path: "a.txt", content: large });
+			const second = toolCall("call_b", "write", { path: "b.txt", content: large });
+			context.messages.push(
+				{ ...first, content: [...first.content, ...second.content] },
+				toolResult("call_b", "write", "Permission denied", { isError: true }),
+				toolResult("call_a", "write", "Write committed"),
+			);
+			const original = structuredClone(context.messages);
+			const digest = "Saved the release checklist.";
+			if (summarize) vi.spyOn(compressor, "compressMessages").mockResolvedValue(digest);
+			const gateway = { ...model, baseUrl: "https://write-gateway.invalid/v1" };
+			const result = await streamBoundedRequest(
+				session,
+				limit,
+				gateway,
+				context.messages,
+				context,
+				{ apiKey, sessionId, providerSessionState, fetch },
+				createSettingsAwareStreamFn(settings),
+			).result();
+			expect(result.stopReason).toBe("stop");
+			expect(fetch.requests).toHaveLength(1);
+			const body = JSON.stringify(fetch.requests[0]!.body);
+			expect(Buffer.byteLength(body)).toBeLessThanOrEqual(100_000);
+			expect(body).not.toContain(large);
+			expect(body.includes(digest)).toBe(summarize);
+			for (const id of ["call_a", "call_b"]) {
+				expect(fetch.requests[0]!.body.input).toContainEqual(
+					expect.objectContaining({ type: "function_call", call_id: id }),
+				);
+				expect(fetch.requests[0]!.body.input).toContainEqual(
+					expect.objectContaining({ type: "function_call_output", call_id: id }),
+				);
+			}
+			limit.accept();
+			const followUp = { messages: [...context.messages, result, ...prompt("Continue").messages] };
+			const sent = limit.fit(gateway, followUp, {}, session.agent.tokenizer, "main").messages;
+			expect(JSON.stringify(sent)).not.toContain(large);
+			const results = sent.filter(message => message.role === "toolResult");
+			expect(results).toMatchObject([
+				{ toolCallId: "call_b", isError: true },
+				{ toolCallId: "call_a", isError: false },
+			]);
+			expect(JSON.stringify(results[0]?.content)).toContain("b.txt");
+			expect(JSON.stringify(results[0]?.content)).toContain("Permission denied");
+			expect(JSON.stringify(results[1]?.content)).toContain("a.txt");
+			expect(JSON.stringify(results[1]?.content)).toContain("Write committed");
+			expect(context.messages).toEqual(original);
+		},
+	);
+
 	test("oversized full stays on HTTP after a branch rewrite; compaction reallows WebSocket", async () => {
 		await using kit = new LeanSessionKit();
 		const settings = Settings.isolated();

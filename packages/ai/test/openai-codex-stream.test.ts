@@ -30,6 +30,7 @@ import type {
 } from "@oh-my-pi/pi-ai/types";
 import { REQUEST_BODY_LIMIT, REQUEST_SIZE_EXCEEDED, type RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
+import { withTransportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { formatBytes, isRecord } from "@oh-my-pi/pi-utils";
@@ -3331,6 +3332,39 @@ describe("openai-codex streaming", () => {
 			expect(ws.sockets).toHaveLength(cause === "payload hook" ? 1 : 2);
 		},
 	);
+
+	it("keeps bounded Codex on HTTP after replaying an oversized history from a small failed append", async () => {
+		const ws = installScriptedWebSocket((socket, request, index) => {
+			if (index !== 2) return replyWithAnswer(socket, request, index);
+			socket.close();
+			socket.emit("close", new CloseEvent("close", { code: 1011 }));
+		});
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		const fetchMock = captureFetch(() => sseResponse(createCompletedCodexSse("HTTP")));
+		using options = wsSession("bounded-stream-replay", { fetch: fetchMock, codexSocketErrorFallback: true });
+		const requestBudget: RequestBudget = { httpOnly: false };
+		const streamOptions = withTransportFetch(model, { ...options, requestBudget });
+		const initial = createCodexTestContext("界".repeat(20_000));
+		const first = await runCodex(model, initial, streamOptions);
+		const history = nextTurn(initial, first, "字".repeat(20_000));
+		const second = await runCodex(model, history, streamOptions);
+		expect(first.stopReason).toBe("stop");
+		expect(second.stopReason).toBe("stop");
+
+		const third = await runCodex(model, nextTurn(history, second, "Small suffix"), streamOptions);
+		expect(third).toMatchObject({ stopReason: "stop", content: [expect.objectContaining({ text: "HTTP" })] });
+		expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1", "resp_2"]);
+		expect(Buffer.byteLength(JSON.stringify(ws.requests[2]))).toBeLessThan(REQUEST_BODY_LIMIT);
+		expect(fetchMock.requests).toHaveLength(1);
+		expect(fetchMock.requests[0]?.body.previous_response_id).toBeUndefined();
+		expect(Buffer.byteLength(JSON.stringify(fetchMock.requests[0]?.body))).toBeGreaterThan(REQUEST_BODY_LIMIT);
+		expect(requestBudget.httpOnly).toBe(true);
+
+		const sticky = await runCodex(model, createCodexTestContext("Small request"), streamOptions);
+		expect(sticky).toMatchObject({ stopReason: "stop", content: [expect.objectContaining({ text: "HTTP" })] });
+		expect(fetchMock.requests).toHaveLength(2);
+		expect(ws.sockets).toHaveLength(1);
+	});
 
 	it.each(["permessage-deflate", "unknown"] as const)(
 		"accepts an oversized Codex append with %s compression and reports raw bytes",

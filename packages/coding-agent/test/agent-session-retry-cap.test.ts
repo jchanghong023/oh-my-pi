@@ -32,14 +32,14 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
+import { PRINT_MODE_COST_CAP_EXIT_CODE, runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import {
 	applied,
@@ -2183,6 +2183,70 @@ describe("AgentSession retry delay cap", () => {
 			expect(requested).toHaveLength(1);
 			expect(code).toBe(1);
 			if (mode === "json") {
+				expect(stdio.out()).toContain('"source":"retry-deadline"');
+				expect(stdio.err()).toBe("");
+			} else {
+				expect(stdio.out()).toBe("");
+				expect(stdio.err()).toContain("--max-time reached while waiting to retry");
+			}
+		},
+	);
+
+	it.each([
+		{ mode: "text", expiresAt: "scheduler", costCap: false },
+		{ mode: "json", expiresAt: "agent", costCap: false },
+		{ mode: "json", expiresAt: "agent", costCap: true },
+	] as const)(
+		"fails a $mode run at the $expiresAt dispatch boundary (cost cap: $costCap)",
+		async ({ mode, expiresAt, costCap }) => {
+			const stdio = captureStdio();
+			let now = Date.now();
+			let elapsed = 0;
+			const deadline = now + 10_000;
+			const { session, requested, events } = retrySession({
+				maxContext: 30_000,
+				agent: { deadline },
+				settings: {
+					"retry.enabled": false,
+					"retry.baseDelayMs": 50,
+					"async.printWake": false,
+					...(costCap ? { "session.maxCost": 1 } : {}),
+				},
+				replies: ({ model, n }) =>
+					n === 1 ? scriptedStream(model, [], BARE_403) : { content: ["Unexpected reply"] },
+				clock: false,
+			});
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+			vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+			vi.spyOn(scheduler, "wait").mockImplementation(async (delay, options) => {
+				options?.signal?.throwIfAborted();
+				elapsed += delay;
+				if (expiresAt === "scheduler" && delay === 1 && events("auto_retry_start").length > 0) {
+					now = deadline;
+				}
+			});
+			const originalContinue = session.agent.continue.bind(session.agent);
+			const continueAgent = vi.spyOn(session.agent, "continue").mockImplementation((signal, options) => {
+				// Tick after the session's last check, so the real core loop emits
+				// agent_end without an assistant reply.
+				if (expiresAt === "agent") now = deadline;
+				if (costCap) session.costGate.record(1);
+				return originalContinue(signal, options);
+			});
+
+			const code = await withTimeout(
+				runPrintMode(session, { mode, deadline, initialMessage: "Recover from the model failure" }),
+				2_000,
+				"Print mode did not settle its expired retry",
+			);
+			expect(code).toBe(costCap ? PRINT_MODE_COST_CAP_EXIT_CODE : 1);
+			expect(requested).toHaveLength(1);
+			expect(continueAgent).toHaveBeenCalledTimes(expiresAt === "agent" ? 1 : 0);
+			expect(events("auto_retry_end")).toEqual([expect.objectContaining({ success: false })]);
+			expect(events("notice").filter(event => event.source === "retry-deadline")).toHaveLength(costCap ? 0 : 1);
+			if (costCap) {
+				expect(session.costCapRefusal).toBeDefined();
+			} else if (mode === "json") {
 				expect(stdio.out()).toContain('"source":"retry-deadline"');
 				expect(stdio.err()).toBe("");
 			} else {
