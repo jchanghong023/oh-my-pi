@@ -3,9 +3,14 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import {
+	CNB_RELEASE_ARCH,
+	CNB_RELEASE_PLATFORMS,
+	sdkArchiveName,
+} from "../packages/coding-agent/src/cli/cnb-release-contract";
 import { containsLegacyVersionSentinel, containsVersionStamp } from "../packages/natives/native/version-sentinel.js";
 import { verifyHostAddonLoads } from "./bazel-natives";
-import { detectHostMusl, resolveLocalHostAddon } from "./host-detect";
+import { detectHostMusl } from "./host-detect";
 
 const root = path.resolve(import.meta.dir, "..");
 const nativePath = "packages/natives/native";
@@ -70,25 +75,22 @@ async function pack(output: string | undefined): Promise<void> {
 	const { platform, arch } = process;
 	if (
 		(platform !== "win32" && platform !== "linux") ||
-		arch !== "x64" ||
+		arch !== CNB_RELEASE_ARCH ||
 		(output !== undefined && !output.toLowerCase().endsWith(".zip"))
 	) {
 		throw new Error("Usage on Windows or Linux x64: bun run pack:sdk [output.zip]");
 	}
+	const { target, canonicalAddon, releaseAddon, localAddons } = CNB_RELEASE_PLATFORMS[platform];
 	const commit = (await git("rev-parse", "HEAD")).trim();
 	const [version, natives] = (await Promise.all([
 		Bun.file(path.join(root, "packages/coding-agent/package.json")).json(),
 		Bun.file(path.join(root, "packages/natives/package.json")).json(),
 	])) as [{ version: string }, { version: string }];
-	const out = path.resolve(output ?? path.join(root, "dist", `omp-sdk-${version.version}-${platform}-${arch}.zip`));
+	const out = path.resolve(output ?? path.join(root, "dist", sdkArchiveName(`${version.version}-${target}`)));
 	const releaseNativeDir = process.env.OMP_RELEASE_NATIVE_DIR;
 	const addonDir = path.resolve(root, releaseNativeDir || nativePath);
 	const local = releaseNativeDir === undefined;
-	const { filename: canonical } = resolveLocalHostAddon({ platform, arch });
-	const baseline = `pi_natives.${platform}-${arch}-baseline.node`;
-	const modern = `pi_natives.${platform}-${arch}-modern.node`;
-	const variants = platform === "linux" ? [baseline] : local ? [baseline, modern] : [modern];
-	const expected = local ? [canonical, ...variants] : variants;
+	const expected = local ? localAddons : [releaseAddon];
 	const present = await fs.readdir(addonDir).catch(error => {
 		if (!isEnoent(error)) throw error;
 		return [];
@@ -137,7 +139,7 @@ async function pack(output: string | undefined): Promise<void> {
 		}
 		await verifySdkSource(commit);
 		// Verify the exact addon bytes that will ship, under the filename the SDK loader probes.
-		const stagedAddon = path.join(stage, nativePath, canonical);
+		const stagedAddon = path.join(stage, nativePath, canonicalAddon);
 		await Bun.write(stagedAddon, addonBytes);
 		await verifyHostAddonLoads(stagedAddon, undefined, stamped ? natives.version : undefined);
 		const manifest = {
@@ -148,7 +150,7 @@ async function pack(output: string | undefined): Promise<void> {
 			platform,
 			arch,
 			...(platform === "linux" ? { libc: detectHostMusl() ? "musl" : "glibc" } : {}),
-			addons: [canonical],
+			addons: [canonicalAddon],
 		};
 		await Bun.write(path.join(stage, "omp-sdk.json"), `${JSON.stringify(manifest, null, 2)}\n`);
 		const command =

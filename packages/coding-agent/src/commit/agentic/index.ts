@@ -9,11 +9,10 @@ import { parseUnreleasedSection } from "../../commit/changelog/parse";
 import { formatCommitMessage } from "../../commit/message";
 import { resolvePrimaryModel } from "../../commit/model-selection";
 import type { CommitCommandArgs, ConventionalAnalysis, NumstatEntry } from "../../commit/types";
-import { initializeModelLane } from "../../config/company-models";
-import { ModelRegistry } from "../../config/model-registry";
+import type { ModelRegistry } from "../../config/model-registry";
+import { openModelRuntime } from "../../config/model-runtime";
 import { Settings } from "../../config/settings";
-import { discoverAuthStorage, discoverContextFiles, loadCliExtensionProviders } from "../../sdk";
-import type { AuthStorage } from "../../session/auth-storage";
+import { discoverContextFiles, loadCliExtensionProviders } from "../../sdk";
 import { abortOnGitFailure, pushOrAbort } from "../execute";
 import { type ExistingChangelogEntries, runCommitAgentSession } from "./agent";
 import { generateFallbackProposal } from "./fallback";
@@ -33,26 +32,27 @@ export async function runAgenticCommit(args: CommitCommandArgs): Promise<{ usedF
 	const cwd = getProjectDir();
 	const repo = vcs.requireGit(cwd);
 	const settings = await Settings.init({ cwd });
-	await initializeModelLane(settings, { warn: true });
-	const authStorage = await discoverAuthStorage(undefined, { settings });
+	const { authStorage, modelRegistry } = await openModelRuntime(settings, {
+		warn: true,
+		beforeRegistry: () => process.stdout.write("● Resolving model...\n"),
+	});
 	// Release the credential store once the command settles: the local store holds
 	// `agent.db` open and a broker-backed one runs a sync loop that pins the event loop.
 	try {
-		return await runAgenticCommitWithAuth(args, cwd, repo, settings, authStorage);
+		return await runAgenticCommitWithRegistry(args, cwd, repo, settings, modelRegistry);
 	} finally {
 		authStorage.close();
 	}
 }
 
-async function runAgenticCommitWithAuth(
+async function runAgenticCommitWithRegistry(
 	args: CommitCommandArgs,
 	cwd: string,
 	repo: VcsGitRepo,
 	settings: Settings,
-	authStorage: AuthStorage,
+	modelRegistry: ModelRegistry,
 ): Promise<{ usedFallback: boolean }> {
-	process.stdout.write("● Resolving model...\n");
-	const modelRegistry = new ModelRegistry(authStorage);
+	const { authStorage } = modelRegistry;
 	await modelRegistry.refresh();
 	await loadCliExtensionProviders(modelRegistry, settings, cwd);
 	const stagedFilesPromise = (async () => {

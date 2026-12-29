@@ -6,6 +6,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { CNB_RELEASE_ARCH, CNB_RELEASE_PLATFORMS } from "../packages/coding-agent/src/cli/cnb-release-contract";
 import { nativesPackageVersion, stampNativeVersion } from "./stamp-native-version";
 import { ensureWindowsBuildTools } from "./windows-build-tools";
 
@@ -52,9 +53,8 @@ async function inspectLinuxAbi(addon: string, env: NodeJS.ProcessEnv): Promise<v
 	console.log("Native ABI: GLIBC <= 2.17; no dynamic C++ runtime dependency");
 }
 
-function releaseNativeEnvironment(): NodeJS.ProcessEnv {
+function releaseNativeEnvironment(linux: boolean, rustCpu: string): NodeJS.ProcessEnv {
 	ensureWindowsBuildTools();
-	const linux = process.platform === "linux";
 	const targetDir = path.resolve(process.env.CARGO_TARGET_DIR?.trim() || path.join(repoRoot, "target"));
 	const env: NodeJS.ProcessEnv = { ...process.env };
 	// Publishing settings are fixed, not inherited from a developer's host ISA,
@@ -79,7 +79,7 @@ function releaseNativeEnvironment(): NodeJS.ProcessEnv {
 	env.CMAKE_GENERATOR = "Ninja";
 	env.PCRE2_SYS_STATIC = "1";
 	env.NK_MARCH_NATIVE = "0";
-	env.RUSTFLAGS = linux ? "-C target-cpu=x86-64-v2" : "-C target-feature=+crt-static -C target-cpu=x86-64-v3";
+	env.RUSTFLAGS = `${linux ? "" : "-C target-feature=+crt-static "}-C target-cpu=${rustCpu}`;
 	if (linux) {
 		// Use Zig's CPU name and pass EVEX-512 to Clang for NumKong's
 		// per-function dispatch without enabling AVX2/AVX512F in baseline code.
@@ -101,17 +101,16 @@ function releaseNativeEnvironment(): NodeJS.ProcessEnv {
 }
 
 async function buildReleaseNative(): Promise<void> {
-	if (process.arch !== "x64" || (process.platform !== "linux" && process.platform !== "win32")) {
+	const { platform, arch } = process;
+	if (arch !== CNB_RELEASE_ARCH || (platform !== "linux" && platform !== "win32")) {
 		throw new Error("Release native build supports only linux-x64 and win32-x64 hosts");
 	}
-	const linux = process.platform === "linux";
-	const target = linux ? "x86_64-unknown-linux-gnu" : "x86_64-pc-windows-msvc";
-	const variant = linux ? "baseline" : "modern";
-	const filename = `pi_natives.${process.platform}-x64-${variant}.node`;
+	const linux = platform === "linux";
+	const { target, x64Variant, cargoTarget, rustCpu, releaseAddon } = CNB_RELEASE_PLATFORMS[platform];
 	const outputDir = path.resolve(
 		process.env.OMP_RELEASE_NATIVE_DIR?.trim() || path.join(repoRoot, "packages/natives/native"),
 	);
-	const env = releaseNativeEnvironment();
+	const env = releaseNativeEnvironment(linux, rustCpu);
 	const targetDir = env.CARGO_TARGET_DIR!;
 	const args = [
 		"cargo",
@@ -125,12 +124,12 @@ async function buildReleaseNative(): Promise<void> {
 		"--profile",
 		"local",
 		"--target",
-		linux ? `${target}.2.17` : target,
+		linux ? `${cargoTarget}.2.17` : cargoTarget,
 		"--target-dir",
 		targetDir,
 	];
 	console.log(
-		`Building release native: ${process.platform}-x64-${variant} (local, stripped${linux ? ", glibc 2.17" : ", static CRT"})`,
+		`Building release native: ${target}-${x64Variant} (local, stripped${linux ? ", glibc 2.17" : ", static CRT"})`,
 	);
 	const start = performance.now();
 	const build = Bun.spawn(args, { cwd: repoRoot, env, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
@@ -140,9 +139,9 @@ async function buildReleaseNative(): Promise<void> {
 	// Read only Cargo's exact target/profile output after a successful build,
 	// never an installed addon left by an earlier build. Do not stamp Cargo's
 	// original: changing its bytes would corrupt Cargo's reusable build output.
-	const compiled = path.join(targetDir, target, "local", linux ? "libpi_natives.so" : "pi_natives.dll");
+	const compiled = path.join(targetDir, cargoTarget, "local", linux ? "libpi_natives.so" : "pi_natives.dll");
 	await fs.mkdir(outputDir, { recursive: true });
-	const destination = path.join(outputDir, filename);
+	const destination = path.join(outputDir, releaseAddon);
 	const staged = `${destination}.tmp.${process.pid}`;
 	try {
 		await fs.copyFile(compiled, staged);

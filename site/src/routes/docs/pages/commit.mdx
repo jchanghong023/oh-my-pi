@@ -45,7 +45,7 @@ Add instructions after the command to steer it:
 | Merge, rebase, cherry-pick, or revert in progress | `/commit` refuses until you finish or abort it. |
 | Unresolved conflicts | `/commit` refuses. |
 
-`/commit` needs the eval tool and **Selective commit** (`commit.enabled`), which is off by default. Turn on **Selective commit** in `/settings` before using `/commit`.
+`/commit` needs the `commit.enabled` setting (on by default) and the eval tool. Without them you get **/commit needs the eval tool and the `commit.enabled` setting.**
 
 ## Commit staged work with `omp commit`
 
@@ -68,7 +68,7 @@ omp commit --push
 | Option | Default | What it does |
 |---|---|---|
 | `--dry-run` | off | Prints the message or the split plan. Creates no commits, writes no changelog, pushes nothing. |
-| `--push` | off | Pushes after all commits succeed. With nothing to commit, it pushes existing commits. `--dry-run` always skips the push. |
+| `--push` | off | Pushes after all commits succeed. With nothing to commit, it pushes existing commits. |
 | `--no-changelog` | off | Skips changelog detection and updates. |
 | `--context <text>`, `-c` | none | Adds intent the diff cannot show, such as an issue number. |
 | `--model <selector>`, `-m` | the `commit` role, then `smol` | Picks the model for this run. See [Models & roles](/docs/roles). |
@@ -124,25 +124,26 @@ The header of the unstaged list also has a wand: describe what belongs in the co
 
 ## Move a session into a worktree with `/wt`
 
-A worktree is a separate checkout of the same repository. Use `/wt` to move the current session to another branch's checkout. If that branch already has a worktree, omp reuses it; otherwise omp creates a checkout. Staged, unstaged, and untracked changes stay in their original checkouts.
+A worktree is a second checkout of the same repository on its own branch. `/wt` creates one and moves the running session into it, uncommitted changes included, so the work no longer touches your main checkout.
 
 ```text
 /wt
 /wt fix/token-refresh
 ```
 
-Without a name, omp uses `wt/` followed by the date and time. An existing branch starts from its own tip; a new branch starts from the source checkout's current commit. A new Git worktree is created next to the source checkout unless you set `worktree.base` or `OMP_WORKTREE_DIR` to an absolute path (or one starting with `~/`). `/worktree` is the same command.
+Without a name, the branch is `wt/` followed by the date and time. omp stops the current turn, creates the worktree, switches the session's folder, and confirms with a line such as **Moved to worktree … on branch … (… uncommitted changes carried over)**. The repository's `post-checkout` hook runs in the new worktree. `/worktree` is the same command.
 
-When the branch does not exist and omp is configured to use ovnfs (including auto-detection), ovnfs chooses the directory for the independent copy. If a copy with that name already exists, the command stops without switching. To bring commits back, use `ovnfs land <name>`.
+Your original checkout keeps its changes too, unless `worktree.cleanSource` is on.
 
-After moving into a newly created checkout, omp runs its `post-checkout` hook if configured. It does not clean the source checkout; ordinary reuse does not rerun the hook.
+On systems where omp's copy-on-write checkout tool, ovnfs, is available, `/wt` creates an ovnfs checkout instead. The confirmation says so and names the command that brings its commits back: `ovnfs land <name>`.
 
 | Setting | Default | What it does |
 |---|---|---|
 | `worktree.onStart` | `off` | `ask` offers a worktree at the start of each new interactive session. `create` always starts in one. |
 | `worktree.onExit` | `keep` | What happens on exit to worktrees created since omp started: `keep`, `ask`, `remove` (only those with nothing to lose; otherwise asks), or `force` (removes all). |
+| `worktree.cleanSource` | `false` | After `/wt`, resets the original checkout and removes its untracked files, since they now live in the worktree. |
 | `worktree.clone` | `true` | Worktrees from pull request checkouts and from `git worktree add` start as a copy-on-write clone of the current checkout, so ignored files carry over: build output such as `node_modules`, and also secrets such as `.env`. |
-| `worktree.base` | `~/.omp/wt` | Where omp keeps managed worktrees. For `/wt`, only an explicit setting overrides placement next to the source checkout. `OMP_WORKTREE_DIR` takes precedence. |
+| `worktree.base` | `~/.omp/wt` | Where omp keeps the worktrees it manages. `OMP_WORKTREE_DIR` overrides it. |
 | `bash.gitGuard` | `false` | Refuses git commands that discard or move work in your main checkout, such as `git reset --hard`, `git stash`, and `git rebase`. In a worktree they still run. |
 
 Manage worktrees from your shell with `omp worktree` (or `omp wt`):
@@ -164,11 +165,11 @@ Subagents can work in isolated copies as well. See [Subagents](/docs/subagents).
 |---|---|
 | `/commit` left out a file omp changed | The file was changed by something omp did not record, or the lines overlap with yours. Tell omp: "include `path/to/file` in the commit". |
 | `/commit` refuses during a merge or rebase | Finish or abort the operation first. |
-| **No changes to commit.** from `omp commit` | Nothing is staged or modified. Use `--push` without `--dry-run` to push existing commits. |
+| **No changes to commit.** from `omp commit` | Nothing is staged or modified. With `--push`, omp pushes existing commits instead. |
 | `omp commit` staged files you did not want | The index was empty, so everything was staged. Run `git reset` to unstage (your edits stay), stage the right files, and preview again. |
 | A hook rejected the commit | Fix what the hook reports. Check `git status` and `git log` before retrying a split. |
 | **Worktree creation failed: Not inside a git repository** | Start omp inside a git checkout. |
-| **Branch is reserved by a bisect** | Finish the bisection or run `git bisect reset` in its checkout, then retry `/wt`. |
+| **Branch '…' already exists; pick another name.** | Give `/wt` a new branch name. |
 | **Cannot create a worktree: … has no commits.** | Make a first commit, then run `/wt` again. |
 | The git branch and status are missing from the status line | Check that `git.enabled` is on. |
 

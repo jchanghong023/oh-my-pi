@@ -37,7 +37,7 @@ it("starts the next queued goal while descendants of an independent /tan are run
 		agentId: "Main",
 		asyncJobManager: managerWith({ tan: true, owner: "Main" }, { owner: "Agent0" }, { owner: "Agent1" }),
 	});
-	expect(session.isGoalQueueIdle()).toBe(true);
+	expect(session.isIdleForInput()).toBe(true);
 });
 
 it("starts the next queued goal when another session holds an ordinary background job", () => {
@@ -45,7 +45,7 @@ it("starts the next queued goal when another session holds an ordinary backgroun
 		agentId: "Main",
 		asyncJobManager: managerWith({ tan: true, owner: "Main" }, { owner: "OtherSession" }),
 	});
-	expect(session.isGoalQueueIdle()).toBe(true);
+	expect(session.isIdleForInput()).toBe(true);
 });
 
 it("still waits for this session's own background job before the next queued goal", () => {
@@ -53,5 +53,5 @@ it("still waits for this session's own background job before the next queued goa
 		agentId: "Main",
 		asyncJobManager: managerWith({ tan: true, owner: "Main" }, { owner: "Main" }),
 	});
-	expect(session.isGoalQueueIdle()).toBe(false);
+	expect(session.isIdleForInput()).toBe(false);
 });

@@ -357,13 +357,15 @@ describe("InteractiveMode /goal-queue command", () => {
 		expect(goalFromModeData(context.modeData)?.objective).toBe(next);
 	}, 15_000);
 
-	it("leaves an undelivered queued goal out of the journal, so a restart restores no goal", async () => {
+	it("keeps an undelivered goal at the head only in memory", async () => {
 		const next = "An objective whose delivery never starts.";
+		const last = "A later objective that must keep waiting.";
 		h.session.agent.streamFn = createMockModel({
 			responses: [{ content: ["Idle after the failed handoff."] }],
 		}).stream;
 		await submit(h, `/goal set ${ACTIVE}`);
 		await submit(h, `/goal-queue ${next}`);
+		await submit(h, `/goal-queue ${last}`);
 		const dropped = vi.spyOn(h.session, "startQueuedGoal").mockRejectedValue(new PromptDroppedError());
 		// The goal tool is not part of this harness's tool registry; complete through its runtime.
 		await h.session.goalRuntime.completeGoalFromTool();
@@ -371,6 +373,13 @@ describe("InteractiveMode /goal-queue command", () => {
 		const waiter = h.mode.getUserInput();
 		try {
 			await waitForRows(h, /Goal start failed/);
+			await submit(h, "/goal-queue");
+			await waitForRows(
+				h,
+				/1[.)]\s+An objective whose delivery never starts\./,
+				/2[.)]\s+A later objective that must keep waiting\./,
+			);
+			expect(dropped).toHaveBeenCalledTimes(1);
 		} finally {
 			dropped.mockRestore();
 			await releaseInputWaiter(h, waiter);
@@ -378,6 +387,7 @@ describe("InteractiveMode /goal-queue command", () => {
 
 		expect(h.session.getGoalModeState()).toBeUndefined();
 		expect(journalGoalEntries(h, next)).toHaveLength(0);
+		expect(journalGoalEntries(h, last)).toHaveLength(0);
 		const context = await reopenContext(h);
 		expect(context.mode).toBe("none");
 		expect(goalFromModeData(context.modeData)).toBeUndefined();

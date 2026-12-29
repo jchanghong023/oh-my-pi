@@ -77,7 +77,7 @@ import {
 	iterateWithTerminalGrace,
 } from "../utils/idle-iterator";
 import { OpenAIHttpError, postOpenAIStream } from "../utils/openai-http";
-import { captureFailedUpload, notifyProviderResponse } from "../utils/provider-response";
+import { notifyProviderResponse } from "../utils/provider-response";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import {
 	adaptSchemaForStrict,
@@ -1144,7 +1144,6 @@ const streamOpenAICompletionsOnce = (
 					headers: requestHeaders,
 					body: params,
 				};
-				let failedUpload: Response | undefined;
 				let requestTimeout: NodeJS.Timeout | undefined;
 				if (requestTimeoutMs !== undefined) {
 					requestTimeout = setTimeout(
@@ -1162,16 +1161,19 @@ const streamOpenAICompletionsOnce = (
 						maxAttempts: options?.maxHttpAttempts,
 						maxRetryDelayMs: options?.maxRetryDelayMs,
 						onRetry: retry => notifyProviderRetry(options, model, retry),
-						fetch: captureFailedUpload(
-							wrapFetchForCopilotFallback(
-								wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
-								model.provider === "github-copilot",
-								resolveCopilotRequestIdentity(options?.headers),
-								copilotCacheKey,
-								copilotCacheSnapshot,
-							),
-							options?.onResponse ? response => (failedUpload = response) : undefined,
+						fetch: wrapFetchForCopilotFallback(
+							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
+							model.provider === "github-copilot",
+							resolveCopilotRequestIdentity(options?.headers),
+							copilotCacheKey,
+							copilotCacheSnapshot,
 						),
+						onFailedResponse: options?.onResponse
+							? async (response, requestId) => {
+									clearTimeout(requestTimeout);
+									await notifyProviderResponse(options, response, model, requestId);
+								}
+							: undefined,
 						// Transient 408/429/5xx get Retry-After-aware transport retries.
 						// The first-event watchdog above aborts `requestSignal`, which
 						// bounds every attempt and backoff sleep — retries cannot
@@ -1191,17 +1193,6 @@ const streamOpenAICompletionsOnce = (
 					clearTimeout(requestTimeout);
 					await notifyProviderResponse(options, response, model, requestId);
 					return events;
-				} catch (error) {
-					clearTimeout(requestTimeout);
-					if (failedUpload) {
-						void notifyProviderResponse(
-							options,
-							failedUpload,
-							model,
-							failedUpload.headers.get("x-request-id"),
-						).catch(() => {});
-					}
-					throw error;
 				} finally {
 					// Headers arrived (or the request failed); from here the
 					// first-event deadline is enforced by `iterateWithIdleTimeout`.

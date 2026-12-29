@@ -142,6 +142,32 @@ it.each(["openai-completions", "openai-responses"] as const)("reports the size o
 	}
 });
 
+it.each(["openai-completions", "openai-responses"] as const)(
+	"does not report a discarded %s response when the retry is cancelled",
+	async api => {
+		const model = modelFixture({ id: "chat", api, provider: "test-size", baseUrl: "https://size.invalid/v1" });
+		const controller = new AbortController();
+		const send = mock(async () => new Response("retryable", { status: 503 }));
+		const onResponse = mock(() => {});
+		const message = await streamSimple(
+			model,
+			{ messages: [{ role: "user", content: "Retry me", timestamp: 1 }] },
+			{
+				apiKey: "test-key",
+				requestBudget: { httpOnly: true },
+				maxHttpAttempts: 2,
+				signal: controller.signal,
+				fetch: send,
+				onProviderRetry: () => controller.abort(),
+				onResponse,
+			},
+		).result();
+		expect(message.stopReason).toBe("aborted");
+		expect(send).toHaveBeenCalledTimes(1);
+		expect(onResponse).not.toHaveBeenCalled();
+	},
+);
+
 it("Ascend chat preserves the caller's proxy like other OpenAI-compatible requests", async () => {
 	const model = modelFixture({
 		id: "chat",

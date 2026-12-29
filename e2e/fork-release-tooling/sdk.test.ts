@@ -18,6 +18,7 @@ import {
 } from "./workspace";
 
 const packageVersion = "3.4.5";
+const releaseContract = "packages/coding-agent/src/cli/cnb-release-contract.ts";
 const sdkSource = "packages/coding-agent/src/sdk-entry.ts";
 const sdkContents = "export const answer = 42;\n";
 const fixtureFiles = {
@@ -38,13 +39,13 @@ async function sdkWorkspace(t: Context) {
 	await fs.mkdir(releaseDir);
 	await fs.mkdir(output);
 	const env = { ...(await isolatedEnv(t)), OMP_RELEASE_NATIVE_DIR: releaseDir };
-	await copySources(t, ["scripts/pack-sdk.ts", "scripts/compile-sdk-host.ts", ...nativeScripts]);
+	await copySources(t, ["scripts/pack-sdk.ts", "scripts/compile-sdk-host.ts", releaseContract, ...nativeScripts]);
 	await rootScripts(t, ["pack:sdk"]);
 	await utilsAliases(t);
 	await Promise.all(Object.entries(fixtureFiles).map(([file, text]) => Bun.write(path.join(t.cwd, file), text)));
 	const git = async (...args: string[]) => succeeded(t, await t.run(["git", ...args], { env }), `git ${args[0]}`);
 	await git("init", "--quiet", "--template=");
-	await git("add", "--", ...Object.keys(fixtureFiles), "package.json", "scripts/host-detect.ts");
+	await git("add", "--", ...Object.keys(fixtureFiles), "package.json", "scripts/host-detect.ts", releaseContract);
 	await git(
 		"-c",
 		"user.name=SDK fixture",

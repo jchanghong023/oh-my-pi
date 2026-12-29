@@ -36,7 +36,7 @@ export class YellowCommands {
 		const { session, sessionManager } = mode;
 		const cwd = sessionManager.getCwd();
 		const foregroundRunning = () => session.isBashRunning || session.isEvalRunning;
-		const busy = () => pending || mode.hasPendingSubmission() || foregroundRunning() || !session.isGoalQueueIdle();
+		const busy = () => pending || mode.hasPendingSubmission() || foregroundRunning() || !session.isIdleForInput();
 		switch (command) {
 			case "/help":
 				return help;

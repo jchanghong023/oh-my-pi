@@ -3,18 +3,7 @@ import * as path from "node:path";
 import { type Context, test } from "../helpers/suite";
 import { terminal } from "../helpers/terminal";
 import { client, yellowGroup } from "../yellow-welink/client";
-import { model, textOf } from "./model";
-
-interface Editor {
-	paste(text: string): Promise<void>;
-	keys(key: string): Promise<void>;
-	wait(text: string, ms?: number): Promise<string>;
-}
-async function enter(ui: Editor, text: string) {
-	await ui.paste(text);
-	await ui.wait(text, 6000);
-	await ui.keys("enter");
-}
+import { enter, model, setTakeover, textOf } from "./model";
 
 export default [
 	test(
@@ -27,8 +16,7 @@ export default [
 			const ui = await terminal(t, [...m.args, "--yellow-welink"], { env: m.env, cols: 124, rows: 39 });
 			t.defer(() => c.control("reply.release", "ok"));
 			await ui.wait("WeLink 仅接收", 9000);
-			await enter(ui, "/welink on");
-			await ui.wait("WeLink 接管中", 6000);
+			await setTakeover(ui, "on", 6000);
 			await c.control("reply.mode", "timeout");
 			m.plans.push({ text: `CLI_TIMEOUT_FIRST_SEGMENT${"合成正文🙂".repeat(270)}TIMEOUT_NO_LATER_SEGMENT` });
 			c.rows(c.yellow(101, "发送会超时的长回答"));
@@ -114,8 +102,7 @@ export default [
 			m.plans.push({ text: "SOURCE_TRANSCRIPT_BEFORE_ROLLBACK" });
 			await enter(ui, "原主会话历史不能被替换");
 			await ui.wait("SOURCE_TRANSCRIPT_BEFORE_ROLLBACK", 8500);
-			await enter(ui, "/welink on");
-			await ui.wait("WeLink 接管中", 6000);
+			await setTakeover(ui, "on", 6000);
 			c.rows(c.yellow(101, "失败切换期间应保留的群消息"));
 			await t.wait(
 				async () => (await c.events("message-read")).some(e => e.query?.includes("IN (101)")),
@@ -214,8 +201,7 @@ export default [
 			await enter(ui, kickoff);
 			await ui.wait("MAIN_DISPATCH_COMPLETED", 15_000);
 			await ui.wait("已完成", 9000);
-			await enter(ui, "/welink on");
-			await ui.wait("WeLink 接管中", 6000);
+			await setTakeover(ui, "on", 6000);
 			const moveClock = async (ms: number) => {
 				await c.control("virtual-chat-clock", String(clock + ms));
 				await t.wait(

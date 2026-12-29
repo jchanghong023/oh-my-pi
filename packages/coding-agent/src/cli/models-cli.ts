@@ -12,14 +12,14 @@ import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { formatNumber, getProjectDir, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { ConfigError } from "../config/config-file";
-import { initializeModelLane } from "../config/company-models";
-import { ModelRegistry } from "../config/model-registry";
+import type { ModelRegistry } from "../config/model-registry";
+import { openModelRuntime } from "../config/model-runtime";
 import { SKIPPED_MODELS_CONFIG_ENTRIES_STAGE } from "../config/models-config";
 import { setCommandConfigValuesEnabled } from "../config/resolve-config-value";
 import { Settings } from "../config/settings";
 import { discoverAndLoadExtensions, ExtensionRunner, emitSessionShutdownEvent } from "../extensibility/extensions";
 import { cfgDisabledExtensions, cfgExtensions } from "../extensibility/settings";
-import { discoverSessionAuthStorage as discoverAuthStorage } from "../session/auth-broker-config";
+import type { AuthStorage } from "../session/auth-storage";
 import { SessionManager } from "../session/session-manager";
 import { EventBus } from "../utils/event-bus";
 
@@ -300,17 +300,24 @@ export async function runModelsCommand({ action, pattern, flags }: ModelsCommand
 
 	const cwd = getProjectDir();
 	const settings = await Settings.init({ cwd, configFiles: flags.config });
-	const intranetMode = await initializeModelLane(settings, { warn: true });
-	const authStorage = await discoverAuthStorage(undefined, { settings });
 	const refresh = action === "refresh";
-	// Listing is metadata-only: never run `!command` API keys or headers. Only an
-	// explicit `refresh` may mint command-backed credentials for live discovery.
-	if (!refresh) setCommandConfigValuesEnabled(false);
+	let authStorage: AuthStorage | undefined;
+	let restoreCommandConfig = false;
 	try {
-		const modelRegistry = new ModelRegistry(authStorage);
+		const runtime = await openModelRuntime(settings, {
+			warn: true,
+			beforeRegistry: () => {
+				// Keep broker authentication available, but never run model API key or
+				// header commands for metadata-only listings.
+				if (!refresh) setCommandConfigValuesEnabled(false);
+				restoreCommandConfig = true;
+			},
+		});
+		authStorage = runtime.authStorage;
+		const { modelRegistry, companyOffline } = runtime;
 		if (refresh && !flags.json && process.stderr.isTTY) {
 			process.stderr.write(
-				intranetMode
+				companyOffline
 					? "Online model refresh is disabled in company intranet mode; showing local models only.\n"
 					: "Refreshing models from all providers…\n",
 			);
@@ -332,7 +339,7 @@ export async function runModelsCommand({ action, pattern, flags }: ModelsCommand
 			disableExtensionDiscovery: Boolean(flags.noExtensions),
 		});
 	} finally {
-		setCommandConfigValuesEnabled(true);
-		authStorage.close();
+		if (restoreCommandConfig) setCommandConfigValuesEnabled(true);
+		authStorage?.close();
 	}
 }

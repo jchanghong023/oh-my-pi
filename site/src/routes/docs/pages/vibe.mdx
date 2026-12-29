@@ -5,7 +5,7 @@ title: Vibe mode
 lede: Turn your session into a director that hands work to persistent workers and checks what they deliver.
 ---
 
-In vibe mode your main session stops editing and running commands. It becomes a director: it splits the job, hands each piece to a worker, checks key evidence, and sends corrections. The workers do the searching, editing, and building.
+In vibe mode your main session stops editing and running commands. It becomes a director: it splits the job, hands each piece to a worker, reads the files the workers changed, and sends corrections. The workers do the searching, editing, and building.
 
 Each worker is a long-lived session with its own conversation. It remembers earlier instructions, so you can keep one worker on one workstream for the whole job.
 
@@ -50,10 +50,10 @@ A worker starts blank. It never sees your conversation with the director, so the
 ```text
 Run these in parallel:
 
-1. Fast worker: own packages/parser/src/ and update the call sites.
-2. Good worker: own packages/server/src/ and implement the compatibility change. Do not touch parser files.
+1. Fast worker: own packages/parser/src/ and update the call sites. Run the parser tests.
+2. Good worker: own packages/server/src/ and design the compatibility change. Do not touch parser files.
 
-Neither worker should run tests. Once both changes are integrated, ask one independent worker to run the parser tests and check server compatibility without editing code. Use the locations in the workers' reports to spot-check the interface between the parser and server.
+When both finish, read their changes and check that the two sides agree.
 ```
 
 Workers share your working tree. Two workers editing the same file can overwrite each other, so give each one its own files.
@@ -73,10 +73,10 @@ Workers also appear in the Agent Hub (`Alt+A`), where you can read each one's tr
 
 ## Check the work
 
-A finished worker turn means the turn ended, not that the work is right. The director checks the key evidence at the locations the workers report. A separate worker runs the required checks after the edits are integrated and any review findings are resolved. Name the checks and outcomes you care about:
+A finished worker turn means the turn ended, not that the work is right. The director's job is to verify: it reads the changed files and compares them with what you asked for. Ask for that explicitly when it matters:
 
 ```text
-Have the independent worker rerun the request that was failing and report the result. Spot-check the reported location of the fallback logic.
+Before you report done, read every file the workers changed and have the good worker run the failing request again.
 ```
 
 The director cannot run commands itself. Anything that needs a command, such as a test run, goes to a worker.

@@ -8283,11 +8283,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return () => listeners.delete(listener);
 	}
 
-	isGoalQueueIdle(): boolean {
-		return this.#isGoalQueueIdle(0, 0);
+	/** Whether a new input can start its own turn without competing with existing work. */
+	isIdleForInput(): boolean {
+		return this.#isIdleForInput(0, 0);
 	}
 
-	#isGoalQueueIdle(admissions: number, inFlight: number): boolean {
+	#isIdleForInput(admissions: number, inFlight: number): boolean {
 		return (
 			this.#isPrimaryIdle(admissions, inFlight) &&
 			this.#settleCallbackFlushes === 0 &&
@@ -8311,10 +8312,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#isDisposed || !isStillCurrent() || (!goal && this.#taskGoal?.state?.version !== priorTaskVersion)) {
 			throw new PromptDroppedError();
 		}
-		if (!this.isGoalQueueIdle()) throw new AgentBusyError();
+		if (!this.isIdleForInput()) throw new AgentBusyError();
 
 		let delivered = false;
-		const onGoalQueueDelivered = (owner: string): void => {
+		const onInputStarted = (owner: string): void => {
 			delivered = true;
 			// Record the admitted owner before activation notifies session observers.
 			onDelivered(owner);
@@ -8324,10 +8325,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.prompt(objective, {
 				expandPromptTemplates: false,
 				throwOnDrop: true,
+				idleOnly: true,
 				isStillCurrent: () => current() && this.#goalRuntime.canCreateGoal(),
 				queuedGoal: goal,
-				onGoalQueueDelivered: () => {
-					onGoalQueueDelivered(goal.goal.id);
+				onInputStarted: () => {
+					onInputStarted(goal.goal.id);
 					void this.#goalRuntime.activatePreparedGoal(goal).catch(error => {
 						logger.warn("Failed to publish admitted goal", { error: String(error) });
 					});
@@ -8346,10 +8348,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#taskGoalEnabled &&
 					this.allowsTaskGoal &&
 					supervisor.state?.version === priorTaskVersion,
-				onGoalQueueDelivered: () => {
+				onInputStarted: () => {
 					this.#taskGoalPrimaryEndPending = false;
 					this.#taskGoalFinalReply = undefined;
-					onGoalQueueDelivered(staged.version);
+					onInputStarted(staged.version);
 					supervisor.activateGoal(staged);
 				},
 			});
@@ -12724,8 +12726,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
 			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, scheduled);
 			try {
-				// A controlled idle goal send must not claim the interrupted turn's reserved maintenance resume.
-				if (options?.onGoalQueueDelivered || options?.taskGoalDelivery === true) throw new AgentBusyError();
+				// An idle-only send must not claim the interrupted turn's reserved maintenance resume.
+				if (options?.idleOnly || options?.taskGoalDelivery === true) throw new AgentBusyError();
 				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, scheduled);
 			} finally {
 				release(outcome.sessionClaimed);
@@ -12892,8 +12894,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<boolean> {
 		this.#throwIfControlledIdleMaintenanceBusy(options);
 		if (options?.isStillCurrent?.() === false) return false;
-		const goalQueue = options?.onGoalQueueDelivered !== undefined;
-		if (goalQueue && !this.#isGoalQueueIdle(1, 0)) throw new AgentBusyError();
+		const idleOnly = options?.idleOnly === true;
+		if (idleOnly && !this.#isIdleForInput(1, 0)) throw new AgentBusyError();
+		const streamingBehavior = idleOnly ? undefined : options?.streamingBehavior;
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		// Slash/custom-command handling below rewrites `text`; keep the original
 		// so a dropped prompt is handed back exactly as the user typed it.
@@ -12988,9 +12991,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const keywordNotices =
 			options?.synthetic || options?.inputSource === "welink" ? [] : this.#createMagicKeywordNotices(expandedText);
 
-		// A normal prompt may wait out agent-started work; a queued goal yields
-		// its attempt and lets the terminal reschedule once the session is idle again.
-		if (!options?.streamingBehavior && !goalQueue) await this.#waitOutAgentStartedRuns();
+		// A normal prompt may wait out agent-started work; an idle-only caller retries separately.
+		if (!streamingBehavior && !idleOnly) await this.#waitOutAgentStartedRuns();
 
 		// A `^` mention in a non-synthetic prompt mints a new alias. The hidden
 		// session-agent notice (which tells the model about the alias) must ride
@@ -13001,7 +13003,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			taskGoalSetting || options?.synthetic
 				? undefined
 				: this.isStreaming
-					? this.#takeQueuedSessionAgentNotice(expandedText, options?.streamingBehavior)
+					? this.#takeQueuedSessionAgentNotice(expandedText, streamingBehavior)
 					: this.#tools.takeSessionAgentNotice();
 		const prependNotices = sessionAgentNotice ? [...keywordNotices, sessionAgentNotice] : keywordNotices;
 
@@ -13012,7 +13014,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// If streaming, queue via steer()/followUp()/aside based on option
 		if (this.isStreaming) {
-			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
 				// Busy because another client prompt is in flight (agent-started runs were waited
 				// out above). Its live turn holds the session; its setup claims nothing yet.
@@ -13080,7 +13081,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		// An agent-started run may have begun during the awaits above.
-		if (!options?.streamingBehavior && !goalQueue) await this.#waitOutAgentStartedRuns();
+		if (!streamingBehavior && !idleOnly) await this.#waitOutAgentStartedRuns();
 		// abort() bumps #promptGeneration and can land while waiting or while image
 		// normalization above is still in flight. #promptWithMessage below
 		// captures its own generation fresh at entry, so it cannot see this race and
@@ -13096,7 +13097,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		}
 
-		if (goalQueue && !this.#isGoalQueueIdle(1, 0)) throw new AgentBusyError();
+		if (idleOnly && !this.#isIdleForInput(1, 0)) throw new AgentBusyError();
 
 		// A concurrent prompt() can start a turn during the awaits above: image
 		// normalization suspends after the
@@ -13107,7 +13108,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// await sits between this check and #beginInFlight, so the winner's
 		// in-flight increment is visible to every later re-check.
 		if (this.isStreaming) {
-			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
 				outcome.sessionClaimed = this.agent.state.isStreaming;
 				throw new AgentBusyError();
@@ -13191,7 +13191,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				...(scheduled
 					? {
 							onPromptAdmitted: undefined,
-							onScheduledPromptDispatched: onPromptReachedAdmitted,
+							onInputStarted: onPromptReachedAdmitted,
 						}
 					: { onPromptAdmitted: onPromptReachedAdmitted }),
 				followUpBatch: followUps,
@@ -13745,13 +13745,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			| "skipCompactionCheck"
 			| "solutionSpace"
 			| "onPromptAdmitted"
-			| "onGoalQueueDelivered"
+			| "onInputStarted"
+			| "idleOnly"
 			| "queuedGoal"
 			| "isStillCurrent"
 			| "taskGoalDelivery"
 		> & {
 			prependMessages?: AgentMessage[];
-			onScheduledPromptDispatched?: () => void;
 			/** See {@link CustomPromptOptions}. */
 			keywordSource?: string;
 			skipPostPromptRecoveryWait?: boolean;
@@ -13804,9 +13804,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			// Flush any pending bash messages before the new prompt
 			await this.#bash.flushPending();
-			if (options?.onGoalQueueDelivered) {
+			if (options?.idleOnly) {
 				if (this.#promptGeneration !== generation || options.isStillCurrent?.() === false) return cancelled();
-				if (!this.#isGoalQueueIdle(1, 1)) throw new AgentBusyError();
+				if (!this.#isIdleForInput(1, 1)) throw new AgentBusyError();
 			}
 			this.#eval.flushPending();
 			this.#flushExcludedRows();
@@ -14108,12 +14108,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// lost the approved plan (issue #4094). The compaction-success resets
 			// (issue #1246) still clear it for re-injection on the next turn.
 			try {
-				let goalQueueBusy = false;
+				let idleOnlyBusy = false;
 				const dispatched = await this.#recovery.promptAgentWithIdleRetry(
 					() => {
 						if (this.#promptGeneration !== generation || options?.isStillCurrent?.() === false) return;
-						if (options?.onGoalQueueDelivered && !this.#isGoalQueueIdle(1, 1)) {
-							goalQueueBusy = true;
+						if (options?.idleOnly && !this.#isIdleForInput(1, 1)) {
+							idleOnlyBusy = true;
 							return;
 						}
 						if (!this.agent.state.isStreaming) {
@@ -14142,11 +14142,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							);
 						}
 						options?.followUpBatch?.release();
-						options?.onScheduledPromptDispatched?.();
-						options?.onGoalQueueDelivered?.();
+						options?.onInputStarted?.();
 					},
 				);
-				if (goalQueueBusy) throw new AgentBusyError();
+				if (idleOnlyBusy) throw new AgentBusyError();
 				if (!dispatched) return false;
 			} finally {
 				this.#stats.setPendingSnapshot(undefined);
@@ -14954,14 +14953,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#reportDroppedPrompt(
 		text: string,
-		options:
-			| Pick<PromptOptions, "images" | "richText" | "synthetic" | "isStillCurrent" | "onGoalQueueDelivered">
-			| undefined,
+		options: Pick<PromptOptions, "images" | "richText" | "synthetic" | "isStillCurrent" | "idleOnly"> | undefined,
 		followUps: PromptFollowUps | undefined,
 		reason?: string,
 	): void {
 		const unsent = followUps?.handBack() ?? [];
-		if (options?.synthetic || options?.onGoalQueueDelivered || options?.isStillCurrent?.() === false) return;
+		if (options?.synthetic || options?.idleOnly || options?.isStillCurrent?.() === false) return;
 		this.#promptDropped?.({
 			text: this.#providerBoundary.obfuscateText(text) ?? text,
 			...(options?.richText && { richText: options.richText }),
@@ -15739,7 +15736,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		const queueMode = options?.deliverAs;
-		// Controlled sends (task-goal acceptance) commit onto an idle session only: a
+		// Controlled sends commit onto an idle session only: a
 		// race with a new run or maintenance is a typed busy rejection so the caller
 		// can retry at idle instead of treating it as a permanent drop.
 		if (options?.idleOnly && (this.isStreaming || this.#isMaintenanceBusy())) throw new AgentBusyError();
@@ -15780,7 +15777,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throwOnDrop: true,
 			isStillCurrent: options?.isStillCurrent,
 			onPromptQueued: options?.onPromptQueued,
-			onGoalQueueDelivered: options?.onGoalQueueDelivered,
+			onInputStarted: options?.onInputStarted,
+			// The supervisor uses its own guarded idleness check, not the full input gate.
+			idleOnly: options?.idleOnly && !options.taskGoalDelivery,
 			taskGoalSet: options?.taskGoalSet,
 			taskGoalDelivery: options?.taskGoalDelivery,
 		});
@@ -15793,14 +15792,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
-	#throwIfControlledIdleMaintenanceBusy(options?: {
-		taskGoalDelivery?: boolean;
-		onGoalQueueDelivered?: unknown;
-	}): void {
-		if (
-			(options?.taskGoalDelivery === true || options?.onGoalQueueDelivered !== undefined) &&
-			this.#isMaintenanceBusy()
-		) {
+	#throwIfControlledIdleMaintenanceBusy(options?: Pick<PromptOptions, "idleOnly" | "taskGoalDelivery">): void {
+		if ((options?.idleOnly || options?.taskGoalDelivery === true) && this.#isMaintenanceBusy()) {
 			throw new AgentBusyError();
 		}
 	}

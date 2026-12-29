@@ -64,6 +64,7 @@ it.skipIf(!supportsSdk)(
 			"scripts/bazel-natives.ts",
 			"scripts/stamp-native-version.ts",
 			"scripts/compile-sdk-host.ts",
+			"packages/coding-agent/src/cli/cnb-release-contract.ts",
 			"packages/natives/native/version-sentinel.js",
 		]) {
 			await Bun.write(work.join(source), Bun.file(path.join(root, source)));
@@ -80,6 +81,7 @@ it.skipIf(!supportsSdk)(
 			"packages/coding-agent/package.json": '{"version":"18.2.0"}',
 			"packages/natives/package.json": '{"version":"3.4.5"}',
 			"packages/natives/native/version-sentinel.js": null,
+			"packages/coding-agent/src/cli/cnb-release-contract.ts": null,
 			"packages/coding-agent/src/sdk-entry.ts": "export const answer = 42;\n",
 			"scripts/host-detect.ts": null,
 			"packages/coding-agent/test/private-fixture.txt": "tracked test fixture\n",

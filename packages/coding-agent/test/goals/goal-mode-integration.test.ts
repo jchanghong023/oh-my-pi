@@ -863,7 +863,7 @@ describe("InteractiveMode goal mode integration", () => {
 			const cleanup = Promise.withResolvers<void>();
 			try {
 				await waitForMicrotasks();
-				expect(session.isGoalQueueIdle()).toBe(false);
+				expect(session.isIdleForInput()).toBe(false);
 				expect(session.getGoalModeState()).toBeUndefined();
 				session.trackPostPromptTaskForTests(cleanup.promise);
 				worker.resolve("Completed");

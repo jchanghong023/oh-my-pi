@@ -620,8 +620,10 @@ export interface PromptOptions {
 	streamingBehavior?: "steer" | "followUp" | "aside";
 	/** A deferred submission may be superseded before it reaches the agent. */
 	isStillCurrent?: () => boolean;
-	/** Internal goal queue dispatch: idle only, never restore to the editor, notify when the turn goes live. */
-	onGoalQueueDelivered?: () => void;
+	/** Start only when the session is idle for input; reject races with other work and never restore a drop to the editor. */
+	idleOnly?: boolean;
+	/** Called when this input claims its own agent run, after preflight. Not called for queued input or local commands. */
+	onInputStarted?: () => void;
 	/** Initial prompt context for an ordinary queued goal, not yet published as the session goal. */
 	queuedGoal?: GoalModeState;
 	/** Optional tool choice override for the next LLM call. */
@@ -752,16 +754,15 @@ export interface SendUserMessageOptions {
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
 	/**
-	 * Internal controlled send (task-goal acceptance): only deliver onto an idle
-	 * session; a race with a new run or maintenance rejects with AgentBusyError
-	 * instead of falling back to a queue, so the caller can retry at idle. Other
-	 * drops keep their ordinary PromptDroppedError semantics.
+	 * Controlled send: start only when idle, without falling back to a queue.
+	 * A race with a new run or maintenance rejects with AgentBusyError so the
+	 * caller can retry at idle. Other drops reject with PromptDroppedError.
 	 */
 	idleOnly?: boolean;
 	/** Deferred submission may be superseded before it reaches the agent. */
 	isStillCurrent?: () => boolean;
 	onPromptQueued?: PromptOptions["onPromptQueued"];
-	onGoalQueueDelivered?: PromptOptions["onGoalQueueDelivered"];
+	onInputStarted?: PromptOptions["onInputStarted"];
 	/** Internal `/task-goal set` version: an in-memory user message that never lifts a manual pause. */
 	taskGoalSet?: string;
 	/** Internal task-goal continuation: agent-attributed user input the supervisor sent. */

@@ -42,8 +42,7 @@ Whichever method succeeds, omp keeps recent turns verbatim (targeted by `compact
 
 ### Current trigger rules
 
-- **Default rule (`thresholdPercent: 80`, `thresholdTokens: -1`)**: omp compacts at **80% of the active context window**. A 1M-token window triggers at 800K tokens by default.
-- **Reserve-based rule**: set `compaction.thresholdPercent: -1` to trigger at the context window minus its reserve, capped at 690,000 tokens without a per-model override.
+- **Default rule (`thresholdPercent: -1`, `thresholdTokens: -1`)**: omp compacts at the active model's **context window minus its reserve, capped at 690,000 tokens**. Million-token models therefore compact at 690K tokens by default rather than waiting for 1M.
 - **Reserve sizing**: when `compaction.reserveTokens` is unset, omp reserves the larger of 16,384 tokens or 15% of the window (smaller windows use the proportional reserve).
 - **Explicit overrides**: `compaction.thresholdTokens` (fixed token count) overrides `compaction.thresholdPercent`. Per-model entries in `compaction.modelThresholds` (also editable in `/models`) override global thresholds for exact `provider/model-id` or `provider/*` prefix matches.
 - **When checks fire**: after a turn crosses the threshold, at safe mid-turn boundaries during long tool loops (`compaction.midTurnEnabled: true`), on context-overflow or incomplete-output recovery (followed by an automatic retry), and optionally while idle (`compaction.idleEnabled: false`).
@@ -118,7 +117,7 @@ compaction:
 | --- | --- | --- |
 | `compaction.enabled` | `true` | Enables automatic context maintenance. Manual commands still work when `false`. |
 | `compaction.methodOrder` | `[remote, handoff, snapcompact, shake, soft]` | Ordered fallback list for automatic maintenance. |
-| `compaction.thresholdPercent` | `80` | Trigger as a percentage (1–99). Set `-1` to use the reserve-based rule instead. |
+| `compaction.thresholdPercent` | `-1` | Trigger as a percentage (1–99). `-1` uses window minus reserve, capped at 690K tokens. |
 | `compaction.thresholdTokens` | `-1` | Fixed token trigger when positive; overrides `thresholdPercent`. |
 | `compaction.modelThresholds` | `{}` | Per-model map of `provider/model-id` or `provider/*` to a token base (`500000`), fixed trigger (`"f500000"`), or percentage (`"80%"`). |
 | `compaction.reserveTokens` | unset | Headroom used by reserve-based sizing (default: larger of 16,384 or 15% of window). |
@@ -157,7 +156,7 @@ compaction:
 | `snapcompact` fails | Snapcompact requires a vision-capable model and a font covering the text. Run `/compact soft` or `/compact remote` instead. |
 | Context is still nearly full after compaction | Run `/shake` to clear bulky outputs or images, lower `compaction.keepRecentTokens`, or run `/compact soft` with a tight focus. |
 | An important earlier detail went missing | Press `Ctrl+O` on the compaction divider to inspect the summary, or open `/tree` to revisit the full pre-compaction history. |
-| `/handoff` failed or timed out | Read the reported error; original context stays intact. With `--max-context`, a focused handoff stops rather than dropping history that might contain the requested details. Use `/compact soft <focus>` to summarize older history first. For timeouts, check the provider or increase `compaction.handoffTimeoutSeconds`. |
+| `/handoff` failed or timed out | Read the reported provider error; original context stays intact. Retry once credentials or network recover, or increase `compaction.handoffTimeoutSeconds`. |
 
 ## Related
 

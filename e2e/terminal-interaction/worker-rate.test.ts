@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import { saveTaskModelConfig } from "../helpers/project";
 import { type Context, test } from "../helpers/suite";
 import { invokeTool, localModel, modelText, openEditor, submit } from "./fixture";
 
@@ -86,16 +87,7 @@ export default [
 				})),
 			});
 		});
-		const model = "acceptance/plain-fixture";
-		await Bun.write(
-			path.join(agent, "config.yml"),
-			JSON.stringify({
-				defaultModel: model,
-				enabledModels: [model],
-				modelRoles: { default: model, smol: model, slow: model, plan: model },
-				task: { workerThreads: 0, structured: false, prewalk: false },
-			}),
-		);
+		await saveTaskModelConfig(agent, { task: { structured: false, workerThreads: 0 } });
 		const ui = await openEditor(t, ["--session-dir", path.join(t.dir, "sessions")]);
 		await ui.wait("Plain Fixture");
 		await submit(ui, initial);

@@ -14,13 +14,13 @@ import type { Api, Model } from "@oh-my-pi/pi-ai";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { createAuthGatewayRouter, serveAuthGatewayStdio } from "@oh-my-pi/pi-ai/auth-gateway";
 import { getProjectDir, isRecord, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
-import { initializeModelLane } from "../config/company-models";
 import { COMPANY_PROVIDER_ID } from "../config/company-provider";
-import { ModelRegistry } from "../config/model-registry";
+import type { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, normalizeModelPatternList, resolveCliModel } from "../config/model-resolver";
+import { openModelRuntime } from "../config/model-runtime";
 import { Settings } from "../config/settings";
 import { claimRpcInput } from "../modes/rpc/rpc-input";
-import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
+import { loadCliExtensionProviders } from "../sdk";
 import { expandOnlineTinyModelFallbacks } from "../tiny/online-candidates";
 
 /** Names the caller in the gateway's logs. */
@@ -98,9 +98,11 @@ export async function runAuthGatewayStdio(): Promise<void> {
 	const input = claimRpcInput();
 	const cwd = getProjectDir();
 	const settings = await Settings.init({ cwd });
-	const companyOffline = await initializeModelLane(settings, { warn: true });
-	const storage = await discoverAuthStorage(undefined, { settings });
-	const registry = new ModelRegistry(storage, undefined, { settings });
+	const {
+		authStorage: storage,
+		modelRegistry: registry,
+		companyOffline,
+	} = await openModelRuntime(settings, { warn: true, useRegistrySettings: true });
 	await registry.refresh();
 	await loadCliExtensionProviders(registry, settings, cwd);
 

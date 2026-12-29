@@ -3,13 +3,12 @@ import * as path from "node:path";
 import type { VcsNumstatEntry } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { getCommitCacheDbPath } from "@oh-my-pi/pi-utils";
-import { initializeModelLane } from "../../config/company-models";
-import { ModelRegistry } from "../../config/model-registry";
+import { openModelRuntime } from "../../config/model-runtime";
 import { Settings } from "../../config/settings";
-import { cfgCommit } from "../settings";
-import { discoverAuthStorage, loadCliExtensionProviders } from "../../sdk";
+import { loadCliExtensionProviders } from "../../sdk";
 import type { ModelUsageLedger } from "../../session/model-usage-journal";
 import { resolvePrimaryModel, resolveSmolModel } from "../model-selection";
+import { cfgCommit } from "../settings";
 import type { ConventionalCommit } from "../types";
 import { renderStat } from "../utils";
 import { CommitInferenceCache } from "./cache";
@@ -92,10 +91,8 @@ async function createOmpInference(
 	config: ConventionalGenerationConfig,
 ): Promise<OmpCommitInference> {
 	options.signal?.throwIfAborted();
-	await initializeModelLane(settings, { warn: true });
-	const authStorage = await discoverAuthStorage(undefined, { settings });
+	const { authStorage, modelRegistry: registry } = await openModelRuntime(settings, { warn: true });
 	try {
-		const registry = new ModelRegistry(authStorage);
 		await registry.refresh();
 		await loadCliExtensionProviders(registry, settings, options.cwd);
 		const primary = await resolvePrimaryModel(options.modelOverride, settings, registry);

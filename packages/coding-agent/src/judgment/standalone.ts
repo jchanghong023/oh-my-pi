@@ -3,10 +3,9 @@
  * the git TUI's AI staging): project settings, a fresh auth store, the model
  * registry, and CLI extension providers, resolved the same way everywhere.
  */
-import { initializeModelLane } from "../config/company-models";
-import { ModelRegistry } from "../config/model-registry";
+import { openModelRuntime } from "../config/model-runtime";
 import { Settings } from "../config/settings";
-import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
+import { loadCliExtensionProviders } from "../sdk";
 import { type ChainJudge, type JudgeDeps, resolveJudge, sharedJudgmentCache } from ".";
 
 export interface StandaloneJudge {
@@ -26,10 +25,8 @@ export interface StandaloneJudge {
  */
 export async function openStandaloneJudge(cwd: string, purpose: string): Promise<StandaloneJudge> {
 	const settings = await Settings.init({ cwd });
-	await initializeModelLane(settings);
-	const authStorage = await discoverAuthStorage(undefined, { settings });
+	const { authStorage, modelRegistry: registry } = await openModelRuntime(settings);
 	try {
-		const registry = new ModelRegistry(authStorage);
 		await registry.refresh();
 		await loadCliExtensionProviders(registry, settings, cwd);
 		const deps: JudgeDeps = {

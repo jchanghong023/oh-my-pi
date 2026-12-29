@@ -3,18 +3,7 @@ import * as path from "node:path";
 import { type Context, test } from "../helpers/suite";
 import { terminal } from "../helpers/terminal";
 import { client, yellowGroup } from "../yellow-welink/client";
-import { model, textOf } from "./model";
-
-interface Editor {
-	paste(text: string): Promise<void>;
-	keys(key: string): Promise<void>;
-	wait(text: string, ms?: number): Promise<string>;
-}
-async function enter(ui: Editor, text: string) {
-	await ui.paste(text);
-	await ui.wait(text, 6000);
-	await ui.keys("enter");
-}
+import { enter, model, setTakeover, textOf } from "./model";
 
 export default [
 	test(
@@ -36,8 +25,7 @@ export default [
 			await other.close();
 			const ui = await terminal(t, [...m.args, "--yellow-welink"], opts);
 			await ui.wait("WeLink 仅接收");
-			await enter(ui, "/welink on");
-			await ui.wait("WeLink 接管中");
+			await setTakeover(ui, "on");
 			let id = 100;
 			const send = (text: string, files?: string) => c.rows(c.yellow(++id, text, files));
 			const bodies = async () => (await c.events("reply")).map(e => e.text ?? "");
@@ -152,8 +140,7 @@ export default [
 			await fs.writeFile(c.reply, "");
 			const ui = await terminal(t, [...m.args, "--yellow-welink"], { env: m.env, cols: 118, rows: 35 });
 			await ui.wait("WeLink 仅接收");
-			await enter(ui, "/welink on");
-			await ui.wait("WeLink 接管中");
+			await setTakeover(ui, "on");
 			const replies = () => c.events("reply");
 			const long = `开头${"🙂短段落".repeat(410)}结尾`;
 			m.plans.push({ text: long });
@@ -178,11 +165,9 @@ export default [
 				"第一段已交给发送工具，剩余段尚未提交",
 				7000,
 			);
-			await enter(ui, "/welink off");
-			await ui.wait("WeLink 仅接收");
+			await setTakeover(ui, "off");
 			await c.control("reply.release", "ok");
-			await enter(ui, "/welink on");
-			await ui.wait("WeLink 接管中");
+			await setTakeover(ui, "on");
 			await c.control("reply.mode", "fail");
 			m.plans.push({ text: "FAILED_REPLY_MUST_NOT_RETRY" });
 			c.rows(c.yellow(103, "模拟发送工具拒绝"));
@@ -228,8 +213,7 @@ export default [
 			const warning = await ui.wait("找不到可直接启动的 welink-cli");
 			t.check(warning.includes("WeLink 仅接收"), "仅接收模式不依赖发送工具", warning);
 			await fs.writeFile(c.reply, "");
-			await enter(ui, "/welink on");
-			await ui.wait("WeLink 接管中");
+			await setTakeover(ui, "on");
 			const held = Promise.withResolvers<void>();
 			m.plans.push({ gate: held.promise, text: "OFFLINE_REPLY_MUST_NOT_REPLAY" });
 			c.rows(c.yellow(101, "断线前已接纳的群消息"));
@@ -237,8 +221,7 @@ export default [
 			await c.control("client.pid", "offline");
 			await ui.wait("WeLink 已暂停收发", 9000);
 			c.rows(c.yellow(102, "断线期间留存且不重复"));
-			await enter(ui, "/welink off");
-			await ui.wait("WeLink 仅接收");
+			await setTakeover(ui, "off");
 			held.resolve();
 			await ui.wait("OFFLINE_REPLY_MUST_NOT_REPLAY");
 			const otherGroup = "33333333004567";

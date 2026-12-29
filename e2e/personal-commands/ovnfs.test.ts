@@ -1,5 +1,6 @@
 import * as net from "node:net";
 import * as path from "node:path";
+import { git, initGitProject } from "../helpers/project";
 import { type Context, test } from "../helpers/suite";
 import { openEditor, saveModels, submit } from "../terminal-interaction/fixture";
 import { windowsExecutableFixture } from "../upstream-bugfixes/cli-windows-exe";
@@ -13,28 +14,11 @@ interface NewCheckout {
 
 export default [
 	test("自动检测 ovnfs 时从提交创建独立副本，重复名称由服务拒绝", async (t: Context) => {
-		const git = async (cwd: string, ...args: string[]) => {
-			const result = await t.run(["git", "-c", "core.autocrlf=false", ...args], { cwd });
-			t.check(result.code === 0, `准备本地 Git 仓库：${args.join(" ")}`, result);
-			return result.stdout.trimEnd();
-		};
-		await git(t.cwd, "init", "-b", "ovnfs-source");
+		await initGitProject(t, "ovnfs-source", { "tracked.txt": "committed copy\n" });
 		const tracked = path.join(t.cwd, "tracked.txt");
-		await Bun.write(tracked, "committed copy\n");
-		await git(t.cwd, "add", "tracked.txt");
-		await git(
-			t.cwd,
-			"-c",
-			"user.name=OMP Acceptance",
-			"-c",
-			"user.email=omp@example.invalid",
-			"commit",
-			"-m",
-			"fixture baseline",
-		);
-		const commit = await git(t.cwd, "rev-parse", "HEAD");
+		const commit = await git(t, t.cwd, "rev-parse", "HEAD");
 		const checkoutPath = path.join(t.dir, "fixture-daemon-checkout");
-		await git(t.dir, "clone", "--no-hardlinks", t.cwd, checkoutPath);
+		await git(t, t.dir, "clone", "--no-hardlinks", t.cwd, checkoutPath);
 		await Bun.write(tracked, "dirty source only\n");
 		await Bun.write(path.join(t.cwd, "untracked.txt"), "untracked source only\n");
 		const pipe = `\\\\.\\pipe\\omp-acceptance-ovnfs-${crypto.randomUUID()}`;
@@ -121,7 +105,7 @@ class FixtureOvnfs {
 			"服务收到从源树干净提交创建副本的请求",
 			{ moved, requests },
 		);
-		t.equal(await git(checkoutPath, "branch", "--show-current"), "fixture-ovnfs-branch");
+		t.equal(await git(t, checkoutPath, "branch", "--show-current"), "fixture-ovnfs-branch");
 		t.equal(await Bun.file(path.join(checkoutPath, "tracked.txt")).text(), "committed copy\n");
 		t.equal(await Bun.file(tracked).text(), "dirty source only\n");
 		t.equal(await Bun.file(path.join(t.cwd, "untracked.txt")).text(), "untracked source only\n");

@@ -6,11 +6,10 @@
  * so nothing outside the source text can influence the output.
  */
 import { getProjectDir } from "@oh-my-pi/pi-utils";
-import { initializeModelLane } from "../config/company-models";
-import { ModelRegistry } from "../config/model-registry";
 import { formatModelString, resolveCliModel } from "../config/model-resolver";
+import { openModelRuntime } from "../config/model-runtime";
 import { Settings } from "../config/settings";
-import { createAgentSession, discoverAuthStorage } from "../sdk";
+import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import systemPrompt from "./prompts/system.md" with { type: "text" };
 import type { CompressProtocol } from "./protocol";
@@ -31,9 +30,7 @@ export async function createCompressSession(options: {
 }): Promise<CompressSession> {
 	const cwd = options.cwd ?? getProjectDir();
 	const settings = await Settings.init({ cwd });
-	await initializeModelLane(settings, { warn: true });
-	const authStorage = await discoverAuthStorage(undefined, { settings });
-	const modelRegistry = new ModelRegistry(authStorage);
+	const { authStorage, modelRegistry } = await openModelRuntime(settings, { warn: true });
 	await modelRegistry.refresh();
 	// An absent selector means "whatever the session is configured to use", which
 	// resolveCliModel reports as a model-less, error-less result.

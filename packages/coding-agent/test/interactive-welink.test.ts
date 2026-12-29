@@ -785,7 +785,7 @@ describe("WeLink main chat", () => {
 			.mockRejectedValueOnce(new Error("offline"))
 			.mockRejectedValueOnce(new Error("offline"))
 			.mockImplementation(async (_, options) => {
-				options?.onGoalQueueDelivered?.();
+				options?.onInputStarted?.();
 				return true;
 			});
 		let now = Date.now();

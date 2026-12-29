@@ -1,30 +1,7 @@
 import * as path from "node:path";
+import { git, initGitProject, saveTaskModelConfig } from "../helpers/project";
 import { type Context, test } from "../helpers/suite";
 import { invokeTool, localModel, modelText, openEditor, saveModels, submit } from "../terminal-interaction/fixture";
-
-async function git(t: Context, cwd: string, ...args: string[]) {
-	const result = await t.run(["git", "-c", "core.autocrlf=false", ...args], { cwd });
-	t.check(result.code === 0, `git ${args.join(" ")} 成功`, result);
-	return result.stdout.trimEnd();
-}
-
-async function initializeRepo(t: Context, files: Record<string, string>) {
-	await git(t, t.cwd, "init", "-b", "source-branch");
-	await git(t, t.cwd, "config", "core.autocrlf", "false");
-	for (const [name, text] of Object.entries(files)) await Bun.write(path.join(t.cwd, name), text);
-	await git(t, t.cwd, "add", ".");
-	await git(
-		t,
-		t.cwd,
-		"-c",
-		"user.name=OMP Acceptance",
-		"-c",
-		"user.email=omp@example.invalid",
-		"commit",
-		"-m",
-		"initial",
-	);
-}
 
 async function leaveLocalChanges(t: Context, cwd: string, label: string) {
 	await Bun.write(path.join(cwd, "tracked.txt"), `${label} staged\n`);
@@ -43,7 +20,7 @@ async function checkLocalChanges(t: Context, cwd: string, label: string) {
 export default [
 	test("工作树切换复用原目录，新分支从干净提交创建且不带走两端改动", async (t: Context) => {
 		await saveModels(t);
-		await initializeRepo(t, { "tracked.txt": "committed\n" });
+		await initGitProject(t, "source-branch", { "tracked.txt": "committed\n" });
 		const existing = path.join(t.dir, "existing-linked");
 		const base = path.join(t.dir, "managed-worktrees");
 		const config = path.join(t.dir, "worktree.yml");
@@ -51,17 +28,7 @@ export default [
 		await git(t, t.cwd, "worktree", "add", "-b", "existing-branch", existing);
 		await Bun.write(path.join(existing, "target-head.txt"), "Only in the target branch's commit.\n");
 		await git(t, existing, "add", "target-head.txt");
-		await git(
-			t,
-			existing,
-			"-c",
-			"user.name=OMP Acceptance",
-			"-c",
-			"user.email=omp@example.invalid",
-			"commit",
-			"-m",
-			"target branch change",
-		);
+		await git(t, existing, "commit", "-m", "target branch change");
 		const initial = await git(t, existing, "rev-parse", "HEAD");
 		await leaveLocalChanges(t, t.cwd, "source");
 		await leaveLocalChanges(t, existing, "target");
@@ -161,7 +128,7 @@ export default [
 			);
 			return { content: reply };
 		});
-		await initializeRepo(t, { "annotated.txt": `${oldLine}\n` });
+		await initGitProject(t, "source-branch", { "annotated.txt": `${oldLine}\n` });
 		await Bun.write(path.join(t.cwd, "annotated.txt"), `${newLine}\n`);
 		const ui = await openEditor(t, ["--no-session", "--no-title"]);
 		await ui.wait("Plain Fixture");
@@ -200,22 +167,12 @@ export default [
 			if (refs && template) range = template[1].replace("<base>", refs[1]).replace("<head>", refs[2]);
 			return { content: "Branch review received." };
 		});
-		await initializeRepo(t, { "a.txt": "original\n" });
+		await initGitProject(t, "source-branch", { "a.txt": "original\n" });
 		await git(t, t.cwd, "branch", "main");
 		for (const branch of ["main", "source-branch"]) {
 			await git(t, t.cwd, "checkout", branch);
 			await Bun.write(path.join(t.cwd, "a.txt"), `${branch} change\n`);
-			await git(
-				t,
-				t.cwd,
-				"-c",
-				"user.name=OMP Acceptance",
-				"-c",
-				"user.email=omp@example.invalid",
-				"commit",
-				"-am",
-				branch,
-			);
+			await git(t, t.cwd, "commit", "-am", branch);
 		}
 		const ui = await openEditor(t, ["--no-session", "--no-title"]);
 		await ui.wait("Plain Fixture");
@@ -277,17 +234,8 @@ export default [
 				],
 			});
 		});
-		const model = "acceptance/plain-fixture";
-		await Bun.write(
-			path.join(agent, "config.yml"),
-			JSON.stringify({
-				defaultModel: model,
-				enabledModels: [model],
-				modelRoles: { default: model, smol: model, slow: model, plan: model },
-				task: { structured: true, prewalk: false },
-			}),
-		);
-		await initializeRepo(t, { "a.txt": "a-original-sentinel\n", "b.txt": "b-kept\n" });
+		await saveTaskModelConfig(agent);
+		await initGitProject(t, "source-branch", { "a.txt": "a-original-sentinel\n", "b.txt": "b-kept\n" });
 		await Bun.write(path.join(t.cwd, "a.txt"), "a-replaced-sentinel\n");
 		await Bun.write(path.join(t.cwd, "b.txt"), "b-kept\nb-added-one-sentinel\nb-added-two-sentinel\n");
 		const ui = await openEditor(t, ["--session-dir", path.join(t.dir, "review-sessions")]);

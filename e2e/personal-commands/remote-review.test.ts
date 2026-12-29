@@ -1,12 +1,12 @@
 import * as path from "node:path";
-import { windowsExecutableFixture } from "../upstream-bugfixes/cli-windows-exe";
+import { initGitProject, saveTaskModelConfig } from "../helpers/project";
 import { type Context, test } from "../helpers/suite";
 import { invokeTool, localModel, modelText, openEditor, submit } from "../terminal-interaction/fixture";
+import { windowsExecutableFixture } from "../upstream-bugfixes/cli-windows-exe";
 
 export default [
 	test("远程 PR 审查通过隔离 gh 获取差异，审查员读取远程文件而不是本地同名文件", async (t: Context) => {
-		const initialized = await t.run(["git", "init", "-b", "acceptance-local"]);
-		t.check(initialized.code === 0, "创建隔离 Git 仓库", initialized);
+		await initGitProject(t, "acceptance-local");
 		await Bun.write(path.join(t.cwd, "remote-only.txt"), "not-the-remote-file\n");
 		const log = path.join(t.dir, "gh-argv.txt");
 		const patch = [
@@ -88,16 +88,7 @@ class FixtureGh {
 				],
 			});
 		});
-		const model = "acceptance/plain-fixture";
-		await Bun.write(
-			path.join(agent, "config.yml"),
-			JSON.stringify({
-				defaultModel: model,
-				enabledModels: [model],
-				modelRoles: { default: model, smol: model, slow: model, plan: model },
-				task: { structured: true, prewalk: false },
-			}),
-		);
+		await saveTaskModelConfig(agent);
 		const ui = await openEditor(t, ["--session-dir", path.join(t.dir, "sessions")], env);
 		await ui.wait("Plain Fixture");
 		await submit(ui, "/review fixture-owner/isolated-repo#42");

@@ -58,7 +58,7 @@ export function mainChatSender(
 	return async ({ text, images, richText }, delivered) => {
 		// A paused run has no stream to interrupt. An explicit steer also wakes
 		// the native queue in that gap, without interpreting slash commands.
-		if (!session.isGoalQueueIdle()) {
+		if (!session.isIdleForInput()) {
 			let becameIdle = false;
 			try {
 				await session.sendUserMessage(images.length ? [{ type: "text", text }, ...images] : text, {
@@ -67,7 +67,7 @@ export function mainChatSender(
 					inputSource,
 					isStillCurrent: () => {
 						if (!active()) return false;
-						becameIdle = session.isGoalQueueIdle();
+						becameIdle = session.isIdleForInput();
 						return !becameIdle;
 					},
 				});
@@ -89,8 +89,9 @@ export function mainChatSender(
 			userInitiated: true,
 			inputSource,
 			throwOnDrop: true,
+			idleOnly: true,
 			isStillCurrent: active,
-			onGoalQueueDelivered: delivered,
+			onInputStarted: delivered,
 		});
 	};
 }

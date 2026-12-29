@@ -30,7 +30,7 @@ You do not need to paste file contents — pointing omp to the right area and st
 
 ## Plan before large changes
 
-Use [Plan mode](/docs/plan) (`/plan` or `Shift+Tab`) whenever a task touches several files, alters a schema or API, or has multiple valid designs.
+Use [Plan mode](/docs/plan) (`/plan` or `Alt+Shift+P`) whenever a task touches several files, alters a schema or API, or has multiple valid designs.
 
 In Plan mode, omp inspects the repository without editing files and writes a concrete plan for you to review. Catching a wrong assumption in a 20-line plan takes seconds; unwinding edits across ten files takes minutes. Once you approve the plan, omp implements it step by step.
 
@@ -74,8 +74,8 @@ Keep your main session focused on one thread of work and offload side tracks:
 
 You do not need your slowest, most expensive model for every turn:
 
-- Use `/switch` (`Ctrl+T`) to swap models for the current session without changing your global default (`/model` or `Alt+M`).
-- Press `Alt+E` or run `/effort` to raise reasoning effort on hard debugging and lower it on mechanical edits.
+- Use `/switch` (`Alt+P`) to swap models for the current session without changing your global default (`/model` or `Alt+M`).
+- Press `Shift+Tab` or run `/effort` to raise reasoning effort on hard debugging and lower it on mechanical edits.
 - Toggle `/fast` or `/ultrafast` for quick iterations, and `/slow` when you want your deeper reasoning role.
 - Save combinations of roles and thinking levels with `/modelpreset` so you can switch setups in one command.
 - Use one-word **magic keywords** directly inside a prompt when you want a per-turn boost — such as `ultrathink` for maximum reasoning, `chillax` for minimum effort, or `orchestrate` for multi-agent dispatch. See [Prompt templates & keywords](/docs/prompt-templates) for the full list and how to toggle them.
@@ -87,7 +87,7 @@ See [Models & roles](/docs/roles) and [Speed, usage & cost](/docs/usage).
 Long, meandering transcripts degrade model focus and increase cost per turn.
 
 - **One task per session:** When you move to an unrelated task, start fresh with `/new` (or `/clear` to drop context while keeping the session).
-- **Compact or hand off early:** Auto-compaction kicks in at 80% of the context window by default, but running `/compact` or `/handoff` right after finishing a milestone gives you a cleaner summary than waiting until the limit.
+- **Compact or hand off early:** Auto-compaction kicks in before the window fills (capped at 690,000 tokens on million-token models), but running `/compact` or `/handoff` right after finishing a milestone gives you a cleaner summary than waiting until the limit.
 - **Rewind dead ends instead of arguing:** If a branch went wrong, open `/tree`, jump back to the last good turn, and try again with clearer constraints. The failed attempt disappears from active context while staying saved in history.
 
 ## Related

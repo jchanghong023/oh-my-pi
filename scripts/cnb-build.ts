@@ -12,13 +12,8 @@ const linux = process.platform === "linux";
 const host = linux ? "Linux" : "Windows";
 
 export function cnbBinaryBuildArgs(platform: keyof typeof CNB_RELEASE_PLATFORMS): string[] {
-	return [
-		"scripts/ci-release-build-binaries.ts",
-		"--targets",
-		CNB_RELEASE_PLATFORMS[platform].target,
-		"--x64-variant",
-		platform === "linux" ? "baseline" : "modern",
-	];
+	const { target, x64Variant } = CNB_RELEASE_PLATFORMS[platform];
+	return ["scripts/ci-release-build-binaries.ts", "--targets", target, "--x64-variant", x64Variant];
 }
 
 async function capture(command: string[], env: NodeJS.ProcessEnv): Promise<string> {

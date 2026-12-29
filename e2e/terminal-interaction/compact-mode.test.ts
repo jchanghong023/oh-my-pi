@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { test, type Context } from "../helpers/suite";
 import { terminal } from "../helpers/terminal";
+import { launchTern } from "../helpers/tern";
 import { saveModels } from "./fixture";
 
 interface KeyInput {
@@ -354,140 +355,22 @@ async function launch(
 }
 
 async function nativeTern(t: Context, args: string[]) {
-	const tern = Bun.which("tern", { PATH: t.env.PATH });
-	if (!tern) t.block("未安装 Tern；不能连接现有终端来代替本例的隔离原生界面");
-	const socket = `\\\\.\\pipe\\omp-e2e-compact-${crypto.randomUUID()}`;
-	const control = path.join(t.dir, "compact-control.sock");
 	const offline = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null, { status: 404 }) });
 	t.defer(() => {
 		offline.stop(true);
 	});
-	const proxy = offline.url.origin;
-	const env = {
-		TERN_CONFIG_DIR: path.join(t.dir, "tern-config"),
-		TERN_DAEMON_SOCKET: socket,
-		STENCIL_LOG_DIR: path.join(t.dir, "tern-logs"),
-		TERN_AUTH_URL: proxy,
-		TERN_BUILD_URL: proxy,
-		HTTP_PROXY: proxy,
-		HTTPS_PROXY: proxy,
-		ALL_PROXY: proxy,
-		NO_PROXY: "127.0.0.1,localhost",
-	};
-	const run = (argv: string[]) => t.run([tern, ...argv], { env });
-	const daemon = Bun.spawn([tern, "daemon", "--socket", socket], {
-		cwd: t.cwd,
-		env: { ...t.env, ...env },
-		stdin: "ignore",
-		stdout: "ignore",
-		stderr: "pipe",
-		signal: t.signal,
+	const { pane, capture, ctl } = await launchTern(t, {
+		proxy: offline.url.origin,
+		session: "compact-native",
+		argv: t.cliArgs(args),
 	});
-	const daemonLog = new Response(daemon.stderr).text();
-	t.defer(async () => {
-		daemon.kill();
-		t.capture("本例 Tern 守护进程", await daemonLog);
-		await daemon.exited;
-	});
-	const window = Bun.spawn([tern, "--control", control, t.cwd], {
-		cwd: t.cwd,
-		env: { ...t.env, ...env },
-		stdin: "ignore",
-		stdout: "ignore",
-		stderr: "pipe",
-		signal: t.signal,
-	});
-	const windowLog = new Response(window.stderr).text();
-	t.defer(async () => {
-		try {
-			const stop = Bun.spawn([tern, "daemon", "stop", "--socket", socket], {
-				cwd: t.cwd,
-				env: { ...t.env, ...env },
-				stdin: "ignore",
-				stdout: "ignore",
-				stderr: "ignore",
-				timeout: 5000,
-			});
-			await stop.exited;
-		} finally {
-			window.kill();
-			t.capture("本例 Tern 窗口", await windowLog);
-			await window.exited;
-		}
-	});
-	let probe = "";
-	try {
-		await t.wait(
-			async () => {
-				const r = await run(["ctl", "--control", control, "state"]);
-				probe = r.stderr;
-				return r.code === 0;
-			},
-			"本例的独立 Tern 控制端点可用",
-			6500,
-		);
-		await t.wait(
-			async () => {
-				const r = await run(["ls", "--json"]);
-				probe = r.stderr;
-				return r.code === 0;
-			},
-			"本例守护进程中的 Tern 窗口已启动",
-			5000,
-		);
-	} catch {
-		t.block(`无法启动本例的隔离原生终端，不连接现有终端：${probe}`);
-	}
-	const launcher = path.join(t.dir, "run-compact-in-tern.ts");
-	await Bun.write(
-		launcher,
-		`
-const { TERN_PANE, TERN_PANE_SOCKET, TERM_PROGRAM } = process.env;
-if (!TERN_PANE || TERN_PANE_SOCKET?.toLowerCase() !== ${JSON.stringify(socket.toLowerCase())}) {
-	console.error("Fixture can launch only in its own isolated Tern pane.");
-	process.exit(77);
-}
-const child = Bun.spawn(${JSON.stringify(t.cliArgs(args))}, {
-	cwd: ${JSON.stringify(t.cwd)},
-	env: { ...${JSON.stringify({ ...t.env, ...env })}, TERN_PANE, TERN_PANE_SOCKET, TERM_PROGRAM },
-	stdin: "inherit", stdout: "inherit", stderr: "inherit",
-});
-process.exit(await child.exited);
-`,
-	);
-	const session = "compact-native";
-	const start = await run([
-		"new",
-		"session",
-		session,
-		"--cwd",
-		t.cwd,
-		"--keep-open",
-		"--",
-		process.execPath,
-		"--no-env-file",
-		launcher,
-	]);
-	t.check(start.code === 0, "真实 OMP 在本例新建的 Tern 窗格启动", start);
-	const target = `${session}/@focused`;
-	t.equal((await run(["focus", target])).code, 0);
-	async function capture() {
-		const result = await run(["capture", target, "--surfaces"]);
-		if (result.code === 0) t.capture("本例 Tern 原生画面", result.stdout);
-		return result.stdout;
-	}
-	async function ctl(...command: string[]) {
-		const result = await run(["ctl", "--control", control, ...command]);
-		t.check(result.code === 0, `原生界面接收 ${command[0]} 事件`, result);
-	}
+	t.equal((await pane("focus")).code, 0);
 	return {
 		async wait(text: string | RegExp): Promise<string> {
 			let screen = "";
 			await t.wait(
 				async () => {
-					screen = await capture();
-					if (screen.includes("Fixture can launch only in its own isolated Tern pane."))
-						t.block("原生窗格未连接本例指定的守护进程；拒绝连接其他窗格");
+					screen = (await capture("surfaces")).stdout;
 					return typeof text === "string" ? screen.includes(text) : text.test(screen);
 				},
 				`隔离 Tern 原生画面显示 ${String(text)}`,
@@ -496,18 +379,19 @@ process.exit(await child.exited);
 			return screen;
 		},
 		async paste(text: string) {
-			const result = await run(["send", target, "paste", text]);
+			const result = await pane("send", "paste", text);
 			t.check(result.code === 0, "真实粘贴送入本例原生窗格", result);
 		},
 		async keys(chord: string) {
-			const result = await run(["send", target, "keys", chord]);
+			const result = await pane("send", "keys", chord);
 			t.check(result.code === 0, `真实按键 ${chord} 送入本例原生窗格`, result);
 		},
 		async dismissWelcome() {
 			for (let i = 0; i < 2; i++) {
-				const tree = await run(["ctl", "--control", control, "tree", ".tn-signin-layer"]);
+				const tree = await ctl("tree", ".tn-signin-layer");
 				if (!tree.stdout.includes("tn-signin-layer")) return;
-				await ctl("key", "Escape");
+				const dismissed = await ctl("key", "Escape");
+				t.check(dismissed.code === 0, "原生界面接收 key 事件", dismissed);
 			}
 		},
 	};

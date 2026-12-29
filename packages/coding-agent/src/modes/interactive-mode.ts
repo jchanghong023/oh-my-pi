@@ -541,6 +541,7 @@ import { applyFileLinkSetting } from "../utils/file-links";
 import { openPath } from "../utils/open";
 import { AppFrame } from "./interactive/frame";
 import { CompactDock } from "./interactive/compact-dock";
+import { InteractiveGoalQueue, type QueuedGoalMode } from "./interactive/goal-queue";
 import { SessionStatusLine, TASK_GOAL_HOOK_KEY } from "./interactive/status-line";
 import type { MessageFaceEnv } from "./interactive/messages";
 import { type DisplayFlags, TranscriptPresenter } from "./interactive/transcript";
@@ -709,16 +710,6 @@ export function computeFigureMaxRows(terminalRows: number): number {
 	return figureMaxRows(terminalRows - EDITOR_MIN_RENDERED_ROWS);
 }
 
-/** One in-memory chain. Identity, not objective text, fences late completions and starts. */
-interface GoalQueue {
-	readonly mode: "goal" | "goal-autopilot" | "task-goal";
-	readonly epoch: number;
-	readonly items: string[];
-	readonly unsubscribe: () => void;
-	owner: string;
-	phase: "running" | "ready" | "starting" | "failed";
-	failure?: string;
-}
 const PLAN_KEEP_CONTEXT_DISABLE_THRESHOLD_PERCENT = 95;
 const PLAN_SAVE_TITLE_LINE_LIMIT = 6;
 
@@ -1016,8 +1007,22 @@ export class InteractiveMode implements InteractiveModeContext {
 	set expandThinkingBlocks(on: boolean) {
 		this.#display.expandThinkingBlocks.set(on);
 	}
-	compactionQueuedMessages: CompactionQueuedMessage[] = [];
-	yieldCompaction: YieldCompaction | undefined = undefined;
+	#compactionQueuedMessages: CompactionQueuedMessage[] = [];
+	get compactionQueuedMessages(): CompactionQueuedMessage[] {
+		return this.#compactionQueuedMessages;
+	}
+	set compactionQueuedMessages(messages: CompactionQueuedMessage[]) {
+		this.#compactionQueuedMessages = messages;
+		if (!messages.length) this.#goalQueue.schedule();
+	}
+	#yieldCompaction: YieldCompaction | undefined;
+	get yieldCompaction(): YieldCompaction | undefined {
+		return this.#yieldCompaction;
+	}
+	set yieldCompaction(request: YieldCompaction | undefined) {
+		this.#yieldCompaction = request;
+		if (!request) this.#goalQueue.schedule();
+	}
 	compactionQueueOrigin: ConversationPosition | undefined = undefined;
 	pendingTools = new Map<string, PendingTool>();
 	transcriptBlocks = new WeakMap<AgentMessage, TranscriptBlock>();
@@ -1555,8 +1560,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	// FIFO tail + synchronous count for concurrent /vibe skill dispatches, so later prompts cannot overtake.
 	#vibeSkillTail: Promise<void> = Promise.resolve();
 	#vibeSkillInFlight = 0;
-	#goalQueue?: GoalQueue;
-	#goalQueueCheckPending = false;
+	readonly #goalQueue: InteractiveGoalQueue;
 	#goalContinuationTimer: NodeJS.Timeout | undefined;
 	/** Submitted continuation turns awaiting their asynchronously delivered `agent_end`. */
 	#pendingGoalContinuationTurns = 0;
@@ -1630,7 +1634,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	readonly #idleMaintenanceActivity: IdleMaintenanceActivity = { ...IDLE_ACTIVITY_INACTIVE };
 
 	syncIdleMaintenanceView(target: AgentViewSession | null = this.viewSession): void {
-		if (target === this.session) this.#scheduleGoalQueue();
+		if (target === this.session) this.#goalQueue.schedule();
 		const activity = this.#idleMaintenanceActivity;
 		const previous = activity.target;
 		if (target === null) {
@@ -1863,6 +1867,23 @@ export class InteractiveMode implements InteractiveModeContext {
 		subagentEventBus?: EventBus,
 	) {
 		this.session = session;
+		this.#goalQueue = new InteractiveGoalQueue(session, {
+			isInputReady: mode => this.#goalQueueInputReady(mode),
+			modeBlock: mode => this.#queuedGoalModeBlock(mode),
+			prepareGoal: (objective, autopilot) =>
+				this.#enterGoalMode({ objective, silent: true, autopilot, prepareOnly: true }),
+			discardPreparedGoal: async () => {
+				await this.#removeGoalToolPreservingRoster();
+				this.#goalToolAddedByMode = false;
+			},
+			reportStartError: (message, delivered) => {
+				if (!delivered) {
+					this.showWarning(`Goal start failed: ${replaceTabs(sanitizeText(message))} Use /goal-queue retry.`);
+				} else if (!this.#isShuttingDown) {
+					this.showWarning(message);
+				}
+			},
+		});
 		this.sessionManager = session.sessionManager;
 		this.settings = session.settings;
 		this.#ownsStartedUi = frame?.shell.host !== undefined;
@@ -2179,6 +2200,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 		this.#inputController = new InputController(this, undefined, this.#uiHelpers, () => {
 			if (this.#isAutopilotGoalActive()) this.#scheduleGoalContinuation();
+			this.#goalQueue.schedule();
 		});
 		this.#effect(() => {
 			this.composer.address();
@@ -3261,7 +3283,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		};
 		this.#scheduleLoopAutoSubmit();
 		this.#scheduleGoalContinuation();
-		this.#scheduleGoalQueue();
+		this.#goalQueue.schedule();
 
 		return await promise;
 	}
@@ -3306,187 +3328,60 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		// Typing the command cancelled any pending autopilot tick. It wasn't a turn.
 		this.#scheduleGoalContinuation();
-		const queue = this.#currentGoalQueue();
-		const command = objective.trim();
-		if (!command) {
-			if (!queue) return this.showStatus("Goal queue is empty.");
-			const heading =
-				queue.phase === "failed"
-					? `Goal start failed. Use /goal-queue retry.\nReason: ${queue.failure}`
-					: "Goal queue:";
-			const obfuscator = this.session.obfuscator;
-			const lines = queue.items.map((text, i) => {
-				const rich = richTextFromProviderText(text, obfuscator, undefined, true);
-				const display =
-					typeof rich === "string"
-						? rich
-						: richTextToSpans(rich)
-								.map(span => span.t)
-								.join("");
-				return `${i + 1}. ${replaceTabs(sanitizeText(display))}`;
-			});
-			return this.showStatus([heading, ...lines].join("\n"));
+		const result = this.#goalQueue.command(objective);
+		switch (result?.kind) {
+			case "empty":
+				return this.showStatus("Goal queue is empty.");
+			case "cleared":
+				return this.showStatus("Goal queue cleared.");
+			case "queued":
+				return this.showStatus(`Queued goal #${result.position}.`);
+			case "no-failure":
+				return this.showWarning("No failed goal to retry.");
+			case "no-owner":
+				return this.showWarning("Start a goal before adding to the goal queue.");
+			case "list": {
+				const heading =
+					result.failure === undefined
+						? "Goal queue:"
+						: `Goal start failed. Use /goal-queue retry.\nReason: ${replaceTabs(sanitizeText(result.failure))}`;
+				const obfuscator = this.session.obfuscator;
+				const lines = result.items.map((text, i) => {
+					const rich = richTextFromProviderText(text, obfuscator, undefined, true);
+					const display =
+						typeof rich === "string"
+							? rich
+							: richTextToSpans(rich)
+									.map(span => span.t)
+									.join("");
+					return `${i + 1}. ${replaceTabs(sanitizeText(display))}`;
+				});
+				return this.showStatus([heading, ...lines].join("\n"));
+			}
 		}
-		if (command === "clear") {
-			this.#clearGoalQueue();
-			return this.showStatus("Goal queue cleared.");
-		}
-		if (command === "retry") {
-			if (queue?.phase !== "failed") return this.showWarning("No failed goal to retry.");
-			queue.failure = undefined;
-			queue.phase = "ready";
-			this.#scheduleGoalQueue();
-			return;
-		}
-
-		const task = this.session.allowsTaskGoal ? this.session.taskGoalState : undefined;
-		const goal = this.session.getGoalModeState()?.goal;
-		const owner = task
-			? task.phase === "complete"
-				? undefined
-				: task.version
-			: goal?.status === "complete"
-				? undefined
-				: goal?.id;
-		if (!owner || (queue && queue.phase !== "running")) {
-			return this.showWarning("Start a goal before adding to the goal queue.");
-		}
-		const batch: GoalQueue = (this.#goalQueue ??= {
-			mode: task ? "task-goal" : (goal?.origin ?? "goal"),
-			epoch: this.session.goalQueueEpoch,
-			items: [],
-			owner,
-			phase: "running",
-			unsubscribe: this.session.subscribeGoalQueueChanges(() => this.#scheduleGoalQueue()),
-		});
-		this.showStatus(`Queued goal #${batch.items.push(objective)}.`);
 	}
 
-	#clearGoalQueue(): void {
-		this.#goalQueue?.unsubscribe();
-		this.#goalQueue = undefined;
-	}
-
-	#currentGoalQueue(): GoalQueue | undefined {
-		const queue = this.#goalQueue;
-		if (queue && queue.epoch !== this.session.goalQueueEpoch) this.#clearGoalQueue();
-		return this.#goalQueue;
-	}
-
-	/** A handoff records its owner at admission, before publishing the new goal. */
-	#observeGoalOwner(id: string, supervised: boolean): void {
-		const queue = this.#currentGoalQueue();
-		if (queue && (supervised !== (queue.mode === "task-goal") || queue.owner !== id)) this.#clearGoalQueue();
-	}
-
-	#goalFinished(id: string): void {
-		const queue = this.#currentGoalQueue();
-		if (queue?.phase !== "running" || queue.owner !== id) return;
-		queue.phase = "ready";
-		this.#scheduleGoalQueue();
-	}
-
-	#scheduleGoalQueue(): void {
-		if (this.#currentGoalQueue()?.phase !== "ready" || this.#goalQueueCheckPending) return;
-		this.#goalQueueCheckPending = true;
-		// Leave the completion callback first: tool availability and normal input take precedence.
-		queueMicrotask(async () => {
-			if (this.#inputController.hasSubmissionDispatches) await this.waitForSubmissionDispatches();
-			this.#goalQueueCheckPending = false;
-			const queue = this.#currentGoalQueue();
-			if (queue?.phase !== "ready" || !this.#goalQueueInputReady(queue) || !this.session.isGoalQueueIdle()) return;
-			await this.#startQueuedGoal(queue);
-		});
-	}
-
-	#goalQueueInputReady(queue: GoalQueue): boolean {
+	#goalQueueInputReady(mode: QueuedGoalMode): boolean {
 		return (
 			!this.#isShuttingDown &&
 			!this.shutdownRequested &&
 			!this.collabGuest &&
 			this.viewSession === this.session &&
-			(queue.mode === "task-goal" || !!this.onInputCallback) &&
+			(mode === "task-goal" || !!this.onInputCallback) &&
 			!this.#pendingSubmittedInput &&
+			!this.#inputController.hasSubmissionDispatches &&
 			!this.#composerHasDraft() &&
 			!this.yieldCompaction &&
 			!this.compactionQueuedMessages.length
 		);
 	}
 
-	#queuedGoalModeBlock(queue: GoalQueue): string | undefined {
-		if (queue.mode === "task-goal") {
+	#queuedGoalModeBlock(mode: QueuedGoalMode): string | undefined {
+		if (mode === "task-goal") {
 			return !this.session.allowsTaskGoal || this.planModeEnabled ? "Requires /team or /vibe." : undefined;
 		}
 		if (!cfgGoalEnabled.get(this.session.settings)) return "Goal mode is disabled.";
 		return this.#goalModeEntryBlock();
-	}
-
-	async #startQueuedGoal(queue: GoalQueue): Promise<void> {
-		queue.phase = "starting";
-		const supervised = queue.mode === "task-goal";
-		const objective = queue.items[0]!;
-		let goal: GoalModeState | undefined;
-		let delivered = false;
-		const current = () => !delivered && this.#currentGoalQueue() === queue && queue.phase === "starting";
-		let deferred = false;
-		let blocked: string | undefined;
-		const canDeliver = () => {
-			if (!current()) return false;
-			if (!this.#goalQueueInputReady(queue) || this.#inputController.hasSubmissionDispatches) deferred = true;
-			if (deferred) return false;
-			blocked = this.#queuedGoalModeBlock(queue);
-			return !blocked;
-		};
-		try {
-			blocked = this.#queuedGoalModeBlock(queue);
-			if (blocked) throw new Error(blocked);
-			if (!supervised) {
-				goal =
-					(await this.#enterGoalMode({
-						objective,
-						silent: true,
-						autopilot: queue.mode === "goal-autopilot",
-						prepareOnly: true,
-					})) || undefined;
-				if (!goal) throw new Error("Goal mode is unavailable in this session.");
-			}
-			if (!canDeliver()) throw new AgentBusyError();
-			await this.session.startQueuedGoal({ objective, goal }, canDeliver, owner => {
-				delivered = true;
-				if (this.#currentGoalQueue() !== queue) return;
-				queue.owner = owner;
-				queue.items.shift();
-				queue.phase = "running";
-				if (!queue.items.length) this.#clearGoalQueue();
-			});
-		} catch (error) {
-			// Once delivered, an execution error belongs to the new goal, never to the queue.
-			if (delivered) {
-				if (!this.#isShuttingDown && this.session.goalQueueEpoch === queue.epoch)
-					this.showWarning(errorMessage(error));
-				return;
-			}
-			if (!supervised) {
-				if (!this.session.goalRuntime.canCreateGoal()) {
-					// A different goal took over while our waiting objective was being prepared.
-					if (current()) this.#clearGoalQueue();
-					return;
-				}
-				if (goal) {
-					await this.#removeGoalToolPreservingRoster();
-					this.#goalToolAddedByMode = false;
-				}
-			}
-			if (!current()) return;
-			if (!blocked && (deferred || error instanceof AgentBusyError)) {
-				queue.phase = "ready";
-				this.#scheduleGoalQueue();
-			} else {
-				queue.failure = replaceTabs(sanitizeText(blocked ?? errorMessage(error)));
-				queue.phase = "failed";
-				this.showWarning(`Goal start failed: ${queue.failure} Use /goal-queue retry.`);
-			}
-		}
 	}
 
 	/** Whether the current goal is an active `/goal-autopilot` goal (relaxed continuation rules apply). */
@@ -3504,7 +3399,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Goal continuation may submit: an idle prompt with an active goal, no pending input and an empty composer. */
 	#goalContinuationReady(): boolean {
 		if (!this.onInputCallback || !this.goalModeEnabled || this.goalModePaused) return false;
-		if (this.#pendingSubmittedInput || this.#goalQueue?.phase === "starting") return false;
+		if (this.#pendingSubmittedInput || this.#goalQueue.isStarting) return false;
 		if (this.#composerHasDraft()) return false;
 		if (this.#isAutopilotGoalActive() && this.#inputController.hasSubmissionDispatches) return false;
 		const state = this.session.getGoalModeState();
@@ -4282,7 +4177,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		submission.cancelled = true;
 		this.#pendingSubmittedInput = undefined;
 		this.#pendingSubmissionPreservesDraft = false;
-		this.#scheduleGoalQueue();
+		this.#goalQueue.schedule();
 		this.clearOptimisticUserMessage();
 		if (submission.customType === "goal-continuation") this.#releaseGoalContinuationTurn();
 		this.#clearSubmissionRow();
@@ -4316,7 +4211,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.focusedAgentId || this.collabGuest) return false;
 		// A stop must pause the same goal, not rewind away its queue. Task goals
 		// aren't journaled: rewinding would even withdraw an unrelated older prompt.
-		if (this.#isTaskGoalIncomplete() || this.#currentGoalQueue()?.phase === "running") return false;
+		if (this.#isTaskGoalIncomplete() || this.#goalQueue.hasRunningOwner) return false;
 		if (!this.session.isStreaming || !this.#awaitingFirstOutput()) return false;
 		beforeAbort?.();
 		void this.#selectorController.restoreUnstartedTurn();
@@ -4433,7 +4328,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#pendingSubmittedInput !== input) return;
 		this.#pendingSubmittedInput = undefined;
 		this.#pendingSubmissionPreservesDraft = false;
-		this.#scheduleGoalQueue();
+		this.#goalQueue.schedule();
 		if (this.session.isStreaming || this.streaming) {
 			this.#pendingSubmissionDispose = undefined;
 			return;
@@ -5301,10 +5196,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		if (event.type === "goal_updated") {
 			if (event.state) this.#guidedGoalInterviewActive = false;
-			if (event.state && this.#goalQueue) {
-				if (event.state.goal.status === "dropped") this.#clearGoalQueue();
-				else this.#observeGoalOwner(event.state.goal.id, false);
-			}
+			this.#goalQueue.goalChanged(event.state);
 			// Before clearing goalModeEnabled, so #exitGoalMode can still restore the previous tools.
 			if (event.state?.goal?.status === "dropped") {
 				await this.#exitGoalMode({ reason: "dropped", silent: true });
@@ -5852,7 +5744,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			});
 		}
 		this.#resetGoalMode(options?.paused ?? false);
-		if (options?.reason === "completed" && currentState) this.#goalFinished(currentState.goal.id);
+		if (options?.reason === "completed" && currentState) this.#goalQueue.goalExited(currentState.goal.id);
 		if (options?.silent) return;
 		if (options?.reason === "completed") this.showStatus("Goal mode completed.", feedback.receipt);
 		else if (options?.reason === "dropped") this.showStatus("Goal dropped.", feedback.state);
@@ -7546,7 +7438,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#cancelTodoAutoClearTimer();
 		this.#cancelObserverUiSyncTimer();
 		this.cancelGoalContinuation();
-		this.#clearGoalQueue();
+		this.#goalQueue.clear();
 		this.session.suspendTaskGoal();
 		this.setHookStatus(TASK_GOAL_HOOK_KEY, undefined);
 		clearInterval(this.#jobsSheetTimer);
@@ -7719,7 +7611,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#abandonClose(): void {
 		this.#isShuttingDown = false;
 		this.#closeAttempt = undefined;
-		this.#scheduleGoalQueue();
+		this.#goalQueue.schedule();
 		// A tick dropped while the close was claimed would otherwise stall the goal; a disposed session takes none.
 		if (!this.session.isDisposed) this.#scheduleGoalContinuation();
 	}
@@ -8333,7 +8225,6 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	updatePendingMessagesDisplay(): void {
 		this.#uiHelpers.updatePendingMessagesDisplay();
-		this.#scheduleGoalQueue();
 	}
 
 	queueCompactionMessage(
@@ -9326,20 +9217,19 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.setHookStatus(TASK_GOAL_HOOK_KEY, undefined);
 			return;
 		}
-		const state = this.session.taskGoalState;
-		if (state && this.#goalQueue) {
-			if (state.phase === "complete") this.#goalFinished(state.version);
-			else this.#observeGoalOwner(state.version, true);
-		}
-		this.setHookStatus(TASK_GOAL_HOOK_KEY, taskGoalStageText(state));
+		this.setHookStatus(TASK_GOAL_HOOK_KEY, taskGoalStageText(this.session.taskGoalState));
 	}
 
 	/** Supervision belongs to the main session even while the user browses a worker. */
 	#syncTaskGoalAttachment(): void {
-		const attached = !this.collabGuest && this.session.allowsTaskGoal;
-		if (attached) this.session.enableTaskGoal(() => this.#refreshTaskGoalStatus());
+		const onChange = () => {
+			this.#goalQueue.taskGoalChanged();
+			this.#refreshTaskGoalStatus();
+		};
+		if (!this.collabGuest && this.session.allowsTaskGoal) this.session.enableTaskGoal(onChange);
 		else this.session.suspendTaskGoal();
-		this.#refreshTaskGoalStatus();
+		onChange();
+		this.#goalQueue.schedule();
 	}
 
 	/**

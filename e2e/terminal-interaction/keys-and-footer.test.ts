@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import { git, initGitProject } from "../helpers/project";
 import { type Context, test } from "../helpers/suite";
 import { localModel, openEditor, saveModels, submit } from "./fixture";
 
@@ -149,21 +150,14 @@ export default [
 	),
 	test("Git 底栏将同一文件的暂存与未暂存变更计为一次", async (t: Context) => {
 		await saveModels(t);
-		const git = async (...args: string[]) => {
-			const result = await t.run(["git", "-c", "core.autocrlf=false", ...args]);
-			t.check(result.code === 0, `准备 Git 夹具：${args.join(" ")}`, result);
-		};
-		await git("init", "-b", "footer-branch");
+		await initGitProject(t, "footer-branch", { "tracked.txt": "baseline\n" });
 		const target = path.join(t.cwd, "tracked.txt");
-		await Bun.write(target, "baseline\n");
-		await git("add", "tracked.txt");
-		await git("-c", "user.name=OMP Acceptance", "-c", "user.email=omp@example.invalid", "commit", "-m", "initial");
 		const clean = await openEditor(t, ["--no-session"]);
 		const cleanFooter = await clean.wait("git footer-branch");
 		t.check(!cleanFooter.includes("Changes:"), "干净分支没有变更计数", cleanFooter);
 		await clean.close();
 		await Bun.write(target, "staged change\n");
-		await git("add", "tracked.txt");
+		await git(t, t.cwd, "add", "tracked.txt");
 		await Bun.write(target, "unstaged change\n");
 		const dirty = await openEditor(t, ["--no-session"]);
 		const dirtyFooter = await dirty.wait(/git footer-branch[^\n]*Changes: \d+/);

@@ -23,13 +23,12 @@ import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
 import { getProjectDir, logger } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { ApiKeyResolverModel } from "../config/api-key-resolver";
-import { initializeModelLane } from "../config/company-models";
-import { ModelRegistry } from "../config/model-registry";
 import { formatModelString, getModelMatchPreferences, resolveCliModel } from "../config/model-resolver";
+import { openModelRuntime } from "../config/model-runtime";
 import { Settings } from "../config/settings";
 import type { LiveBoardOutput } from "../modes/view-model/chrome/live-board";
+import { loadCliExtensionProviders } from "../sdk";
 import type { AuthStorage } from "../session/auth-storage";
-import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 import { concreteThinkingLevel, resolveThinkingLevelForModel } from "../thinking/levels";
 
 /** Process output hooks a benchmark command writes through; tests override them to capture output. */
@@ -214,10 +213,8 @@ export interface BenchTarget {
 export async function createDefaultBenchRuntime(configFiles?: string[]) {
 	const cwd = getProjectDir();
 	const settings = await Settings.init({ cwd, configFiles });
-	await initializeModelLane(settings, { warn: true });
-	const authStorage = await discoverAuthStorage(undefined, { settings });
+	const { authStorage, modelRegistry } = await openModelRuntime(settings, { warn: true });
 	try {
-		const modelRegistry = new ModelRegistry(authStorage);
 		await modelRegistry.hydrateCredentialScopedModelCaches();
 		await loadCliExtensionProviders(modelRegistry, settings, cwd);
 		return {

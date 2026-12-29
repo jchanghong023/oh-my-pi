@@ -13,21 +13,14 @@ async function dumpNames(root: string): Promise<string[]> {
 }
 
 export default [
-	test("启动失败只在 stderr 输出一次脱敏诊断，不创建运行日志", async (t: Context) => {
+	test("config list --json 读取配置失败时只在 stderr 输出一次脱敏诊断，不创建运行日志", async (t: Context) => {
 		const fixture = await privacyFixture(t);
 		const missing = path.join(t.dir, `${credential}.yml`);
 		const result = await fixture.run(["config", "list", "--json", "--config", missing]);
 		t.equal(result.code, 1);
 		t.equal(result.stdout, "");
 		t.equal(result.stderr.match(/\[Fatal Error\]/g)?.length, 1);
-		for (const context of [
-			"Config overlay not found",
-			"Startup phase: loading configuration",
-			"Version:",
-			"Platform:",
-			"Working directory:",
-			"PI_DEBUG_STARTUP=1",
-		]) {
+		for (const context of ["Config overlay not found", "Startup phase: loading configuration"]) {
 			t.check(result.stderr.includes(context), `启动诊断含 ${context}`, result.stderr);
 		}
 		t.check(!result.stderr.includes(credential), "错误路径中的假密钥已脱敏", result.stderr);

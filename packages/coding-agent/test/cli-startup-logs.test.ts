@@ -45,20 +45,29 @@ async function runCli(
 	return { status, stdout, stderr };
 }
 
+const startupContext = ["Version:", "Platform:", "Working directory:", "PI_DEBUG_STARTUP=1"];
+
+function expectStartupFailure(
+	{ status, stdout, stderr }: { status: number; stdout: string; stderr: string },
+	code = 1,
+) {
+	expect(status, stderr).toBe(code);
+	expect(stdout).toBe("");
+	expect(stderr.match(/\[Fatal Error\]/g)).toHaveLength(1);
+	return stderr;
+}
+
 it.each([false, true])("reports CLI startup failures only on stderr, connected=%s", async connected => {
 	using config = TempDir.createSync("omp-cli-startup-logs-");
-	const { status, stdout, stderr } = await runCli(config, connected, false);
-	expect(status, stderr).toBe(1);
-	expect(stdout).toBe("");
+	const stderr = expectStartupFailure(await runCli(config, connected, false));
 	expect(stderr.match(/Recoverable startup probe/g)).toHaveLength(1);
-	expect(stderr.match(/\[Fatal Error\]/g)).toHaveLength(1);
 	expect(stderr).toContain("Startup phase: settings and credentials");
 	expect(stderr).toContain("Could not initialize using [REDACTED]");
 	expect(stderr).toContain("Caused by: Error: Could not open database: password=[REDACTED]");
 	expect(stderr).toContain("path: /config/settings.sqlite");
 	expect(stderr).toContain("Related: Error: Could not parse [request content omitted]");
 	expect(stderr).toContain("cli-startup-logs-preload.ts:");
-	for (const context of ["Version:", "Platform:", "Working directory:", "PI_DEBUG_STARTUP=1"]) {
+	for (const context of startupContext) {
 		expect(stderr).toContain(context);
 	}
 	expect(stderr).not.toMatch(
@@ -67,26 +76,12 @@ it.each([false, true])("reports CLI startup failures only on stderr, connected=%
 	expect(existsSync(path.join(config.path(), "logs"))).toBe(false);
 });
 
-it("reports a missing config overlay as a startup failure, with JSON stdout empty", async () => {
+it("reports a missing overlay in config list --json without sending startup logs to a connected daemon", async () => {
 	using config = TempDir.createSync("omp-cli-startup-config-");
-	const { status, stdout, stderr } = await runCli(config, true, true, [
-		"config",
-		"list",
-		"--json",
-		"--config",
-		config.join("missing.yml"),
-	]);
-	expect(status, stderr).toBe(1);
-	expect(stdout).toBe("");
-	expect(stderr.match(/\[Fatal Error\]/g)).toHaveLength(1);
-	for (const context of [
-		"Config overlay not found",
-		"Startup phase: loading configuration",
-		"Version:",
-		"Platform:",
-		"Working directory:",
-		"PI_DEBUG_STARTUP=1",
-	]) {
+	const stderr = expectStartupFailure(
+		await runCli(config, true, true, ["config", "list", "--json", "--config", config.join("missing.yml")]),
+	);
+	for (const context of ["Config overlay not found", "Startup phase: loading configuration", ...startupContext]) {
 		expect(stderr).toContain(context);
 	}
 	expect(stderr).not.toContain("daemon batch");
@@ -98,10 +93,7 @@ it.each([
 ])("reports a launch option failure only on stderr: $flag", async ({ flag, code, reason }) => {
 	using config = TempDir.createSync("omp-cli-startup-options-");
 	const value = flag === "--cwd" ? config.join("missing-project") : "0";
-	const { status, stdout, stderr } = await runCli(config, true, false, ["--prepaint", "force", flag, value]);
-	expect(status, stderr).toBe(code);
-	expect(stdout).toBe("");
-	expect(stderr.match(/\[Fatal Error\]/g)).toHaveLength(1);
+	const stderr = expectStartupFailure(await runCli(config, true, false, ["--prepaint", "force", flag, value]), code);
 	expect(stderr).toContain(reason);
 	expect(stderr).toContain("Startup phase:");
 	expect(stderr).not.toContain("daemon batch");

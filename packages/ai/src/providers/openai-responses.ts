@@ -44,7 +44,7 @@ import { wrapLeakedThinkingStream } from "../utils/leaked-thinking-stream";
 import { replyCallGrammar } from "../utils/stream-markup-healing";
 import { withDefusedToolMarkup } from "../utils/tool-markup-defuse";
 import { OpenAIHttpError, postOpenAIStream } from "../utils/openai-http";
-import { captureFailedUpload, notifyProviderResponse } from "../utils/provider-response";
+import { notifyProviderResponse } from "../utils/provider-response";
 import { getProxyForUrl } from "../utils/proxy";
 import { toolNamesByWire } from "../utils/tool-names";
 import { isOpenAIResponsesProgressEvent } from "../utils/websocket";
@@ -1080,7 +1080,6 @@ const streamOpenAIResponsesOnce = (
 				activeRequestParams = requestParams;
 				sentInput = requestParams.input;
 				lastSubmittedRequestWasFullReplay = requestParams.previous_response_id === undefined;
-				let failedUpload: Response | undefined;
 				let requestTimeout: NodeJS.Timeout | undefined;
 				if (!useWebSocket && requestTimeoutMs !== undefined) {
 					requestTimeout = setTimeout(
@@ -1103,16 +1102,19 @@ const streamOpenAIResponsesOnce = (
 						maxAttempts: options?.maxHttpAttempts,
 						maxRetryDelayMs: options?.maxRetryDelayMs,
 						onRetry: retry => notifyProviderRetry(options, model, retry),
-						fetch: captureFailedUpload(
-							wrapFetchForCopilotFallback(
-								wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
-								model.provider === "github-copilot",
-								resolveCopilotRequestIdentity(options?.headers),
-								copilotCacheKey,
-								copilotCacheSnapshot,
-							),
-							options?.onResponse ? response => (failedUpload = response) : undefined,
+						fetch: wrapFetchForCopilotFallback(
+							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
+							model.provider === "github-copilot",
+							resolveCopilotRequestIdentity(options?.headers),
+							copilotCacheKey,
+							copilotCacheSnapshot,
 						),
+						onFailedResponse: options?.onResponse
+							? async (response, requestId) => {
+									clearTimeout(requestTimeout);
+									await notifyProviderResponse(options, response, model, requestId);
+								}
+							: undefined,
 						shouldRetryResponse: (response, bodyText) =>
 							!AIError.isRequestBodyReadTimeout(response.status, bodyText) ||
 							lastSubmittedRequestWasFullReplay !== true,
@@ -1126,17 +1128,6 @@ const streamOpenAIResponsesOnce = (
 					clearTimeout(requestTimeout);
 					await notifyProviderResponse(options, response, model, requestId);
 					return events;
-				} catch (error) {
-					clearTimeout(requestTimeout);
-					if (failedUpload) {
-						void notifyProviderResponse(
-							options,
-							failedUpload,
-							model,
-							failedUpload.headers.get("x-request-id"),
-						).catch(() => {});
-					}
-					throw error;
 				} finally {
 					clearTimeout(requestTimeout);
 				}

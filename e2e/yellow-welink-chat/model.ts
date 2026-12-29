@@ -1,6 +1,23 @@
 import * as path from "node:path";
 import type { Context } from "../helpers/suite";
 
+interface Editor {
+	paste(text: string): Promise<void>;
+	keys(key: string): Promise<void>;
+	wait(text: string, ms?: number): Promise<string>;
+}
+
+export async function enter(ui: Editor, text: string) {
+	await ui.paste(text);
+	await ui.wait(text, 6000);
+	await ui.keys("enter");
+}
+
+export async function setTakeover(ui: Editor, mode: "on" | "off", timeoutMs?: number) {
+	await enter(ui, `/welink ${mode}`);
+	await ui.wait(mode === "on" ? "WeLink 接管中" : "WeLink 仅接收", timeoutMs);
+}
+
 const modelId = "yellow-fixture";
 export const mobileInstruction =
 	"All user-facing replies, including progress updates and final answers, MUST use concise mobile plain text.";

@@ -95,6 +95,8 @@ export interface OpenAIStreamRequestInit {
 	onDoneSentinel?: () => void;
 	/** Called right before each transport retry wait (see `FetchWithRetryOptions.onRetry`). */
 	onRetry?: (retry: FetchRetry) => void;
+	/** Observe the final non-2xx response after its error body has been read; not awaited. */
+	onFailedResponse?: (response: Response, requestId: string | null) => Promise<void>;
 }
 
 export interface OpenAIStreamHandle<TEvent> {
@@ -151,7 +153,12 @@ export async function postOpenAIStream<TEvent>(init: OpenAIStreamRequestInit): P
 		throw AIError.networkFailureError(error, init.url);
 	}
 	if (!response.ok) {
-		throw await captureOpenAIHttpError(response);
+		const error = await captureOpenAIHttpError(response);
+		// Reporting must neither delay recovery nor replace the provider error.
+		if (init.onFailedResponse) {
+			void init.onFailedResponse(response, response.headers.get("x-request-id")).catch(() => {});
+		}
+		throw error;
 	}
 	if (!response.body) {
 		throw new AIError.ProviderResponseError(`OpenAI stream response has no body (status ${response.status})`, {
