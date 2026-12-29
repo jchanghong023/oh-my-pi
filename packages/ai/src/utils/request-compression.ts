@@ -376,7 +376,7 @@ export function wrapFetchForRequestCompression(
 			originalBytes ??= typeof body === "string" ? Buffer.byteLength(body) : body.byteLength;
 			if (originalBytes > REQUEST_BODY_LIMIT) {
 				init?.signal?.throwIfAborted();
-				rejectOversize(budget, Math.min(originalBytes, smallestOversizedBody), false);
+				rejectOversize(budget, Math.min(originalBytes, smallestOversizedBody), false, originalBytes);
 			}
 		}
 		return sendPlain(base, input, init, observation, budget);

@@ -238,7 +238,7 @@ export function streamBoundedRequest(
 	const output = new AssistantMessageEventStream();
 	async function run(): Promise<void> {
 		let context = initial;
-		let lastBytes = Infinity;
+		let lastOriginalBytes = Infinity;
 		let incremental: boolean | undefined;
 		let rejectedEncodings: RequestBudget["rejectedEncodings"];
 		// Image-only fitting does not consume the chance to summarize text. Never send a failed
@@ -250,8 +250,8 @@ export function streamBoundedRequest(
 			triedSummary = true;
 			return compressMessages(session, messages, options.signal);
 		}
-		// Local fitting is bounded by decreasing wire bytes, not a pass count. The last
-		// reduction still needs a dispatch to measure it, especially with compressed HTTP.
+		// Removing repetitive history can increase compressed size. Measure progress on the
+		// original body, but keep using upload bytes for admission and the reduction target.
 		for (;;) {
 			options.signal?.throwIfAborted();
 			const requestBudget: RequestBudget = {
@@ -296,7 +296,7 @@ export function streamBoundedRequest(
 			options.signal?.throwIfAborted();
 			rejectedEncodings = requestBudget.rejectedEncodings;
 			if (incremental !== rejection.incremental) {
-				lastBytes = Infinity;
+				lastOriginalBytes = Infinity;
 				triedSummary = false;
 			}
 			// Only one immediate recovery for a server refusal. Further failures belong to
@@ -307,8 +307,9 @@ export function streamBoundedRequest(
 			}
 			if (rejection.remote) recoveredRemote = true;
 			logger.debug("Bounded request: reducing after size refusal", rejection);
+			const originalBytes = rejection.originalBytes ?? rejection.bytes;
 			const reduced =
-				rejection.bytes < lastBytes
+				originalBytes < lastOriginalBytes
 					? await output.trackLocalWork(
 							reduceRequest(session, model, context, rejection, summarize, source === undefined),
 						)
@@ -325,7 +326,7 @@ export function streamBoundedRequest(
 				break;
 			}
 			incremental = rejection.incremental;
-			lastBytes = rejection.bytes;
+			lastOriginalBytes = originalBytes;
 			context = reduced;
 			if (source) limit.stageRequest(source, reduced.messages);
 		}

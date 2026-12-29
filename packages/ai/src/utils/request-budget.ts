@@ -10,7 +10,7 @@ export interface RequestBudget {
 	/** Armed after provider admission. Commit only when the selected body or frame fits. */
 	beforePromptDispatch?: () => void;
 	/** Size of the smallest eligible body for a local refusal, or a lower bound for an unread streaming tail. */
-	rejected?: { bytes: number; incremental: boolean; remote?: boolean };
+	rejected?: { bytes: number; incremental: boolean; remote?: boolean; originalBytes?: number };
 }
 
 export function dispatchBudgetedPrompt(budget: RequestBudget): void {
@@ -24,7 +24,13 @@ export function recordSizeRefusal(budget: RequestBudget, bytes: number, incremen
 	budget.rejected = { bytes, incremental, remote: true };
 }
 
-export function rejectOversize(budget: RequestBudget, bytes: number, incremental: boolean): never {
+export function rejectOversize(
+	budget: RequestBudget,
+	bytes: number,
+	incremental: boolean,
+	originalBytes = bytes,
+): never {
 	budget.rejected = { bytes, incremental };
+	if (originalBytes !== bytes) budget.rejected.originalBytes = originalBytes;
 	throw new NonRetryableFetchError(`${REQUEST_SIZE_EXCEEDED} ${REQUEST_BODY_LIMIT} bytes (${bytes} bytes)`);
 }

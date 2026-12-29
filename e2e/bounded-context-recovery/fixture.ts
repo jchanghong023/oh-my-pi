@@ -16,6 +16,19 @@ export interface RequestFrame {
 	encoding?: string;
 }
 
+export async function readHttpFrame(request: Request): Promise<RequestFrame> {
+	const raw = new Uint8Array(await request.arrayBuffer());
+	const encoding = request.headers.get("content-encoding") ?? "identity";
+	const data = encoding === "zstd" ? await Bun.zstdDecompress(raw) : encoding === "gzip" ? Bun.gunzipSync(raw) : raw;
+	return {
+		transport: "http",
+		encoding,
+		body: JSON.parse(new TextDecoder().decode(data)),
+		wireBytes: raw.length,
+		bodyBytes: data.length,
+	};
+}
+
 export function provider(
 	t: Context,
 	options: {
@@ -39,17 +52,7 @@ export function provider(
 				if (options.ws && server.upgrade(request, { data: { id: ++connection } })) return;
 				return new Response(null, { status: 400 });
 			}
-			const raw = new Uint8Array(await request.arrayBuffer());
-			const encoding = request.headers.get("content-encoding") ?? "identity";
-			const data =
-				encoding === "zstd" ? await Bun.zstdDecompress(raw) : encoding === "gzip" ? Bun.gunzipSync(raw) : raw;
-			const frame: RequestFrame = {
-				transport: "http",
-				encoding,
-				body: JSON.parse(new TextDecoder().decode(data)),
-				wireBytes: raw.length,
-				bodyBytes: data.length,
-			};
+			const frame = await readHttpFrame(request);
 			requests.push(frame);
 			return options.http ? options.http(frame, requests.length) : answer("MODEL-OK", requests.length);
 		},
@@ -96,7 +99,13 @@ export function refusal(status: number, message: string): Response {
 
 export const mainModel = "openai/e2e-main";
 
-export async function configure(t: Context, url: string, settings: ObjectFrame = {}, summaryUrl?: string) {
+export async function configure(
+	t: Context,
+	url: string,
+	settings: ObjectFrame = {},
+	summaryUrl?: string,
+	codex?: { provider: string; model: string },
+) {
 	const model = (id: string, contextWindow: number, reasoning = false) => ({
 		id,
 		name: id,
@@ -114,14 +123,22 @@ export async function configure(t: Context, url: string, settings: ObjectFrame =
 		auth: "none",
 		models,
 	});
+	const selected = codex ? `${codex.provider}/${codex.model}` : mainModel;
 	const providers = {
-		openai: endpoint(url, [
-			model("e2e-main", 480_000),
-			model("e2e-small", 16_000),
-			model("e2e-worker", 128_000),
-			{ ...model("e2e-vision", 480_000), input: ["text", "image"] },
-			{ ...model("e2e-cost", 480_000), cost: { input: 10_000, output: 0, cacheRead: 0, cacheWrite: 0 } },
-		]),
+		[codex?.provider ?? "openai"]: codex
+			? {
+					baseUrl: url,
+					api: "openai-codex-responses",
+					apiKey: "fixture-codex-key",
+					models: [model(codex.model, 480_000)],
+				}
+			: endpoint(url, [
+					model("e2e-main", 480_000),
+					model("e2e-small", 16_000),
+					model("e2e-worker", 128_000),
+					{ ...model("e2e-vision", 480_000), input: ["text", "image"] },
+					{ ...model("e2e-cost", 480_000), cost: { input: 10_000, output: 0, cacheRead: 0, cacheWrite: 0 } },
+				]),
 		...(summaryUrl ? { "e2e-summary": endpoint(summaryUrl, [model("digest", 480_000, true)]) } : {}),
 	};
 	const agent = path.join(t.env.OMP_CONFIG_ROOT!, "profiles", t.profile, "agent");
@@ -130,10 +147,10 @@ export async function configure(t: Context, url: string, settings: ObjectFrame =
 		path.join(agent, "config.yml"),
 		JSON.stringify({
 			modelRoles: {
-				default: mainModel,
-				smol: mainModel,
-				slow: mainModel,
-				task: mainModel,
+				default: selected,
+				smol: selected,
+				slow: selected,
+				task: selected,
 				...(summaryUrl ? { compress: "e2e-summary/digest" } : {}),
 			},
 			defaultThinkingLevel: "off",

@@ -1,6 +1,6 @@
 // Manual only: bun packages/coding-agent/test/max-context-proxy.ts
 import * as fs from "node:fs";
-import * as net from "node:net";
+import type * as net from "node:net";
 import * as path from "node:path";
 import { streamSimple } from "@oh-my-pi/pi-ai";
 import { encodeStream, parseRequest } from "@oh-my-pi/pi-ai/providers/openai-responses-server";
@@ -8,6 +8,7 @@ import { REQUEST_BODY_LIMIT } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { readSseJson, TempDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../src/config/model-registry";
 import { discoverSessionAuthStorage } from "../src/session/auth-broker-config";
+import { createWireRelay } from "./helpers/response-wire-relay";
 
 const host = "127.0.0.1";
 const tooLarge = {
@@ -15,49 +16,8 @@ const tooLarge = {
 	message: `Request body too large (limit ${REQUEST_BODY_LIMIT} bytes)`,
 };
 
-// Bun delivers inflated messages. Observe the masked frames before Bun decodes them,
-// counting only data payloads, including continuations but not interleaved control frames.
-class WireSizes {
-	readonly messages: number[] = [];
-	#header = Buffer.alloc(10);
-	#used = 0;
-	#skip = 0;
-	#size = 0;
-
-	consume(data: Buffer) {
-		let offset = 0;
-		while (offset < data.length) {
-			if (this.#skip) {
-				const n = Math.min(this.#skip, data.length - offset);
-				this.#skip -= n;
-				offset += n;
-				continue;
-			}
-			this.#header[this.#used++] = data[offset++];
-			if (this.#used < 2) continue;
-			const length = this.#header[1] & 127;
-			const bytes = length === 127 ? 10 : length === 126 ? 4 : 2;
-			if (this.#used < bytes) continue;
-			this.#used = 0;
-			const size =
-				bytes === 10
-					? Number(this.#header.readBigUInt64BE(2))
-					: bytes === 4
-						? this.#header.readUInt16BE(2)
-						: length;
-			this.#skip = size + (this.#header[1] & 128 ? 4 : 0);
-			if (this.#header[0] & 8) continue;
-			this.#size += size;
-			if (this.#header[0] & 128) {
-				this.messages.push(this.#size);
-				this.#size = 0;
-			}
-		}
-	}
-}
-
 interface Connection {
-	sizes?: WireSizes;
+	sizes: { messages: number[] };
 	abort: AbortController;
 	previous?: { id: string; input: unknown[] };
 }
@@ -72,7 +32,6 @@ async function launch(registry: ModelRegistry) {
 	const apiKey = registry.resolver(free);
 	const token = crypto.randomUUID();
 	const route = `/${token}/v1/responses`;
-	const connections = new Map<number, Connection>();
 	const log = fs.createWriteStream("test-proxy.log", { flags: "a" });
 	function record(protocol: string, wireBytes: number, originalBytes?: number) {
 		const ok = wireBytes <= REQUEST_BODY_LIMIT;
@@ -105,10 +64,8 @@ async function launch(registry: ModelRegistry) {
 		async fetch(req, server) {
 			if (new URL(req.url).pathname !== route) return new Response(null, { status: 404 });
 			if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
-				const connection = connections.get(server.requestIP(req)?.port ?? -1);
-				if (!connection) return new Response(null, { status: 400 });
-				connection.sizes = new WireSizes();
-				if (server.upgrade(req, { data: connection })) return;
+				const connection = upgrade(server.requestIP(req)?.port);
+				if (connection && server.upgrade(req, { data: connection })) return;
 				return new Response(null, { status: 400 });
 			}
 			if (req.method !== "POST") return new Response(null, { status: 405 });
@@ -138,7 +95,7 @@ async function launch(registry: ModelRegistry) {
 			},
 			async message(ws, message) {
 				const state = ws.data;
-				const size = state.sizes?.messages.shift();
+				const size = state.sizes.messages.shift();
 				if (size === undefined) return ws.close(1011, "Missing frame size");
 				const original = Buffer.byteLength(message);
 				if (size > REQUEST_BODY_LIMIT) {
@@ -180,26 +137,7 @@ async function launch(registry: ModelRegistry) {
 		},
 	});
 
-	// Let Bun own HTTP, upgrades and permessage-deflate. Tap only bytes arriving after upgrade.
-	const relay = net.createServer(client => {
-		const peer = net.connect(server.port!, host);
-		const connection: Connection = { abort: new AbortController() };
-		let port: number | undefined;
-		peer.once("connect", () => {
-			port = peer.localPort!;
-			connections.set(port, connection);
-			client.on("data", (data: Buffer) => connection.sizes?.consume(data));
-			client.pipe(peer).pipe(client);
-		});
-		const close = () => {
-			if (port !== undefined) connections.delete(port);
-			connection.abort.abort();
-			client.destroy();
-			peer.destroy();
-		};
-		client.on("error", close).on("close", close);
-		peer.on("error", close).on("close", close);
-	});
+	const { relay, upgrade } = createWireRelay(server.port!);
 	await using temp = await TempDir.create("omp-max-context-");
 	try {
 		const ready = Promise.withResolvers<void>();
