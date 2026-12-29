@@ -43,10 +43,10 @@ async function exists(file: string): Promise<boolean> {
 	}
 }
 
-async function checkLocalProfile(t: Context, profileRoot: string, agentDir: string, base: string, home: string) {
+async function checkLocalProfile(t: Context, profileRoot: string, agentDir: string, home: string) {
 	// Bare OMP startup reads dotenv before the settings overlay. Refuse it rather than
 	// evaluating credential commands, proxy/endpoint overrides, or extra Bun options.
-	const dotenvDirs = [home, base, path.join(base, "agent"), profileRoot, agentDir, t.cwd];
+	const dotenvDirs = [home, profileRoot, agentDir, t.cwd];
 	for (const file of new Set(dotenvDirs.map(dir => path.join(dir, ".env")))) {
 		try {
 			const stat = await fs.lstat(file);
@@ -91,24 +91,21 @@ async function checkLocalProfile(t: Context, profileRoot: string, agentDir: stri
 	}
 	// Without YAML, OMP may migrate old settings out of the named profile DB
 	// before applying the overlay. Only inspect whether that settings table has
-	// rows; never read credential rows or open the shared login database.
-	const dbPath = path.join(agentDir, "agent.db");
-	if (await exists(dbPath)) {
-		let hasLegacySettings: boolean;
-		try {
-			using db = new Database(dbPath, { readonly: true });
-			hasLegacySettings =
-				db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='settings'").get() != null &&
-				db.query("SELECT 1 FROM settings LIMIT 1").get() != null;
-		} catch {
-			t.block("无法以只读方式判断长期 Profile 是否含有旧设置");
-		}
-		if (hasLegacySettings) t.block("长期 Profile 含有待迁移的旧设置；验收不触发迁移");
+	// rows; never read credential rows.
+	let hasLegacySettings: boolean;
+	try {
+		using db = new Database(path.join(agentDir, "agent.db"), { readonly: true });
+		hasLegacySettings =
+			db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='settings'").get() != null &&
+			db.query("SELECT 1 FROM settings LIMIT 1").get() != null;
+	} catch {
+		t.block("无法以只读方式判断长期 Profile 是否含有旧设置");
 	}
+	if (hasLegacySettings) t.block("长期 Profile 含有待迁移的旧设置；验收不触发迁移");
 	return {};
 }
 
-/** Constrain the real CLI without editing the long-lived Profile or its shared login. */
+/** Constrain the real CLI without editing the long-lived Profile or its login. */
 export async function prepareModel(t: Context, bundledSkills = false): Promise<string[]> {
 	t.step("检查真实模型与统计隔离");
 	const base = t.env.OMP_CONFIG_ROOT;
@@ -136,10 +133,10 @@ export async function prepareModel(t: Context, bundledSkills = false): Promise<s
 	}
 	const profileRoot = path.join(base, "profiles", t.profile);
 	const agentDir = path.join(profileRoot, "agent");
-	const config = await checkLocalProfile(t, profileRoot, agentDir, base, home);
-	if (!(await exists(path.join(base, "agent", "agent.db")))) {
-		t.block("未找到共享登录库；请通过正常 OMP 登录配置 OpenCode Go");
+	if (!(await exists(path.join(agentDir, "agent.db")))) {
+		t.block(`未找到 ${t.profile} 的登录库；请在该 Profile 中登录 OpenCode Go`);
 	}
+	const config = await checkLocalProfile(t, profileRoot, agentDir, home);
 	if (bundledSkills) {
 		// Bundled OpenSpec skills are tagged project-level. Do not lift the project
 		// trust guard if OMP could discover settings from this directory or an ancestor.

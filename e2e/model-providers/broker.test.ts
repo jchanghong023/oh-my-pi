@@ -18,6 +18,10 @@ export default [
 			(await t.cli(["auth", "import", "-"], { env, stdin: JSON.stringify({ version: 1, credentials }) })).code,
 			0,
 		);
+		t.step("未配置登录服务的另一个工作环境没有这些本地账号");
+		const other = await t.cli(["auth", "export"], { env: { ...env, OMP_PROFILE: "work" } });
+		t.equal(other.code, 0);
+		t.equal(JSON.parse(other.stdout).credentials, []);
 		// The protected row is intentionally absent from the public snapshot. Use only its persisted ID.
 		const db = new Database(path.join(t.env.OMP_CONFIG_ROOT, "agent", "agent.db"), { readonly: true });
 		let id: number;

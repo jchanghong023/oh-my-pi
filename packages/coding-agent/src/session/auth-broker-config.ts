@@ -35,11 +35,11 @@ import {
 	readPersistedAuthSettings,
 	resolveAuthBrokerConfig as resolveAuthBrokerConfigShared,
 } from "@oh-my-pi/pi-ai/auth-broker/discover";
-import { isProfileLocalCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
+import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import { setUnpausedProviders } from "@oh-my-pi/pi-ai/oauth";
 import { providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
-import { getAgentDbPath, getAgentDir, getProfileCredentialDbPath, isInteractiveHost, logger } from "@oh-my-pi/pi-utils";
+import { getAgentDbPath, getAgentDir, isInteractiveHost, logger } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import { combine, effectsSettings, type ScopeLike } from "../config/registry";
 import { resolveConfigValue } from "../config/resolve-config-value";
@@ -170,13 +170,11 @@ export function resolveAuthBrokerConfig(): Promise<AuthBrokerClientConfig | null
  * Where `provider`'s (credential-store id) logins are stored, for the "Credentials saved to …" /
  * "Credential removed from …" lines after login and logout: the auth broker, or this machine's
  * agent.db without a broker, for a `device-bound` provider, or for a provider the broker would
- * not serve (see `HybridAuthCredentialStore`). Local web-tool keys and MCP grants stay in
- * the current profile's database rather than the shared model login database.
+ * not serve (see `HybridAuthCredentialStore`).
  */
 export async function credentialStoreLabel(provider: string): Promise<string> {
-	if (providerDeviceBound(provider)) return getProfileCredentialDbPath();
 	const broker = await resolveAuthBrokerConfig();
-	if (!broker) return isProfileLocalCredential(provider) ? getAgentDbPath() : getProfileCredentialDbPath();
+	if (!broker || providerDeviceBound(provider)) return getAgentDbPath();
 	const local = await SqliteAuthCredentialStore.open(getAgentDbPath());
 	try {
 		return local.listBrokerLocalProviders().includes(provider) ? getAgentDbPath() : `auth broker ${broker.url}`;
@@ -381,7 +379,7 @@ export async function discoverAuthStorage(
 /**
  * Create an AuthStorage instance.
  *
- * Default: local SQLite, with model logins shared across profiles.
+ * Default: local SQLite store at `<agentDir>/agent.db`.
  *
  * Broker mode: when `OMP_AUTH_BROKER_URL` is set, credentials are pulled from
  * a remote auth-broker over the wire. Refresh tokens never leave the broker;

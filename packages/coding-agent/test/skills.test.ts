@@ -17,14 +17,7 @@ import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse"
 import { SkillProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/skill-protocol";
 import { loadAllExtensions } from "@oh-my-pi/pi-coding-agent/modes/components/extensions/state-manager";
 import { buildSystemPrompt } from "@oh-my-pi/pi-coding-agent/system-prompt";
-import {
-	__resetDirsFromEnvForTests,
-	getAgentDir,
-	removeWithRetries,
-	setAgentDir,
-	setProfile,
-	TempDir,
-} from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, getAgentDir, removeWithRetries, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { stubBundledSkills } from "./helpers/tcodingagen30-discovery-builtin";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
@@ -421,41 +414,6 @@ describe("bundled JCH skill discovery", () => {
 });
 
 describe("collision handling", () => {
-	it.each([false, true])("merges default skills into named profiles (relocated: %s)", async relocated => {
-		await using project = await TempDir.create(path.join(isolatedHome, "skills-profile-"));
-		const root = project.join("config");
-		const previous = process.env.OMP_CONFIG_ROOT;
-		const previousAgent = getAgentDir();
-		try {
-			process.env.OMP_CONFIG_ROOT = root;
-			const defaultAgent = relocated ? project.join("relocated-agent") : path.join(root, "agent");
-			setAgentDir(defaultAgent);
-			setProfile("work");
-			const defaults = path.join(defaultAgent, "skills");
-			const profile = path.join(root, "profiles/work/agent/skills");
-			const local = project.join(".omp/skills");
-			for (const dir of [defaults, project.join(".codex/skills")]) {
-				await writeSkills(dir, {
-					shared: "description: Shared",
-					personal: "description: Personal",
-					local: "description: Local",
-				});
-			}
-			await writeSkills(profile, { personal: "description: Profile", local: "description: Profile" });
-			await writeSkills(local, { local: "description: Project" });
-			const { skills } = await loadSkills({ cwd: project.path() });
-			expect(fileOf(skills, "shared")).toBe(skillFile(defaults, "shared"));
-			expect(fileOf(skills, "personal")).toBe(skillFile(profile, "personal"));
-			expect(fileOf(skills, "local")).toBe(skillFile(local, "local"));
-			setProfile("other");
-			const other = await loadSkills({ cwd: project.path() });
-			expect(fileOf(other.skills, "personal")).toBe(skillFile(defaults, "personal"));
-		} finally {
-			restoreEnvValue("OMP_CONFIG_ROOT", previous);
-			setAgentDir(previousAgent);
-		}
-	});
-
 	it("prefers bundled skills over Codex and Codex over other sources", async () => {
 		await using project = await TempDir.create(path.join(isolatedHome, "skills-priority-"));
 		for (const root of [".codex", ".claude", ".agents"]) {

@@ -4,14 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { runAuthBrokerCommand } from "@oh-my-pi/pi-coding-agent/cli/auth-broker-cli";
-import {
-	__saveDirsForTests,
-	getAgentDbPath,
-	getProfileCredentialDbPath,
-	removeWithRetries,
-	setAgentDir,
-	setProfile,
-} from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, getAgentDbPath, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { captureStdout, saveEnv, startTestBroker, type TestBroker } from "./helpers/t-coding-agen-41";
 
 const TEAM_ORG = "org-team-1111";
@@ -53,7 +46,7 @@ describe("auth-broker migrate", () => {
 
 	beforeEach(async () => {
 		restoreDirs = __saveDirsForTests();
-		restoreEnv = saveEnv(["OMP_AUTH_BROKER_URL", "OMP_AUTH_BROKER_TOKEN", "OMP_CONFIG_ROOT"]);
+		restoreEnv = saveEnv(["OMP_AUTH_BROKER_URL", "OMP_AUTH_BROKER_TOKEN"]);
 		agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-migrate-client-"));
 		brokerDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-migrate-broker-"));
 		setAgentDir(agentDir);
@@ -70,21 +63,14 @@ describe("auth-broker migrate", () => {
 		restoreDirs();
 	});
 
-	test("a named profile plans its active shared login instead of obsolete or private logins", async () => {
-		process.env.OMP_CONFIG_ROOT = path.join(agentDir, "config-root");
-		setProfile("work");
-		await seedLocal("openai-codex", { refresh: "old-work-login" });
-		const shared = await SqliteAuthCredentialStore.open(getProfileCredentialDbPath());
+	test("does not migrate device-bound OAuth logins or API keys", async () => {
+		const local = await SqliteAuthCredentialStore.open(getAgentDbPath());
 		try {
-			await shared.upsertAuthCredential("anthropic", oauth({ refresh: "shared-login" }));
-			await shared.upsertAuthCredential("google-ai-ultra", oauth({ refresh: "device-bound" }));
-			await shared.upsertAuthCredential("codeagent", { type: "api_key", key: "local-test-id" });
-			await shared.upsertAuthCredential(
-				"mcp_oauth:profile:default:https://example.invalid",
-				oauth({ refresh: "private" }),
-			);
+			await local.upsertAuthCredential("anthropic", oauth({ refresh: "local-login" }));
+			await local.upsertAuthCredential("google-ai-ultra", oauth({ refresh: "device-bound" }));
+			await local.upsertAuthCredential("codeagent", { type: "api_key", key: "local-test-id" });
 		} finally {
-			shared.close();
+			local.close();
 		}
 
 		const plan = JSON.parse(

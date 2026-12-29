@@ -197,14 +197,11 @@ omp
 
 1. OMP 自带的技能
 2. 项目里的 `.omp/skills/`（从当前目录向上查找，离得近的优先）
-3. 当前工作环境的 `~/.omp/profiles/<环境名>/agent/skills/`
-4. 所有工作环境共用的 `~/.omp/agent/skills/`
-5. Codex 的 `.codex/skills/`
-6. 其他来源，例如 Claude Code 和 `.agents/skills/`
+3. 当前工作环境的用户技能（默认是 `~/.omp/agent/skills/`，用 `omp --profile work` 启动时是 `~/.omp/profiles/work/agent/skills/`）
+4. Codex 的 `.codex/skills/`
+5. 其他来源，例如 Claude Code 和 `.agents/skills/`
 
 Claude Code 的个人技能默认也参加查找。调用或用 `includeSkills` 筛选时，只写技能名，不能靠加来源前缀改选排在后面的同名版本。
-
-想让所有工作环境都能用某个技能，把它放在 `~/.omp/agent/skills/`（`~` 表示用户主目录）。例如，运行 `omp --profile work` 后，共用技能仍然可用。如果 `~/.omp/profiles/work/agent/skills/` 里也有同名技能，且内置和项目中都没有，OMP 就用 `work` 里的版本。其他工作环境不受影响。
 
 ### 相比上游新增的功能
 
@@ -228,7 +225,7 @@ Claude Code 的个人技能默认也参加查找。调用或用 `includeSkills` 
 
 - **安装与启动**。Windows 和 Linux x64 提供独立版，默认跳过设置向导。红区适配 CentOS 7 和旧终端，支持读取内网页面、查询公司知识库和用 `/jchime` 排查中文输入问题。
 - **模型选择**。红区可复用已有的 Claude 登录配置调用公司模型。黄区 Windows 可用 `/login` 登录 CodeAgent 或 Ascend，再用 `/model` 选型号，见[黄区启动与登录步骤](#5-黄区-windowspowershell)。
-- **多个工作环境**。用 `omp --profile work` 单独保存工作设置和对话。同一配置根下的环境共用默认环境里保存的模型登录，不共享网页工具密钥、外部工具的独立授权和本地限额记录。升级前只保存在其他环境的登录仍留在原处，但不会再使用。要继续用这些账号，请用 `/login` 重新登录。任一环境用 `/logout` 注销共享账号，其他环境也不能再用这份登录。
+- **多个工作环境**。用 `omp --profile work` 单独保存工作设置、本地模型登录和对话。
 - **多语言记忆**。Mnemopi 本地默认支持跨语言检索，例如用中文找回英文记录。手动选择英文不是恢复默认。红区有可用的公司登录且未指定向量设置时，使用公司服务。
 - **切换项目分支**。`/wt` 优先复用已有工作目录。切换时，未提交的改动留在原目录，不会随对话一起搬走。
 - **Vibe 分工**。主助手负责拆分任务、分派工作、汇总结果和验收。子助手重名时会自动加编号。要跟进同一项任务，请打开实际显示的子助手名称，查看任务和最终回复。

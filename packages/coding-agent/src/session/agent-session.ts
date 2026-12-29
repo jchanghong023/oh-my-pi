@@ -127,7 +127,7 @@ import {
 	$env,
 	escapeXmlText,
 	formatDuration,
-	getProfileCredentialDbPath,
+	getAgentDbPath,
 	isBunTestRuntime,
 	isCompanyOffline,
 	isInteractiveHost,
@@ -13829,7 +13829,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				throw new PromptPreflightError(
 					companyBlock?.error ??
 						"No model selected.\n\n" +
-							`Use /login, set an API key environment variable, or create ${getProfileCredentialDbPath()}\n\n` +
+							`Use /login, set an API key environment variable, or create ${getAgentDbPath()}\n\n` +
 							"Then use /model to select a model.",
 				);
 			}
@@ -13856,7 +13856,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					companyModelCredentialError(model.provider, cfgDisabledProviders.get(this.settings)) ??
 						(this.#modelRegistry.authStorage.credentials.isSealed(model.provider)
 							? new AIError.SealedCredentialError(model.provider).message
-							: `No API key found for ${model.provider}.\n\nUse /login, set an API key environment variable, or create ${getProfileCredentialDbPath()}`),
+							: `No API key found for ${model.provider}.\n\nUse /login, set an API key environment variable, or create ${getAgentDbPath()}`),
 				);
 			}
 

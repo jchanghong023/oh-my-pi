@@ -29,13 +29,7 @@ import {
 	createCompactionSummaryMessage,
 	createCustomMessage,
 } from "@oh-my-pi/pi-agent-core/compaction/messages";
-import {
-	type AuthCredential,
-	isProfileLocalCredential,
-	SqliteAuthCredentialStore,
-	type TSchema,
-} from "@oh-my-pi/pi-ai";
-import { openAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker/discover";
+import { type AuthCredential, SqliteAuthCredentialStore, type TSchema } from "@oh-my-pi/pi-ai";
 import { unlockedCredentialCipher } from "@oh-my-pi/pi-ai/auth/credential-cipher";
 import { piEscapeRegexLiteral, piJoinPath } from "@oh-my-pi/pi-ai/providers/cursor-pi-args";
 import { highlightCode as highlightWithTheme } from "@oh-my-pi/pi-tui/text/highlight";
@@ -48,7 +42,6 @@ import {
 	escapeXmlText,
 	getAgentDbPath,
 	getAgentDir,
-	getProfileCredentialDbPath,
 	getProjectDir,
 	isCompiledBinary,
 	parseFrontmatter as parseOmpFrontmatter,
@@ -1500,15 +1493,17 @@ export async function createAgentSession(
  * initialization; writes now await the underlying credential store.
  */
 export class AuthStorage {
+	constructor() {
+		fs.mkdirSync(path.dirname(getAgentDbPath()), { recursive: true, mode: 0o700 });
+	}
+
 	static create(): AuthStorage {
 		return new AuthStorage();
 	}
 
 	get(provider: string): AuthCredential | undefined {
 		// Synchronous by contract: sealed rows open only once this process has loaded the vault key.
-		const dbPath = isProfileLocalCredential(provider) ? getAgentDbPath() : getProfileCredentialDbPath();
-		fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
-		const store = new SqliteAuthCredentialStore(new Database(dbPath), {
+		const store = new SqliteAuthCredentialStore(new Database(getAgentDbPath()), {
 			cipher: unlockedCredentialCipher(),
 		});
 		try {
@@ -1519,7 +1514,9 @@ export class AuthStorage {
 	}
 
 	async set(provider: string, credential: AuthCredential): Promise<void> {
-		const { store } = await openAuthCredentialStore({ brokerConfig: null });
+		const store = new SqliteAuthCredentialStore(new Database(getAgentDbPath()), {
+			cipher: unlockedCredentialCipher(),
+		});
 		try {
 			await store.upsertAuthCredential(provider, credential);
 		} finally {

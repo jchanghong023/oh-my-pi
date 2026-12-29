@@ -24,7 +24,6 @@ import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, logger, Snowflake, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { getActiveProfile, getConfigDirName } from "@oh-my-pi/pi-utils/dirs";
-import { getForkXdgDataHome } from "@oh-my-pi/pi-utils/env";
 import { unsavedModelPresetWarning } from "../../config/model-presets";
 import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
 import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
@@ -1744,7 +1743,7 @@ export class CommandController {
 					PI_PROFILE: activeProfile,
 					PI_CONFIG_FILES: this.ctx.settings.getConfigFiles().join(path.delimiter),
 					PI_CODING_AGENT_SESSION_DIR: environment.PI_CODING_AGENT_SESSION_DIR,
-					XDG_DATA_HOME: getForkXdgDataHome(environment.XDG_DATA_HOME),
+					XDG_DATA_HOME: environment.XDG_DATA_HOME,
 					XDG_STATE_HOME: environment.XDG_STATE_HOME,
 					XDG_CACHE_HOME: environment.XDG_CACHE_HOME,
 				}),

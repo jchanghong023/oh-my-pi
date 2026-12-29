@@ -8,12 +8,11 @@
 - `--pi` includes `eval` and can use Tern according to your browser settings. Skills, including installed package skills, are manual-only. Extension modules, hooks, and package commands are not loaded; explicit extension or hook flags are rejected. `/requirements` remains available without browser tools.
 
 - On Windows, use `/login` → **Ascend** to save your API key. `ASCEND_API_KEY` is no longer read. The model picker follows your account’s catalog and supports images on all Qwen models. Sign-in distinguishes a rejected key from a catalog refresh failure and tells you when the key was saved.
-- Same-name skills now have one entry: bundled skills win, then project `.omp`, active profile, default user, Codex, and other sources. Named profiles also load default user skills. Source-prefixed aliases are no longer created.
+- Same-name skills now have one entry: bundled skills win, then project `.omp`, active profile, Codex, and other sources. Source-prefixed aliases are no longer created.
 - CodeAgent uses `/login` → **CodeAgent** with your employee ID, not Windows registry credentials. If you used `codeagent-local`, sign in again and select `codeagent/deepseek-v4.1-flash-1017`.
 - Runtime logs now use fixed level files such as `error_omp.log` and are written by the connected daemon. Startup errors no longer require a log file: recoverable errors appear in the UI or on stderr, and fatal errors restore the terminal and print redacted diagnostics on stderr. Logs are not buffered for later delivery while disconnected.
 - Removed `/restart` and its extra Windows process. To resume a saved session, quit and run `omp --resume`.
 - WeLink transfers now use a separate ZIP per batch. Drain pending transfers before upgrading both ends together. The receiver ignores legacy `omp_welink.zip` files.
-- Profiles share the default profile’s saved model logins, including when its agent directory was relocated. Open profiles see `/login` and `/logout` changes without restarting. Older named-profile model logins stay inactive; Exa and independent MCP authorizations stay profile-specific.
 - Use `--profile` instead of `-P` and `/review` instead of `/minireview`. Removed `minireviewer`; Team now uses `reviewer` for risky changes.
 - Removed `/task-goal config` and additional review rounds. A queued goal can start after the first acceptance and cleanup.
 - Removed `/workspace`, `/minimal`, `/ultrathink`, `/orchestrate`, `/workflowz`, the `Alt+U` draft rewrite, and tool search and details in `/tree`. Branch navigation remains available.
@@ -453,7 +452,7 @@
 - A `scan` agent woken by an interrupt still returns its evidence report when it stops at its request budget.
 - The bundled direnv standard library's `PATH_rm` now removes backslash-separated Windows PATH entries.
 - `omp --license` and the packaged notices now include `jsdom`, `marked`, and `mermaid`.
-- `omp auth-broker migrate --from-local` reads the default profile’s active model logins and leaves device-bound logins, including CodeAgent, on this machine.
+- `omp auth-broker migrate --from-local` leaves device-bound logins, including CodeAgent, on this machine.
 - Explicit F5 model refresh can identify the selected provider’s endpoint without running background credential commands. It skips ambiguous endpoints and does not follow cross-origin probe redirects.
 - F5 detects custom model endpoints even when a bare discovery URL ends in a slash.
 - Saved CodeAgent logins show as valid for the built-in gateway and work when cycling through a `--models` selection.

@@ -2971,7 +2971,7 @@ export class SelectorController {
 				if (provider.available && !disabled.has(provider.id) && !disabled.has(storedAs))
 					unlockProviders.add(storedAs);
 			}
-			// Recover locally sealed logins as well as commits from another profile, before choosing which rows to check.
+			// Recover sealed logins and pick up changes from other windows before choosing which rows to check.
 			await authStorage.credentials.poll(unlockProviders).catch(error => {
 				this.ctx.showError(`Could not refresh saved credentials: ${errorMessage(error)}`);
 			});

@@ -29,7 +29,6 @@ import {
 	readCredentialMasterKey,
 	storeCredentialMasterKey,
 } from "./credential-cipher";
-import { isProfileLocalCredential } from "./profile-store";
 import type { AuthCredentialStore, CredentialRefreshLeaseFence, CredentialRefreshLeaseHolder } from "./store";
 import type {
 	AuthCredential,
@@ -487,12 +486,6 @@ function extractOAuthTokenIdentifiers(token: string | undefined): string[] | und
  */
 export type CredentialEncryption = boolean | "auto";
 
-interface CredentialUnlockOptions {
-	encrypt?: CredentialEncryption;
-	/** A non-owning profile must not downgrade a database that already contains sealed secrets. */
-	preserveSealed?: boolean;
-}
-
 /** A credential row's id with its sealed `data` column and salt. */
 interface SealedRow {
 	id: number;
@@ -531,7 +524,6 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#encrypt: boolean;
 	/** Whether writes are to be sealed once a key is there; `#encrypt` is this with a key in hand. */
 	#encryption: CredentialEncryption;
-	#preserveSealed = false;
 	/** One warning per store and key for rows that do not open. */
 	#warnedUnopenable = false;
 	/** The wait for the vault retry in flight, shared by concurrent lookups. */
@@ -724,7 +716,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 */
 	static async open(
 		dbPath: string = getAgentDbPath(),
-		options: CredentialUnlockOptions = {},
+		options: { encrypt?: CredentialEncryption } = {},
 	): Promise<SqliteAuthCredentialStore> {
 		const dir = path.dirname(dbPath);
 		const dirExists = await fs
@@ -771,31 +763,25 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * plaintext, and an empty store seals only when the vault answers without
 	 * prompting ({@link credentialVaultAvailable}; never on headless hosts).
 	 * Without sealing the vault is touched only to read sealed rows; `false`
-	 * rewrites those it opens in plaintext, unless `preserveSealed` protects the
-	 * existing database. A host without a vault keeps writing plaintext.
+	 * rewrites those it opens in plaintext, so later opens never read the vault.
+	 * A host without a vault keeps writing plaintext.
 	 */
-	async unlock(options: CredentialUnlockOptions = {}): Promise<void> {
-		this.#preserveSealed = options.preserveSealed === true;
-		const sealedRows =
-			this.#db.query("SELECT 1 FROM auth_credentials WHERE salt IS NOT NULL LIMIT 1").get() !== null ||
-			(this.#preserveSealed &&
-				options.encrypt === false &&
-				this.#hasUserSecretsTable() &&
-				this.#db.query("SELECT 1 FROM user_secrets WHERE salt IS NOT NULL LIMIT 1").get() !== null);
-		const policy = this.#preserveSealed && options.encrypt === false && sealedRows ? "auto" : options.encrypt;
-		this.#encryption = policy ?? false;
-		const encrypt =
-			policy === true ||
-			(policy === "auto" &&
-				(sealedRows ||
-					(this.#db.query("SELECT 1 FROM auth_credentials LIMIT 1").get() === null &&
-						(await credentialVaultAvailable()))));
+	async unlock(options: { encrypt?: CredentialEncryption } = {}): Promise<void> {
+		this.#encryption = options.encrypt ?? false;
+		const sealedRows = this.#db.query("SELECT 1 FROM auth_credentials WHERE salt IS NOT NULL LIMIT 1").get() !== null;
+		let encrypt = options.encrypt === true;
+		if (options.encrypt === "auto") {
+			encrypt =
+				sealedRows ||
+				(this.#db.query("SELECT 1 FROM auth_credentials LIMIT 1").get() === null &&
+					(await credentialVaultAvailable()));
+		}
 		if (!this.#cipher && (encrypt || sealedRows)) {
 			this.#cipher = await loadCredentialCipher({ create: encrypt });
 		}
 		if (this.#cipher && this.#sealedIdentityKeysPending) this.#backfillSealedIdentityKeys();
 		this.#encrypt = encrypt && this.#cipher !== undefined;
-		if (policy === false && sealedRows && this.#cipher) this.#unseal(this.#cipher);
+		if (options.encrypt === false && sealedRows && this.#cipher) this.#unseal(this.#cipher);
 	}
 
 	/**
@@ -803,7 +789,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * `provider` has a login sealed under it: a peer that holds the key seals the
 	 * logins it refreshes, which this store could read until then. Never creates a
 	 * key. Once loaded, {@link pollExternalChanges} reports the rows as changed and
-	 * writes respect the encryption and preservation options from `unlock`.
+	 * writes are sealed as `unlock` was asked to.
 	 */
 	async unlockSealedCredentials(provider: string): Promise<void> {
 		if (this.#cipher) return;
@@ -829,8 +815,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			const cipher = await loadCredentialCipher();
 			if (!cipher || this.#cipher || this.#closed) return;
 			this.#cipher = cipher;
-			// A peer may have started sealing after this store opened.
-			this.#encrypt = this.#preserveSealed || this.#encryption !== false;
+			// Sealed rows exist, so "auto" keeps sealing, as `unlock` decides it.
+			this.#encrypt = this.#encryption !== false;
 			this.#keyRecovered = true;
 			this.#warnedUnopenable = false;
 			if (this.#sealedIdentityKeysPending) this.#backfillSealedIdentityKeys();
@@ -1018,16 +1004,16 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		return { ...row, data: "" };
 	}
 
-	#activeRows(provider?: string, include?: (provider: string) => boolean): AuthRow[] {
+	#activeRows(provider?: string): AuthRow[] {
 		const rows = (provider ? this.#listActiveByProviderStmt.all(provider) : this.#listActiveStmt.all()) as AuthRow[];
-		return (include ? rows.filter(row => include(row.provider)) : rows).map(row => this.#reveal(row));
+		return rows.map(row => this.#reveal(row));
 	}
 
-	#disabledRows(provider?: string, include?: (provider: string) => boolean): DisabledAuthRow[] {
+	#disabledRows(provider?: string): DisabledAuthRow[] {
 		const rows = (
 			provider ? this.#listDisabledByProviderStmt.all(provider) : this.#listDisabledStmt.all()
 		) as DisabledAuthRow[];
-		return (include ? rows.filter(row => include(row.provider)) : rows).map(row => this.#reveal(row));
+		return rows.map(row => this.#reveal(row));
 	}
 
 	#credentialState(id: number): CredentialStateRow | null {
@@ -1895,9 +1881,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 	// ─── AuthCredentialStore interface ──────────────────────────────────────
 
-	listAuthCredentials(provider?: string, include?: (provider: string) => boolean): StoredAuthCredential[] {
+	listAuthCredentials(provider?: string): StoredAuthCredential[] {
 		const results: StoredAuthCredential[] = [];
-		for (const row of this.#activeRows(provider, include)) {
+		for (const row of this.#activeRows(provider)) {
 			const credential = deserializeCredential(row);
 			if (!credential) continue;
 			results.push(toStoredAuthCredential(row, credential));
@@ -1917,13 +1903,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		return results;
 	}
 
-	async listDisabledCredentials(
-		provider?: string,
-		_signal?: AbortSignal,
-		include?: (provider: string) => boolean,
-	): Promise<DisabledCredentialSummary[]> {
+	async listDisabledCredentials(provider?: string): Promise<DisabledCredentialSummary[]> {
 		const results: DisabledCredentialSummary[] = [];
-		for (const row of this.#disabledRows(provider, include)) {
+		for (const row of this.#disabledRows(provider)) {
 			const credential = deserializeCredential(row);
 			const summary: DisabledCredentialSummary = {
 				id: row.id,
@@ -2027,65 +2009,6 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		const result = upsert(provider, credential);
 		this.#purgeSupersededDisabledRows(provider, result);
 		return result;
-	}
-
-	/** Import a batch without removing logins that do not match anything in that batch. */
-	mergeAuthCredentials(provider: string, credentials: readonly AuthCredential[]): void {
-		const privateProvider = isProfileLocalCredential(provider);
-		this.#db
-			.transaction(() => {
-				for (const credential of credentials) {
-					const serialized = serializeCredential(provider, credential);
-					if (!serialized) continue;
-					const singleKey = privateProvider && credential.type === "api_key";
-					// Prefer an exact stored identity over a legacy match to keep the account's row ID.
-					const matchRank = (row: AuthRow): number => {
-						if (row.credential_type !== credential.type) return 0;
-						const existing = deserializeCredential(row);
-						const identity =
-							normalizeStoredIdentityKey(row.identity_key) ??
-							(existing?.type === "oauth" ? resolveCredentialIdentityKey(provider, existing) : null);
-						if (serialized.identityKey !== null && identity === serialized.identityKey) return 2;
-						if (credential.type === "api_key" && existing?.type === "api_key" && credential.key === existing.key)
-							return 2;
-						if (
-							singleKey ||
-							matchesReplacementCredential(provider, existing, identity, credential) ||
-							(existing?.type === "oauth" &&
-								credential.type === "oauth" &&
-								isSameOAuthAccount(existing, credential))
-						) {
-							return 1;
-						}
-						return 0;
-					};
-
-					let targetId: number | undefined;
-					let bestRank = 0;
-					for (const row of this.#activeRows(provider)) {
-						// A private single-value setting can be replaced by provider and type alone.
-						// Leave unreadable shared credentials sealed and untouched.
-						if (!singleKey && row.salt !== null && row.data === "") continue;
-						const rank = matchRank(row);
-						if (rank > bestRank) {
-							if (targetId !== undefined) this.#deleteStmt.run("replaced by newer credential", targetId);
-							targetId = row.id;
-							bestRank = rank;
-						} else if (rank > 0) {
-							this.#deleteStmt.run("replaced by newer credential", row.id);
-						}
-					}
-					if (targetId === undefined) this.#insertRow(provider, serialized);
-					else this.#updateRow(targetId, serialized);
-
-					// A restored account no longer needs a re-login warning. Unmatched and
-					// unidentified tombstones still describe separate or unknown logins.
-					for (const row of this.#disabledRows(provider)) {
-						if (matchRank(row) > 0) this.#hardDeleteStmt.run(row.id);
-					}
-				}
-			})
-			.immediate();
 	}
 
 	/**

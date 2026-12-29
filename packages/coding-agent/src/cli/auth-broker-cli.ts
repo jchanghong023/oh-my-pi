@@ -24,7 +24,6 @@ import {
 	getEnvApiKey,
 	getOAuthProviders,
 	isLoginListed,
-	isProfileLocalCredential,
 	isSameOAuthAccount,
 	listProvidersWithEnvKey,
 	matchesReplacementCredential,
@@ -47,7 +46,6 @@ import {
 	APP_NAME,
 	getAgentDbPath,
 	getConfigRootDir,
-	getProfileCredentialDbPath,
 	getProjectDir,
 	logger,
 	postmortem,
@@ -686,10 +684,10 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 	const skipped: MigrateSkip[] = [];
 
 	// 1. Local SQLite rows.
-	const localStore = await SqliteAuthCredentialStore.open(getProfileCredentialDbPath());
+	const localStore = await SqliteAuthCredentialStore.open(getAgentDbPath());
 	const plannedApiKeyProviders = new Set<string>();
 	try {
-		for (const row of localStore.listAuthCredentials(undefined, provider => !isProfileLocalCredential(provider))) {
+		for (const row of localStore.listAuthCredentials()) {
 			// Skip placeholder sentinels that pi-ai treats as "authenticated via
 			// out-of-band mechanism" (Bedrock/Vertex `<authenticated>`). They
 			// aren't real keys and uploading them would store garbage on the
@@ -750,7 +748,7 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 	// 2. Env-var API keys (opt-in).
 	if (flags.includeEnv === true) {
 		for (const provider of listProvidersWithEnvKey()) {
-			if (providerDeviceBound(provider) || isProfileLocalCredential(provider)) continue;
+			if (providerDeviceBound(provider)) continue;
 			const envValue = getEnvApiKey(provider);
 			if (!envValue) continue;
 			if (envValue === "<authenticated>") continue; // Bedrock/Vertex sentinels — not literal keys.

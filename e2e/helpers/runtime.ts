@@ -45,7 +45,7 @@ class Mismatch extends Error {
 	}
 }
 
-// A profile is not a credentials boundary. Only real conversations inherit the user's config root.
+// Only real conversations inherit the user's config root.
 async function environment(dir: string, profile: string, real: boolean) {
 	// Defined but not "1": disable daily usage delivery without selecting intranet mode.
 	const env: Record<string, string> = {

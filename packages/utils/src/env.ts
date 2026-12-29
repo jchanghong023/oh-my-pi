@@ -1,15 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseEnv } from "node:util";
-import {
-	getActiveProfile,
-	getAgentDir,
-	getBaseConfigRoot,
-	getConfigRootDir,
-	getDefaultProfileAgentDir,
-	getProjectDir,
-	refreshDirsFromEnv,
-} from "./dirs";
+import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from "./dirs";
 import { homeDir, launchProjectDir } from "./dotenv-pin";
 import { isBunTestRuntime } from "./test-runtime";
 
@@ -388,11 +380,6 @@ export function withOmpOtelEnv<T>(fn: () => T): T {
 	}
 }
 
-// Keep launch directory and encryption overrides separate from the active profile's dotenv.
-const inheritedXdgDataHome = Bun.env.XDG_DATA_HOME;
-let profileDotenvXdgDataHome: string | undefined;
-let defaultProfileDotenv: [Record<string, string>, Record<string, string>] | undefined;
-let authEncryptFromOmpDotenv: string | undefined;
 for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 	for (const key in file) {
 		if (isMacosMallocStackLoggingEnvName(key)) continue;
@@ -400,10 +387,6 @@ for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 		if (!Bun.env[key]) {
 			Bun.env[key] = file[key];
 			if (file === projectEnv) projectEnvNamesLoadedByOmp.add(key);
-			else if (isAuthEncryptEnvName(key)) authEncryptFromOmpDotenv = file[key];
-			else if (key === "XDG_DATA_HOME" && getActiveProfile() && (file === agentEnv || file === piEnv)) {
-				profileDotenvXdgDataHome = file[key];
-			}
 		}
 	}
 }
@@ -413,7 +396,7 @@ for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 // resolver cached its paths at module load — before this file ran — so rebuild
 // it now from the updated env. `getAgentDir()` already located the `.env` from
 // the profile name + home, so this re-reads only the directory vars.
-refreshDirsFromEnv(readDefaultProfileDotenv, inheritedXdgDataHome);
+refreshDirsFromEnv();
 
 /**
  * Intentional re-export of Bun.env.
@@ -423,52 +406,6 @@ refreshDirsFromEnv(readDefaultProfileDotenv, inheritedXdgDataHome);
  * overrides (project, home) have been applied, so $env always reflects the correct values.
  */
 export const $env: Record<string, string> = Bun.env as Record<string, string>;
-
-/** A fork reloads the same profile's dotenv. Don't export its private data root as a shared-store override. */
-export function getForkXdgDataHome(live: string | undefined): string | undefined {
-	return live === profileDotenvXdgDataHome ? undefined : live;
-}
-
-function isAuthEncryptEnvName(name: string): boolean {
-	return (process.platform === "win32" ? name.toUpperCase() : name) === "OMP_AUTH_ENCRYPT";
-}
-
-function readDotenvValue(values: Record<string, string>, name: string): string | undefined {
-	if (process.platform !== "win32") return values[name] || undefined;
-	for (const key in values) {
-		if (values[key] && key.toUpperCase() === name) return values[key];
-	}
-	return undefined;
-}
-
-function readDefaultProfileDotenv(key: string): string | undefined {
-	// Read these paths from the initial resolver, just as default does before applying dotenv.
-	defaultProfileDotenv ??= [
-		parseEnvFile(path.join(getDefaultProfileAgentDir(), ".env")),
-		parseEnvFile(path.join(getBaseConfigRoot(), ".env")),
-	];
-	// The named agent/root files configure that environment only, even when selected before dotenv loads.
-	const isSharedProject =
-		path.relative(launchProjectDir, getAgentDir()) !== "" &&
-		path.relative(launchProjectDir, getConfigRootDir()) !== "";
-	return (
-		(isSharedProject ? readDotenvValue(projectEnv, key) : undefined) ??
-		readDotenvValue(defaultProfileDotenv[0], key) ??
-		readDotenvValue(defaultProfileDotenv[1], key) ??
-		readDotenvValue(homeEnv, key)
-	);
-}
-
-/** Resolve the default profile's encryption flag without inheriting a named profile's dotenv policy. */
-export function getDefaultProfileAuthEncrypt(agentDir: string, configRoot: string): string | undefined {
-	const live = $env.OMP_AUTH_ENCRYPT;
-	if (live && live !== authEncryptFromOmpDotenv) return live;
-	return (
-		readDotenvValue(parseEnvFile(path.join(agentDir, ".env")), "OMP_AUTH_ENCRYPT") ??
-		readDotenvValue(parseEnvFile(path.join(configRoot, ".env")), "OMP_AUTH_ENCRYPT") ??
-		readDotenvValue(homeEnv, "OMP_AUTH_ENCRYPT")
-	);
-}
 
 /**
  * Resolve the first environment variable value from the given keys.

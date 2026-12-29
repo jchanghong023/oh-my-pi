@@ -13,11 +13,7 @@ import {
 	getAgentDbPath,
 	getAgentDir,
 	getAuthBrokerSnapshotCachePath,
-	getBaseConfigRoot,
 	getConfigRootDir,
-	getDefaultProfileAgentDir,
-	getDefaultProfileAuthEncrypt,
-	getProfileCredentialDbPath,
 	isEnoent,
 	isRetryableStatus,
 	logger,
@@ -33,7 +29,6 @@ import {
 	DEFAULT_USAGE_RESERVE_PCT,
 	SqliteAuthCredentialStore,
 } from "../auth-storage";
-import { profileCredentialStore } from "../auth/profile-store";
 import type { CredentialEncryption } from "../auth/sqlite-credential-store";
 import * as AIError from "../error";
 import { AuthBrokerClient, type FetchSnapshotResult } from "./client";
@@ -633,7 +628,7 @@ async function openCredentialStore(
 		// broker round trip. A token revoked since the cache was written surfaces
 		// through that background path exactly like a mid-session revocation.
 		// Opened before the broker store, whose constructor starts background sync that a failed open would leak.
-		const { local, shared } = await openProfileStores(agentDir, readConfig);
+		const local = await openLocalStore(agentDir, readConfig);
 		const broker = new RemoteAuthCredentialStore({
 			client,
 			initialSnapshot,
@@ -641,40 +636,13 @@ async function openCredentialStore(
 			accountPool,
 		});
 		return {
-			store: new HybridAuthCredentialStore({ broker, local, shared, applyPoolToLocal: options.applyPoolToLocal }),
+			store: new HybridAuthCredentialStore({ broker, local, applyPoolToLocal: options.applyPoolToLocal }),
 			sourceLabel: options.sourceLabel ?? `broker ${brokerConfig.url}`,
 		};
 	}
 
-	const { store, dbPath } = await openProfileAuthCredentialStore(agentDir, readConfig);
-	return { store, sourceLabel: options.sourceLabel ?? `local ${dbPath}` };
-}
-
-/** Open local credentials with the active profile's model/login sharing rules. */
-export async function openProfileAuthCredentialStore(
-	agentDir: string = getAgentDir(),
-	readConfig = authSettingsReader({ agentDir }),
-) {
-	const { local, shared, dbPath } = await openProfileStores(agentDir, readConfig);
-	return { store: shared ? profileCredentialStore(local, shared) : local, dbPath };
-}
-
-async function openProfileStores(agentDir: string, readConfig: ReadAuthSettings) {
-	const localPath = getAgentDbPath(agentDir);
-	const dbPath = getProfileCredentialDbPath(agentDir);
-	const defaultDir = getDefaultProfileAgentDir();
-	const configRoot = getBaseConfigRoot();
-	const local = await openLocalStore(localPath, readConfig);
-	if (dbPath === localPath) return { local, dbPath };
-	try {
-		const env = getDefaultProfileAuthEncrypt(defaultDir, configRoot);
-		const encrypt = await resolveCredentialEncryption(env, authSettingsReader({ agentDir: defaultDir }));
-		const shared = await SqliteAuthCredentialStore.open(dbPath, { encrypt, preserveSealed: true });
-		return { local, shared, dbPath };
-	} catch (error) {
-		local.close();
-		throw error;
-	}
+	const store = await openLocalStore(agentDir, readConfig);
+	return { store, sourceLabel: options.sourceLabel ?? `local ${getAgentDbPath(agentDir)}` };
 }
 
 /** Names the broker actually contacted, without resolving its configuration again on failure. */
@@ -696,19 +664,13 @@ export class AuthBrokerStartupError extends AIError.AuthBrokerError {
  * encrypts its own store.
  */
 export function openLocalAuthCredentialStore(agentDir: string = getAgentDir()): Promise<SqliteAuthCredentialStore> {
-	return openLocalStore(getAgentDbPath(agentDir), authSettingsReader({ agentDir }));
+	return openLocalStore(agentDir, authSettingsReader({ agentDir }));
 }
 
-async function resolveCredentialEncryption(
-	env: string | undefined,
-	readConfig: ReadAuthSettings,
-): Promise<CredentialEncryption> {
-	return env ? parseFlag(env) : ((await readConfig()).encrypt ?? "auto");
-}
-
-async function openLocalStore(dbPath: string, readConfig: ReadAuthSettings): Promise<SqliteAuthCredentialStore> {
-	const encrypt = await resolveCredentialEncryption($env.OMP_AUTH_ENCRYPT, readConfig);
-	return SqliteAuthCredentialStore.open(dbPath, { encrypt });
+async function openLocalStore(agentDir: string, readConfig: ReadAuthSettings): Promise<SqliteAuthCredentialStore> {
+	const env = $env.OMP_AUTH_ENCRYPT;
+	const encrypt: CredentialEncryption = env ? parseFlag(env) : ((await readConfig()).encrypt ?? "auto");
+	return SqliteAuthCredentialStore.open(getAgentDbPath(agentDir), { encrypt });
 }
 
 /**

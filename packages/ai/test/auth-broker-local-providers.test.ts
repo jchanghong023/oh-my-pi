@@ -118,7 +118,7 @@ describe("logins an auth broker stores but does not serve", () => {
 		}
 	});
 
-	test("a named profile keeps its device-bound login and private blocks when it enables a broker", async () => {
+	test("the broker uses the active profile's device-bound login and applies the gateway pool", async () => {
 		const restoreDirs = __saveDirsForTests();
 		try {
 			await withEnv(
@@ -170,33 +170,32 @@ describe("logins an auth broker stores but does not serve", () => {
 					const { store: work } = await openAuthCredentialStore(options);
 					try {
 						if (!(work instanceof HybridAuthCredentialStore)) throw new Error("expected a broker-backed store");
-						const [shared] = work.listAuthCredentials(provider);
+						const [device] = work.listAuthCredentials(provider);
 						const [local] = work.listAuthCredentials(UNSERVED);
-						expect(shared?.credential).toEqual(login);
+						expect(device?.credential).toEqual(login);
 						expect(local?.credential).toEqual({ type: "api_key", key: "named-fallback" });
-						expect(shared!.id).not.toBe(local!.id);
+						expect(device!.id).not.toBe(local!.id);
 						const providerKey = `${provider}:quota`;
 						const until = Date.now() + 60_000;
 						work.upsertCredentialBlock({
-							credentialId: shared!.id,
+							credentialId: device!.id,
 							providerKey,
 							blockScope: "",
 							blockedUntilMs: until,
 						});
-						expect(work.getCredentialBlock(shared!.id, providerKey, "")).toBe(until);
+						expect(work.getCredentialBlock(device!.id, providerKey, "")).toBe(until);
 
 						setProfile("home");
 						const { store: home } = await openAuthCredentialStore(options);
 						try {
 							if (!(home instanceof HybridAuthCredentialStore))
 								throw new Error("expected a broker-backed store");
-							const [sameLogin] = home.listAuthCredentials(provider);
-							expect(sameLogin?.credential).toEqual(login);
-							expect(home.getCredentialBlock(sameLogin!.id, providerKey, "")).toBeUndefined();
+							expect(home.listAuthCredentials(provider)).toEqual([]);
 							expect(home.listAuthCredentials(UNSERVED)).toEqual([]);
-							await home.deleteAuthCredential(sameLogin!.id, "logged out");
-							expect(work.pollExternalChanges()).toBe(true);
-							expect(work.listAuthCredentials(provider)).toEqual([]);
+							const [homeLogin] = await home.upsertAuthCredential(provider, login);
+							expect(home.getCredentialBlock(homeLogin!.id, providerKey, "")).toBeUndefined();
+							await home.deleteAuthCredential(homeLogin!.id, "logged out");
+							expect(work.listAuthCredentials(provider)).toEqual([device]);
 							expect(work.listAuthCredentials(UNSERVED)).toEqual([local]);
 						} finally {
 							home.close();

@@ -1,15 +1,7 @@
 import { afterEach, expect, it } from "bun:test";
 import { BROKER_CALLBACK_PORT_ENV } from "@oh-my-pi/pi-ai/registry/engine/oauth-code";
 import { remoteLoginSshArgs, runAuthBrokerCommand } from "@oh-my-pi/pi-coding-agent/cli/auth-broker-cli";
-import { credentialStoreLabel } from "@oh-my-pi/pi-coding-agent/session/auth-broker-config";
-import {
-	__saveDirsForTests,
-	getAgentDbPath,
-	getProfileCredentialDbPath,
-	setProfile,
-	TempDir,
-} from "@oh-my-pi/pi-utils";
-import { captureStdout, saveEnv } from "./helpers/t-coding-agen-41";
+import { captureStdout } from "./helpers/t-coding-agen-41";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const env = "PI_ANTHROPIC_OAUTH_CALLBACK_PORT";
@@ -57,25 +49,6 @@ it.each(["codeagent", "google-ai-ultra"])("directs %s to ordinary local login an
 		runAuthBrokerCommand({ action: "login", flags: { provider, via: "user@broker", dryRun: true } }),
 	).rejects.toThrow("Use /login");
 	await expect(runAuthBrokerCommand({ action: "logout", flags: { provider } })).rejects.toThrow("Use /logout");
-});
-
-it("reports the current profile's database for private logins and the shared database for model logins", async () => {
-	await using temp = await TempDir.create("auth-broker-login-label-");
-	const restoreDirs = __saveDirsForTests();
-	const restoreEnv = saveEnv(["OMP_CONFIG_ROOT", "OMP_AUTH_BROKER_URL", "OMP_AUTH_BROKER_TOKEN"]);
-	try {
-		process.env.OMP_CONFIG_ROOT = temp.path();
-		delete process.env.OMP_AUTH_BROKER_URL;
-		delete process.env.OMP_AUTH_BROKER_TOKEN;
-		setProfile("work");
-		expect(await credentialStoreLabel("exa")).toBe(getAgentDbPath());
-		expect(await credentialStoreLabel("mcp_oauth:profile:work:https://example.invalid")).toBe(getAgentDbPath());
-		expect(await credentialStoreLabel("anthropic")).toBe(getProfileCredentialDbPath());
-		expect(await credentialStoreLabel("anthropic")).not.toBe(getAgentDbPath());
-	} finally {
-		restoreDirs();
-		restoreEnv();
-	}
 });
 
 it("requires a concrete port for an SSH forward", () => {

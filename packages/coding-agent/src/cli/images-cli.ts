@@ -2,7 +2,7 @@ import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { AuthStorage } from "@oh-my-pi/pi-ai";
-import { openAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
+import { openLocalAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
 import { getBundledModels } from "@oh-my-pi/pi-catalog";
 import { $which, type FetchImpl, formatBytes, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import {
@@ -221,8 +221,7 @@ const DEFAULT_DEPENDENCIES: ImagesCliDependencies = {
 	loadProviderFileCache: indexPath => new ProviderFileCache(indexPath),
 	openAuthStorage: async () => {
 		applyUnpausedProviders(await resolveEffectiveSettings());
-		const { store } = await openAuthCredentialStore({ brokerConfig: null });
-		const storage = new AuthStorage(store);
+		const storage = new AuthStorage(await openLocalAuthCredentialStore());
 		await storage.credentials.reload();
 		return storage;
 	},

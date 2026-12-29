@@ -2,7 +2,6 @@ import { Database, type Statement } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
-	isProfileLocalCredential,
 	parseServiceTier,
 	SqliteAuthCredentialStore,
 	type ServiceTier,
@@ -13,7 +12,6 @@ import {
 	checkpointWal,
 	getAgentDbPath,
 	getDbBusyTimeoutMs,
-	getProfileCredentialDbPath,
 	getStatsDbPath,
 	initializeSqliteConnection,
 	initializeSqliteSchema,
@@ -257,7 +255,6 @@ export interface AgentStorageApi {
  */
 export class AgentStorage implements AgentStorageApi {
 	readonly #dbPath: string;
-	readonly #credentialPath: string;
 	#active?: AgentConnection;
 	#attached = false;
 	#opening?: Promise<AgentConnection>;
@@ -276,7 +273,6 @@ export class AgentStorage implements AgentStorageApi {
 	private constructor(dbPath: string) {
 		this.#dbPath = dbPath;
 		this.#autoPerfBackfill = dbPath === getAgentDbPath();
-		this.#credentialPath = this.#autoPerfBackfill ? getProfileCredentialDbPath() : dbPath;
 	}
 
 	get #db(): Database {
@@ -1092,23 +1088,6 @@ ON CONFLICT(model_key) DO UPDATE SET
 	 * @returns Array of stored credentials with their database IDs
 	 */
 	async listAuthCredentials(provider?: string, includeDisabled = false): Promise<StoredAuthCredential[]> {
-		if (this.#credentialPath !== this.#dbPath && (!provider || !isProfileLocalCredential(provider))) {
-			if (this.#closing) throw new Error("AgentStorage is closed");
-			const shared = await AgentStorage.open(this.#credentialPath);
-			const rows = await shared.listAuthCredentials(provider, includeDisabled);
-			if (provider) return rows;
-			const local = await this.#listLocalCredentials(provider, includeDisabled);
-			return rows
-				.filter(row => !isProfileLocalCredential(row.provider))
-				.concat(local.filter(row => isProfileLocalCredential(row.provider)));
-		}
-		return this.#listLocalCredentials(provider, includeDisabled);
-	}
-
-	async #listLocalCredentials(
-		provider: string | undefined,
-		includeDisabled: boolean,
-	): Promise<StoredAuthCredential[]> {
 		const connection = await this.#getAuthConnection();
 		if (this.#closing) throw new Error("AgentStorage is closed");
 		const store = connection.authStore;

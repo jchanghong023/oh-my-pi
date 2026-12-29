@@ -482,8 +482,6 @@ class DirResolver {
 	readonly rootDirs: Readonly<Record<XdgCategory, string>>;
 	readonly #agentDirs: Record<XdgCategory, string>;
 	readonly baseRootDirs: Readonly<Record<XdgCategory, string>>;
-	readonly defaultAgentDir: string;
-	readonly defaultAgentDataDir: string;
 
 	// Memoized subdirectory paths, keyed by category first: one subdir string resolves to a different base per category.
 	readonly #rootCache: Record<XdgCategory | "config", Map<string, string>> = {
@@ -504,7 +502,6 @@ class DirResolver {
 			agentDirOverride?: string;
 			profile?: string;
 			existingXdgRoots?: ReadonlySet<string>;
-			defaultProfileXdgDataHome?: string;
 		} = {},
 	) {
 		const profile = normalizeProfileName(options.profile);
@@ -560,8 +557,9 @@ class DirResolver {
 		// profile and any agent-dir override, so every omp process on the machine
 		// agrees on one location. These hold process-scoped runtime state
 		// (sockets, tokens), so there is no migration to protect.
-		const resolveBase = (envVar: string, value = process.env[envVar]) => {
+		const resolveBase = (envVar: string) => {
 			if (!useXdg) return undefined;
+			const value = process.env[envVar];
 			if (!value) return undefined;
 			try {
 				const appRoot = path.join(value, APP_NAME);
@@ -582,22 +580,8 @@ class DirResolver {
 			cache: xdgCache ?? this.agentDir,
 		};
 		const baseRoot = getBaseConfigRoot();
-		const baseData = xdgData && !profile ? xdgData : resolveBase("XDG_DATA_HOME");
-		if (profile) {
-			const standardDefaultAgent = path.join(baseRoot, "agent");
-			this.defaultAgentDir = options.agentDirOverride
-				? path.resolve(options.agentDirOverride)
-				: standardDefaultAgent;
-			this.defaultAgentDataDir =
-				this.defaultAgentDir === standardDefaultAgent
-					? (resolveBase("XDG_DATA_HOME", options.defaultProfileXdgDataHome) ?? this.defaultAgentDir)
-					: this.defaultAgentDir;
-		} else {
-			this.defaultAgentDir = this.agentDir;
-			this.defaultAgentDataDir = this.#agentDirs.data;
-		}
 		this.baseRootDirs = {
-			data: baseData ?? baseRoot,
+			data: resolveBase("XDG_DATA_HOME") ?? baseRoot,
 			state: resolveBase("XDG_STATE_HOME") ?? baseRoot,
 			cache: resolveBase("XDG_CACHE_HOME") ?? baseRoot,
 		};
@@ -714,15 +698,33 @@ function resolvePreProfileAgentDir(
 let activeProfile = readProfileFromEnvSafe();
 
 /**
- * Resolve the default agent directory's override. A named profile reuses the
- * override captured before activation rather than its own `PI_CODING_AGENT_DIR` (see
+ * Resolve the agent-dir override for the current `activeProfile` from the live
+ * environment. A named profile derives its own agent dir (no override); default
+ * mode honors a non-profile `PI_CODING_AGENT_DIR` (see
  * {@link resolvePreProfileAgentDir}). Shared by the module-load resolver and
  * {@link refreshDirsFromEnv} so both apply identical logic.
  */
-function resolveDefaultAgentDirOverride(): string | undefined {
+function resolveActiveAgentDirOverride(): string | undefined {
 	return activeProfile
-		? preProfileAgentDirEnv
+		? undefined
 		: resolvePreProfileAgentDir(undefined, process.env.PI_CODING_AGENT_DIR, readPiProfileFromEnvSafe());
+}
+
+let dirs = new DirResolver({
+	agentDirOverride: resolveActiveAgentDirOverride(),
+	profile: activeProfile,
+});
+/** The agent dir this process resolves without an override: under `bun test`, the developer's own. */
+const DEFAULT_AGENT_DIR = path.join(getProfileConfigRoot(activeProfile), "agent");
+
+/**
+ * True in a `bun test` process still on the developer's real agent dir: no test chose another
+ * ({@link setAgentDir}), or one restored it, which re-exports the real dir as `PI_CODING_AGENT_DIR`.
+ * Writers of persistent agent state (history and transcript indexes, the custom-session registry)
+ * skip their default stores then, so suites never leave rows or markers in the user's own state.
+ */
+export function isTestOnRealAgentDir(): boolean {
+	return isBunTestRuntime() && dirs.agentDir === DEFAULT_AGENT_DIR;
 }
 /**
  * Snapshot of `PI_CODING_AGENT_DIR` from before the first named-profile
@@ -740,22 +742,6 @@ let preProfileAgentDirEnv: string | undefined = resolvePreProfileAgentDir(
 	process.env.PI_CODING_AGENT_DIR,
 	activeProfile ?? readPiProfileFromEnvSafe(),
 );
-let dirs = new DirResolver({
-	agentDirOverride: resolveDefaultAgentDirOverride(),
-	profile: activeProfile,
-});
-/** The agent dir this process resolves without an override: under `bun test`, the developer's own. */
-const DEFAULT_AGENT_DIR = path.join(getProfileConfigRoot(activeProfile), "agent");
-
-/**
- * True in a `bun test` process still on the developer's real agent dir: no test chose another
- * ({@link setAgentDir}), or one restored it, which re-exports the real dir as `PI_CODING_AGENT_DIR`.
- * Writers of persistent agent state (history and transcript indexes, the custom-session registry)
- * skip their default stores then, so suites never leave rows or markers in the user's own state.
- */
-export function isTestOnRealAgentDir(): boolean {
-	return isBunTestRuntime() && dirs.agentDir === DEFAULT_AGENT_DIR;
-}
 // Anchor home for the resolver. Captured at module load to stay stable across
 // test mocks of `os.homedir()`. `getPluginsDir(home)` compares against this so
 // production callers (`home === RESOLVER_HOME`) hit the XDG-aware resolver while
@@ -769,26 +755,13 @@ const RESOLVER_HOME = os.homedir();
  * `process.env` *after* this module froze the resolver at import time, so
  * `env.ts` calls this once after applying its `.env` files. The agent `.env`
  * location derives from the profile name + home before this runs, so the
- * rebuild re-reads only the directory vars, never the profile selection. Only
- * the dotenv bootstrap supplies the default environment's directory fallback,
- * which must not be taken from the named profile's live environment.
+ * rebuild re-reads only the directory vars, never the profile selection. The
+ * `preProfileAgentDirEnv` snapshot is intentionally left untouched.
  */
-export function refreshDirsFromEnv(
-	readDefaultDotenv?: (name: string) => string | undefined,
-	inheritedXdgDataHome?: string,
-): void {
-	if (readDefaultDotenv) {
-		preProfileAgentDirEnv = activeProfile
-			? preProfileAgentDirEnv || readDefaultDotenv("PI_CODING_AGENT_DIR")
-			: resolveDefaultAgentDirOverride();
-	}
+export function refreshDirsFromEnv(): void {
 	dirs = new DirResolver({
-		agentDirOverride: resolveDefaultAgentDirOverride(),
+		agentDirOverride: resolveActiveAgentDirOverride(),
 		profile: activeProfile,
-		defaultProfileXdgDataHome:
-			activeProfile && readDefaultDotenv
-				? inheritedXdgDataHome || readDefaultDotenv("XDG_DATA_HOME") || ""
-				: undefined,
 	});
 }
 
@@ -911,7 +884,7 @@ export function setProfile(profile: string | undefined): void {
 	}
 	activeProfile = next;
 	if (activeProfile) {
-		dirs = new DirResolver({ profile: activeProfile, agentDirOverride: preProfileAgentDirEnv });
+		dirs = new DirResolver({ profile: activeProfile });
 		process.env.OMP_PROFILE = activeProfile;
 		process.env.PI_PROFILE = activeProfile;
 		process.env.PI_CODING_AGENT_DIR = dirs.agentDir;
@@ -1563,17 +1536,6 @@ export function getSecurityProjectDir(projectKey: string): string {
 /** Get the path to agent.db (SQLite database for settings and auth storage). */
 export function getAgentDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "agent.db", "data");
-}
-
-/** Get the default profile's effective directory for configuration, even from a named profile. */
-export function getDefaultProfileAgentDir(): string {
-	return dirs.defaultAgentDir;
-}
-
-/** Named profiles share model logins, but not their agent database or explicit SDK stores. */
-export function getProfileCredentialDbPath(agentDir = getAgentDir()): string {
-	if (!activeProfile || agentDir !== dirs.agentDir) return getAgentDbPath(agentDir);
-	return path.join(dirs.defaultAgentDataDir, "agent.db");
 }
 
 /** Get the last-seen-changelog-version marker file (~/.omp/agent/last-changelog-version). */

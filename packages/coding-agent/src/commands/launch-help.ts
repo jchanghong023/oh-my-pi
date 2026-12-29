@@ -61,9 +61,7 @@ export const launchHelp = {
 			description:
 				"Ignore all configuration, prompts and code the project supplies to omp, and disable LSP; start outside the project and pass --cwd. Relative --config and --extension paths resolve against the active profile's agent directory, so prefer absolute ones",
 		}),
-		profile: Flags.string({
-			description: "Isolate sessions, settings, and caches; share local model logins with default",
-		}),
+		profile: Flags.string({ description: "Use an isolated profile for auth, sessions, settings, and caches" }),
 		alias: Flags.string({ description: "Create a shell shortcut for the selected profile and exit" }),
 		cwd: Flags.string({ description: "Directory to start in (overrides the launch cwd)" }),
 		mode: Flags.string({

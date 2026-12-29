@@ -6,9 +6,7 @@
 import * as path from "node:path";
 import {
 	configBaseDir,
-	getActiveProfile,
 	getAgentDir,
-	getDefaultProfileAgentDir,
 	isRecord,
 	logger,
 	normalizePathForComparison,
@@ -336,9 +334,9 @@ registerProvider<SystemPrompt>(systemPromptCapability.id, {
 async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 	// Walk up from cwd finding .omp/skills/ in ancestors (closest first). Home is
 	// the user config root, never a project (see findNearestProjectConfigDir).
-	const scans: Promise<LoadResult<Skill>>[] = [];
+	const projectScans: Promise<LoadResult<Skill>>[] = [];
 	for await (const { dir } of getProjectAncestorDirs(ctx)) {
-		scans.push(
+		projectScans.push(
 			scanSkillsFromDir(ctx, {
 				dir: path.join(dir, PATHS.projectDir, "skills"),
 				providerId: PROVIDER_ID,
@@ -348,20 +346,16 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 		);
 	}
 
-	// First match wins: project, active profile, then shared default skills.
-	const userDirs = [getAgentDir()];
-	if (getActiveProfile()) userDirs.push(getDefaultProfileAgentDir());
-	for (const dir of userDirs) {
-		scans.push(
-			scanSkillsFromDir(ctx, {
-				dir: path.join(dir, "skills"),
-				providerId: PROVIDER_ID,
-				level: "user",
-				requireDescription: true,
-			}),
-		);
-	}
-	return mergeLoadResults(await Promise.all(scans));
+	// User-level scan from ~/.omp/agent/skills/
+	const userScan = scanSkillsFromDir(ctx, {
+		dir: path.join(getAgentDir(), "skills"),
+		providerId: PROVIDER_ID,
+		level: "user",
+		requireDescription: true,
+	});
+
+	const results = await Promise.all([...projectScans, userScan]);
+	return mergeLoadResults(results);
 }
 
 // Managed skills (auto-learn) are a SEPARATE provider at the lowest skill

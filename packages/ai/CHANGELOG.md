@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Each profile uses its own saved model logins again. Previously saved accounts in that profile may become active again; no credentials are moved or copied.
+
 ### Changed
 
 - 公司内网模式下，登录凭据按普通模式续期，查询共享账号用量时也能使用更新后的凭据；AWS 和 Google Vertex 云凭据也按普通模式刷新和换取。

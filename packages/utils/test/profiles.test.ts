@@ -260,49 +260,6 @@ describe("dirs module import behavior", () => {
 		expect(result).toEqual([null, path.join(root, config, "agent")]);
 	});
 
-	it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
-		"uses default's XDG data dotenv for shared logins without moving the named profile database",
-		async () => {
-			const config = ".omp-shared-xdg";
-			const defaultData = path.join(root, "default-data");
-			const workData = path.join(root, "work-data");
-			await fs.mkdir(path.join(defaultData, "omp"), { recursive: true });
-			await fs.mkdir(path.join(workData, "omp", "profiles", "work"), { recursive: true });
-			await Bun.write(path.join(root, config, "agent", ".env"), `XDG_DATA_HOME=${defaultData}\n`);
-			await Bun.write(path.join(root, config, "profiles", "work", "agent", ".env"), `XDG_DATA_HOME=${workData}\n`);
-			const envUrl = JSON.stringify(url.pathToFileURL(path.join(import.meta.dir, "..", "src", "env.ts")).href);
-			const script = `
-				import { getForkXdgDataHome } from ${envUrl};
-				import { getAgentDbPath, getProfileCredentialDbPath } from ${dirsUrl};
-				process.stdout.write(JSON.stringify([
-					getAgentDbPath(),
-					getProfileCredentialDbPath(),
-					getForkXdgDataHome(process.env.XDG_DATA_HOME),
-				]));
-			`;
-			const env = {
-				HOME: root,
-				PI_CONFIG_DIR: config,
-				OMP_CONFIG_ROOT: undefined,
-				PI_CODING_AGENT_DIR: undefined,
-				PI_PROFILE: undefined,
-				XDG_DATA_HOME: undefined,
-			};
-			const shared = path.join(defaultData, "omp", "agent.db");
-			expect(await probe(root, script, { ...env, OMP_PROFILE: "default" })).toEqual([shared, shared, defaultData]);
-			expect(await probe(root, script, { ...env, OMP_PROFILE: "work" })).toEqual([
-				path.join(workData, "omp", "profiles", "work", "agent.db"),
-				shared,
-				null,
-			]);
-			expect(await probe(root, script, { ...env, OMP_PROFILE: "work", XDG_DATA_HOME: workData })).toEqual([
-				path.join(workData, "omp", "profiles", "work", "agent.db"),
-				path.join(workData, "omp", "agent.db"),
-				workData,
-			]);
-		},
-	);
-
 	it("honors XDG dir keys from a profile .env applied after the resolver froze", async () => {
 		if (process.platform === "win32") return;
 		const config = ".omp-env-xdg";

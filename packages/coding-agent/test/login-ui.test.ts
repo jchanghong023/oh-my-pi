@@ -2,7 +2,6 @@ import { Database } from "bun:sqlite";
 import { describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import * as vault from "@oh-my-pi/pi-ai/auth/credential-cipher";
-import { profileCredentialStore } from "@oh-my-pi/pi-ai/auth/profile-store";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { __saveDirsForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
@@ -48,7 +47,7 @@ function codeAgentItem(ui: { node(kind: "picker"): NativeNode }) {
 
 it("/login and /logout recognize a saved CodeAgent login from another window", async () => {
 	await loginFixture(async h => {
-		// Separate handles to the same database, like two profiles sharing model logins.
+		// Separate windows use separate handles to the same profile's database.
 		const peer = await AuthStorage.create(path.join(h.dir, "auth.db"));
 		try {
 			await using ui = await nativeShell(h.mode.shell);
@@ -99,24 +98,23 @@ it("/login and /logout mark an employee ID unusable when the CodeAgent gateway i
 	);
 });
 
-it("/login recovers a sealed shared login after the vault unlocks without a model request", async () => {
+it("/login recovers a sealed login after the vault unlocks without a model request", async () => {
 	await using dir = await TempDir.create("omp-login-locked-");
 	const cipher = new vault.CredentialCipher(new Uint8Array(32).fill(5));
-	const dbPath = dir.join("default.db");
+	const dbPath = dir.join("agent.db");
 	const writer = new SqliteAuthCredentialStore(new Database(dbPath), { cipher, encrypt: true });
 	try {
-		await writer.upsertAuthCredential("opencode-go", { type: "api_key", key: "shared", source: "login" });
+		await writer.upsertAuthCredential("opencode-go", { type: "api_key", key: "test-key", source: "login" });
 	} finally {
 		writer.close();
 	}
 	const loadCipher = spyOn(vault, "loadCredentialCipher").mockResolvedValue(undefined);
-	const shared = new SqliteAuthCredentialStore(new Database(dbPath));
-	const local = new SqliteAuthCredentialStore(new Database(":memory:"));
-	const profile = new AuthStorage(profileCredentialStore(local, shared));
+	const store = new SqliteAuthCredentialStore(new Database(dbPath));
+	const authStorage = new AuthStorage(store);
 	try {
-		await shared.unlock({ encrypt: "auto" });
-		await profile.credentials.reload();
-		expect(profile.credentials.has("opencode-go")).toBe(false);
+		await store.unlock({ encrypt: "auto" });
+		await authStorage.credentials.reload();
+		expect(authStorage.credentials.has("opencode-go")).toBe(false);
 		await withEnv({ OPENCODE_API_KEY: undefined }, () =>
 			loginFixture(
 				async h => {
@@ -125,15 +123,15 @@ it("/login recovers a sealed shared login after the vault unlocks without a mode
 					loadCipher.mockResolvedValue(cipher);
 					await h.mode.showOAuthSelector("login");
 					const picker = ui.node("picker").p as TspPickerProps;
-					expect(profile.credentials.has("opencode-go")).toBe(true);
+					expect(authStorage.credentials.has("opencode-go")).toBe(true);
 					expect(picker.items?.find(item => item.id === "group:OpenCode")?.detail).toMatch(/^API key · /);
 					ui.type("\x1b[27u");
 				},
-				{ session: ({ dir }) => ({ modelRegistry: new ModelRegistry(profile, path.join(dir, "models.yml")) }) },
+				{ session: ({ dir }) => ({ modelRegistry: new ModelRegistry(authStorage, path.join(dir, "models.yml")) }) },
 			),
 		);
 	} finally {
-		profile.close();
+		authStorage.close();
 		loadCipher.mockRestore();
 	}
 });

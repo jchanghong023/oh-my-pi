@@ -67,8 +67,8 @@ export default [
 		);
 		await client.close();
 	}),
-	test("命名配置档共享默认用户技能，版本优先级为项目、当前配置档、默认用户和 Codex", async (t: Context) => {
-		const name = "e2e-shared-skill";
+	test("同名技能优先级为项目、当前配置档和 Codex", async (t: Context) => {
+		const name = "e2e-priority-skill";
 		const root = t.env.OMP_CONFIG_ROOT;
 		const global = path.join(root, "agent", "skills");
 		const work = path.join(root, "profiles", "work", "agent", "skills");
@@ -82,7 +82,7 @@ export default [
 		]);
 		for (const [profile, marker, workOnly] of [
 			["work", "WORK-VERSION", true],
-			["personal", "USER-VERSION", false],
+			["personal", "CODEX-VERSION", false],
 		] as const) {
 			t.step(`检查 ${profile} 的技能命令与实际正文`);
 			const commands = await skillCommands(t, profile);
@@ -94,13 +94,14 @@ export default [
 				commands.some(command => command.name === "skill:e2e-work-only"),
 				workOnly,
 			);
-			for (const unique of ["e2e-user-only", "e2e-codex-only"]) {
-				t.check(
-					commands.some(command => command.name === `skill:${unique}`),
-					`${profile} 仍发现 ${unique}`,
-					commands,
-				);
-			}
+			t.equal(
+				commands.some(command => command.name === "skill:e2e-user-only"),
+				false,
+			);
+			t.equal(
+				commands.some(command => command.name === "skill:e2e-codex-only"),
+				true,
+			);
 			const selected = await readSkill(t, profile, name);
 			t.check(selected.includes(`# ${marker}`), `${profile} 读取 ${marker} 正文`, selected);
 		}
