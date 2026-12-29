@@ -2,6 +2,9 @@
 
 ## Fork Rules
 
+1. **强制规则：修改需求文档必须获得授权。** 新增、修改或删除 `openspec/` 中的需求文档或条款前，MUST 取得用户明确授权。用户同意改代码不等于授权修改需求文档。
+2. **强制规则：需求文档未记录的行为禁止修改。** 修改产品行为前，MUST 指出 `openspec/` 中明确规定目标行为的现行需求。需求未写明时，NEVER 新增、删除或改变行为，包括默认值、操作流程和后台处理。安全、隐私、数据保护、缺陷修复或技术优化均不例外。MUST 先由用户决定目标行为并授权补齐需求，写入需求文档后才能改代码。
+3. **强制规则：修复上游缺陷也是需求。** MUST 遵守前两条规则，先在 `upstream-bugfixes` 规格中明确修复后的预期行为，再改代码。NEVER 先修复、后补需求。
 - 本仓库是上游仓库的 Fork。以本地 `upstream` 分支为上游基准；该分支必须跟踪 `upstream/main`，远端 `upstream` 为 `https://github.com/can1357/oh-my-pi.git`。
 - CentOS 7 验收环境为 WSL2 中的 CentOS 7，源码目录固定为 `/root/oh-my-pi`。该目录的代码必须通过 Git 更新（fetch/pull/checkout），禁止从 Windows 工作树直接复制文件覆盖。
 - `OMP_OFFLINE=1` 启用公司内网模式：停用 Web Search 和主程序更新（`omp update`、`omp update --check`），Browser 与普通模式一样按配置使用，保留已启用的内网 HTTP(S) 读取。`--offline` 只覆盖本次运行的模型离线设置，不启用公司内网模式。两者可并用，不能互相替代。
