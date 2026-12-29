@@ -1,4 +1,4 @@
-import { textEvents } from "../../packages/ai/test/fixtures/openai-responses-server";
+import { endpoint, send, textEvents } from "../../packages/ai/test/fixtures/openai-responses-server";
 import { rpc } from "../helpers/rpc";
 import { type Context, test } from "../helpers/suite";
 import {
@@ -165,6 +165,88 @@ export default [
 		]);
 		t.equal((await messages(t, client)).filter(msg => msg.role === "user").map(content), [prefix, big]);
 	}),
+	test("WebSocket 连续三次增量失效后仍使用新响应标识追加", async (t: Context) => {
+		const remote = provider(t, {
+			ws: (frame, index) =>
+				frame.body.previous_response_id && index <= 6
+					? [
+							{
+								type: "error",
+								error: { code: "previous_response_not_found", message: "previous_response_id not found" },
+							},
+						]
+					: textEvents(`WS-${index}`, `resp_${index}`),
+		});
+		await configure(t, remote.url, sockets);
+		const client = await rpc(t, [...startup, ...lean, "--max-context", "200k", "--no-session"]);
+		for (const id of ["PREFIX", "SECOND", "THIRD", "FOURTH", "APPEND"]) {
+			await prompt(t, client, id, id);
+			await result(t, client, id);
+		}
+		t.equal(await replies(t, client), ["WS-1", "WS-3", "WS-5", "WS-7", "WS-8"]);
+		const delta = remote.requests.at(-1)!;
+		t.equal(delta.body.previous_response_id, "resp_7");
+		const input = JSON.stringify(delta.body.input);
+		t.check(input.includes("APPEND") && !input.includes("FOURTH"), "新响应可追加时不再重发历史", input);
+	}),
+	test("WebSocket 升级被明确拒绝后不逐轮握手，手动压缩成功立即重试并追加", async (t: Context) => {
+		const digest = provider(t, { http: (_request, index) => answer("UPGRADE-RECOVERY-DIGEST", index) });
+		let available = false;
+		const remote = endpoint(undefined, {
+			rejectUpgrade: () => (available ? undefined : new Response(null, { status: 404 })),
+		});
+		t.defer(() => remote.server.stop(true));
+		await configure(t, `${remote.server.url.origin}/v1`, sockets, digest.url);
+		const client = await rpc(t, [...startup, ...lean, "--max-context", "200k", "--session-dir", `${t.dir}/sessions`]);
+		await prompt(t, client, "goal", `GOAL ${" old".repeat(500)}`);
+		await result(t, client, "goal");
+		available = true;
+		await prompt(t, client, "next", "CONTINUE-OVER-HTTP");
+		await result(t, client, "next");
+		t.equal(remote.upgrades.length, 1);
+		t.equal(remote.httpRequests.length, 2);
+		await command(t, client, { type: "compact" });
+		for (const id of ["REBUILD", "APPEND"]) {
+			await prompt(t, client, id, id);
+			await result(t, client, id);
+		}
+		t.equal(remote.upgrades.length, 2);
+		const [rebuilt, delta] = remote.requests;
+		t.check(
+			JSON.stringify(rebuilt?.body.input).includes("UPGRADE-RECOVERY-DIGEST"),
+			"新连接携带正式摘要",
+			rebuilt?.body.input,
+		);
+		t.equal(delta?.connection, rebuilt?.connection);
+		t.equal(delta?.body.previous_response_id, "resp_1");
+		t.check(!JSON.stringify(delta?.body.input).includes("REBUILD"), "后续请求不重发历史", delta?.body.input);
+	}),
+	test("WebSocket 发送后断线自动续办，下一轮重建连接并恢复增量", async (t: Context) => {
+		const remote = endpoint((socket, _body, index) => {
+			if (index === 2) socket.close(1011, "temporary outage");
+			else send(socket, textEvents(`WS-${index}`, `resp_${index}`));
+		});
+		t.defer(() => remote.server.stop(true));
+		await configure(t, `${remote.server.url.origin}/v1`, sockets);
+		const client = await rpc(t, [...startup, ...lean, "--max-context", "200k", "--no-session"]);
+		for (const id of ["PREFIX", "INTERRUPTED", "REBUILD", "DELTA"]) {
+			await prompt(t, client, id, id);
+			await result(t, client, id);
+		}
+		t.equal(await replies(t, client), ["WS-1", "HTTP", "WS-3", "WS-4"]);
+		t.equal(remote.httpRequests.length, 1);
+		const [first, failed, rebuilt, delta] = remote.requests;
+		t.equal(failed?.body.previous_response_id, "resp_1");
+		t.check(
+			rebuilt?.connection !== first?.connection && !rebuilt?.body.previous_response_id,
+			"新连接不沿用断线前的响应标识",
+			rebuilt?.connection,
+		);
+		t.equal(delta?.connection, rebuilt?.connection);
+		t.equal(delta?.body.previous_response_id, "resp_3");
+		const input = JSON.stringify(delta?.body.input);
+		t.check(input.includes("DELTA") && !input.includes("REBUILD"), "只追加新要求", input);
+	}),
 	test("全量 WebSocket 超限切换 HTTP；发送副本缩减不解除，正式压缩才重新允许 WebSocket", async (t: Context) => {
 		const digest = provider(t, { http: (_request, index) => answer("COMPACTED-OLDEST-GOAL", index) });
 		const remote = provider(t, {
@@ -199,6 +281,20 @@ export default [
 			JSON.stringify(remote.requests.at(-1)?.body.input).includes("COMPACTED-OLDEST-GOAL"),
 			"正式摘要已进入下一次请求",
 			remote.requests.at(-1)?.body.input,
+		);
+		const rebuilt = remote.requests.at(-1)!;
+		const anchor = `resp_${remote.requests.length}`;
+		await prompt(t, client, "after-rebuild", "APPEND-AFTER-COMPACTION");
+		await result(t, client, "after-rebuild");
+		const delta = remote.requests.at(-1)!;
+		t.equal(delta.transport, "ws");
+		t.equal(delta.connection, rebuilt.connection);
+		t.equal(delta.body.previous_response_id, anchor);
+		const input = JSON.stringify(delta.body.input);
+		t.check(
+			input.includes("APPEND-AFTER-COMPACTION") && !input.includes("COMPACTED-OLDEST-GOAL"),
+			"手动压缩后不再重发摘要",
+			input,
 		);
 		await command(t, client, { type: "new_session" });
 		await prompt(t, client, "new", "NEW-SESSION-WEBSOCKET");

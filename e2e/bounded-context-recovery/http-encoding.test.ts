@@ -2,7 +2,7 @@ import * as path from "node:path";
 import { rpc } from "../helpers/rpc";
 import { type Context, test } from "../helpers/suite";
 import { fence } from "../model-providers/fixtures";
-import { configure, lean, prompt, replies, result, startup } from "./fixture";
+import { command, configure, lean, prompt, replies, result, startup } from "./fixture";
 
 const publicOrigin = "https://api.anthropic.com";
 const marker = "KEEP-ME-IN-WIRE-PROJECTION";
@@ -23,6 +23,7 @@ function anthropicReply() {
 
 const scenarios = [
 	["按 gzip 实际上传字节控制，可容纳超原文上限正文", "accept-gzip"],
+	["压缩正文需多次缩减时继续直到可发送", "reduce-gzip"],
 	["拒绝 gzip 后可重发符合预算的原文", "fallback-fits"],
 	["拒绝 gzip 后不会重发已知超限的原文", "fallback-oversize"],
 	["拒绝 gzip 后原文遇到 413，缩减时不再重发 gzip", 413],
@@ -48,7 +49,7 @@ export default scenarios.map(([title, mode]) =>
 					plainBytes: plain.length,
 					carriesInstruction: JSON.stringify(parsed.messages).includes(marker),
 				});
-				if (mode !== "accept-gzip" && encoding === "gzip") {
+				if (mode !== "accept-gzip" && mode !== "reduce-gzip" && encoding === "gzip") {
 					return Response.json(
 						{ type: "error", error: { type: "invalid_request_error", message: "Unsupported Content-Encoding" } },
 						{ status: 415 },
@@ -92,11 +93,26 @@ export default scenarios.map(([title, mode]) =>
 		const env = await fence(t, server.url.origin, { [publicOrigin]: "" });
 		const client = await rpc(
 			t,
-			["--model", model, ...startup.slice(2), ...lean, "--max-context", "200k", "--no-session"],
+			[
+				"--model",
+				model,
+				...startup.slice(2),
+				...lean,
+				"--max-context",
+				mode === "reduce-gzip" ? "480k" : "200k",
+				"--no-session",
+			],
 			{ env },
 		);
 		const symbolCount = mode === "fallback-fits" || typeof mode === "number" ? 55_000 : 125_000;
-		await prompt(t, client, "encoding", `${".".repeat(symbolCount)} ${marker}`);
+		// Incompressible ends survive repeated middle clipping. The long compressible
+		// middle keeps the upload oversized through more than eight fitting passes.
+		const edge =
+			mode === "reduce-gzip"
+				? Array.from({ length: 7000 }, (_, i) => Bun.hash(String(i)).toString(36)).join("")
+				: "";
+		const middle = ".".repeat(mode === "reduce-gzip" ? 1_500_000 : symbolCount);
+		await prompt(t, client, "encoding", `${edge}${middle}${edge} ${marker}`);
 		if (mode === "fallback-oversize") {
 			t.step("编码被拒后持续执行，直到能安全改发原文；不允许传输超过 100000 字节的请求");
 			await t.wait(
@@ -113,7 +129,7 @@ export default scenarios.map(([title, mode]) =>
 			uploads,
 		);
 		t.check(uploads.at(-1)?.carriesInstruction, "最终正文保留用户最新要求", uploads);
-		if (mode === "accept-gzip") {
+		if (mode === "accept-gzip" || mode === "reduce-gzip") {
 			t.equal(uploads.length, 1);
 			t.check(uploads[0]!.plainBytes > 100_000, "压缩前原文超过上限", uploads);
 		} else if (mode === "fallback-fits" || typeof mode === "number") {
@@ -127,6 +143,11 @@ export default scenarios.map(([title, mode]) =>
 			t.check(uploads[0]!.plainBytes > 100_000, "被拒的首个请求原文确实超限", uploads);
 			t.equal(uploads.at(-1)?.encoding, "identity");
 		}
-		t.equal(await replies(t, client), ["ENCODED-DELIVERY"]);
+		if (mode === "reduce-gzip") {
+			// The original input alone exceeds the RPC response limit for get_messages.
+			t.equal((await command(t, client, { type: "get_last_assistant_text" })).text, "ENCODED-DELIVERY");
+		} else {
+			t.equal(await replies(t, client), ["ENCODED-DELIVERY"]);
+		}
 	}),
 );

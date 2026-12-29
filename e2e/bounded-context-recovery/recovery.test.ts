@@ -25,6 +25,123 @@ const latest = "KEEP-LATEST-REQUIREMENT";
 const largeHistory = `ORDER-ORIGINAL-GOAL ${"old telemetry ".repeat(4_000)}`;
 
 export default [
+	test("连续拒绝后先保留长问题与选 A，再安排读取日志的摘要", async (t: Context) => {
+		const options = `A: publish only the inventory. B: publish all details.${" abc".repeat(320)} ${question}`;
+		const logLine = "DECISION-LOG-EVIDENCE" + " log".repeat(40);
+		await Bun.write(path.join(t.cwd, "decision.log"), `${logLine}\n`.repeat(30));
+		const remote = provider(t, {
+			http(_request, index) {
+				if (index === 1)
+					return sse(toolEvents("read", JSON.stringify({ path: "decision.log" }), "resp_log", "call_log"));
+				if (index === 2) return answer(options, index);
+				if (index <= 6) return refusal(403, "Permission denied by model provider");
+				return answer("DECISION-RECEIVED", index);
+			},
+		});
+		await configure(t, remote.url);
+		const client = await rpc(t, [
+			...startup,
+			"--no-extensions",
+			"--tools",
+			"read",
+			"--max-context",
+			"30k",
+			"--no-session",
+		]);
+		await prompt(t, client, "goal", goal);
+		await result(t, client, "goal");
+		await prompt(t, client, "decision", choice);
+		await result(t, client, "decision");
+		const input = JSON.stringify(remote.requests.at(-1)?.body.input);
+		t.check(
+			input.includes(goal) && input.includes(options) && input.includes(choice),
+			"恢复请求同时包含原始任务、完整选项及用户决定",
+			input,
+		);
+		t.check(
+			JSON.stringify(remote.requests[2]?.body.input).includes(logLine) && !input.includes(logLine),
+			"读取到的日志正文已从恢复请求中移除",
+			input.length,
+		);
+		t.equal(await replies(t, client), [options, "DECISION-RECEIVED"]);
+	}),
+	test("长指令接近最小预算时，连续重试仍保留已执行写入的配对记录", async (t: Context) => {
+		const instruction = `APPEND-ONCE ${" abc".repeat(305)} REPORT-RESULT`;
+		const remote = provider(t, {
+			http(_request, index) {
+				if (index === 1)
+					return sse(
+						toolEvents(
+							"bash",
+							JSON.stringify({ command: "printf x >> effect; cat execution.log" }),
+							"resp_write",
+							"call_write",
+						),
+					);
+				if (index <= 5) return refusal(403, "Permission denied by model provider");
+				return answer("WRITE-REPORTED", index);
+			},
+		});
+		await Bun.write(path.join(t.cwd, "execution.log"), " line".repeat(1500));
+		await configure(t, remote.url);
+		const client = await rpc(t, [
+			...startup,
+			"--no-extensions",
+			"--tools",
+			"bash",
+			"--max-context",
+			"30k",
+			"--no-session",
+		]);
+		await prompt(t, client, "write", instruction);
+		await result(t, client, "write");
+		const input = remote.requests.at(-1)!.body.input as { type: string; call_id?: string; output?: unknown }[];
+		const proof = input.find(item => item.type === "function_call_output");
+		t.check(
+			proof?.call_id &&
+				input.some(item => item.type === "function_call" && item.call_id === proof.call_id) &&
+				JSON.stringify(proof.output).includes("effect"),
+			"已完成写入的目标及配对结果仍在",
+			input,
+		);
+		const sent = JSON.stringify(input);
+		t.check(sent.includes("APPEND-ONCE") && sent.includes("REPORT-RESULT"), "保留指令首尾", sent);
+		t.equal(await Bun.file(path.join(t.cwd, "effect")).text(), "x");
+		t.equal((await messages(t, client)).filter(msg => msg.role === "user").map(content), [instruction]);
+	}),
+	test("选 A 后的长分析和继续指令不会挤掉先前问题与决定", async (t: Context) => {
+		const options = `A: inventory only. B: all details.${" abc".repeat(65)} ${question}`;
+		const report = Array.from({ length: 26 }, (_, i) => `Route ${i}: ${i * 17} requests, ${i + 2} failures.`).join(
+			" ",
+		);
+		const remote = provider(t, {
+			http(_request, index) {
+				if (index === 1) return answer(options, index);
+				if (index === 2) return answer(report, index);
+				if (index <= 6) return refusal(403, "Permission denied by model provider");
+				return answer("REPORT-A-DELIVERED", index);
+			},
+		});
+		await configure(t, remote.url);
+		const client = await rpc(t, [...startup, ...lean, "--max-context", "30k", "--no-session"]);
+		for (const [id, text] of [
+			["goal", goal],
+			["decision", choice],
+			["next", latest],
+		] as const) {
+			await prompt(t, client, id, text);
+			await result(t, client, id);
+		}
+		const original = JSON.stringify(remote.requests[2]?.body.input);
+		t.check(original.includes(report) && original.includes(latest), "提交最新指令时仍有完整分析", original);
+		const input = JSON.stringify(remote.requests.at(-1)?.body.input);
+		t.check(
+			[goal, options, choice, latest].every(text => input.includes(text)) && !input.includes(report),
+			"优先发送目标、对应问题、选择和最新指令，而非中间报告",
+			input,
+		);
+		t.equal(await replies(t, client), [options, report, "REPORT-A-DELIVERED"]);
+	}),
 	test("普通 403 超过原重试次数仍分级缩减，保留任务与问答并只交付一次", async (t: Context) => {
 		let phase: "history" | "recover" | "fail-again" = "history";
 		let recoveries = 0;

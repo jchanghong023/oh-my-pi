@@ -250,7 +250,9 @@ export function streamBoundedRequest(
 			triedSummary = true;
 			return compressMessages(session, messages, options.signal);
 		}
-		for (let attempt = 0; attempt < 8; attempt++) {
+		// Local fitting is bounded by decreasing wire bytes, not a pass count. The last
+		// reduction still needs a dispatch to measure it, especially with compressed HTTP.
+		for (;;) {
 			options.signal?.throwIfAborted();
 			const requestBudget: RequestBudget = {
 				httpOnly: source === undefined || limit.httpOnly,

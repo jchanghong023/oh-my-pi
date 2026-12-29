@@ -88,7 +88,22 @@ describe("bounded conversation transport", () => {
 			],
 		};
 		const fitted = limit.fit(model, context, {}, new Tokenizer(model), "main");
-		expect(fitted.messages.filter(m => m.role === "assistant" || m.role === "toolResult")).toEqual([call, result]);
+		const exchanges = fitted.messages.filter(m => m.role === "assistant" || m.role === "toolResult");
+		expect(exchanges).toEqual([
+			expect.objectContaining({
+				role: "assistant",
+				content: [expect.objectContaining({ type: "toolCall", id: "inspect", name: "read" })],
+			}),
+			expect.objectContaining({
+				role: "toolResult",
+				toolCallId: "inspect",
+				toolName: "read",
+				content: [{ type: "text", text: expect.stringContaining("log.txt") }],
+			}),
+			call,
+			result,
+		]);
+		expect(JSON.stringify(exchanges)).not.toContain(large);
 	});
 
 	test("keeps the latest decision and its question before older replies during recovery", () => {

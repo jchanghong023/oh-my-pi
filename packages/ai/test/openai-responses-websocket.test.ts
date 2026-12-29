@@ -464,6 +464,24 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		expect(f.requests).toHaveLength(0);
 	});
 
+	it.each([404, 405, 426, 501])("paces bounded WebSocket probes after upgrade status %s", async status => {
+		const clock = shiftClock();
+		const f = endpoint(undefined, {
+			rejectUpgrade: () => (f.upgrades.length <= 2 ? new Response(null, { status }) : undefined),
+		});
+		const run = () => f.run({ requestBudget: { httpOnly: false } });
+		expectText(await run(), "HTTP");
+		expectText(await run(), "HTTP");
+		expect(f.counts()).toEqual({ ws: 0, upgrades: 1, http: 2 });
+		clock.offset += 60_001;
+		expectText(await run(), "HTTP");
+		expectText(await run(), "HTTP");
+		expect(f.counts()).toEqual({ ws: 0, upgrades: 2, http: 4 });
+		clock.offset += 60_001;
+		expectText(await run(), "WS");
+		expect(f.counts()).toEqual({ ws: 1, upgrades: 3, http: 4 });
+	});
+
 	it("does not retry a forbidden upgrade or fall back to HTTP", async () => {
 		const f = endpoint(undefined, { rejectUpgrade: () => new Response("WebSocket unavailable", { status: 403 }) });
 		expect((await f.run()).stopReason).toBe("error");

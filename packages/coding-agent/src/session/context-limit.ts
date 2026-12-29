@@ -147,7 +147,7 @@ export class ContextLimit {
 					attribution: "agent",
 					timestamp: Date.now(),
 				} satisfies Message);
-			messages = project(messages, tokenizer, budget, notice, mode === "handoff");
+			messages = project(messages, tokenizer, budget, room - reserve, notice, mode === "handoff");
 			input = tokenizer.countMessages(messages) + messages.length * MESSAGE_FRAMING_TOKENS;
 			if (main && (level || this.#accepted)) this.#pending = { source: source.slice(), sent: messages, notice };
 		}
@@ -164,6 +164,16 @@ export function clipUserText(text: string, length: number): string {
 		? `${text.slice(0, half).toWellFormed()}\n[... omitted ...]\n${text.slice(-half).toWellFormed()}`
 		: "[... omitted ...]";
 }
+
+// Unknown tools may change external state. Only defer known lookups.
+const LOOKUP_TOOLS: Record<string, true> = {
+	read: true,
+	grep: true,
+	glob: true,
+	find: true,
+	ast_grep: true,
+	web_search: true,
+};
 
 function compactResult(call: ToolCall, result: ToolResultMessage): ToolResultMessage {
 	const first = result.content[0];
@@ -189,12 +199,14 @@ function project(
 	messages: Message[],
 	tokenizer: Tokenizer,
 	budget: number,
+	windowBudget: number,
 	notice: Message,
 	preserveLast: boolean,
 ): Message[] {
 	const kept = new Map<number, Message>();
 	const cost = (message: Message) => tokenizer.countMessage(message) + MESSAGE_FRAMING_TOKENS;
-	let remaining = budget - cost(notice);
+	const noticeCost = cost(notice);
+	let remaining = budget - noticeCost;
 	const users: number[] = [];
 	for (const [i, message] of messages.entries()) {
 		if (message === notice) continue;
@@ -205,23 +217,38 @@ function project(
 	}
 	if (remaining < MESSAGE_FRAMING_TOKENS) throw new Error(NO_CONTEXT_ROOM);
 
-	// Reserve progress before large user submissions can exhaust the budget. Upgrade
-	// these pairs to their original form only after fitting decisions and other calls.
-	const exchanges = new Map<number, number>();
-	let userReserve = 0;
-	for (const index of users) {
-		userReserve += cost(messages[index]!);
+	const first = users[0];
+	const latest = users.at(-1);
+	const goalCost = first === undefined ? 0 : cost(messages[first]!);
+	const endpoints = goalCost + (latest === undefined || latest === first ? 0 : cost(messages[latest]!));
+	const noticeHeadroom = Math.min(noticeCost, windowBudget - budget);
+
+	// A later report and "continue" need not be the decision. Prefer the most
+	// recent explicit question and its answer, leaving ordinary replies for later.
+	let decision: { index: number; cost: number } | undefined;
+	for (let n = users.length - 1; n > 0; n--) {
+		const index = users[n]!;
 		const question = messages[index - 1];
-		if (question?.role === "assistant" && !question.content.some(part => part.type === "toolCall"))
-			userReserve += cost(question);
-		if (userReserve >= remaining / 2) {
-			userReserve = Math.floor(remaining / 2);
-			break;
-		}
+		if (
+			question?.role !== "assistant" ||
+			question.content.some(part => part.type === "toolCall") ||
+			!question.content.some(part => part.type === "text" && /？|\?(?:\s|$)/u.test(part.text))
+		)
+			continue;
+		const pairCost = cost(question) + (index === latest ? 0 : cost(messages[index]!));
+		if (endpoints + pairCost > remaining + noticeHeadroom) continue;
+		decision = { index, cost: pairCost };
+		break;
 	}
-	for (let i = messages.length - 2; i >= 0; i--) {
+
+	// A long instruction must not crowd out evidence that it already ran. Short
+	// instructions leave the rest available for complete action pairs.
+	const userReserve = Math.min(endpoints + (decision?.cost ?? 0), Math.floor(remaining / 2));
+	const exchanges = new Map<number, number>();
+	const lookups: number[] = [];
+	function keepExchange(i: number, reserve: number): void {
 		const message = messages[i]!;
-		if (message.role !== "assistant" || messages[i + 1]!.role !== "toolResult") continue;
+		if (message.role !== "assistant") return;
 		const calls = message.content.filter(part => part.type === "toolCall");
 		const pending = new Map(calls.map(call => [call.id, call]));
 		const compact: Message[] = [{ ...message, content: calls.map(collapsedToolCall), providerPayload: undefined }];
@@ -236,23 +263,38 @@ function project(
 			originalCost += cost(result);
 		}
 		if (pending.size || compact.length !== calls.length + 1 || messages[i + compact.length]?.role === "toolResult")
-			continue;
+			return;
 		const compactCost = compact.reduce((sum, item) => sum + cost(item), 0);
 		const minimum = Math.min(originalCost, compactCost);
-		if (minimum > remaining - userReserve) continue;
+		if (minimum > remaining - reserve) return;
 		for (let j = 0; j < compact.length; j++)
 			kept.set(i + j, originalCost <= compactCost ? messages[i + j]! : compact[j]!);
 		remaining -= minimum;
 		exchanges.set(i, originalCost - minimum);
 	}
 
+	for (let i = messages.length - 2; i >= 0; i--) {
+		const message = messages[i]!;
+		if (message.role !== "assistant" || messages[i + 1]!.role !== "toolResult") continue;
+		if (message.content.every(part => part.type !== "toolCall" || LOOKUP_TOOLS[part.name] === true)) lookups.push(i);
+		else keepExchange(i, userReserve);
+	}
+
+	// Only the recovery notice may spill beyond the soft history target.
+	if (decision && endpoints + decision.cost <= remaining + noticeHeadroom) {
+		const { index } = decision;
+		kept.set(index - 1, messages[index - 1]!);
+		if (index !== latest) kept.set(index, messages[index]!);
+		remaining = Math.max(endpoints, remaining - decision.cost);
+	}
+	const endpointsFit = endpoints <= remaining;
 	// Give both ends a share even when the most recent submission alone is enormous.
-	const first = users[0];
 	for (let n = users.length - 1; n >= 0; n--) {
 		const index = users[n]!;
+		if (kept.has(index)) continue;
 		const message = messages[index]!;
 		if (message.role !== "user") continue;
-		const reserved = n > 0 ? Math.min(cost(messages[first!]!), Math.floor(remaining / 2)) : 0;
+		const reserved = n === 0 ? 0 : endpointsFit ? goalCost : Math.min(goalCost, Math.floor(remaining / 2));
 		const room = remaining - reserved;
 		let fitted = message;
 		if (cost(message) > room) {
@@ -278,13 +320,19 @@ function project(
 	for (let n = users.length - 1; n >= 0; n--) {
 		const index = users[n]!;
 		const question = messages[index - 1];
-		if (!kept.has(index) || question?.role !== "assistant" || question.content.some(part => part.type === "toolCall"))
+		if (
+			!kept.has(index) ||
+			kept.has(index - 1) ||
+			question?.role !== "assistant" ||
+			question.content.some(part => part.type === "toolCall")
+		)
 			continue;
 		if (cost(question) <= remaining) {
 			kept.set(index - 1, question);
 			remaining -= cost(question);
 		}
 	}
+	for (const index of lookups) keepExchange(index, 0);
 	for (const [index, extra] of exchanges) {
 		if (!extra || extra > remaining) continue;
 		kept.set(index, messages[index]!);

@@ -872,7 +872,11 @@ const streamOpenAIResponsesOnce = (
 			if (attemptContext.mode === "websocket") {
 				const endpoint = new URL(requestUrl);
 				const scope = transportScope ?? { url: endpoint.href, modelId: model.id, sessionId: undefined };
-				if (transportSessions?.isSseOnly(scope)) {
+				const useHttp =
+					requestBudget && !isSameSessionFork
+						? transportSessions?.consumeSseFallback(scope)
+						: transportSessions?.isSseOnly(scope);
+				if (useHttp) {
 					attemptContext.mode = "sse";
 				} else {
 					transportSessions ??= new OpenAIResponsesTransportSessions();
@@ -1000,7 +1004,8 @@ const streamOpenAIResponsesOnce = (
 					requestBudget,
 					supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
 					onSseEvent: onSseEvent ? event => onSseEvent(event, model) : undefined,
-					onChainResult: accepted => lease.recordChainResult(accepted),
+					// A successful full replay establishes a new anchor even after repeated stale IDs.
+					onChainResult: requestBudget ? undefined : accepted => lease.recordChainResult(accepted),
 					onSend: input => {
 						sentInput = input;
 					},
@@ -1053,9 +1058,8 @@ const streamOpenAIResponsesOnce = (
 							}
 							throw error;
 						}
-						// A definite upgrade rejection proves the endpoint lacks WS; only repeated network failures stick.
-						if (upgrade?.status !== undefined) webSocketLease.markSseOnly();
-						else webSocketLease.recordConnectFailure();
+						if (upgrade?.status !== undefined) webSocketLease.markSseOnly(!!requestBudget);
+						else if (!requestBudget) webSocketLease.recordConnectFailure();
 					}
 					await selectSse();
 				}
@@ -2526,8 +2530,8 @@ export async function openOpenAIResponsesCompactionEventStream(
 				}
 				throw error;
 			}
-			if (upgrade?.status !== undefined) lease.markSseOnly();
-			else lease.recordConnectFailure();
+			if (upgrade?.status !== undefined) lease.markSseOnly(!!options.requestBudget);
+			else if (!options.requestBudget) lease.recordConnectFailure();
 			return undefined;
 		} finally {
 			lease.release();
@@ -2541,9 +2545,9 @@ export async function openOpenAIResponsesCompactionEventStream(
 			}
 		} catch (error) {
 			if (isPostSendTransportFailure(error) && !options.signal?.aborted) {
-				lease.markSseOnly();
+				if (!options.requestBudget) lease.markSseOnly();
 			} else if (options.signal?.aborted && !options.callerSignal?.aborted) {
-				lease.markSseOnly();
+				if (!options.requestBudget) lease.markSseOnly();
 				throw new ResponsesWebSocketTransportError(
 					"timeout",
 					"stream",

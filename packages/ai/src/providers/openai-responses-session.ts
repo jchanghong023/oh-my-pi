@@ -25,6 +25,7 @@ const BOUNDED_HEARTBEAT = { intervalMs: 10_000, pongTimeoutMs: 20_000, trackUpgr
 const STALE_ANCHOR_LIMIT = 3;
 /** Consecutive pre-send network failures before a logical session sticks to HTTP/SSE. */
 const CONNECT_FAILURE_LIMIT = 2;
+const UPGRADE_PROBE_INTERVAL_MS = 60_000;
 
 export interface ResponsesTransportScope {
 	url: string;
@@ -243,6 +244,7 @@ interface SessionConnection {
 interface TransportSession {
 	sessionId: string;
 	sseOnly: boolean;
+	retryUpgradeAt?: number;
 	/** Last transport encoding observed on the main cursor for this lineage scope. */
 	activeTransport?: OpenAIWireTransport;
 	/** Frozen cache-defining root recorded by the last main turn on this lineage scope. */
@@ -259,7 +261,7 @@ export interface StandardResponsesWebSocketLease {
 	/** Whether repeated anchor rejections disabled continuation for this logical session. */
 	readonly chainDisabled: boolean;
 	/** Mark only the logical entry this lease acquired, never a replacement created after releaseSession/close. */
-	markSseOnly(): void;
+	markSseOnly(reprobe?: boolean): void;
 	/** Record the transport encoding (and optional frozen root) on this lease's logical entry without resurrecting released entries. */
 	recordActiveTransport(transport: OpenAIWireTransport, liveRoot?: Readonly<Record<string, unknown>>): void;
 	/** Count a pre-send network failure; returns true once consecutive failures made SSE sticky. */
@@ -281,6 +283,18 @@ export class OpenAIResponsesTransportSessions {
 	isSseOnly(scope: ResponsesTransportScope): boolean {
 		const key = this.#key(scope);
 		return key !== undefined && this.#sessions.get(key)?.sseOnly === true;
+	}
+
+	/** Post-send failures skip one turn; an explicit upgrade refusal waits for the probe interval. */
+	consumeSseFallback(scope: ResponsesTransportScope): boolean {
+		const key = this.#key(scope);
+		const entry = key ? this.#sessions.get(key) : undefined;
+		if (!entry?.sseOnly) return false;
+		const retryAt = entry.retryUpgradeAt;
+		if (retryAt !== undefined && Date.now() < retryAt) return true;
+		entry.retryUpgradeAt = undefined;
+		entry.sseOnly = false;
+		return retryAt === undefined;
 	}
 
 	/** Return the transport encoding last used by the main cursor on this lineage scope, if recorded. */
@@ -400,9 +414,10 @@ export class OpenAIResponsesTransportSessions {
 		let released = false;
 		const current = (): TransportSession | undefined =>
 			key && entry && this.#sessions.get(key) === entry ? entry : undefined;
-		const markSseOnly = (): void => {
+		const markSseOnly = (reprobe = false): void => {
 			const owned = current();
 			if (!owned) return;
+			if (reprobe) owned.retryUpgradeAt = Date.now() + UPGRADE_PROBE_INTERVAL_MS;
 			owned.sseOnly = true;
 			owned.activeTransport = "sse";
 			const idle = owned.connection;

@@ -4179,7 +4179,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			resetAdvisorRuntimes: (reason, options) => this.#advisors.resetAllRuntimes(reason, options),
 			rebaseAdvisorPrefix: reason => this.#advisors.rebaseDeliveredPrefixes(reason),
 			rebaseAfterCompaction: committed => {
-				if (committed) this.#recovery.limit?.clearHistory(true);
+				if (committed && this.#recovery.limit) {
+					this.#recovery.limit.clearHistory(true);
+					// A rewritten transcript needs a new anchor; do not carry an upgrade refusal across it.
+					const model = this.model;
+					if (model?.api === "openai-responses") {
+						this.#providerSessionState
+							.get(`openai-responses:${model.provider}`)
+							?.releaseSession?.(this.sessionId);
+					}
+				}
 				this.#stats.rebaseAfterCompaction();
 				// The history the head's cache covered is gone: fold held drift into the head now.
 				this.forceHeadFold().catch(error => {
