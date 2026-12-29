@@ -45,7 +45,7 @@ function join(...values: Array<string | undefined>): string {
 /** Keep a batch representative short enough that its count remains useful. */
 function short(value: string | undefined): string | undefined {
 	if (!value) return undefined;
-	return truncateToWidth(comparable(value), TRUNCATE_LENGTHS.LONG);
+	return truncateToWidth(cleanLine(value), TRUNCATE_LENGTHS.LONG);
 }
 
 function stringList(value: unknown, kind: string): string | undefined {
@@ -74,18 +74,12 @@ function taskTarget(fields: Fields): string | undefined {
 }
 
 function astEditTarget(fields: Fields): string {
-	const paths = stringList(fields.paths, "paths");
-	let ops: string | undefined;
-	if (Array.isArray(fields.ops) && fields.ops.length) {
-		for (const item of fields.ops) {
-			const pattern = short(text(asRecord(item)?.pat));
-			if (pattern) {
-				ops = `${pattern} (${fields.ops.length} ops)`;
-				break;
-			}
-		}
+	if (!Array.isArray(fields.ops)) return "";
+	for (const item of fields.ops) {
+		const pattern = short(text(asRecord(item)?.pat));
+		if (pattern) return `${pattern} (${fields.ops.length} ops)`;
 	}
-	return join(paths, ops);
+	return "";
 }
 
 function questionTarget(value: unknown): string | undefined {
@@ -151,7 +145,7 @@ function fallback(name: string, fields: Fields): string {
 	}
 }
 
-function comparable(value: string): string {
+export function cleanLine(value: string): string {
 	return replaceTabs(sanitizeText(stripEscapes(value))).replace(/[\r\n]+/g, " ");
 }
 
@@ -252,7 +246,7 @@ export function summarizeCompactTool(name: string, args: unknown, intent?: unkno
 	const path = paths?.[0] ?? edit?.path;
 	if (path) {
 		const targetIntent =
-			description && comparable(description).trim() !== comparable(path).trim() ? description : undefined;
+			description && cleanLine(description).trim() !== cleanLine(path).trim() ? description : undefined;
 		const count = paths?.length ?? edit?.count ?? 0;
 		const countSuffix = count > 1 ? ` (${count} ${name === "ast_edit" ? "paths" : "files"})` : "";
 		return {
@@ -268,6 +262,6 @@ export function summarizeCompactTool(name: string, args: unknown, intent?: unkno
 	}
 	const command = firstText(fields.command, name === "eval" ? fields.code : undefined);
 	if (command)
-		return { detail: description && comparable(description) !== comparable(command) ? description : "", command };
+		return { detail: description && cleanLine(description) !== cleanLine(command) ? description : "", command };
 	return { detail: description ?? fallback(name, fields) };
 }

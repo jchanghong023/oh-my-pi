@@ -1,7 +1,6 @@
 import { localModel } from "../bundled-workflows/model-fixture";
 import { type Context, test } from "../helpers/suite";
-import { terminal } from "../helpers/terminal";
-import { submit } from "./terminal-input";
+import { submit, terminal } from "../helpers/terminal";
 
 export default (["进入", "退出"] as const).map(transition =>
 	test(

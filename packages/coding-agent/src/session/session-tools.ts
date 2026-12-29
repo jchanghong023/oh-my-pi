@@ -1608,15 +1608,16 @@ export class SessionTools {
 				}
 			}
 			if (restoringDocumentTools) {
-				if (this.#shouldEnableThinkTool() && (await this.#ensureThinkTool())) enabled.add("think");
+				if (this.#shouldEnableThinkTool() && (await this.#ensureGatedTool("think"))) enabled.add("think");
 				else enabled.delete("think");
 				// A model switch inside the mode deferred video_read: `#setGatedToolActive`
 				// does nothing while document tools are installed. Reconcile against the
 				// live model here so the restored roster cannot advertise native video
 				// reads the provider will not send, nor omit one it will. A restricted
 				// session has no tool factory, so it cannot gain a tool it never had.
-				if (supportsVideoRead(this.#host.model()) && (await this.#ensureVideoReadTool())) enabled.add("video_read");
-				else enabled.delete("video_read");
+				if (supportsVideoRead(this.#host.model()) && (await this.#ensureGatedTool("video_read"))) {
+					enabled.add("video_read");
+				} else enabled.delete("video_read");
 			}
 			nextToolNames = [...enabled];
 		}
@@ -3366,20 +3367,10 @@ export class SessionTools {
 		return cfgExternalThinking.get(this.#host.settings) && supportsExternalThinking(this.#host.model());
 	}
 
-	async #ensureThinkTool(): Promise<boolean> {
-		if (this.#toolRegistry.has("think")) return true;
-		const tool = await this.#createThinkTool?.();
-		if (tool?.name !== "think") return false;
-		const wrapped = this.#wrapRuntimeTool(tool);
-		this.#toolRegistry.set(wrapped.name, wrapped);
-		this.#builtInToolNames.add(wrapped.name);
-		return true;
-	}
-
-	async #ensureVideoReadTool(): Promise<boolean> {
-		if (this.#toolRegistry.has("video_read")) return true;
-		const tool = await this.#createVideoReadTool?.();
-		if (tool?.name !== "video_read") return false;
+	async #ensureGatedTool(name: "think" | "video_read"): Promise<boolean> {
+		if (this.#toolRegistry.has(name)) return true;
+		const tool = name === "think" ? await this.#createThinkTool?.() : await this.#createVideoReadTool?.();
+		if (tool?.name !== name) return false;
 		const wrapped = this.#wrapRuntimeTool(tool);
 		this.#toolRegistry.set(wrapped.name, wrapped);
 		this.#builtInToolNames.add(wrapped.name);

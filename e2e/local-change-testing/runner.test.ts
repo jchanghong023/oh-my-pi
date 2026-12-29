@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import * as nodePath from "node:path";
 import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth/sqlite-credential-store";
 import { Database } from "bun:sqlite";
-import { type Context, test } from "../helpers/suite";
+import { type Context, processAlive, test } from "../helpers/suite";
 
 const support = String.raw`
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -168,16 +168,6 @@ interface CaseResources {
 	pid: number;
 }
 
-function alive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
-		throw error;
-	}
-}
-
 async function lifecycleFixture(t: Context) {
 	const root = await fixture(t);
 	await spec(root, "lifecycle");
@@ -268,7 +258,7 @@ async function assertClean(t: Context, root: string, outcome: string, result: Re
 		);
 		t.check(!exists, "用例项目和配置根均已删除", dir);
 	}
-	t.check(!alive(pid), "用例进程已退出", pid);
+	t.check(!processAlive(pid), "用例进程已退出", pid);
 	const endpoint = `http://127.0.0.1:${port}`;
 	const listening = await fetch(endpoint, { signal: t.signal }).then(
 		() => true,

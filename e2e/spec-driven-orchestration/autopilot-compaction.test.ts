@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as nodePath from "node:path";
-import { terminal } from "../helpers/terminal";
+import { submit, terminal } from "../helpers/terminal";
 import { type Context, test } from "../helpers/suite";
 import { type Chat, provider, reply, text } from "../fast-exploration/provider";
 
@@ -39,19 +39,15 @@ export default ["goal", "goal-autopilot"].map(command =>
 			cols: 140,
 		});
 		await ui.wait(/⬢ fixture/);
-		async function submit(input: string) {
-			await ui.type(input);
-			await ui.keys("enter");
-		}
-		await submit(`/${command} ${prior}`);
+		await submit(ui, `/${command} ${prior}`);
 		await ui.wait("COMPACT-SEED-REPLIED-1");
 		for (let index = 2; index <= 3; index++) {
-			await submit(`Fixture context sample ${index}: ${"nearby detail ".repeat(40)}`);
+			await submit(ui, `Fixture context sample ${index}: ${"nearby detail ".repeat(40)}`);
 			await ui.wait(`COMPACT-SEED-REPLIED-${index}`);
 		}
-		await submit("/compact soft");
+		await submit(ui, "/compact soft");
 		await t.wait(() => summary, "正在真实发起 Soft 压缩模型请求");
-		await submit(`/${command} set ${following}`);
+		await submit(ui, `/${command} set ${following}`);
 		await ui.wait(following);
 		await ui.type(draft);
 		await ui.wait(draft);

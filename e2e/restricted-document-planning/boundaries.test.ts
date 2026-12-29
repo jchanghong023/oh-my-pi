@@ -2,8 +2,7 @@ import * as fs from "node:fs/promises";
 import * as nodePath from "node:path";
 import { localModel, tool, type LocalModel, type Reply } from "../bundled-workflows/model-fixture";
 import { test, type Context } from "../helpers/suite";
-import { terminal } from "../helpers/terminal";
-import { submit, type TerminalInput } from "./terminal-input";
+import { submit, terminal, type TerminalInput } from "../helpers/terminal";
 
 interface VisibleTerminal extends TerminalInput {
 	wait(text: string | RegExp): Promise<string>;

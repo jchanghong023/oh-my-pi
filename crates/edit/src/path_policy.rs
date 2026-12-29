@@ -323,13 +323,7 @@ impl PathPolicy {
 						&& absolute
 							.parent()
 							.and_then(Path::file_name)
-							.is_some_and(|authored| {
-								authored == ir
-									|| (cfg!(windows)
-										&& authored
-											.as_encoded_bytes()
-											.eq_ignore_ascii_case(ir.as_encoded_bytes()))
-							})
+							.is_some_and(|authored| fixed_name_eq(authored, ir))
 				},
 				(DocumentMode::Solution, Some(Component::Normal(name)), None, None) => {
 					fixed_name_eq(name, "sr-dependencies.json")
@@ -667,26 +661,21 @@ fn strip_physical_prefix<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
 	}
 	let mut remaining = path.components();
 	for expected in root.components() {
-		let actual = remaining.next()?;
-		if !actual
-			.as_os_str()
-			.as_encoded_bytes()
-			.eq_ignore_ascii_case(expected.as_os_str().as_encoded_bytes())
-		{
+		if !fixed_name_eq(remaining.next()?.as_os_str(), expected.as_os_str()) {
 			return None;
 		}
 	}
 	Some(remaining.as_path())
 }
 
-/// Fixed document filename check. Windows filesystems are case-insensitive
-/// (and the TS plan-mode guard compares case-insensitively there), so the
-/// fixed names match ASCII-case-insensitively on Windows; Unix stays exact.
-fn fixed_name_eq(name: &OsStr, fixed: &str) -> bool {
+/// Match document path components without requiring UTF-8 directory names.
+/// Windows folds ASCII case; Unix stays exact.
+fn fixed_name_eq(name: &OsStr, fixed: impl AsRef<OsStr>) -> bool {
+	let fixed = fixed.as_ref();
 	if cfg!(windows) {
 		name
-			.to_str()
-			.is_some_and(|name| name.eq_ignore_ascii_case(fixed))
+			.as_encoded_bytes()
+			.eq_ignore_ascii_case(fixed.as_encoded_bytes())
 	} else {
 		name == fixed
 	}

@@ -45,6 +45,16 @@ export interface TestCase extends CaseOptions {
 	body: (t: Context) => Promise<void> | void;
 }
 
+export function processAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+		throw error;
+	}
+}
+
 // Importing a file only declares cases. Nothing is launched by general test discovery.
 export function test(name: string, body: TestCase["body"], options: CaseOptions = {}): TestCase {
 	return { name, body, ...options };

@@ -18,9 +18,6 @@ const ARCHIVE_ASSET = path.join(packageRoot, "src/spec-driven/bundled-workflows.
 /** OS metadata that is never part of a checked-in workflow tree. */
 const SKIPPED_NAMES = new Set([".DS_Store", "Thumbs.db"]);
 
-/** Bun.build gzip level: paid once per binary or bundle build, smaller on every run. */
-const GZIP_LEVEL = 9;
-
 let generated: Promise<Record<string, string | Uint8Array>> | undefined;
 
 /**
@@ -50,7 +47,7 @@ async function generate(): Promise<Record<string, string | Uint8Array>> {
 
 	const sorted: Record<string, Uint8Array> = {};
 	for (const relative of Array.from(files.keys()).sort()) sorted[relative] = files.get(relative)!;
-	const archive = await new Bun.Archive(sorted, { compress: "gzip", level: GZIP_LEVEL }).bytes();
+	const archive = await new Bun.Archive(sorted, { compress: "gzip", level: 9 }).bytes();
 	const digest = bundledWorkflowArchiveDigest(archive);
 	return {
 		[ARCHIVE_ASSET]: archive,
@@ -65,10 +62,7 @@ async function generate(): Promise<Record<string, string | Uint8Array>> {
 }
 
 async function collectDirectory(source: string, relative: string, files: Map<string, Uint8Array>): Promise<void> {
-	const entries = (await fs.readdir(source, { withFileTypes: true })).sort((left, right) =>
-		left.name < right.name ? -1 : left.name > right.name ? 1 : 0,
-	);
-	for (const entry of entries) {
+	for (const entry of await fs.readdir(source, { withFileTypes: true })) {
 		if (SKIPPED_NAMES.has(entry.name)) continue;
 		const child = path.join(source, entry.name);
 		const member = `${relative}/${entry.name}`;

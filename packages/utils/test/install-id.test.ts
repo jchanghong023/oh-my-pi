@@ -5,7 +5,6 @@ import * as path from "node:path";
 import {
 	__resetInstallIdCacheForTests,
 	__saveDirsForTests,
-	getAgentDir,
 	getConfigRootDir,
 	getInstallId,
 	setAgentDir,
@@ -18,7 +17,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 describe("getInstallId", () => {
 	let tempRoot = "";
-	let restoreDirs: () => void = () => {};
+	let restoreDirs: () => void;
 	let restoreEnv: () => void;
 
 	beforeEach(async () => {

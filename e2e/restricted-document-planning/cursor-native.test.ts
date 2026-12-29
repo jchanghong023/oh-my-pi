@@ -17,8 +17,7 @@ import {
 import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { cursorConnectFrame, cursorTextFrame, cursorTurnEndedFrame } from "../../packages/ai/test/helpers/uai7";
 import { type Context, test } from "../helpers/suite";
-import { terminal } from "../helpers/terminal";
-import { submit } from "./terminal-input";
+import { submit, terminal } from "../helpers/terminal";
 
 const uri = "fixture://published/rule-3";
 const outside = "protected.txt";

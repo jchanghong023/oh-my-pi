@@ -1,13 +1,8 @@
 import * as path from "node:path";
 import { test, type Context } from "../helpers/suite";
-import { terminal } from "../helpers/terminal";
+import { submit, terminal } from "../helpers/terminal";
 import { launchTern } from "../helpers/tern";
 import { saveModels } from "./fixture";
-
-interface KeyInput {
-	keys(key: string): Promise<void>;
-	type(text: string): Promise<void>;
-}
 
 type Call = { name: string; args: Record<string, unknown> };
 type Block =
@@ -19,11 +14,6 @@ const MODEL = "compact-fixture";
 const START = Date.UTC(2026, 0, 1, 9);
 const TITLE = /[╭┌][^\n]*紧凑/;
 const END = /[╰└]─+[╯┘]/;
-
-async function submit(ui: KeyInput, text: string): Promise<void> {
-	await ui.type(text);
-	await ui.keys("enter");
-}
 
 function has(t: Context, screen: string, ...markers: string[]): void {
 	for (const marker of markers) t.check(screen.includes(marker), `画面包含 ${marker}`, screen);

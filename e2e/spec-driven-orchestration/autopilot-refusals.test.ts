@@ -1,4 +1,4 @@
-import { terminal } from "../helpers/terminal";
+import { submit, terminal } from "../helpers/terminal";
 import { type Context, test } from "../helpers/suite";
 import { type Chat, provider, reply, text } from "../fast-exploration/provider";
 
@@ -17,24 +17,20 @@ export default [false, true].map(plan =>
 			);
 			const ui = await terminal(t, fixture.args, { env: fixture.env, rows: 48 });
 			await ui.wait(/⬢ fixture/);
-			async function submit(command: string) {
-				await ui.type(command);
-				await ui.keys("enter");
-			}
 			if (plan) {
-				await submit("/plan");
+				await submit(ui, "/plan");
 				await ui.wait("Plan mode enabled.");
 			}
 			const refusal = plan ? "Exit plan mode first." : "Goal mode is disabled.";
 			for (const command of ["/goal", "/goal-autopilot"]) {
-				await submit(`${command} Reject this isolated objective`);
+				await submit(ui, `${command} Reject this isolated objective`);
 				await ui.wait(refusal);
 			}
 			if (plan) {
-				await submit("/plan");
+				await submit(ui, "/plan");
 				await ui.wait("Plan mode disabled.");
 			}
-			await submit("Probe after both refusals");
+			await submit(ui, "Probe after both refusals");
 			await ui.wait("REFUSAL-FIXTURE-READY");
 			const users = input.flatMap(chat => chat.messages.filter(message => message.role === "user").map(text));
 			t.check(

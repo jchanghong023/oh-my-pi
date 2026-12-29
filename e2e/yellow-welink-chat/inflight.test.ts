@@ -1,25 +1,16 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type Context, test } from "../helpers/suite";
-import { terminal } from "../helpers/terminal";
+import { type Terminal, terminal } from "../helpers/terminal";
 import { client, fileList, yellowGroup } from "../yellow-welink/client";
-import { model, textOf } from "./model";
+import { enter, model, textOf } from "./model";
 
 const onePixel = Buffer.from(
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR42mNgAAIAAAUAAe2Q70AAAAAASUVORK5CYII=",
 	"base64",
 );
-interface Editor {
-	paste(text: string): Promise<void>;
-	keys(key: string): Promise<void>;
-	wait(text: string, ms?: number): Promise<string>;
-}
-async function enter(ui: Editor, text: string) {
-	await ui.paste(text);
-	await ui.wait(text, 6000);
-	await ui.keys("enter");
-}
-async function exitStatus(ui: Editor) {
+
+async function exitStatus(ui: Terminal) {
 	try {
 		await ui.wait("屏幕不会显示的退出哨兵", 6000);
 	} catch (error) {

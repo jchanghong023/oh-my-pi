@@ -1,5 +1,5 @@
 import * as nodePath from "node:path";
-import { terminal } from "../helpers/terminal";
+import { submit, terminal } from "../helpers/terminal";
 import { type Context, test } from "../helpers/suite";
 import { call, type Chat, provider, reply, text, tools } from "../fast-exploration/provider";
 
@@ -28,15 +28,11 @@ export default ["goal", "goal-autopilot"].map(command =>
 		);
 		const ui = await terminal(t, fixture.args, { env: fixture.env, cols: 135, rows: 52 });
 		await ui.wait(/⬢ fixture/);
-		async function submit(input: string) {
-			await ui.type(input);
-			await ui.keys("enter");
-		}
-		await submit(`/${command} ${initial}`);
+		await submit(ui, `/${command} ${initial}`);
 		await running.promise;
-		await submit(`/${command} set ${replacement}`);
+		await submit(ui, `/${command} set ${replacement}`);
 		await ui.wait(replacement);
-		await submit(supplemental);
+		await submit(ui, supplemental);
 		await ui.wait(supplemental);
 		t.equal(requests.length, 1);
 		release.resolve();
@@ -66,7 +62,7 @@ export default ["goal", "goal-autopilot"].map(command =>
 			follow.messages.slice(-4),
 		);
 		t.equal(tools(follow).includes("ask"), command === "goal");
-		await submit(`/${command} show`);
+		await submit(ui, `/${command} show`);
 		await ui.wait(`Objective: ${replacement}`);
 	}),
 );

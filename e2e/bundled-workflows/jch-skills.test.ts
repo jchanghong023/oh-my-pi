@@ -1,8 +1,7 @@
 import * as path from "node:path";
 import { rpc } from "../helpers/rpc";
 import { type Context, test } from "../helpers/suite";
-import { terminal } from "../helpers/terminal";
-import { submit } from "../restricted-document-planning/terminal-input";
+import { submit, terminal } from "../helpers/terminal";
 import { localModel, tool } from "./model-fixture";
 import { messageText, prompt } from "./openspec.test";
 

@@ -358,10 +358,12 @@ resolve_release_source() {
     CNB_RELEASES="https://$CNB_HOST/$install_repo/-/releases"
 }
 
-# Detect sessions using the installed Linux binary before replacing its
-# directory entry. Running sessions keep using the previous inode; only warn.
-find_running_omp() {
-    OMP_PROCESS_DETECTION_AVAILABLE=false
+# Running sessions keep using the previous inode; warn without waiting or killing.
+warn_running_omp() {
+    if [ ! -d /proc ]; then
+        printf '%s\n' 'Cannot check for running omp sessions because /proc is unavailable; continuing installation.' >&2
+        return 0
+    fi
     PIDS=""
     # Resolve the install target's real path so a symlinked $INSTALL_DIR (e.g.
     # $HOME/.local) still matches the canonical /proc/<pid>/exe of a running
@@ -380,27 +382,23 @@ find_running_omp() {
         INSTALL_OMP="${INSTALL_DIR}/omp"
     fi
 
-    if [ -d /proc ]; then
-        OMP_PROCESS_DETECTION_AVAILABLE=true
-        for EXE in /proc/[0-9]*/exe; do
-            [ -r "$EXE" ] || continue
-            EXE_PATH="$(readlink -f "$EXE" 2>/dev/null)" || EXE_PATH="$(readlink "$EXE" 2>/dev/null)" || continue
-            # A binary replaced by a previous install resolves to
-            # "/path/omp (deleted)" for the process still holding the old inode.
-            case "$EXE_PATH" in
-                *" (deleted)") EXE_PATH="${EXE_PATH% (deleted)}" ;;
-            esac
-            [ "$EXE_PATH" = "$INSTALL_OMP" ] || continue
-            PID="${EXE#/proc/}"
-            PIDS="$PIDS ${PID%/exe}"
-        done
-    fi
+    for EXE in /proc/[0-9]*/exe; do
+        [ -r "$EXE" ] || continue
+        EXE_PATH="$(readlink -f "$EXE" 2>/dev/null)" || EXE_PATH="$(readlink "$EXE" 2>/dev/null)" || continue
+        # A previous install can leave a process holding the deleted inode.
+        [ "${EXE_PATH% (deleted)}" = "$INSTALL_OMP" ] || continue
+        PID="${EXE#/proc/}"
+        PIDS="$PIDS ${PID%/exe}"
+    done
+    [ -n "$PIDS" ] || return 0
+    printf '%s\n' "Running omp sessions at ${INSTALL_OMP} (PIDs:${PIDS})." "They will keep running the previous version until restarted; restart them to use the newly installed version. Installation continues without closing them." >&2
+    return 0
 }
 
-confirm_install_action() {
+confirm_install_retry() {
     [ -t 0 ] || return 1
     while :; do
-        printf '%s [y/n] ' "$1" >&2
+        printf '%s [y/n] ' 'Resolve the issue and retry installation?' >&2
         read -r answer || return 1
         case "$answer" in
             [yY]|[yY][eE][sS]) return 0 ;;
@@ -408,24 +406,6 @@ confirm_install_action() {
             *) printf '%s\n' 'Enter y to confirm; n or an empty line declines. Ctrl+C cancels installation.' >&2 ;;
         esac
     done
-}
-
-confirm_install_retry() {
-    confirm_install_action 'Resolve the issue and retry installation?'
-}
-
-# Replacing via mv does not disturb running processes: they keep the old
-# inode and continue on the previous version until restarted. Never kill or
-# wait for them; only warn so the user knows to restart to pick up the update.
-warn_running_omp() {
-    find_running_omp
-    if [ "$OMP_PROCESS_DETECTION_AVAILABLE" != true ]; then
-        printf '%s\n' 'Cannot check for running omp sessions because /proc is unavailable; continuing installation.' >&2
-        return 0
-    fi
-    [ -n "$PIDS" ] || return 0
-    printf '%s\n' "Running omp sessions at ${INSTALL_OMP} (PIDs:${PIDS})." "They will keep running the previous version until restarted; restart them to use the newly installed version. Installation continues without closing them." >&2
-    return 0
 }
 
 retry_install_step() {

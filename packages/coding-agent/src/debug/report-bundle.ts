@@ -336,16 +336,18 @@ class RecentLogLines {
 		if (record.time < this.#oldest || record.bytes > MAX_LOG_BYTES) return;
 		this.#lines.push(record);
 		this.#bytes += record.bytes;
-		if (this.#bytes > MAX_LOG_BYTES * 2 || this.#lines.length > this.maxLines * 2) this.#trim();
+		if (this.#bytes > MAX_LOG_BYTES * 2 || this.#lines.length > this.maxLines * 2) this.records();
 	}
 
-	#trim(): void {
+	records(warning?: string): TimedLogLine[] {
 		this.#lines.sort(compareLogPositions);
+		const budget = warning ? MAX_LOG_BYTES - Buffer.byteLength(warning) - 1 : MAX_LOG_BYTES;
 		let bytes = 0;
 		let start = this.#lines.length;
 		while (start > 0 && this.#lines.length - start < this.maxLines) {
 			const next = bytes + this.#lines[start - 1]!.bytes;
-			if (next > MAX_LOG_BYTES) break;
+			// Keep the newest record even if the page must omit its warning to fit.
+			if (next > budget && start < this.#lines.length) break;
 			bytes = next;
 			start--;
 		}
@@ -354,19 +356,6 @@ class RecentLogLines {
 			this.#lines.splice(0, start);
 		}
 		this.#bytes = bytes;
-	}
-
-	records(warning?: string, keepOne = false): TimedLogLine[] {
-		this.#trim();
-		const budget = warning ? MAX_LOG_BYTES - Buffer.byteLength(warning) - 1 : MAX_LOG_BYTES;
-		let start = 0;
-		while (this.#bytes > budget && start < this.#lines.length - Number(keepOne)) {
-			this.#bytes -= this.#lines[start++]!.bytes;
-		}
-		if (start > 0) {
-			this.#oldest = this.#lines[start - 1]!.time;
-			this.#lines.splice(0, start);
-		}
 		return this.#lines;
 	}
 }
@@ -540,7 +529,7 @@ export async function createDebugLogSource(
 			incomplete ||= !read;
 		}
 		let warning = logWarnings(incomplete, storageWarning);
-		const records = recent.records(warning, true);
+		const records = recent.records(warning);
 		const first = records[0];
 		if (first && warning && first.bytes + Buffer.byteLength(warning) + 1 > MAX_LOG_BYTES) warning = undefined;
 		if (recent.hasOlder && first) {

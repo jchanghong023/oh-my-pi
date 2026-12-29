@@ -1,4 +1,4 @@
-import { terminal } from "../helpers/terminal";
+import { submit, terminal } from "../helpers/terminal";
 import { type Context, test } from "../helpers/suite";
 import { type Chat, provider, reply, text, tools } from "../fast-exploration/provider";
 
@@ -15,11 +15,7 @@ export default [
 			});
 			const ui = await terminal(t, fixture.args, { env: fixture.env, rows: 48 });
 			await ui.wait(/⬢ fixture/);
-			async function submit(input: string) {
-				await ui.type(input);
-				await ui.keys("enter");
-			}
-			await submit("/goal-autopilot Investigate the timer fixture");
+			await submit(ui, "/goal-autopilot Investigate the timer fixture");
 			await ui.wait("TIMER-REPLY-1");
 			await ui.type("z");
 			await ui.keys("backspace");
@@ -30,9 +26,9 @@ export default [
 				Bun.sleep(10_800).then(() => false),
 			]);
 			t.equal(fired, false);
-			await submit("/goal-autopilot pause");
+			await submit(ui, "/goal-autopilot pause");
 			await ui.wait("Goal mode paused.");
-			await submit("/goal-autopilot resume");
+			await submit(ui, "/goal-autopilot resume");
 			await ui.wait("TIMER-REPLY-2", 16_000);
 			t.equal(requests.length, 2);
 			t.check(
@@ -62,28 +58,24 @@ export default [
 				rows: 48,
 			});
 			await ui.wait(/⬢ fixture/);
-			async function submit(input: string) {
-				await ui.type(input);
-				await ui.keys("enter");
-			}
 			async function probe(input: string, nth: number, allowed: boolean) {
-				await submit(input);
+				await submit(ui, input);
 				await ui.wait(`ASK-PROBE-${nth}`);
 				t.equal(requests.length, nth);
 				t.equal(tools(requests[nth - 1]).includes("ask"), allowed);
 			}
 			await probe("No goal yet", 1, selected);
 			await probe("/goal-autopilot Original ask fixture", 2, false);
-			await submit("/goal-autopilot pause");
+			await submit(ui, "/goal-autopilot pause");
 			await ui.wait("Goal mode paused.");
 			await probe("Manual prompt while paused", 3, selected);
-			await submit("/goal-autopilot resume");
+			await submit(ui, "/goal-autopilot resume");
 			await ui.wait("Goal mode resumed.");
 			await probe("Manual prompt after resuming", 4, false);
 			await probe("/goal-autopilot set Replace with unattended fixture", 5, false);
 			await probe("/goal set Replace with attended fixture", 6, selected);
 			await probe("/goal-autopilot set Unattended fixture to drop", 7, false);
-			await submit("/goal-autopilot drop");
+			await submit(ui, "/goal-autopilot drop");
 			await ui.wait("Drop goal?");
 			await ui.keys("enter");
 			await ui.wait("Goal dropped.");

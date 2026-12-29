@@ -1618,6 +1618,17 @@ async function terminateInstallOmpProcesses(
 	processes: readonly OmpProcessInfo[],
 	signal?: AbortSignal,
 ): Promise<void> {
+	function reportFailure({ pid, executablePath }: OmpProcessInfo, error: string, exitCode?: number): void {
+		console.log(chalk.yellow(`Could not close process ${pid} (${executablePath}): ${error}`));
+		logger.warn("Could not force-close omp process", {
+			pid,
+			executablePath,
+			targetDir,
+			...(exitCode !== undefined && { exitCode }),
+			error,
+		});
+	}
+
 	for (const proc of processes) {
 		signal?.throwIfAborted();
 		console.log(chalk.yellow(`Closing ${APP_NAME} process ${proc.pid}: ${proc.executablePath}`));
@@ -1633,27 +1644,13 @@ async function terminateInstallOmpProcesses(
 			});
 			if (stopped.exitCode !== 0) {
 				const detail = stopped.stderr.trim() || stopped.stdout.trim() || `exit code ${stopped.exitCode}`;
-				console.log(chalk.yellow(`Could not close process ${proc.pid} (${proc.executablePath}): ${detail}`));
-				logger.warn("Could not force-close omp process", {
-					pid: proc.pid,
-					executablePath: proc.executablePath,
-					targetDir,
-					exitCode: stopped.exitCode,
-					error: detail,
-				});
+				reportFailure(proc, detail, stopped.exitCode);
 			} else {
 				console.log(chalk.yellow(`Closed ${APP_NAME} process ${proc.pid}: ${proc.executablePath}`));
 				logger.info("Force-closed omp process", { processId: proc.pid, executablePath: proc.executablePath });
 			}
 		} catch (err) {
-			const detail = errorMessage(err);
-			console.log(chalk.yellow(`Could not close process ${proc.pid} (${proc.executablePath}): ${detail}`));
-			logger.warn("Could not force-close omp process", {
-				pid: proc.pid,
-				executablePath: proc.executablePath,
-				targetDir,
-				error: detail,
-			});
+			reportFailure(proc, errorMessage(err));
 		}
 	}
 }
@@ -3206,21 +3203,6 @@ function standaloneBuildDownload(
 	};
 }
 
-/** Install a checked candidate through the shared replacement/verification path. */
-async function installStandaloneBuild(
-	targetPath: string,
-	candidate: StandaloneCandidate,
-	options: BuildDownloadOptions & {
-		validateExistingTarget?: boolean;
-		recheckCnbOffer?: Pick<UpdateRequest, "force">;
-		verifyInstalledVersion?: typeof verifyInstalledVersion;
-	},
-	validateVersion?: (version: string) => void,
-): Promise<string | undefined> {
-	const { build, downloadOptions } = standaloneBuildDownload(candidate, validateVersion);
-	return await updateViaBinaryAt(targetPath, build, { ...options, ...downloadOptions });
-}
-
 /**
  * Update a standalone binary install: CNB on supported platforms, else the
  * upstream build service. The comparison uses the executable being replaced,
@@ -3259,10 +3241,12 @@ async function runBinaryUpdate(
 	let version: string | undefined;
 	try {
 		if (!target) throw targetError;
-		version = await installStandaloneBuild(target.path, candidate, {
+		const { build, downloadOptions } = standaloneBuildDownload(candidate);
+		version = await updateViaBinaryAt(target.path, build, {
 			validateExistingTarget: target.validateExistingTarget,
 			recheckCnbOffer: request,
 			onProgress: request.onProgress,
+			...downloadOptions,
 		});
 		if (request.persistChannel) persistChannel(request.channel);
 	} catch (err) {
@@ -3310,15 +3294,12 @@ async function updateToStandaloneBinary(
 		if (target.replacesSymlink) {
 			console.log(chalk.dim("Replacing the package-manager launcher with the standalone binary."));
 		}
-		const version = await installStandaloneBuild(
-			target.path,
-			candidate,
-			{
-				validateExistingTarget: target.validateExistingTarget,
-				onProgress,
-			},
-			validateVersion,
-		);
+		const { build, downloadOptions } = standaloneBuildDownload(candidate, validateVersion);
+		const version = await updateViaBinaryAt(target.path, build, {
+			validateExistingTarget: target.validateExistingTarget,
+			onProgress,
+			...downloadOptions,
+		});
 		if (version !== undefined && target.replacesSymlink) console.log(chalk.yellow(unmanaged));
 		return version;
 	}

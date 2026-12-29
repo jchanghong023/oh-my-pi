@@ -1,6 +1,6 @@
 import * as nodePath from "node:path";
 import { pathToFileURL } from "node:url";
-import { terminal } from "../helpers/terminal";
+import { submit, terminal } from "../helpers/terminal";
 import { type Context, test } from "../helpers/suite";
 import { call, type Chat, provider, reply, text, tools } from "../fast-exploration/provider";
 
@@ -40,17 +40,13 @@ export default function (pi) {
 		);
 		const ui = await terminal(t, [...fixture.args, "--extension", extension], { env: fixture.env, rows: 48 });
 		await ui.wait(/⬢ fixture/);
-		async function submit(input: string) {
-			await ui.type(input);
-			await ui.keys("enter");
-		}
-		await submit(`/goal-autopilot ${active}`);
+		await submit(ui, `/goal-autopilot ${active}`);
 		await ui.wait("ACTIVE-ASK-SETTLED");
 		t.check(!tools(requests[0]).includes("ask"), "active 请求未暴露同名扩展工具", tools(requests[0]));
 		t.check(!(await Bun.file(output).exists()), "伪造的 ask 调用未执行本地副作用", requests[1]?.messages.slice(-2));
-		await submit("/goal-autopilot pause");
+		await submit(ui, "/goal-autopilot pause");
 		await ui.wait("Goal mode paused.");
-		await submit(paused);
+		await submit(ui, paused);
 		await ui.wait("PAUSED-ASK-SETTLED");
 		t.check(
 			tools(requests[2]).includes("ask") &&

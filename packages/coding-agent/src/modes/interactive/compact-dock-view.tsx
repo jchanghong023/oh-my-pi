@@ -32,7 +32,7 @@ export interface CompactRow {
 	/** Drop alignment padding to keep high-priority text intact in a narrow frame. */
 	readonly tight?: boolean;
 	readonly action?: "interrupt";
-	readonly icon?: "status.success" | "status.error" | "status.pending" | "tool.delete" | "tool.move";
+	readonly icon?: (typeof COMPACT_ICON_KEYS)[number];
 	/** Tool rows use a clock/name instead of the aligned job tag. */
 	readonly tool?: CompactToolLine;
 	/** The row runs: draw the theme spinner frame instead of a static glyph. */
@@ -65,13 +65,13 @@ export function mountCompactDock(
 	head: Accessor<string | undefined>,
 ): () => void {
 	const revision = signal(0);
-	const paint = (render: (width: number) => readonly string[]) => (width: number) => {
+	const paintDiff = (width: number) => {
 		revision();
-		return render(width);
+		return diff(width);
 	};
-	const paintDiff = paint(diff);
-	const diffView = () => <canvas key="compact-diff" role="omp.compact.diff" paint={paintDiff} />;
-	dock.slot("compactDiff").set(() => () => visible() && diffView());
+	dock
+		.slot("compactDiff")
+		.set(() => () => visible() && <canvas key="compact-diff" role="omp.compact.diff" paint={paintDiff} />);
 	dock.slot("compact").set(
 		() => () =>
 			visible() && (

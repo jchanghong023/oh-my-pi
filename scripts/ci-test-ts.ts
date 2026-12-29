@@ -30,7 +30,6 @@ interface TestCommand {
 	parallel?: number;
 	/** Expected wall seconds from the timing history, set by weighted chunk planning; orders pool dispatch. */
 	estimatedSeconds?: number;
-	rust?: true;
 }
 
 type CodingAgentTestPartition = Record<CodingAgentBucket, string[]>;
@@ -261,7 +260,6 @@ function rustTestCommand(): TestCommand {
 		label: "rust (cargo nextest; skipped if no Rust changes)",
 		cwd: ".",
 		command: ["bun", "scripts/run-rs-task.ts", "test:rs"],
-		rust: true,
 	};
 }
 
@@ -1219,7 +1217,7 @@ async function runTestCommandsInParallel(
 	): Promise<{ exitCode: number; output: string; timedOut: boolean }> {
 		// Local children stream directly to disk, without retaining passing output
 		// in memory. The Rust runner owns its own, separate log and path notice.
-		const stdio = testCommand.rust && localTestMode ? "inherit" : (log?.fd ?? "pipe");
+		const stdio = testCommand.parallel === undefined && localTestMode ? "inherit" : (log?.fd ?? "pipe");
 		const proc = Bun.spawn(spawnArgv(testCommand, junitPath), {
 			cwd: path.join(repoRoot, testCommand.cwd),
 			env,
@@ -1266,7 +1264,7 @@ async function runTestCommandsInParallel(
 				return;
 			}
 			const renderedCommand = testCommand.command.map(shellQuote).join(" ");
-			const logTypeScript = !testCommand.rust && log;
+			const logTypeScript = testCommand.parallel !== undefined && log;
 			if (logTypeScript && !writeTsLog(`\n==> ${testCommand.label}\n$ ${renderedCommand}\n`)) continue;
 			const junitPath = path.join(junitDir, `${dispatched++}.xml`);
 			const startedAt = performance.now();
@@ -1320,7 +1318,7 @@ async function runTestCommandsInParallel(
 			}
 			if (failed) {
 				failures++;
-				rustFailed ||= testCommand.rust === true;
+				rustFailed ||= testCommand.parallel === undefined;
 			}
 		}
 	}
@@ -1343,7 +1341,7 @@ async function runTestCommandsInParallel(
 	process.stdout.write(slowTests);
 	const totalSeconds = (performance.now() - runStartedAt) / 1000;
 	if (log) {
-		const tsCount = commands.length - Number(commands.some(command => command.rust));
+		const tsCount = commands.length - Number(commands.some(command => command.parallel === undefined));
 		const tsFailures = failures - Number(rustFailed);
 		writeTsLog(
 			stripVTControlCharacters(
@@ -1430,14 +1428,14 @@ if (isDryRun) {
 		// A log that cannot be opened ends only the batches that write it, so the run
 		// still reports the other language and exits non-zero with the reason.
 		let runnable = testCommands;
-		if (localTestMode && testCommands.some(command => !command.rust)) {
+		if (localTestMode && testCommands.some(command => command.parallel !== undefined)) {
 			try {
 				log = openTestLog(repoRoot, "ts");
 			} catch (error) {
 				const reason = error instanceof Error ? error.message : String(error);
 				console.error(`${reason}; skipping the TypeScript batches that write it`);
 				process.exitCode = 1;
-				runnable = testCommands.filter(command => command.rust);
+				runnable = testCommands.filter(command => command.parallel === undefined);
 			}
 		}
 		if (runnable.length > 0) {

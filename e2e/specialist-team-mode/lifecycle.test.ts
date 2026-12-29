@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { terminal } from "../helpers/terminal";
+import { submit, terminal } from "../helpers/terminal";
 import { type Context, test } from "../helpers/suite";
 import { call, type Chat, provider, reply, text, tools } from "../fast-exploration/provider";
 
@@ -28,31 +28,27 @@ export default [
 			rows: 40,
 		});
 		await ui.wait(/⬢ fixture/);
-		async function submit(input: string) {
-			await ui.type(input);
-			await ui.keys("enter");
-		}
-		await submit("/team");
+		await submit(ui, "/team");
 		await ui.wait(/👥 \/team/);
 		for (const command of ["/vibe", "/requirements"]) {
-			await submit(command);
+			await submit(ui, command);
 			await ui.wait("Exit /team first.");
 		}
 		t.equal(requests.length, 1);
-		await submit("Probe before switching");
+		await submit(ui, "Probe before switching");
 		await ui.wait("TEAM-SESSION-PROBE-2");
-		await submit(`/resume ${alternate}`);
+		await submit(ui, `/resume ${alternate}`);
 		await ui.wait("Probe the separate session");
 		await t.wait(async () => !(await ui.screen()).includes("TEAM-SESSION-PROBE-2"), "等待切换画面清除前一会话内容");
 		t.step("用真实 /resume 按原会话 ID 返回，而不修改会话状态");
-		await submit(`/resume ${original}`);
+		await submit(ui, `/resume ${original}`);
 		await ui.wait("TEAM-SESSION-PROBE-2");
 		await ui.wait(/👥 \/team/);
-		await submit("Probe the recovered team");
+		await submit(ui, "Probe the recovered team");
 		await ui.wait("TEAM-SESSION-PROBE-3");
-		await submit("/team");
+		await submit(ui, "/team");
 		await ui.wait("/team mode disabled.");
-		await submit("Probe after leaving team");
+		await submit(ui, "Probe after leaving team");
 		await ui.wait("TEAM-SESSION-PROBE-4");
 		t.equal(
 			requests.map(chat => tools(chat).includes("vibe_spawn")),
@@ -133,11 +129,7 @@ export default [
 			rows: 45,
 		});
 		await ui.wait(/⬢ fixture/);
-		async function submit(input: string) {
-			await ui.type(input);
-			await ui.keys("enter");
-		}
-		await submit("/team Start the isolated exit fixture");
+		await submit(ui, "/team Start the isolated exit fixture");
 		await ui.wait("TEAM-EXIT-FIXTURE-READY");
 		await t.wait(() => starting, "工作者正在真实启动钩子中等待之前的任务");
 		t.equal(workerRequests.length, 0);
@@ -151,12 +143,12 @@ export default [
 			).length,
 			1,
 		);
-		await submit("/team");
+		await submit(ui, "/team");
 		const confirm = await ui.wait("Exit /team?");
 		t.check(/cancels their queued work/i.test(confirm), "用户看到对运行及排队任务的影响", confirm);
 		await ui.keys("enter");
 		await t.wait(async () => !(await ui.screen()).includes("Exit /team?"), "默认否关闭对话框");
-		await submit("/vibe");
+		await submit(ui, "/vibe");
 		await ui.wait("Exit /team first.");
 		startup.resolve();
 		await t.wait(() => workerRequests.length === 1, "默认否保留工作者，使其随后真正发出模型请求");
@@ -165,7 +157,7 @@ export default [
 			"第二项工作仍排队而非并入运行中的首次请求",
 			workerRequests[0].messages.slice(-2),
 		);
-		await submit("/team");
+		await submit(ui, "/team");
 		await ui.wait("Exit /team?");
 		await ui.keys("up");
 		await ui.keys("enter");

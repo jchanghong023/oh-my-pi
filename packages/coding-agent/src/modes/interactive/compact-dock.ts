@@ -4,10 +4,9 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { parseTextSignature } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { type Accessor, computed, signal } from "@oh-my-pi/pi-tui";
-import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { replaceTabs, truncate, truncateMiddle, truncateStart, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import { formatDuration, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
+import { truncate, truncateMiddle, truncateStart, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { formatDuration, isRecord } from "@oh-my-pi/pi-utils";
 import type { TspCardStatus } from "@oh-my-pi/pi-wire";
 import type { AsyncJobManagerApi } from "../../async/job-manager";
 import { jobDisplayLabel } from "../../async/job-label";
@@ -31,7 +30,7 @@ import { activityClock, activitySummary } from "../../ui/overlays/pickers/agent-
 import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { truncateToWidth } from "../../utils/text-width";
 import { compactDisplayPath, CompactFileDiff } from "../compact-file-diff";
-import { compactBashWork, type CompactToolSummary, summarizeCompactTool } from "../compact-tool-summary";
+import { cleanLine, compactBashWork, type CompactToolSummary, summarizeCompactTool } from "../compact-tool-summary";
 import type { CompactDockEvent } from "../controllers/event-controller";
 import { decodeStreamedToolArgs } from "../controllers/tool-args-reveal";
 import type { InteractiveModeContext } from "../types";
@@ -196,7 +195,7 @@ function toolRow(
 		startedAt: startedAt !== undefined && settledAt !== undefined && startedAt <= settledAt ? startedAt : undefined,
 		row: {
 			tag: "tool",
-			text: clean(text),
+			text: cleanLine(text),
 			tone:
 				status === "error"
 					? "error"
@@ -209,10 +208,10 @@ function toolRow(
 			icon,
 			iconRunning: status === "running",
 			tool: {
-				name: clean(name),
+				name: cleanLine(name),
 				clock: activityClock(calledAt),
 				file: source
-					? { path: clean(source), move: destination && clean(destination), suffix: clean(suffix) }
+					? { path: cleanLine(source), move: destination && cleanLine(destination), suffix: cleanLine(suffix) }
 					: undefined,
 				took,
 				startedAt: status === "running" ? startedAt : undefined,
@@ -245,10 +244,6 @@ export interface CompactDockContext {
 	readonly hyperlinks: () => boolean;
 	readonly transcriptEntry: InteractiveModeContext["transcriptEntry"];
 	readonly setTodoExpanded: InteractiveModeContext["setTodoExpanded"];
-}
-
-function clean(value: string): string {
-	return replaceTabs(sanitizeText(stripEscapes(value))).replace(/[\r\n]+/g, " ");
 }
 
 function fitThinkingLine(text: string, width: number): string {
@@ -289,7 +284,7 @@ function pageFor(key: string, current: number, last: number): number | undefined
 function outcomeOf(messages: readonly AgentMessage[]): string | undefined {
 	const last = messages.findLast((message): message is AssistantMessage => message.role === "assistant");
 	if (!last) return undefined;
-	if (last.stopReason === "error") return `失败：${clean(last.errorMessage ?? "未知错误")}`;
+	if (last.stopReason === "error") return `失败：${cleanLine(last.errorMessage ?? "未知错误")}`;
 	if (last.stopReason === "aborted") return "已中断";
 	if (last.stopReason === "length") return "回答不完整：达到输出上限";
 	return undefined;
@@ -383,7 +378,7 @@ function compactThinkingLine(source: string, proseOnly: boolean): string {
 	const lines = formatted.split("\n");
 	const parts: string[] = [];
 	for (let index = lines.length - 1; index >= 0; index--) {
-		const line = clean(lines[index]!).trim();
+		const line = cleanLine(lines[index]!).trim();
 		if (!line || /^[.…\s]+$/.test(line) || (proseOnly && /^(?:`{1,2}|~{1,2})$/.test(line))) {
 			if (parts.length) break;
 			continue;
@@ -543,7 +538,7 @@ export class CompactDock {
 			() => ctx.interruptFromPointer(),
 			() => {
 				const agent = ctx.focusedAgentId;
-				const marker = agent ? ` · 子代理 ${truncateToWidth(clean(agent), TRUNCATE_LENGTHS.SHORT)}` : "";
+				const marker = agent ? ` · 子代理 ${truncateToWidth(cleanLine(agent), TRUNCATE_LENGTHS.SHORT)}` : "";
 				if (this.#historyPage() !== undefined)
 					return `工具 ${Math.min(this.#historyPage()!, this.#lastPage) + 1}/${this.#lastPage + 1} · PgUp/PgDn · Esc${marker}`;
 				const trailer = this.trailer();
@@ -864,7 +859,7 @@ export class CompactDock {
 				this.#outcome = undefined;
 				if (event.aborted) this.#outcome = "已取消压缩";
 				else if (!event.skipped && !event.result && (event.errorMessage || requiresResult)) {
-					this.#outcome = `失败：${clean(event.errorMessage ?? "上下文压缩")}`;
+					this.#outcome = `失败：${cleanLine(event.errorMessage ?? "上下文压缩")}`;
 				}
 				return;
 			}
@@ -873,7 +868,7 @@ export class CompactDock {
 					? undefined
 					: event.finalError === "Retry cancelled"
 						? "已取消重试"
-						: `失败：${clean(event.finalError ?? "重试")}`;
+						: `失败：${cleanLine(event.finalError ?? "重试")}`;
 				return;
 			case "tool_execution_start": {
 				const previous = this.#previousWait;
@@ -1111,7 +1106,7 @@ export class CompactDock {
 		} else if (prompt) {
 			rows.push(
 				fitRow(
-					{ tag: "omp", text: clean(prompt), tone: "warning", detailTone: "text", animated: false },
+					{ tag: "omp", text: cleanLine(prompt), tone: "warning", detailTone: "text", animated: false },
 					textWidth,
 				),
 			);
@@ -1142,13 +1137,13 @@ export class CompactDock {
 					text += ` · 额度 ${secondsLabel(Math.ceil((variant.resetAt - now) / 1000))} 后重置`;
 				} else if (variant.reason) {
 					const timeout = AIError.is(AIError.classify(variant.reason), AIError.Flag.Timeout);
-					text += ` · ${timeout ? "响应超时" : clean(variant.reason)}`;
+					text += ` · ${timeout ? "响应超时" : cleanLine(variant.reason)}`;
 				}
 			} else {
 				text =
 					variant?.kind === "compaction"
 						? `正在压缩上下文 · ${elapsedLabel(maintenance.startedAt, now)}`
-						: clean(workingLabel(maintenance, now));
+						: cleanLine(workingLabel(maintenance, now));
 			}
 			if (interruptKey) {
 				const key = interruptKey === "escape" ? "Esc" : keyLabel(currentTheme(), interruptKey);
@@ -1169,7 +1164,8 @@ export class CompactDock {
 			const now = Date.now();
 			return {
 				tag: "omp",
-				text: clean(wait.label) + (now - wait.start >= 1000 ? ` · 已等待 ${elapsedLabel(wait.start, now)}` : ""),
+				text:
+					cleanLine(wait.label) + (now - wait.start >= 1000 ? ` · 已等待 ${elapsedLabel(wait.start, now)}` : ""),
 				tone: "muted",
 				detailTone: "text",
 				animated: activity.running,
@@ -1202,7 +1198,7 @@ export class CompactDock {
 					call.name === "edit" || call.name === "write" ? "正在生成编辑内容" : MODEL_WORDS["tool-arguments"];
 				return {
 					tag: "omp",
-					text: `${action} · ${clean(call.name)} · ${elapsedLabel(this.#stageStart, Date.now())}`,
+					text: `${action} · ${cleanLine(call.name)} · ${elapsedLabel(this.#stageStart, Date.now())}`,
 					tone: "muted",
 					detailTone: "text",
 					animated: activity.running,
@@ -1236,7 +1232,7 @@ export class CompactDock {
 			const text = target ? `${lead} · ${target}` : lead;
 			return {
 				tag: "omp",
-				text: clean(`${text}${extra}`),
+				text: cleanLine(`${text}${extra}`),
 				tone: call.started && category === "call" ? "accent" : "muted",
 				detailTone: "text",
 				animated: activity.running,
@@ -1711,7 +1707,7 @@ export class CompactDock {
 			const seconds = Math.ceil((group.deadlineAt - now) / 1000);
 			timing += seconds > 0 ? ` · 剩余 ${secondsLabel(seconds)}` : " · 已到时限";
 		}
-		const label = clean(group.id === group.label ? `#${group.id}` : `#${group.id} · ${group.label}`);
+		const label = cleanLine(group.id === group.label ? `#${group.id}` : `#${group.id} · ${group.label}`);
 		const suffixWidth = visibleWidth(suffix);
 		const tight = suffixWidth > width;
 		const budget = tight ? contentWidth - compactIconWidth(currentTheme().symbols) - tag.length - 2 : width;

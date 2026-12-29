@@ -4,8 +4,7 @@ import type { VibeToolDetails } from "../../packages/coding-agent/src/tools/deta
 import { localModel, type LocalModel, tool } from "../bundled-workflows/model-fixture";
 import { modelSessionDirectory } from "../helpers/model";
 import { test, type Context } from "../helpers/suite";
-import { terminal } from "../helpers/terminal";
-import { submit } from "./terminal-input";
+import { submit, terminal } from "../helpers/terminal";
 
 interface Block {
 	type: string;

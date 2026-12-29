@@ -18,9 +18,17 @@ interface TerminalCell {
 	strikethrough: boolean;
 }
 
-interface Terminal {
+export interface TerminalInput {
 	keys(key: string): Promise<void>;
 	type(text: string): Promise<void>;
+}
+
+export async function submit(ui: TerminalInput, text: string): Promise<void> {
+	await ui.type(text);
+	await ui.keys("enter");
+}
+
+export interface Terminal extends TerminalInput {
 	paste(text: string): Promise<void>;
 	resize(cols: number, rows: number): Promise<void>;
 	screen(): Promise<string>;

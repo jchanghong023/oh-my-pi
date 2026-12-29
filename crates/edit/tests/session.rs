@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 
 use common::{DiskWriter, Workspace};
 use omp_edit::{
-	ApplyRequest, EditError, EditMode, FileOp, UrlAnswer,
+	ApplyOutcome, ApplyRequest, EditError, EditMode, EditResult, FileOp, UrlAnswer,
 	engine::Resolved,
 	path_policy::{DocumentMode, canonical_key},
 	session::PreviewBatch,
@@ -608,6 +608,22 @@ async fn requirements_mode_checks_staged_recovery_targets() {
 	}
 }
 
+async fn apply_document_patch(
+	ws: &Workspace,
+	mode: DocumentMode,
+	input: &str,
+) -> EditResult<ApplyOutcome> {
+	let mut session = ws.session();
+	session.set_args_json(&serde_json::json!({ "input": input }).to_string());
+	session.finish();
+	session
+		.apply(
+			ApplyRequest { document_mode: Some(mode), ..Default::default() },
+			&DiskWriter::default(),
+		)
+		.await
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_document_root_matches_its_disk_case() {
@@ -618,40 +634,17 @@ async fn windows_document_root_matches_its_disk_case() {
 	ws.write(requirements, "one\n");
 	ws.config.policy.plan_active = true;
 	ws.config.policy.plan_writable_roots = vec![ws.cwd().join("docs/areq")];
-	let mut session = ws.session();
-	session.set_args_json(
-		&serde_json::json!({
-			"input": "*** Begin Patch\n\
-				*** Update File: docs/areq/current/requirements.md\n@@\n-one\n+two\n\
-				*** End Patch"
-		})
-		.to_string(),
-	);
-	session.finish();
-	session
-		.apply(
-			ApplyRequest { document_mode: Some(DocumentMode::Requirements), ..Default::default() },
-			&DiskWriter::default(),
-		)
+	let input = "*** Begin Patch\n*** Update File: \
+	             docs/areq/current/requirements.md\n@@\n-one\n+two\n*** End Patch";
+	apply_document_patch(&ws, DocumentMode::Requirements, input)
 		.await
 		.expect("the document root matches its on-disk case");
 	assert_eq!(ws.read(requirements).as_deref(), Some("two\n"));
 
 	// Case-insensitive root matching does not widen the fixed layout.
 	let unfixed = "docs/areq/current/review.md";
-	let mut session = ws.session();
-	session.set_args_json(
-		&serde_json::json!({
-			"input": format!("*** Begin Patch\n*** Add File: {unfixed}\n+two\n*** End Patch")
-		})
-		.to_string(),
-	);
-	session.finish();
-	let err = session
-		.apply(
-			ApplyRequest { document_mode: Some(DocumentMode::Requirements), ..Default::default() },
-			&DiskWriter::default(),
-		)
+	let input = format!("*** Begin Patch\n*** Add File: {unfixed}\n+two\n*** End Patch");
+	let err = apply_document_patch(&ws, DocumentMode::Requirements, &input)
 		.await
 		.expect_err("only requirements.md is writable under the document root");
 	assert_eq!(err.kind(), "plan_mode", "{err}");
@@ -669,19 +662,8 @@ async fn windows_document_root_strips_missing_components_case_insensitively() {
 	let requirements = "Docs/Areq/current/requirements.md";
 	ws.config.policy.plan_active = true;
 	ws.config.policy.plan_writable_roots = vec![ws.cwd().join("docs/areq")];
-	let mut session = ws.session();
-	session.set_args_json(
-		&serde_json::json!({
-			"input": format!("*** Begin Patch\n*** Add File: {requirements}\n+two\n*** End Patch")
-		})
-		.to_string(),
-	);
-	session.finish();
-	session
-		.apply(
-			ApplyRequest { document_mode: Some(DocumentMode::Requirements), ..Default::default() },
-			&DiskWriter::default(),
-		)
+	let input = format!("*** Begin Patch\n*** Add File: {requirements}\n+two\n*** End Patch");
+	apply_document_patch(&ws, DocumentMode::Requirements, &input)
 		.await
 		.expect("a missing document root matches case-insensitively");
 	assert_eq!(ws.read(requirements).as_deref(), Some("two\n"));
@@ -697,19 +679,8 @@ async fn unix_document_root_stays_case_sensitive_across_missing_components() {
 	let requirements = "docs/Areq/current/requirements.md";
 	ws.config.policy.plan_active = true;
 	ws.config.policy.plan_writable_roots = vec![ws.cwd().join("docs/areq")];
-	let mut session = ws.session();
-	session.set_args_json(
-		&serde_json::json!({
-			"input": format!("*** Begin Patch\n*** Add File: {requirements}\n+two\n*** End Patch")
-		})
-		.to_string(),
-	);
-	session.finish();
-	let err = session
-		.apply(
-			ApplyRequest { document_mode: Some(DocumentMode::Requirements), ..Default::default() },
-			&DiskWriter::default(),
-		)
+	let input = format!("*** Begin Patch\n*** Add File: {requirements}\n+two\n*** End Patch");
+	let err = apply_document_patch(&ws, DocumentMode::Requirements, &input)
 		.await
 		.expect_err("Unix compares the missing component's case");
 	assert_eq!(err.kind(), "plan_mode", "{err}");
@@ -727,12 +698,25 @@ fn solution_workspace() -> Workspace {
 	ws
 }
 
-#[tokio::test]
-async fn solution_mode_allows_the_fixed_document_layout() {
-	let ws = solution_workspace();
-	let proposal = format!("{SOLUTION_IR}/custom-scope/proposal.md");
+async fn assert_solution_patch(ws: &Workspace, filename: &str, additions: &[(&str, &str)]) {
+	let proposal = format!("{SOLUTION_IR}/custom-scope/{filename}");
 	ws.write(&proposal, "one\n");
 	let mut input = format!("*** Begin Patch\n*** Update File: {proposal}\n@@\n-one\n+two\n");
+	for (path, text) in additions {
+		writeln!(input, "*** Add File: {DOCUMENT_ROOT}/{path}\n+{text}").unwrap();
+	}
+	input.push_str("*** End Patch");
+	apply_document_patch(ws, DocumentMode::Solution, &input)
+		.await
+		.expect("fixed solution filenames are writable");
+	assert_eq!(ws.read(&proposal).as_deref(), Some("two\n"));
+	for (path, text) in additions {
+		assert_eq!(ws.read(&format!("{DOCUMENT_ROOT}/{path}")), Some(format!("{text}\n")));
+	}
+}
+
+#[tokio::test]
+async fn solution_mode_allows_the_fixed_document_layout() {
 	let additions = [
 		("current/sr-dependencies.json", "{}"),
 		("current/custom-scope/design.md", "design"),
@@ -740,68 +724,24 @@ async fn solution_mode_allows_the_fixed_document_layout() {
 		("current/custom-scope/test-plan.md", "test plan"),
 		("other-ir/custom-scope/spec.md", "spec"),
 	];
-	for (path, text) in additions {
-		writeln!(input, "*** Add File: {DOCUMENT_ROOT}/{path}\n+{text}").unwrap();
-	}
-	input.push_str("*** End Patch");
-	let mut session = ws.session();
-	session.set_args_json(&serde_json::json!({ "input": input }).to_string());
-	session.finish();
-	session
-		.apply(
-			ApplyRequest { document_mode: Some(DocumentMode::Solution), ..Default::default() },
-			&DiskWriter::default(),
-		)
-		.await
-		.expect("the dependency map and all five SR filenames are writable");
-	assert_eq!(ws.read(&proposal).as_deref(), Some("two\n"));
-	for (path, text) in additions {
-		assert_eq!(ws.read(&format!("{DOCUMENT_ROOT}/{path}")), Some(format!("{text}\n")));
-	}
+	assert_solution_patch(&solution_workspace(), "proposal.md", &additions).await;
 }
 
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_solution_mode_allows_uppercase_fixed_filenames() {
 	let ws = solution_workspace();
-	let proposal = format!("{SOLUTION_IR}/custom-scope/PROPOSAL.MD");
-	ws.write(&proposal, "one\n");
-	let mut input = format!("*** Begin Patch\n*** Update File: {proposal}\n@@\n-one\n+two\n");
 	let additions = [
 		("current/SR-DEPENDENCIES.JSON", "{}"),
 		("current/custom-scope/DESIGN.MD", "design"),
 		("other-ir/custom-scope/Spec.md", "spec"),
 	];
-	for (path, text) in additions {
-		writeln!(input, "*** Add File: {DOCUMENT_ROOT}/{path}\n+{text}").unwrap();
-	}
-	input.push_str("*** End Patch");
-	let mut session = ws.session();
-	session.set_args_json(&serde_json::json!({ "input": input }).to_string());
-	session.finish();
-	session
-		.apply(
-			ApplyRequest { document_mode: Some(DocumentMode::Solution), ..Default::default() },
-			&DiskWriter::default(),
-		)
-		.await
-		.expect("Windows fixed filenames match ASCII-case-insensitively");
-	assert_eq!(ws.read(&proposal).as_deref(), Some("two\n"));
-	for (path, text) in additions {
-		assert_eq!(ws.read(&format!("{DOCUMENT_ROOT}/{path}")), Some(format!("{text}\n")));
-	}
+	assert_solution_patch(&ws, "PROPOSAL.MD", &additions).await;
 
 	// Case-insensitivity does not widen the fixed layout itself.
 	let outside = format!("{SOLUTION_IR}/custom-scope/REVIEW.MD");
-	let mut session = ws.session();
 	let input = format!("*** Begin Patch\n*** Add File: {outside}\n+two\n*** End Patch");
-	session.set_args_json(&serde_json::json!({ "input": input }).to_string());
-	session.finish();
-	let err = session
-		.apply(
-			ApplyRequest { document_mode: Some(DocumentMode::Solution), ..Default::default() },
-			&DiskWriter::default(),
-		)
+	let err = apply_document_patch(&ws, DocumentMode::Solution, &input)
 		.await
 		.expect_err("a non-fixed filename stays refused even in uppercase");
 	assert_eq!(err.kind(), "plan_mode", "{err}");

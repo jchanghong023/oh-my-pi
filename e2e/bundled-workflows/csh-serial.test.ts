@@ -1,8 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type Context, test } from "../helpers/suite";
-import { terminal } from "../helpers/terminal";
-import { submit } from "../restricted-document-planning/terminal-input";
+import { submit, terminal } from "../helpers/terminal";
 import { localModel, type Reply, tool } from "./model-fixture";
 
 const shellQuote = (text: string) => `'${text.replaceAll("'", `'"'"'`)}'`;

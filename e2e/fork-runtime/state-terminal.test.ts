@@ -1,23 +1,13 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { terminal } from "../helpers/terminal";
+import { submit, terminal, type TerminalInput } from "../helpers/terminal";
 import { type Context, test } from "../helpers/suite";
 import { runtimeProvider, startDaemon, toolCall } from "./state-provider";
 
-interface Input {
-	type(text: string): Promise<void>;
-	keys(key: string): Promise<void>;
-}
-
-interface SessionTerminal extends Input {
+interface SessionTerminal extends TerminalInput {
 	wait(text: string | RegExp, timeoutMs?: number): Promise<string>;
 	close(): Promise<void>;
-}
-
-async function submit(ui: Input, text: string) {
-	await ui.type(text);
-	await ui.keys("enter");
 }
 
 async function quit(t: Context, ui: SessionTerminal) {

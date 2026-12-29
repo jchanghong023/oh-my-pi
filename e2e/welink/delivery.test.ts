@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
 import { type Context, test } from "../helpers/suite";
-import { terminal } from "../helpers/terminal";
+import { submit, terminal } from "../helpers/terminal";
 import { batch, greenTrans } from "./green-trans";
 import { fixtureModel, isolatedHome, launch, MCP_SCOPE, queue } from "./launch";
 
@@ -24,11 +24,6 @@ function toolCall(name: string, args: Record<string, unknown>) {
 			},
 		],
 	};
-}
-
-async function submit(ui: { type(text: string): Promise<void>; keys(key: string): Promise<void> }, text: string) {
-	await ui.type(text);
-	await ui.keys("enter");
 }
 
 export default [

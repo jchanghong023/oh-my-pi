@@ -144,7 +144,6 @@ describe("--max-context image requests", () => {
 		expect(JSON.stringify(ws.requests[3]?.input)).toContain("Continue 1");
 		for (const body of [...ws.requests.slice(1), ...fetch.requests.map(request => request.body)]) {
 			const urls = JSON.stringify(body).match(/data:image\/[^"]+/g);
-			expect(urls).toHaveLength(2);
 			expect(urls).toEqual([`data:image/png;base64,${large.data}`, `data:image/png;base64,${png}`]);
 		}
 		expect(context.messages[0]?.content).toEqual([plain, large, inline]);

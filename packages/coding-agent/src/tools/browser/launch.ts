@@ -266,7 +266,7 @@ interface PuppeteerRuntime {
 let puppeteerRuntime: Promise<PuppeteerRuntime> | undefined;
 let puppeteerImport: Promise<typeof Puppeteer> | undefined;
 
-function loadPuppeteerImport(safeDir: string): Promise<typeof Puppeteer> {
+export function loadPuppeteerInWorker(safeDir: string): Promise<typeof Puppeteer> {
 	if (puppeteerCwdFailed) return Promise.reject(puppeteerCwdFailure);
 	// Inline tab workers can share the host realm, including the temporary cwd override.
 	return (puppeteerImport ??= importPuppeteerWithSafeCwd(safeDir).catch(error => {
@@ -283,7 +283,7 @@ function loadPuppeteerRuntime(): Promise<PuppeteerRuntime> {
 			await Bun.write(path.join(dir, "package.json"), "{}");
 			return dir;
 		});
-		return { module: await loadPuppeteerImport(safeDir), safeDir };
+		return { module: await loadPuppeteerInWorker(safeDir), safeDir };
 	})().catch(error => {
 		puppeteerRuntime = undefined;
 		throw error;
@@ -296,10 +296,6 @@ export async function loadPuppeteer(): Promise<typeof Puppeteer> {
 
 export async function getPuppeteerSafeDir(): Promise<string> {
 	return (await loadPuppeteerRuntime()).safeDir;
-}
-
-export function loadPuppeteerInWorker(safeDir: string): Promise<typeof Puppeteer> {
-	return loadPuppeteerImport(safeDir);
 }
 
 /** Normalize transport event rejections before they cross browser or worker boundaries. */

@@ -1,5 +1,5 @@
 import * as nodePath from "node:path";
-import { terminal } from "../helpers/terminal";
+import { submit, terminal } from "../helpers/terminal";
 import { type Context, test } from "../helpers/suite";
 import { type Chat, provider, reply, text, tools } from "../fast-exploration/provider";
 
@@ -22,20 +22,16 @@ export default ["goal", "goal-autopilot"].map(command =>
 		);
 		const ui = await terminal(t, fixture.args, { env: fixture.env, rows: 55 });
 		await ui.wait(/⬢ fixture/);
-		async function submit(input: string) {
-			await ui.type(input);
-			await ui.keys("enter");
-		}
-		await submit(`/${command} ${objective}`);
+		await submit(ui, `/${command} ${objective}`);
 		await ui.wait("BUDGET-REPLY-1");
-		await submit(`/${command} budget 1`);
+		await submit(ui, `/${command} budget 1`);
 		await ui.wait("Goal budget set to 1.");
-		await submit(`/${command} show`);
+		await submit(ui, `/${command} show`);
 		const limited = await ui.wait("Status: budget-limited");
 		t.check(limited.includes(`Objective: ${objective}`), "预算限制保留原目标", limited);
-		await submit(`/${command} Bare replacement must not start`);
+		await submit(ui, `/${command} Bare replacement must not start`);
 		await ui.wait("Goal mode is already active.");
-		await submit("Probe while limited");
+		await submit(ui, "Probe while limited");
 		await t.wait(
 			() =>
 				requests.some(chat =>
@@ -52,9 +48,9 @@ export default ["goal", "goal-autopilot"].map(command =>
 		);
 		t.check(reminder, "预算触顶提醒保留目标原文并进入真实请求", limitedInput.messages.slice(-5));
 		t.equal(text(reminder).includes(block), command === "goal-autopilot");
-		await submit(`/${command} budget 10000`);
+		await submit(ui, `/${command} budget 10000`);
 		await ui.wait("Goal budget set to 10000.");
-		await submit("Probe after budget increase");
+		await submit(ui, "Probe after budget increase");
 		await t.wait(
 			() =>
 				requests.some(chat =>

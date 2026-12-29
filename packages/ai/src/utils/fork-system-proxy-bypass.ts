@@ -7,19 +7,10 @@ import * as net from "node:net";
  * the intranet is not reachable through the egress proxy. This list does NOT
  * gate `PI_PROXY` or env-var proxies — `NO_PROXY` stays their mechanism.
  *
- * Entry semantics, mirroring the source list's shape:
- * - leading `-` is the source format's exclusion marker and is stripped;
- * - an entry starting with a digit matches only IPv4 literals. Without a
- *   wildcard it is a prefix (`10.`, `100.120.`, `100.10`);
- * - an entry containing `*` is a glob over the whole hostname (`100.7*`,
- *   `wo-dr*.dbankcloud.ru`), subject to the IPv4 check above;
- * - an entry both starting and ending with `.` (`.hisilicon.`) matches any
- *   hostname containing that dotted label;
- * - a leading dot alone is a domain suffix (`.huawei.com`);
- * - anything else is an exact host or a dot-suffix of it.
+ * Dotted labels (`.hisilicon.`) match within a name; other entries match
+ * the domain itself and subdomains, with or without a leading dot.
  */
-const FORK_SYSTEM_PROXY_BYPASS = [
-	// Company domain suffixes and specific intranet hosts.
+const COMPANY_DOMAINS = [
 	"dev.huaweicloud.com",
 	"dev.myhuaweicloud.com",
 	".ai.smartcitysz.com",
@@ -55,9 +46,11 @@ const FORK_SYSTEM_PROXY_BYPASS = [
 	"csbjupyter.siye.console-his.huaweicloud.com",
 	"his.chaspark.com",
 	"wo-dr.dbankcloud.cn",
-	// IPv4 prefixes, transcribed verbatim from the corporate list. Each matches any
-	// IPv4 literal starting with that text, including `7.` (all of 7.0.0.0/8) and
-	// `172.32.` (outside RFC1918's 172.16.0.0/12); the ranges are not extrapolated.
+] as const;
+
+// Literal IPv4 prefixes, including 7/8 and 172.32. outside RFC1918.
+// Trailing stars are implicit (100.7*, 100.8*, 100.9*, and the duplicate 127.0.0.1*).
+const IPV4_PREFIXES = [
 	"7.",
 	"10.",
 	"100.10",
@@ -75,6 +68,9 @@ const FORK_SYSTEM_PROXY_BYPASS = [
 	"100.67.",
 	"100.68.",
 	"100.69.",
+	"100.7",
+	"100.8",
+	"100.9",
 	"127.0.0.1",
 	"172.16.",
 	"172.17.",
@@ -93,38 +89,16 @@ const FORK_SYSTEM_PROXY_BYPASS = [
 	"172.30.",
 	"172.31.",
 	"172.32.",
-	// Globs from the source list.
-	"100.7*",
-	"100.8*",
-	"100.9*",
-	"127.0.0.1*",
-	"wo-dr*.dbankcloud.ru",
 ] as const;
-
-const forkSystemProxyBypassGlobs = FORK_SYSTEM_PROXY_BYPASS.filter(entry => entry.includes("*")).map(entry => ({
-	ipv4Only: /^\d/.test(entry),
-	pattern: new RegExp(
-		`^${entry
-			.split("*")
-			.map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-			.join(".*")}$`,
-	),
-}));
-
-/** Hostname match for {@link FORK_SYSTEM_PROXY_BYPASS}; see the entry semantics there. */
 export function matchesForkSystemProxyBypass(hostname: string): boolean {
 	const host = hostname
 		.toLowerCase()
 		.replace(/^\[|\]$/g, "")
 		.replace(/\.$/, "");
-	const ipv4 = net.isIPv4(hostname);
-	if (forkSystemProxyBypassGlobs.some(({ ipv4Only, pattern }) => (!ipv4Only || ipv4) && pattern.test(host)))
-		return true;
-	for (const entry of FORK_SYSTEM_PROXY_BYPASS) {
-		if (entry.includes("*")) continue;
-		if (/^\d/.test(entry)) {
-			if (ipv4 && host.startsWith(entry)) return true;
-		} else if (entry.startsWith(".") && entry.endsWith(".")) {
+	if (net.isIPv4(hostname)) return IPV4_PREFIXES.some(prefix => host.startsWith(prefix));
+	if (/^wo-dr.*\.dbankcloud\.ru$/.test(host)) return true;
+	for (const entry of COMPANY_DOMAINS) {
+		if (entry.endsWith(".")) {
 			if (host.includes(entry)) return true;
 		} else if (entry.startsWith(".")) {
 			const clean = entry.slice(1);
