@@ -21,9 +21,11 @@
 - Linux 内网模式自动将本人旧版 0750、0755 缓存目录安全收紧至 0700。
 - Runtime logging preserves warning and error delivery when lower-priority messages back up. Rotation keeps the latest complete records and safely reclaims abandoned temporary files from exited local writers.
 
+## [19.8.16] - 2026-12-29
+
 ### Changed
 
-- `isUnexpectedSocketCloseMessage` also recognizes a dropped connection worded as `connection lost after …, no response received` ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz)).
+- `isUnexpectedSocketCloseMessage` now recognizes “connection lost after …, no response received” errors as unexpected socket closures ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ## [19.8.15] - 2026-12-27
 

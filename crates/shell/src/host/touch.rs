@@ -15,7 +15,7 @@ use std::{
 	task::{Context, Poll},
 };
 
-use bstr::ByteSlice;
+use bstr::{BString, ByteSlice};
 use omp_vfs::{ChangeCollector, TouchRoute};
 use parking_lot::Mutex;
 
@@ -23,6 +23,50 @@ use crate::bash::{EnvView, ExitStatus, ExtProc, ProcEvent, ProcUsage, Signal, Sp
 
 /// The run's daemon-assigned route id.
 const ID: &[u8] = b"PI_TOUCH_ID";
+
+/// The directory of the hook that reports what a launched Python, Node or Bun
+/// writes.
+const HOOK: &[u8] = b"PI_TOUCH_HOOK";
+
+/// The variables that load the run's [`HOOK`] into a launched program, on top
+/// of `env`'s own values. Only launches get them: the shell's variables stay
+/// the user's.
+///
+/// `touchHookEnv` (`packages/coding-agent/src/eval/touch-hook/env.ts`) does
+/// this for the eval kernels; keep them in step.
+pub(super) fn hook_vars(env: &EnvView) -> Option<Vec<(BString, BString)>> {
+	let hook = env.get(HOOK).filter(|hook| !hook.is_empty())?;
+	let preload = hook.to_path().ok()?.join("_omp_preload.cjs");
+	let preload = preload.to_str()?;
+	let joined = |name: &str, separator: &str, hook: &[u8], hook_first: bool| {
+		let own = env.get(name.as_bytes()).filter(|own| !own.is_empty());
+		let value = match own {
+			None => hook.into(),
+			Some(own) if hook_first => bstr::concat([hook, separator.as_bytes(), own]).into(),
+			Some(own) => bstr::concat([own, separator.as_bytes(), hook]).into(),
+		};
+		(BString::from(name), value)
+	};
+	let path_separator = if cfg!(windows) { ";" } else { ":" };
+	let require = format!("--require {}", serde_json::to_string(preload).ok()?);
+	let mut vars = vec![
+		joined("PYTHONPATH", path_separator, hook, true),
+		joined("NODE_OPTIONS", " ", require.as_bytes(), false),
+	];
+	// `BUN_OPTIONS` cannot quote a path. Use the host's encoded import for such
+	// paths.
+	let bun = if preload.contains(char::is_whitespace) {
+		env.get(b"PI_TOUCH_BUN_PRELOAD")
+			.and_then(|value| value.to_str().ok())
+			.filter(|value| !value.is_empty() && !value.contains(char::is_whitespace))
+	} else {
+		Some(preload)
+	};
+	if let Some(bun) = bun {
+		vars.push(joined("BUN_OPTIONS", " ", format!("--preload={bun}").as_bytes(), false));
+	}
+	Some(vars)
+}
 
 /// Routes and their running externals, shared by a host's spawns.
 #[derive(Default)]
@@ -218,6 +262,39 @@ mod tests {
 				.map(|&(name, value)| (BString::from(name), BString::from(value)))
 				.collect(),
 		)
+	}
+
+	#[test]
+	fn the_hook_joins_a_programs_own_values() {
+		let vars = |hook: &str| {
+			let own =
+				[("PI_TOUCH_HOOK", hook), ("PYTHONPATH", "mine"), ("NODE_OPTIONS", "--no-warnings")];
+			EnvView::new(hook_vars(&env(&own)).unwrap())
+		};
+		let preload = Path::new("hook").join("_omp_preload.cjs");
+		let preload = preload.to_str().unwrap();
+		let separator = if cfg!(windows) { ';' } else { ':' };
+		assert_eq!(
+			vars("hook"),
+			env(&[
+				("PYTHONPATH", &format!("hook{separator}mine")),
+				("NODE_OPTIONS", &format!("--no-warnings --require {preload:?}")),
+				("BUN_OPTIONS", &format!("--preload={preload}")),
+			])
+		);
+		assert_eq!(vars("a hook").get(b"BUN_OPTIONS"), None, "a path Bun would split");
+		let import =
+			"data:application/javascript,import%20%22file%3A%2F%2F%2Fa%2520hook%2F_omp_preload.cjs%22";
+		let own = env(&[
+			("PI_TOUCH_HOOK", "/a hook"),
+			("PI_TOUCH_BUN_PRELOAD", import),
+			("BUN_OPTIONS", "--smol"),
+		]);
+		let launch = EnvView::new(hook_vars(&own).unwrap());
+		assert_eq!(
+			launch.get(b"BUN_OPTIONS").unwrap(),
+			format!("--smol --preload={import}").as_bytes()
+		);
 	}
 
 	#[test]

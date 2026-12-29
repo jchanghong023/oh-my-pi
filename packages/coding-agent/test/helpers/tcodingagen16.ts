@@ -169,6 +169,7 @@ export function createInputContext<C extends object = object, S extends object =
 		sessionManager: {
 			getSessionName: () => "existing session",
 			getSessionId: () => "session",
+			getArtifactsDir: () => null,
 			getLeafId: () => null,
 			getCwd: () => process.cwd(),
 			flushSync: vi.fn(),

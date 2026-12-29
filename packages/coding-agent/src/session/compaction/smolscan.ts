@@ -23,6 +23,7 @@ import { type CompactionResult, estimateShakeEntryTokens, type SessionEntry } fr
 import {
 	type AssistantMessage,
 	completeSimple,
+	retryTransientCompletion,
 	type Context,
 	type Effort,
 	type Model,
@@ -970,10 +971,8 @@ export async function runSmolscanCompaction(options: RunSmolscanOptions): Promis
 
 	const complete = options.completeImpl ?? completeSimple;
 	const { requestBudget, signal } = options;
-	let reply: AssistantMessage | undefined;
-	try {
-		if (requestBudget && signal?.aborted) return undefined;
-		reply = await complete(
+	const run = () =>
+		complete(
 			options.smolModel,
 			{ messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }] },
 			{
@@ -991,6 +990,17 @@ export async function runSmolscanCompaction(options: RunSmolscanOptions): Promis
 				}),
 			},
 		);
+	let reply: AssistantMessage | undefined;
+	try {
+		if (requestBudget && signal?.aborted) return undefined;
+		reply = requestBudget
+			? await run()
+			: await retryTransientCompletion(run, {
+					maxAttempts: 2,
+					signal,
+					provider: options.smolModel.provider,
+					onAttempt: options.onAttempt,
+				});
 	} catch (error) {
 		if (requestBudget && signal?.aborted) return undefined;
 		const noRoom = error instanceof Error && error.message === NO_CONTEXT_ROOM;
@@ -998,7 +1008,7 @@ export async function runSmolscanCompaction(options: RunSmolscanOptions): Promis
 	}
 	let marks: Map<number, SmolscanMark> | undefined;
 	if (reply) {
-		if (!requestBudget?.rejected || requestBudget.rejected.remote) options.onAttempt?.(reply);
+		if (requestBudget && (!requestBudget.rejected || requestBudget.rejected.remote)) options.onAttempt?.(reply);
 		if (reply.stopReason === "aborted" || (requestBudget && signal?.aborted)) return undefined;
 		if (reply.stopReason === "error") {
 			if (

@@ -18394,6 +18394,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		});
 		this.#invalidateTaskGoalEvidence();
+		this.#maintenance.clearCompactionFailure();
 		// The cut branch may hold the live preset's entry: record it where the session now continues.
 		this.#recordModelPreset();
 

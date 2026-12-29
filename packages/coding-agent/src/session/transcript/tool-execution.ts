@@ -6,16 +6,16 @@ export function toolRenderName(wireName: string, tool: AgentTool | undefined): s
 	return tool?.name ?? wireName;
 }
 
+/** The background job a tool card's result started, if any (`details.async.jobId`). */
+export function asyncJobId(details: unknown): string | undefined {
+	if (!isRecord(details) || !isRecord(details.async)) return undefined;
+	return typeof details.async.jobId === "string" ? details.async.jobId : undefined;
+}
+
 /** The background job state a tool result reports (`details.async.state`: running, completed, failed, cancelled). */
 export function asyncJobState(details: unknown): string | undefined {
 	if (!isRecord(details) || !isRecord(details.async)) return undefined;
 	return typeof details.async.state === "string" ? details.async.state : undefined;
-}
-
-/** The background job a tool result or progress frame describes. */
-export function asyncJobId(details: unknown): string | undefined {
-	if (!isRecord(details) || !isRecord(details.async)) return undefined;
-	return typeof details.async.jobId === "string" ? details.async.jobId : undefined;
 }
 
 /** Whether a frame is a background job's last one: it completed, failed or was cancelled. */

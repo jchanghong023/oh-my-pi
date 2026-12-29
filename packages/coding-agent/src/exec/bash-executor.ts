@@ -53,7 +53,7 @@ import {
 import { attachShellTrace } from "../tools/shell-viz";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
 import { openDaemonTouch, type DaemonTouchRoute } from "../daemon/touch-client";
-import { TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_SYNC_ENV, touchHookEnv } from "../eval/touch-hook/env";
+import { shellTouchHookEnv, TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_SYNC_ENV, touchHookEnv } from "../eval/touch-hook/env";
 import { touchHookDir } from "../eval/touch-hook/stage";
 import {
 	cfgBashDirenv,
@@ -955,9 +955,11 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 
 	// The embedded shell reads its builtin switches from the session env; a
 	// different env also keys a separate persistent session.
-	const sessionEnv = options?.gitGuard
-		? { ...shellEnv, PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" }
-		: shellEnv;
+	const sessionEnv = {
+		...shellEnv,
+		...touchHookEnv(undefined, shellEnv),
+		...(options?.gitGuard ? { PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" } : {}),
+	};
 	const runCdInPersistentShell = options?.useUserShell === true && !prefix && isPersistentShellCdCommand(command);
 	const useExternalShell =
 		options?.useUserShell === true && !bashShell && !isCmdShell(shell) && !runCdInPersistentShell;
@@ -1277,7 +1279,7 @@ ${finalCommand}`;
 	};
 
 	try {
-		const hooks = preloadHooks ? touchHookEnv(await touchHookDir(), commandEnv) : undefined;
+		const hook = preloadHooks ? await touchHookDir() : undefined;
 		if (touchTracked) {
 			const step = commandEnv.PI_TOOL_CALL_ID || "bash";
 			touchRoute = await openDaemonTouch(`${step}:${++touchStepSeq}`);
@@ -1293,7 +1295,8 @@ ${finalCommand}`;
 		const runEnv = touchRoute
 			? {
 					...commandEnv,
-					...hooks,
+					// The shell adds the hook to each launch; its variables hold only the user's values.
+					...(hook ? shellTouchHookEnv(hook, commandEnv) : {}),
 					[TOUCH_SOCK_ENV]: touchRoute.sock,
 					[TOUCH_ID_ENV]: touchRoute.id,
 					[TOUCH_SYNC_ENV]: "0",

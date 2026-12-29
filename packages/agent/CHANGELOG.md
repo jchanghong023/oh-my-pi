@@ -7,9 +7,11 @@
 - `/force` 指定的工具在请求发送前被禁用时，不再导致下一轮无法使用其他工具。
 - 受限会话回退到独立摘要时保留扩展提供的压缩重点和上下文；普通会话接近窗口上限时沿用原有输出额度。
 
+## [19.8.16] - 2026-12-29
+
 ### Fixed
 
-- Fixed an issue where cancelling conversation compaction could still trigger a follow-up summary request ([#24620](https://github.com/can1357/oh-my-pi/pull/24620) by [@eggpeat](https://github.com/eggpeat)).
+- Cancelling conversation compaction no longer triggers a follow-up summary request ([#24620](https://github.com/can1357/oh-my-pi/pull/24620) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.15] - 2026-12-27
 

@@ -3286,9 +3286,6 @@ export class EventController {
 		component.updateResult({ ...event.result, isError: event.isError }, partial, event.toolCallId);
 		if (parks) {
 			component.parkAsBackground();
-			// The call returned: its card is final for the transcript (a native terminal still
-			// repaints it with the job's frames; a plain one retires it as it stands).
-			this.ctx.shell.transcript.settle(component.block);
 			this.#backgroundCallIds.add(event.toolCallId);
 		} else {
 			this.#releasePendingTool(event.toolCallId, component);

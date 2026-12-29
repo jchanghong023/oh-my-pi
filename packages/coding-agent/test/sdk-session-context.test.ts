@@ -665,12 +665,14 @@ describe("SDK session context and dispatch", () => {
 		const finished: string[] = [];
 		let cancelled = false;
 		if (stage === "committing" || stage === "rescue") {
-			const getContextUsage = session.getContextUsage.bind(session);
-			vi.spyOn(session, "getContextUsage").mockImplementation(options =>
-				sessionManager.getLatestCompaction()
-					? { tokens: 40_000, contextWindow: 30_000, percent: 133 }
-					: getContextUsage(options),
-			);
+			// The overflow retry must still be too large after the summary is saved.
+			const getBreakdown = session.getContextBreakdown.bind(session);
+			vi.spyOn(session, "getContextBreakdown").mockImplementation(options => {
+				const breakdown = getBreakdown(options);
+				return breakdown && !cancelled && sessionManager.getLatestCompaction()
+					? { ...breakdown, usedTokens: 40_000 }
+					: breakdown;
+			});
 			if (stage === "committing") {
 				const save = sessionManager.appendCompaction.bind(sessionManager);
 				vi.spyOn(sessionManager, "appendCompaction").mockImplementation((...args) => {

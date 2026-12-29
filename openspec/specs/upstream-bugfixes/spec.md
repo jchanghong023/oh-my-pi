@@ -38,6 +38,17 @@ v19.5.1（`1260b67459232c47a4bfacc979d95c929f6e3525`）复核：本次仅对合�
 
 v19.6.0（`f8e5b80af1229795be26731e0904864a0090f3de`）复核：仅对批量粘贴取消与 ACP 显式关闭两条记录做源码对照，未重跑测试。相较上次同步点 `09b153697ccc1e51916f3ac3caddbd1ca632ece9`，上游 `input-controller.ts` 仅新增 `/precise` 的草稿分派，取消粘贴仍立即释放暂存输入，不替代 fork 在路径回退后才重放输入的修复。上游 ACP 关闭仍调用无参 `dropOnCloseIfEmpty()`，未替代 fork 对原始空占位会话文件与标头的校验。两条修复继续保留；其余条目未逐条复核。
 
+v19.8.16（`83588ff44170f7d425c20e3d09a708fb8ee18a76`）复核：逐条对照上次同步点（v19.8.15 之后的 `cf2b9937a19969038699e0c1f1fc808293ba17bf`）以来的上游提交（含合并）与合并前 fork（`bad6afacc3492ac042faa066fefd9aef994221b9`）。以下为源码和夹具复核，未逐项重跑历史验收；未发现本版新增的完整替代，原受影响基线、历史验证与移除条件不变。
+
+- 终端与浏览器：上游改动 TUI 渲染和响应式更新，未替代等待光标回复时拆分 Esc。`input-controller.ts` 只精简 Finder 粘贴注释，仍需在取消后先回填路径再重放输入。`/copy` 与 `/rewind` 共用筛选不替代 Undo 的 `exactLeaf`。ARIA 元素身份修复 `882827c09d` 已在两端上游基线中；本地差异仍是隐藏菜单按 `scanId` 隔离，未见专门回归。
+- 会话与存储：上游 `agent-session.ts` 的压缩失败状态清理不替代定时提示落盘确认与去重、ACP 原始空会话校验。保留 SQL/Redis 附件清理重试、追加回滚的 bigint 文件身份、长路径扫描和指定 ID 扫描前后的占用检查。`ui-helpers.ts` 改为后台卡片结束前不提前结算，未替代旧工作池记录回放时的中断过滤。
+- 代理与服务：本地 SDK 关闭已按 `releaseRootRuntime(session.instanceKey)` 限定释放范围；仍需在恢复前一并记录全部待恢复 ID、按注册实例清理推测启动、预留新代理名称及 Team 满额时排队续派。MCP 清单部分失败报告、末个本地租约断开等待、发现期间释放后阻止连接均无上游替代。保留会话内启用语言服务时的状态更新与预热。
+- Shell 与 Eval：#24844、#24846 保留会话环境和命令链中的变量变更，未替代 Linux locale 探测、Windows direnv 路径列表处理、PTY 程序名诊断或 Unix 超时进程身份检查。#24845 处理单元结束后仍运行的任务写文件及工具调用报错，不替代 Windows 取消时同步输出、前台求值转后台时的名额检查。上游改动跟踪脚本的环境注入，未收紧 `d172cc18dc` 的发布失败处理；仍需限定 Windows `EPERM` 且目标内容一致。跨 root 的 Shell 子作业仍无原子预准入，本地也未修补。
+- 原生与文件：上游新增 WASM 分支并拆分 `task/native.rs`，没有解决 Windows 注册时提前创建 Tokio 池的问题，仍需本地首次安装同步。`path_policy.rs` 改用严格百分号解码，未替代 Windows 文档根及固定名称比较。保留 Reftable 重放补丁完整性检查、VFS 重开时检查当前权限及独立打开的偏移隔离、seccomp 自读探测与 rsync 取消结果一致性；上游 rsync 传输编码改动不涉及退出码。
+- 启动与工具：#24054 修复短 `pr://` 的仓库解析，不替代 GitHub 提及从工作区根目录查询。保留静态帮助免加载原生模块、`--` 后按正文处理、扩展与根命令的 skill 参数归属、显式同名技能去重、按 `--cwd` 判断相对恢复路径归属及 daemon 运行目录固定。上游模型语法与审批变更未替代 Codex `--max-context` 帧错误降级、Mnemopi 官方来源凭据限制、Cursor 最终文本预览、预演禁止推送、拒绝计划模式时保留任务或旧模板外层循环引用保护。
+- Windows 夹具：上游为两个原生加载探针增加 `wasm.js` 和依赖目录链接；`offline-root.js` 是 fork 加载器的导入，仍需随探针复制。Fleet 新增 Bash 卡片用例，未补本地 `getLeafId`。两项 stats 跨盘适配在共享的 `useStatsSandbox`；保留密钥及 profile 隔离、daemon 清理、WebKit `.cmd`、路径与本地化断言、启动等待、Python 写入换行与内核清理、JS worker 释放，以及 ACP、规则、记忆、usage、恢复、启动、SDK、计划评审、回顾与 perf 的缓存或目录清理。技能隔离 home 与 skillshare 路径用例拆分仍有差异。两项 dock 字形固定已由上游 `3704e726e0` 覆盖；合并前 `model-cache-rewrites.test.ts` 未见历史记录中的 30 秒设置，不计作现存补丁。真实浏览器套件仍待环境验证；扩展打包仍调用 `zip -qr`，不是仓库修复。
+- Rust 夹具：上游 `ast_grep`、`sd` 更换差异库，direnv、rsync 与 Shell trace 更换编码库，未替代 Windows 路径、目录错误、命令、Perl、终端、取消及 DPI 适配。保留 `omp-ast` 按样本数采样、fold 探测可加载的 UTF-8 locale 和 xkb 测试直接调用 memfd 系统调用；Windows 与 CentOS 7 结果沿用历史记录。
+
 ##### `/mcp resources` 和 `/mcp prompts` 将服务器失败误报为空
 
 - 基线：`056783de1d6e8d8017e5546f3cbc4aac4753f529`。
