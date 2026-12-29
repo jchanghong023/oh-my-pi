@@ -5,8 +5,8 @@ import * as path from "node:path";
 import { streamSimple } from "@oh-my-pi/pi-ai";
 import { encodeStream, parseRequest } from "@oh-my-pi/pi-ai/providers/openai-responses-server";
 import { REQUEST_BODY_LIMIT } from "@oh-my-pi/pi-ai/utils/request-budget";
-import { getBundledModel, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { readSseJson, TempDir } from "@oh-my-pi/pi-utils";
+import { ModelRegistry } from "../src/config/model-registry";
 import { discoverSessionAuthStorage } from "../src/session/auth-broker-config";
 
 const host = "127.0.0.1";
@@ -62,9 +62,14 @@ interface Connection {
 	previous?: { id: string; input: unknown[] };
 }
 
-async function launch(apiKey: string) {
-	const beam = getBundledModel("opencode-go", "beam-contributor");
-	if (getModelPricingStatus(beam) !== "free") throw new Error("Beam Contributor is not listed as free");
+async function launch(registry: ModelRegistry) {
+	await registry.refreshProvider("opencode-go", "online");
+	const free = registry.find("opencode-go", "free");
+	if (!free?.resolveRequestModels?.().length) throw new Error("Blocked: no available opencode-go/free candidates");
+	if (!(await registry.getApiKey(free))) {
+		throw new Error("Blocked: sign in to OpenCode Go with omp /login or set OPENCODE_API_KEY");
+	}
+	const apiKey = registry.resolver(free);
 	const token = crypto.randomUUID();
 	const route = `/${token}/v1/responses`;
 	const connections = new Map<number, Connection>();
@@ -76,10 +81,10 @@ async function launch(apiKey: string) {
 		);
 	}
 
-	function respond(body: Record<string, unknown>, signal: AbortSignal) {
+	const respond = (body: Record<string, unknown>, signal: AbortSignal) => {
 		const { context, options } = parseRequest(body);
 		const { toolChoice, maxOutputTokens, temperature, topP } = options;
-		const events = streamSimple(beam, context, {
+		const events = streamSimple(free, context, {
 			apiKey,
 			signal,
 			maxTokens: maxOutputTokens,
@@ -90,8 +95,8 @@ async function launch(apiKey: string) {
 					? { type: "tool", name: toolChoice.name }
 					: toolChoice,
 		});
-		return encodeStream(events, beam.id, options, { signal });
-	}
+		return encodeStream(events, free.id, options, { signal });
+	};
 
 	const server = Bun.serve<Connection>({
 		hostname: host,
@@ -202,19 +207,20 @@ async function launch(apiKey: string) {
 		await ready.promise;
 		const address = relay.address() as net.AddressInfo;
 		const baseUrl = `http://${host}:${address.port}/${token}/v1`;
-		const model = `openai/${beam.id}`;
+		// Only the loopback hop speaks Responses. Keep the upstream alias intact for native failover.
+		const model = `openai/${free.id}`;
 		const provider = {
 			baseUrl,
 			api: "openai-responses",
 			auth: "none",
 			models: [
 				{
-					id: beam.id,
-					name: beam.name,
-					input: beam.input,
-					cost: beam.cost,
-					contextWindow: beam.contextWindow,
-					maxTokens: beam.maxTokens,
+					id: free.id,
+					name: free.name,
+					input: free.input,
+					cost: free.cost,
+					contextWindow: free.contextWindow,
+					maxTokens: free.maxTokens,
 					reasoning: false,
 					preferWebsockets: true,
 				},
@@ -224,7 +230,8 @@ async function launch(apiKey: string) {
 		await Bun.write(
 			temp.join("config.yml"),
 			JSON.stringify({
-				modelRoles: { default: model, smol: model, slow: model, task: model },
+				enabledModels: [model],
+				modelRoles: { default: model, smol: model, slow: model, task: model, plan: model },
 				providers: { openaiResponsesWebsockets: true, cacheWarming: "off" },
 				retry: { modelFallback: false },
 			}),
@@ -289,9 +296,16 @@ async function launch(apiKey: string) {
 if (import.meta.main) {
 	const auth = await discoverSessionAuthStorage();
 	try {
-		const key = await auth.keys.get("opencode-go");
-		if (!key) throw new Error("Sign in to OpenCode Go with omp /login or set OPENCODE_API_KEY");
-		await launch(key);
+		await using catalog = await TempDir.create("omp-max-context-catalog-");
+		const registry = new ModelRegistry(auth, undefined, {
+			ignoreLocalModelConfig: true,
+			cacheDbPath: catalog.join("cache.db"),
+		});
+		try {
+			await launch(registry);
+		} finally {
+			registry.dispose();
+		}
 	} finally {
 		auth.close();
 	}

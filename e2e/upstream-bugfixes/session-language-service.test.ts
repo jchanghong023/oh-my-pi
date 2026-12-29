@@ -8,7 +8,16 @@ export default [
 		const marker = path.join(t.dir, "lsp-started");
 		const fixture = path.join(t.root, "packages/coding-agent/test/fixtures/fake-lsp-server.ts");
 		const preload = path.join(t.dir, "record-lsp-launch.ts");
-		await Bun.write(preload, `await Bun.write(${JSON.stringify(marker)}, "started");`);
+		// The server is a separate process; synchronize its handshake through files, not a fixed startup delay.
+		await Bun.write(
+			preload,
+			`
+			const marker = ${JSON.stringify(marker)};
+			await Bun.write(marker, "started");
+			const deadline = Date.now() + 6000;
+			while (!await Bun.file(marker + ".continue").exists() && Date.now() < deadline) await Bun.sleep(10);
+		`,
+		);
 		await Bun.write(path.join(t.cwd, "project.sessionfixture"), "");
 		await Bun.write(
 			path.join(t.cwd, ".omp", "lsp.json"),
@@ -37,7 +46,9 @@ export default [
 			}
 			await setLsp(false, true);
 			const settings = await Settings.init({ cwd, agentDir });
-			const { session, lspServers } = await createAgentSession({ cwd, agentDir, settings, hasUI: true, enableMCP: false, enableLsp: true, sessionManager: SessionManager.inMemory(cwd) });
+			const { session, lspServers, eventBus } = await createAgentSession({ cwd, agentDir, settings, hasUI: true, enableMCP: false, enableLsp: true, sessionManager: SessionManager.inMemory(cwd) });
+			const events = [];
+			eventBus.on("lsp:startup", event => events.push(event.type));
 			function state() { return lspServers?.find(server => server.name === "session-fixture")?.status ?? null; }
 			// The SDK exposes startup status as a live snapshot, not a readiness event.
 			async function waitFor(wanted) {
@@ -53,9 +64,23 @@ export default [
 				const eager = await Bun.file(marker).exists();
 				await setLsp(true, false);
 				await settings.reloadFromDisk();
+				const deadline = Date.now() + 6000;
+				while (!await Bun.file(marker).exists() && Date.now() < deadline) await Bun.sleep(10);
+				if (!await Bun.file(marker).exists()) throw new Error("Language server did not start");
+				const pending = state();
+				await setLsp(false, false);
+				await settings.reloadFromDisk();
+				const stopped = state();
+				await setLsp(true, true);
+				await settings.reloadFromDisk();
+				const restarted = state();
+				await setLsp(true, false);
+				await settings.reloadFromDisk();
+				await Bun.write(marker + ".continue", "go");
 				const warmed = await waitFor("ready");
-				const launched = await Bun.file(marker).exists();
-				console.log(JSON.stringify({ disabled, enabled, eager, warmed, launched }));
+				await setLsp(false, false);
+				await settings.reloadFromDisk();
+				console.log(JSON.stringify({ disabled, enabled, eager, pending, stopped, restarted, warmed, events, final: state() }));
 			} finally {
 				await session.dispose();
 			}
@@ -66,8 +91,12 @@ export default [
 			disabled: null,
 			enabled: "available",
 			eager: false,
+			pending: "connecting",
+			stopped: null,
+			restarted: "available",
 			warmed: "ready",
-			launched: true,
+			events: ["completed"],
+			final: null,
 		});
 	}),
 ];

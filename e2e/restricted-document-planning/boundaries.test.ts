@@ -223,7 +223,7 @@ export default [
 	...([false, true] as const).map(pi =>
 		test(`${pi ? "PI " : ""}需求模式刷新知识库后仅 scan 可按 ref 取原文，遵守退出与禁用边界`, async (t: Context) => {
 			const model = await localModel(t, {
-				mcp: { allowedServers: ["fixture"] },
+				mcp: { allowedServers: ["fixture"], enableProjectConfig: !pi },
 				task: { agentModelOverrides: { scan: "e2e-local/fixture" } },
 			});
 			const called: { name?: string; arguments?: Record<string, unknown> }[] = [];
@@ -313,6 +313,10 @@ export default [
 			if (pi) {
 				const config = nodePath.join(t.env.OMP_CONFIG_ROOT!, "profiles", t.profile, "agent", "mcp.json");
 				await Bun.write(config, JSON.stringify({ mcpServers: { fixture: { type: "http", url } } }));
+				await Bun.write(
+					nodePath.join(t.cwd, ".omp", "mcp.json"),
+					JSON.stringify({ mcpServers: { fixture: { type: "http", url, enabled: false } } }),
+				);
 			}
 			const ui = await terminal(t, pi ? [...model.args, "--pi", "--max-context", "30k"] : model.args, {
 				env: model.env,
@@ -365,6 +369,29 @@ export default [
 				{ name: "knowledge_fetch", arguments: { ref } },
 			]);
 			if (pi) {
+				for (const enabled of [true, false]) {
+					await submit(ui, "/settings");
+					await ui.wait(/Settings/i);
+					await ui.type("MCP Project Config");
+					await ui.wait(/❯\s*MCP Project Config/i);
+					await ui.keys("enter");
+					await ui.keys("escape");
+					await ui.keys("escape");
+					await ui.wait("Fixture Model");
+					const next = model.workerRequests.length;
+					const probe = `PROJECT-CONFIG-${enabled}`;
+					model.scriptWorker(probe, "已检查知识库工具。");
+					await scriptedTurn(t, ui, model, `项目配置${enabled ? "开启" : "关闭"}后继续调研`, [
+						tool("vibe_spawn", { cli: "scan", prompt: `${probe} 检查可用的知识库工具。` }),
+						tool("vibe_wait", { timeout: 6 }),
+					]);
+					t.equal(model.workerRequests.length, next + 1);
+					const names = model.workerRequests[next]?.tools?.map(entry => entry.function.name) ?? [];
+					t.equal(
+						names.filter(name => name.startsWith("mcp__fixture_")).sort(),
+						enabled ? [] : ["mcp__fixture_knowledge_fetch", "mcp__fixture_knowledge_search"],
+					);
+				}
 				await submit(ui, "/mcp disable fixture");
 				await ui.wait('Disabled "fixture"', 6000);
 				const index = model.workerRequests.length;

@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { normalizePtyDimensions, PtySession } from "@oh-my-pi/pi-natives";
+import { normalizePtyDimensions, Process, PtySession } from "@oh-my-pi/pi-natives";
 import { KittyTerminal } from "kitty-vt-wasm";
 import type { Context } from "./suite";
 
@@ -125,7 +125,11 @@ async function runPtyWorker(): Promise<void> {
 				env,
 			},
 			(error, text) => (error ? failed(error) : send({ op: "data", text })),
-			error => (error ? failed(error) : send({ op: "started" })),
+			error => {
+				if (error) failed(error);
+				else if (!process.connected) stop();
+				else send({ op: "started" });
+			},
 		);
 		send({ op: "exit", code: result.exitCode ?? (result.cancelled ? -9 : 1) });
 	} catch (error) {
@@ -151,6 +155,7 @@ export async function terminal(t: Context, args: string[] = [], options: Termina
 	const preload = path.join(t.dir, `terminal-env-${crypto.randomUUID()}.js`);
 	// Scrub registry-only variables before the source CLI imports anything. No values go into this file.
 	await Bun.write(preload, envPreload);
+	t.signal.throwIfAborted();
 	// Same VT engine as the repo's tui tool; only text, replies, and resize are needed here.
 	const screen = await KittyTerminal.create({
 		columns: cols,
@@ -244,13 +249,21 @@ export async function terminal(t: Context, args: string[] = [], options: Termina
 		const close = () =>
 			(closing ??= (async () => {
 				t.signal.removeEventListener("abort", abort);
-				t.capture("terminal", `── ConPTY ${screen.columns}x${screen.rows} ──\n${visible()}`);
+				const expired = Promise.withResolvers<never>();
+				const timer = setTimeout(() => expired.reject(new Error("ConPTY 驱动进程清理超时")), 4000);
 				try {
+					t.capture("terminal", `── ConPTY ${screen.columns}x${screen.rows} ──\n${visible()}`);
 					if (worker.exitCode === null) worker.disconnect(); // Stop and reap ConPTY in the worker first.
-					const code = await worker.exited;
+					const code = await Promise.race([worker.exited, expired.promise]);
 					if (code !== 0) throw new Error(`ConPTY 驱动进程清理失败（退出码 ${code}）`);
 				} finally {
+					clearTimeout(timer);
 					screen.dispose();
+					if (worker.exitCode === null) {
+						const tree = Process.fromPid(worker.pid);
+						if (tree) tree.killTree();
+						else worker.kill();
+					}
 				}
 			})());
 		const abort = () => {

@@ -1,7 +1,8 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getTinyModelsCacheDir, logger } from "@oh-my-pi/pi-utils";
+import { logger } from "@oh-my-pi/pi-utils";
 import { selectedCachePath } from "@oh-my-pi/pi-utils/cache-fallback";
+import { getTinyModelsCacheDir } from "@oh-my-pi/pi-utils/dirs";
 import { withDownload } from "../downloads/activity";
 import {
 	findPinnedHubFilesDir,
@@ -86,6 +87,11 @@ export async function smolLmWeightsReady(dir: string = getSmolLmModelDir()): Pro
 	return pinnedHubFilesReady(dir, SMOLLM_FILES);
 }
 
+/** Locate verified weights, including a persistent install from an earlier run. */
+export function findSmolLmWeightsDir(target = getSmolLmModelDir()): Promise<string | undefined> {
+	return findPinnedHubFilesDir(target, SMOLLM_FILES);
+}
+
 /** Options for {@link ensureSmolLmWeights}. */
 export interface EnsureSmolLmWeightsOptions {
 	signal?: AbortSignal;
@@ -104,7 +110,7 @@ export interface EnsureSmolLmWeightsOptions {
 export async function ensureSmolLmWeights(options: EnsureSmolLmWeightsOptions = {}): Promise<string> {
 	const { signal, onProgress } = options;
 	const target = getSmolLmModelDir();
-	const ready = await findPinnedHubFilesDir(target, SMOLLM_FILES);
+	const ready = await findSmolLmWeightsDir(target);
 	if (ready) return ready;
 	const dir = await installPinnedHubFiles(target, SMOLLM_FILES, {
 		signal,
@@ -132,7 +138,7 @@ export function prefetchSmolLmWeights(): void {
 	if (weightsReady || prefetching || Date.now() < prefetchRetryAt) return;
 	prefetching = true;
 	void (async () => {
-		if (await findPinnedHubFilesDir(getSmolLmModelDir(), SMOLLM_FILES)) return;
+		if (await findSmolLmWeightsDir()) return;
 		await withDownload(
 			SMOLLM_LABEL,
 			tracker => ensureSmolLmWeights({ onProgress: (loaded, file) => tracker.update({ loaded, detail: file }) }),

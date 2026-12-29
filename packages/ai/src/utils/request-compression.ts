@@ -149,7 +149,11 @@ function isJson(text: string): boolean {
 }
 
 /** Distinguish an edge refusal from a provider permission or codec error. */
-function gatewayRefusal(response: Response, body: string, uploadBytes: number): "size" | "encoding" | undefined {
+export function gatewayRefusal(
+	response: { headers: Pick<Headers, "has">; statusText: string },
+	body: string,
+	uploadBytes: number,
+): "size" | "encoding" | undefined {
 	const accessOrRateRefusal =
 		/\b(?:access[-_\s]*(?:(?:is\s+)?denied|forbidden)|(?:un|not )authori[sz]ed|authenticat(?:e|ion)|authori[sz]ation|credentials?|api[-_ ]?key|permissions?|(?:insufficient|missing)[-_ ]?scopes?|rate[-_ ]?limit(?:ed|ing)?|too many requests|throttl(?:ed|ing))\b/i;
 	if (

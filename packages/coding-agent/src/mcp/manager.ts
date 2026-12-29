@@ -1105,14 +1105,15 @@ export class MCPManager implements MCPManagerApi {
 			allowedServers: options.allowedServers,
 			settings: options.settings,
 		});
-		// Every server whose resolution depends on the flag: project-level ones
-		// known now, plus project-level ones the enabled load resolves.
+		// Disabled project entries claim their names but leave no source behind.
+		// Compare effective membership too, in both directions, without cycling
+		// user servers that remain visible across the toggle.
 		const affected = new Set(revoked);
 		for (const name of this.getAllServerNames()) {
-			if (this.getSource(name)?.level === "project") affected.add(name);
+			if (this.getSource(name)?.level === "project" || !Object.hasOwn(loaded.configs, name)) affected.add(name);
 		}
-		for (const name in loaded.sources) {
-			if (loaded.sources[name]?.level === "project") affected.add(name);
+		for (const name in loaded.configs) {
+			if (loaded.sources[name]?.level === "project" || !this.#isKnown(name)) affected.add(name);
 		}
 		for (const name of this.#mounts.keys()) affected.delete(name);
 		if (affected.size === 0 || (researchEpoch !== undefined && researchEpoch !== this.#epoch)) return;

@@ -36,7 +36,7 @@ export default [
 						return sse(
 							toolEvents(
 								"bash",
-								JSON.stringify({ command: "cat original-log.txt" }),
+								JSON.stringify({ command: "printf x >> effect; cat original-log.txt" }),
 								"resp_read_log",
 								"call_read_log",
 							),
@@ -84,6 +84,17 @@ export default [
 		const attempts = remote.requests.slice(initialCount);
 		t.equal(attempts.length, 5);
 		const requestSizes = attempts.map(request => request.bodyBytes);
+		const recovered = attempts.at(-1)!.body.input as { type?: string; call_id?: string; output?: unknown }[];
+		const logResult = recovered.find(item => item.type === "function_call_output");
+		t.equal(await Bun.file(path.join(t.cwd, "effect")).text(), "x");
+		t.check(
+			logResult?.call_id &&
+				recovered.some(item => item.type === "function_call" && item.call_id === logResult.call_id) &&
+				JSON.stringify(logResult.output).includes("effect") &&
+				JSON.stringify(logResult.output).includes("original-log.txt"),
+			"大日志裁剪后保留已执行命令的目标及配对结果",
+			logResult,
+		);
 		t.check(
 			requestSizes[0]! > requestSizes.at(-1)! &&
 				attempts
@@ -219,9 +230,13 @@ export default [
 		t.equal(await replies(t, client), ["READY-FOR-NEXT-TURN", "AFTER-BOUNDED-WAIT"]);
 	}),
 	test("工具已写入后模型流中断，续办保留工具配对且不再次写入", async (t: Context) => {
+		const evidence = "GET /api/status";
+		await Bun.write(path.join(t.cwd, "routes.txt"), `${evidence}\n${"route detail\n".repeat(600)}`);
 		const remote = provider(t, {
 			http(_request, index) {
 				if (index === 1)
+					return sse(toolEvents("read", JSON.stringify({ path: "routes.txt" }), "resp_routes", "call_routes"));
+				if (index === 2)
 					return sse(
 						toolEvents(
 							"bash",
@@ -230,7 +245,8 @@ export default [
 							"call_write",
 						),
 					);
-				if (index === 2) return sse(textEvents("PARTIAL-OUTPUT ", "resp_incomplete").slice(0, 4));
+				if (index === 3) return sse(textEvents("PARTIAL-OUTPUT ", "resp_incomplete").slice(0, 4));
+				if (index === 4) return refusal(403, "Permission denied by model provider");
 				return answer("CONTINUED-AFTER-WRITE", index);
 			},
 		});
@@ -239,7 +255,7 @@ export default [
 			...startup,
 			"--no-extensions",
 			"--tools",
-			"bash",
+			"bash,read",
 			"--max-context",
 			"200k",
 			"--no-session",
@@ -248,23 +264,22 @@ export default [
 		await result(t, client, "write");
 		t.equal(await Bun.file(path.join(t.cwd, "effect")).text(), "x");
 		t.check(
-			remote.requests.length > 2,
-			"中断后真实服务收到续办请求",
+			remote.requests.length > 4,
+			"中断及 403 后真实服务收到续办请求",
 			remote.requests.map(r => r.bodyBytes),
 		);
-		for (const request of remote.requests.slice(1)) {
+		for (const request of remote.requests.slice(2)) {
 			const input = request.body.input as { type?: string; call_id?: string; output?: unknown }[];
-			const callId = input.find(item => item.type === "function_call_output")?.call_id;
-			t.check(
-				callId &&
-					input.some(item => item.type === "function_call" && item.call_id === callId) &&
-					input.some(
-						item =>
-							item.type === "function_call_output" && JSON.stringify(item.output).includes("TOOL-RESULT-MARK"),
-					),
-				"续办发送匹配的原工具调用与结果",
-				input,
-			);
+			for (const marker of [evidence, "TOOL-RESULT-MARK"]) {
+				const callId = input.find(
+					item => item.type === "function_call_output" && JSON.stringify(item.output).includes(marker),
+				)?.call_id;
+				t.check(
+					callId && input.some(item => item.type === "function_call" && item.call_id === callId),
+					`续办保留配对的工具调用和证据 ${marker}`,
+					input,
+				);
+			}
 		}
 		t.check(
 			(await replies(t, client)).some(text => text.includes("CONTINUED-AFTER-WRITE")),

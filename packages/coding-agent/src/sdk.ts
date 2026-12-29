@@ -7339,12 +7339,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		{
 			const originalDispose = session.dispose.bind(session);
-			const ownedRootSessionIds = agentKind === "main" ? new Set([sessionManager.getSessionId()]) : undefined;
-			if (ownedRootSessionIds) {
-				session.registerSessionChangeCallback(() => ownedRootSessionIds.add(sessionManager.getSessionId()));
-				session.addDisposer(
-					sessionManager.onPersistenceNotice(() => ownedRootSessionIds.add(sessionManager.getSessionId())),
-				);
+			const lifecycle =
+				agentKind === "main" && agentRegistry === AgentRegistry.global()
+					? AgentLifecycleManager.global()
+					: undefined;
+			if (lifecycle instanceof AgentLifecycleManager) {
+				session.addDisposer(lifecycle.trackRoot(session.instanceKey, () => sessionManager.getSessionId()));
 			}
 			let tinyClientReleased = false;
 			session.dispose = async (disposeOptions?: AgentSessionDisposeOptions) => {
@@ -7353,7 +7353,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// begins — the lifecycle await below opens an async gap before
 					// AgentSession.dispose() would otherwise set its guards.
 					session.beginDispose();
-					if (ownedRootSessionIds) {
+					if (agentKind === "main") {
 						// Release this owner's workers while their shared resources (kernels, MCP, LSP) are still live.
 						const vibeRegistry = VibeSessionRegistry.global();
 						const vibeParentSession = {
@@ -7367,9 +7367,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							getActiveModelString,
 						};
 						await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
-						const lifecycle = AgentLifecycleManager.global();
 						if (lifecycle instanceof AgentLifecycleManager) {
-							await lifecycle.releaseRootSessions(ownedRootSessionIds);
+							await lifecycle.releaseRootRuntime(session.instanceKey);
 						}
 					}
 					await originalDispose(disposeOptions);
@@ -7485,27 +7484,34 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const startupLspServers: LspStartupServerInfo[] = [];
 			lspServers = startupLspServers;
 			let startupLspCwd: string | undefined;
-			let lspWarmupStarted = false;
+			let warmup: symbol | undefined;
+			const resetLspStartup = () => {
+				warmup = undefined;
+				startupLspCwd = undefined;
+				startupLspServers.length = 0;
+			};
+			session.addDisposer(resetLspStartup);
 			const updateLspStartup = () => {
-				if (!cfgLspEnabled.get(settings)) return;
+				if (!cfgLspEnabled.get(settings)) return resetLspStartup();
 				const lspCwd = sessionManager.getCwd();
 				if (startupLspCwd !== lspCwd) {
+					resetLspStartup();
 					startupLspCwd = lspCwd;
-					startupLspServers.length = 0;
-					lspWarmupStarted = false;
 				}
-				if (lspWarmupStarted) return;
+				if (warmup) return;
 				const lspSourcePolicy = cfgOperatorLspSources.get(settings);
 				if (startupLspServers.length === 0) {
 					startupLspServers.push(...discoverStartupLspServers(lspCwd, lspSourcePolicy, "available"));
 				}
 				if (cfgLspLazy.get(settings) || startupLspServers.length === 0) return;
-				lspWarmupStarted = true;
+				const generation = Symbol();
+				warmup = generation;
+				const isCurrent = () => warmup === generation && !session.isDisposed && sessionManager.getCwd() === lspCwd;
 				for (const server of startupLspServers) server.status = "connecting";
 				void (async () => {
 					try {
 						const result = await logger.time("warmupLspServers", warmupLspServers, lspCwd, lspSourcePolicy);
-						if (sessionManager.getCwd() !== lspCwd) return;
+						if (!isCurrent()) return;
 						const serversByName = new Map(result.servers.map(server => [server.name, server] as const));
 						for (const server of startupLspServers) {
 							const next = serversByName.get(server.name);
@@ -7520,9 +7526,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						};
 						if (!cfgStartupQuiet.get(settings)) eventBus.emit(LSP_STARTUP_EVENT_CHANNEL, event);
 					} catch (error) {
+						if (!isCurrent()) return;
 						const errorMessage = error instanceof Error ? error.message : String(error);
 						logger.warn("LSP server warmup failed", { cwd: lspCwd, error: errorMessage });
-						if (sessionManager.getCwd() !== lspCwd) return;
 						for (const server of startupLspServers) {
 							server.status = "error";
 							server.error = errorMessage;

@@ -7,6 +7,7 @@ import * as offlineRoot from "@oh-my-pi/pi-natives/offline-root";
 import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import { installGrammar, rerunWithGrammars } from "@oh-my-pi/pi-coding-agent/utils/grammars";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { fallbackCacheSync } from "@oh-my-pi/pi-utils/cache-fallback";
 import { DIRECTORY_MODE, mockSharedMemory, UID } from "../../../utils/test/helpers/offline-cache";
 
 const RELEASE = "grammars-test";
@@ -57,13 +58,13 @@ describe("wasm grammar install", () => {
 		server.stop(true);
 	});
 
-	it("redirects both grammar installation and native lookup when the shared directory fails", async () => {
+	it("keeps installs in the native lookup directory after unrelated cache redirects evict older entries", async () => {
 		using temp = TempDir.createSync("omp-grammar-fallback-");
 		const primary = path.join(temp.path(), "blocked");
 		const fallback = path.join(temp.path(), "fallback");
 		await Bun.write(primary, "not a directory");
 		const redirect = spyOn(dirs, "intranetFallbackPath").mockImplementation(dir =>
-			dir === primary ? fallback : undefined,
+			dir === primary ? fallback : `${dir}.personal`,
 		);
 		const lookup = spyOn(natives, "__ompSetGrammarDir").mockImplementation(() => {});
 		try {
@@ -72,6 +73,10 @@ describe("wasm grammar install", () => {
 			expect(await Bun.file(path.join(fallback, first.file)).bytes()).toEqual(WASM);
 			expect(lookup).toHaveBeenCalledWith(fallback);
 			fs.unlinkSync(primary);
+			const full = Object.assign(new Error("cache full"), { code: "ENOSPC" });
+			for (let i = 0; i < 1025; i++) {
+				fallbackCacheSync(temp.join(`other-${i}`), full, file => file);
+			}
 			const next = grammarInfo("next.wasm", WASM_SHA256);
 			expect(await installGrammar(next, primary)).toBe(true);
 			expect(await Bun.file(path.join(fallback, next.file)).bytes()).toEqual(WASM);

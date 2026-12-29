@@ -83,10 +83,9 @@ export default [
 				.find(line => line.includes(prior))
 				?.match(/^(\d+)\. /)?.[1];
 			t.check(target, "正常 /list 给历史目录分配编号", list);
-			send(`/move ${target}`);
-			await waitReply("已切换目录");
-			const moved = (await bodies()).find(text => text.includes("已切换目录"));
-			t.equal(moved, `【OMP】\n已切换目录\n${prior}`);
+			c.rows(c.yellow(++id, `/move ${target}`), c.yellow(++id, "/pwd"));
+			await waitReply(`【OMP】\n${prior}`);
+			t.equal((await bodies()).slice(-2), [`【OMP】\n已切换目录\n${prior}`, `【OMP】\n${prior}`]);
 			m.plans.push({ text: "DIALOGUE_SURVIVES_MOVE" });
 			send("移动后继续会话");
 			await waitReply("DIALOGUE_SURVIVES_MOVE");

@@ -2,12 +2,7 @@ import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { replaceTabs, truncate as truncateToWidth } from "@oh-my-pi/pi-tui/text/width";
 import { asRecord, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import { splitMagicSections } from "../edit/magic-sections";
-import {
-	getEditInputSourcePaths,
-	getEditInputTarget,
-	getPatchInputMode,
-	type InspectedInputEntry,
-} from "../tools/details/edit";
+import { getEditInputEntries, getPatchInputMode, type InspectedInputEntry } from "../tools/details/edit";
 import { fieldQuestions } from "../tools/html-form/data";
 import { parseHtmlForm } from "../tools/html-form/parse";
 import { isInternalUrlPath, resolveToCwd } from "../tools/path-utils";
@@ -176,21 +171,30 @@ function fileTargets(name: string, fields: Fields): string[] {
 }
 
 /** Resolve a freeform edit once per args snapshot for both compact projections. */
-const editTargets = new WeakMap<Fields, { input: string; paths: string[]; first?: InspectedInputEntry }>();
+const editTargets = new WeakMap<
+	Fields,
+	{ name: string; input: string; path?: string; count: number; first?: InspectedInputEntry }
+>();
 
 function freeformEdit(name: string, fields: Fields) {
 	if (name !== "edit" && name !== "apply_patch") return undefined;
 	const input = firstText(fields.input, fields._input);
 	if (!input) return undefined;
 	const cached = editTargets.get(fields);
-	if (cached?.input === input) return cached;
+	if (cached?.input === input && cached.name === name) return cached;
 	const patch = getPatchInputMode(input);
-	const magic = name === "edit" && patch === undefined && input.trimStart().startsWith("# ");
-	const first = magic ? undefined : getEditInputTarget(fields, input);
-	const paths = magic
-		? [...new Set(splitMagicSections(input).runs.map(run => run.path))]
-		: getEditInputSourcePaths(input);
-	const result = { input, paths, first };
+	const sources = new Set<string>();
+	let first: InspectedInputEntry | undefined;
+	if (name === "edit" && !patch && input.trimStart().startsWith("# ")) {
+		for (const run of splitMagicSections(input).runs) sources.add(run.path);
+	} else {
+		const entries = getEditInputEntries(input, patch ?? "hashline");
+		first = entries[0];
+		for (const entry of entries) {
+			if (entry.path) sources.add(entry.path);
+		}
+	}
+	const result = { name, input, path: sources.values().next().value, count: sources.size, first };
 	editTargets.set(fields, result);
 	return result;
 }
@@ -244,12 +248,13 @@ export function summarizeCompactTool(name: string, args: unknown, intent?: unkno
 	const fields = asRecord(args) ?? {};
 	const description = firstText(intent, fields.i, fields.intent, fields.title);
 	const edit = freeformEdit(name, fields);
-	const paths = edit?.paths.length ? edit.paths : fileTargets(name, fields);
-	const path = paths[0];
+	const paths = edit?.path ? undefined : fileTargets(name, fields);
+	const path = paths?.[0] ?? edit?.path;
 	if (path) {
 		const targetIntent =
 			description && comparable(description).trim() !== comparable(path).trim() ? description : undefined;
-		const countSuffix = paths.length > 1 ? ` (${paths.length} ${name === "ast_edit" ? "paths" : "files"})` : "";
+		const count = paths?.length ?? edit?.count ?? 0;
+		const countSuffix = count > 1 ? ` (${count} ${name === "ast_edit" ? "paths" : "files"})` : "";
 		return {
 			detail: join(path + countSuffix, targetIntent),
 			file: {

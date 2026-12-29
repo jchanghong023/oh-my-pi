@@ -163,20 +163,30 @@ describe("MCPManager runtime mounts", () => {
 	});
 
 	it("keeps a mount through project-config toggles, and activates no project server while opted out", async () => {
+		await Bun.write(
+			path.join(dirs.agent, "mcp.json"),
+			JSON.stringify({ mcpServers: { masked: http("user"), live: { ...http("user-live"), enabled: false } } }),
+		);
 		await writeProjectConfig({
 			live: http("live"),
+			masked: { ...http("project-masked"), enabled: false },
 			shadow: http("project-shadow"),
 			later: { ...http("later"), enabled: false },
 		});
 		const mcp = create();
 		await mcp.discoverAndConnect({ enableProjectConfig: false });
 		await mcp.waitForStartup(0);
+		expect(mcp.getConnectionStatus("masked")).toBe("connected");
+		expect(mcp.getConnectionStatus("live")).toBe("disconnected");
+		const original = host.tunnel;
 		await expect(mcp.mountServer("later", undefined)).rejects.toThrow("not a configured MCP server");
 		await mcp.mountServer("shadow", http("mounted-shadow"));
 
 		await mcp.reconcileProjectConfig(true);
 		await mcp.waitForStartup(0);
 		expect(mcp.getConnectionStatus("live")).toBe("connected");
+		expect(original.released).toBe(true);
+		expect(mcp.getConnectionStatus("masked")).toBe("disconnected");
 		expect(mcp.describeServer("shadow")).toMatchObject({
 			origin: "mounted",
 			status: "connected",
@@ -184,7 +194,10 @@ describe("MCPManager runtime mounts", () => {
 		expect(mcp.getServerConfig("shadow")).toEqual(http("mounted-shadow"));
 
 		await mcp.reconcileProjectConfig(false);
+		await mcp.waitForStartup(0);
 		expect(mcp.getConnectionStatus("live")).toBe("disconnected");
+		expect(mcp.getConnectionStatus("masked")).toBe("connected");
+		expect(mcp.getServerConfig("masked")).toMatchObject(http("user"));
 		expect(mcp.describeServer("shadow")).toMatchObject({
 			origin: "mounted",
 			status: "connected",

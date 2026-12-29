@@ -875,6 +875,12 @@ function mergeDynamicModel<TApi extends Api>(
 		// carried over, it would erase that evidence (see `resolveModelPolicy`).
 		thinking: thinking?.unverified ? undefined : thinking,
 		input: mergedInput,
+		// Fixed rates have no status field. An authoritative rate card must also retire a stale free label.
+		pricingStatus:
+			dynamicModel.pricingStatus ??
+			(authority.cost && existingModel.pricingStatus === "free" ? undefined : existingModel.pricingStatus),
+		// Eligibility is evidence from this roster, never a property inherited from a fallback.
+		openCodeGoFreeReleaseDate: dynamicModel.openCodeGoFreeReleaseDate,
 		// Explicitly free rows must not inherit any part of a paid fallback card.
 		cost:
 			dynamicModel.pricingStatus === "free"

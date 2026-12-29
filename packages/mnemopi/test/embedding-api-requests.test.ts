@@ -68,9 +68,9 @@ describe("embedding batch requests", () => {
 
 	it.each([
 		["successful", 10, undefined, undefined, [1, 10, 10, 5], MODEL],
-		["budget-exhausted", 5, undefined, undefined, [1, 5, 5, 5], "old-model"],
+		["many-batch", 5, undefined, undefined, [1, 5, 5, 5, 5, 5], MODEL],
 		["rejected", 10, 2, undefined, [1, 10], "old-model"],
-		["overloaded", 10, undefined, 2, [1, 10, 10, 10], "old-model"],
+		["overloaded", 10, undefined, 2, [1, 10, 10, 10, 10], "old-model"],
 	] as const)(
 		"commits all or none of a %s model rebuild",
 		async (_name, batch, failure, overload, expectedSizes, model) => {

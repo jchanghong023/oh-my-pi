@@ -22,9 +22,10 @@ export default [
 		await saveModels(t);
 		await initGitProject(t, "source-branch", { "tracked.txt": "committed\n" });
 		const existing = path.join(t.dir, "existing-linked");
-		const base = path.join(t.dir, "managed-worktrees");
+		const base = path.join(t.env.HOME, "managed-worktrees");
 		const config = path.join(t.dir, "worktree.yml");
 		await Bun.write(config, "isolation:\n  backend: rcopy\n");
+		await git(t, t.cwd, "branch", "saved-tip");
 		await git(t, t.cwd, "worktree", "add", "-b", "existing-branch", existing);
 		await Bun.write(path.join(existing, "target-head.txt"), "Only in the target branch's commit.\n");
 		await git(t, existing, "add", "target-head.txt");
@@ -32,7 +33,7 @@ export default [
 		const initial = await git(t, existing, "rev-parse", "HEAD");
 		await leaveLocalChanges(t, t.cwd, "source");
 		await leaveLocalChanges(t, existing, "target");
-		const ui = await openEditor(t, ["--config", config], { OMP_WORKTREE_DIR: base });
+		const ui = await openEditor(t, ["--config", config], { OMP_WORKTREE_DIR: "  ~\\managed-worktrees  " });
 		await ui.wait("Plain Fixture");
 
 		t.step("复用目标的工作树并切换会话目录");
@@ -62,6 +63,19 @@ export default [
 		t.equal(await Bun.file(path.join(created, "target-head.txt")).text(), "Only in the target branch's commit.\n");
 		await checkLocalChanges(t, t.cwd, "source");
 		await checkLocalChanges(t, existing, "target");
+
+		t.step("已有分支没有工作树时从该分支的提交签出，而不是重建分支");
+		await submit(ui, "/wt saved-tip");
+		await ui.wait(/Moved to worktree.*saved-tip[\s\S]*started from the branch tip/);
+		const savedListing = await git(t, t.cwd, "worktree", "list", "--porcelain");
+		const saved = savedListing
+			.split(/\r?\n\r?\n/)
+			.find(entry => entry.includes("branch refs/heads/saved-tip"))
+			?.match(/^worktree (.+)$/m)?.[1]
+			?.trim();
+		t.check(saved, "已有分支已签出到独立工作树", savedListing);
+		t.equal(await git(t, saved, "rev-parse", "HEAD"), await git(t, t.cwd, "rev-parse", "HEAD"));
+		t.equal(await git(t, saved, "status", "--porcelain"), "");
 	}),
 	test("并发上限只改当前会话，拒绝越界并恢复配置值", async t => {
 		const agent = await saveModels(t);

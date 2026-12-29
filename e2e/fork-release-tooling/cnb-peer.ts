@@ -47,7 +47,13 @@ async function git(host: string, command: string[]): Promise<void> {
 		else throw new Error("unexpected Git revision request");
 	} else if (action === "status") {
 		requireFixture(command.includes("--ignore-submodules=none"), "Git status ignored submodules");
-		if ((host === "windows" && mode === "dirty") || (host === "linux" && mode === "dirty-submodule"))
+		if (Bun.env.GIT_TRACE === "1") console.error("trace: built-in: git status --porcelain=v1");
+		if (!coordinator && mode === "status-failed") process.exitCode = 128;
+		if (
+			(!coordinator && mode === "changed") ||
+			(host === "windows" && mode === "dirty") ||
+			(host === "linux" && mode === "dirty-submodule")
+		)
 			console.log(" M nested/submodule");
 	} else if (action === "pull" && flag === "--ff-only") await observed(`pull-${host}`);
 	else throw new Error("unexpected Git operation");
@@ -57,31 +63,34 @@ switch (role) {
 	case "git":
 		await git("windows", args);
 		break;
+	case "linux-tool":
 	case "windows-tool": {
+		const linux = role === "linux-tool";
 		const [action, ...parameters] = args;
 		const workspace = Bun.env.RELEASE_WORKSPACE;
 		requireFixture(
 			workspace &&
 				Bun.env.OMP_RELEASE_NATIVE_DIR === path.join(workspace, "packages/natives/native") &&
 				!Bun.env.CNB_TOKEN,
-			"Windows build did not isolate native inputs or leaked credentials",
+			"Build did not isolate native inputs or leaked credentials",
 		);
 		if (action === "install")
 			requireFixture(parameters.join(" ") === "--frozen-lockfile", "unexpected dependency installation");
 		else if (action === "scripts/ci-release-build-binaries.ts") {
 			requireFixture(
-				parameters.join(" ") === "--targets win32-x64 --x64-variant modern",
-				"CNB selected the wrong Windows binary variant",
+				parameters.join(" ") ===
+					(linux ? "--targets linux-x64 --x64-variant baseline" : "--targets win32-x64 --x64-variant modern"),
+				"CNB selected the wrong binary variant",
 			);
-			const asset = assets[0]!;
-			await observed("build-windows-binary", asset);
+			const asset = assets[linux ? 1 : 0]!;
+			await observed(linux ? "build-linux" : "build-windows-binary", asset);
 			await Bun.write(path.join(workspace, "packages/coding-agent/binaries", asset), `fixture artifact ${asset}\n`);
 		} else if (action === "scripts/pack-sdk.ts") {
 			const [file] = parameters;
-			const asset = assets[2]!;
-			requireFixture(file && path.basename(file) === asset, "CNB selected the wrong Windows SDK");
-			await build("windows-sdk", path.dirname(file), [asset]);
-		} else requireFixture(action === "scripts/build-release-native.ts", "unexpected Windows tool");
+			const asset = assets[linux ? 3 : 2]!;
+			requireFixture(file && path.basename(file) === asset, "CNB selected the wrong SDK");
+			await build(linux ? "linux" : "windows-sdk", path.dirname(file), [asset]);
+		} else requireFixture(action === "scripts/build-release-native.ts", "unexpected build tool");
 		break;
 	}
 	case "wsl.exe": {
@@ -98,7 +107,7 @@ switch (role) {
 				program === "bash" && tail[0] === "-l" && tail[1] === "/root/oh-my-pi/scripts/cnb-wsl.sh",
 				"incorrect WSL build entry",
 			);
-			const [, , stage, source, version, revision, ...selected] = tail;
+			const [, , stage, source, version, revision] = tail;
 			if (stage === "--bun-identity") {
 				await observed("wsl-bun");
 				console.log(
@@ -115,7 +124,25 @@ switch (role) {
 						(revision === Bun.revision || revision === "-"),
 					"incorrect Linux build identity",
 				);
-				await build("linux", stage, selected);
+				requireFixture(path.dirname(stage) === path.join(dir, "release-temp"), "build path outside fixture");
+				const child = Bun.spawn(
+					[
+						process.execPath,
+						"--no-install",
+						"--preload",
+						path.join(import.meta.dir, "cnb-guard.ts"),
+						"scripts/cnb-build.ts",
+						...tail.slice(2),
+					],
+					{
+						cwd: Bun.env.RELEASE_WORKSPACE,
+						env: { ...Bun.env, RELEASE_WSL_BUILD: "1" },
+						stdin: "ignore",
+						stdout: "inherit",
+						stderr: "inherit",
+					},
+				);
+				process.exitCode = await child.exited;
 			}
 		}
 		break;
@@ -139,6 +166,15 @@ switch (role) {
 		if (action === "get-release-by-tag") {
 			requireFixture(argument("--tag") === ids.tag, "CNB request targeted a different tag");
 			await observed("lookup", ids.repo, ids.tag);
+			if (mode === "malformed") {
+				console.log(`<html>${url(assets[0]!)}</html>`);
+				break;
+			}
+			if (mode === "status-199" || mode === "status-300" || mode === "cli-failed") {
+				if (mode === "cli-failed") process.exitCode = 2;
+				console.log(JSON.stringify({ status: mode === "status-199" ? 199 : 300, data: url(assets[0]!) }));
+				break;
+			}
 			if (mode === "hold") {
 				const marker = Bun.file(path.join(dir, "resume"));
 				for (let remaining = 800; !(await marker.exists()) && remaining > 0; remaining--) await Bun.sleep(10);
@@ -165,7 +201,7 @@ switch (role) {
 			await observed("prepare", asset);
 			console.log(
 				JSON.stringify({
-					status: 200,
+					status: asset === "omp-linux-x64" ? 299 : 200,
 					data: {
 						upload_url: url(asset),
 						verify_url: `/${ids.repo}/-/releases/${ids.release}/asset-upload-confirmation/${token}/${asset}`,

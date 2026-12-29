@@ -15,11 +15,12 @@ import { cfgUpdateChannel } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { $which, ptree, removeWithRetries, setAgentDir, setProjectDir } from "@oh-my-pi/pi-utils";
 import * as piUtils from "@oh-my-pi/pi-utils";
-import { type CliConfig, run as runCliCommand } from "@oh-my-pi/pi-utils/cli";
+import type { CliConfig } from "@oh-my-pi/pi-utils/cli";
 import * as windowsProgram from "@oh-my-pi/pi-utils/windows-system-program";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import { fakeProcess, spySpawn } from "./helpers/ucodingagen14";
+import { withArch } from "./helpers/update-architecture";
 
 const miseBinary = Bun.env.MISE_BIN ?? $which("mise");
 const npmBinary = $which("npm");
@@ -86,18 +87,6 @@ async function withPlatform<T>(platform: NodeJS.Platform, fn: () => T | Promise<
 		return await fn();
 	} finally {
 		Object.defineProperty(process, "platform", descriptor);
-	}
-}
-
-/** Run `fn` with `process.arch` reporting `arch` until its promise settles. */
-async function withArch<T>(arch: string, fn: () => T | Promise<T>): Promise<T> {
-	const descriptor = Object.getOwnPropertyDescriptor(process, "arch");
-	if (!descriptor) throw new Error("process.arch descriptor missing");
-	Object.defineProperty(process, "arch", { ...descriptor, value: arch });
-	try {
-		return await fn();
-	} finally {
-		Object.defineProperty(process, "arch", descriptor);
 	}
 }
 
@@ -175,32 +164,6 @@ describe("update command plugin dispatch", () => {
 		expect(updateSpy).toHaveBeenCalledWith(expect.objectContaining({ force: true, check: true, channel: undefined }));
 		expect(pluginSpy).not.toHaveBeenCalled();
 	});
-
-	it.each([{ args: ["--plugins"] }, { args: ["--plugins", "--check"] }])(
-		"rejects intranet plugin updates before reading or changing plugin state (%j)",
-		async ({ args }) => {
-			spyOn(piUtils, "isCompanyOffline").mockReturnValue(true);
-			const pluginSpy = spyOn(pluginCli, "runPluginCommand").mockResolvedValue(undefined);
-			const updateSpy = spyOn(updateCli, "runUpdateCommand").mockResolvedValue({ kind: "current" });
-
-			const stderr = spyOn(console, "error").mockImplementation(() => {});
-			const previousExitCode = process.exitCode;
-			try {
-				await runCliCommand({
-					bin: "omp",
-					version: "0.0.0-test",
-					argv: ["update", ...args],
-					commands: [{ name: "update", load: async () => Update }],
-				});
-				expect(process.exitCode).toBe(1);
-				expect(stderr).toHaveBeenCalledWith(expect.stringContaining("offline mode"));
-			} finally {
-				process.exitCode = previousExitCode ?? 0;
-			}
-			expect(pluginSpy).not.toHaveBeenCalled();
-			expect(updateSpy).not.toHaveBeenCalled();
-		},
-	);
 });
 
 describe("parseReportedVersion", () => {

@@ -298,6 +298,13 @@ describe("createAgentSession session storage isolation", () => {
 				expect(await aSession.newSession()).toBe(true);
 			}
 			const currentAWorker = await adopt(a, aSession, "sdk-close-a", "sdk-close-a-current-worker");
+			const reopened = contested
+				? await open(a, {
+						agentId: "sdk-reopened",
+						sessionManager: await SessionManager.open(contested.file, path.dirname(contested.file)),
+					})
+				: undefined;
+			const reopenedWorker = reopened ? await adopt(a, reopened, "sdk-reopened", "sdk-reopened-worker") : undefined;
 
 			await aSession.dispose();
 
@@ -306,6 +313,12 @@ describe("createAgentSession session storage isolation", () => {
 			expect(bSession.isDisposed).toBe(false);
 			expect(bWorker.isDisposed).toBe(false);
 			expect(await lifecycle.ensureLive("sdk-close-b-worker")).toBe(bWorker);
+			if (reopened && reopenedWorker) {
+				expect(reopened.sessionId).toBe(contested!.id);
+				expect(await lifecycle.ensureLive("sdk-reopened-worker")).toBe(reopenedWorker);
+				await reopened.dispose();
+				expect(reopenedWorker.isDisposed).toBe(true);
+			}
 
 			await bSession.dispose();
 			expect(bWorker.isDisposed).toBe(true);

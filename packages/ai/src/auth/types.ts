@@ -1269,23 +1269,14 @@ export interface OAuthApi {
 	 */
 	access(provider: string, sessionId?: string, options?: AuthApiKeyOptions): Promise<OAuthAccess | undefined>;
 	/**
-	 * Resolve every stored OAuth credential for `provider` allowed by `sessionId` independently.
+	 * Resolve every stored OAuth credential for `provider` independently.
 	 *
 	 * Refreshes credentials through the same broker/local path as
 	 * {@link AuthStorage.oauth.access}, but does not rank, round-robin, or
 	 * stop after the first usable account. Intended for diagnostics that must
 	 * exercise each stored account exactly once.
-	 *
-	 * `credentialIds` narrows resolution to those durable row ids only.
-	 * Diagnostics use it to avoid refreshing unrelated logins — another issuer's
-	 * expired row must not stall the call or be soft-disabled.
 	 */
-	accessAll(
-		provider: string,
-		options?: AuthApiKeyOptions,
-		sessionId?: string,
-		credentialIds?: readonly number[],
-	): Promise<OAuthAccessResolution[]>;
+	accessAll(provider: string, options?: AuthApiKeyOptions): Promise<OAuthAccessResolution[]>;
 	/**
 	 * Resolve one stored OAuth credential by its durable storage row id.
 	 *

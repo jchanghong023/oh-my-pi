@@ -1002,7 +1002,12 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	let rcSnapshot: string | null = null;
 	const prepareSnapshot = async (capture: boolean, modulesInit?: string) => {
 		if (capture) rcSnapshot = await getOrCreateSnapshot(shell, shellEnv, undefined, modulesInit);
-		return rcSnapshot ?? (modulesInit === undefined ? null : getOrCreateInitializerSnapshot(modulesInit));
+		if (rcSnapshot !== null || modulesInit === undefined) return rcSnapshot;
+		const initializer = await getOrCreateInitializerSnapshot(modulesInit);
+		if (initializer !== null || !capture) return initializer;
+		// Both Modules snapshots need the agent cache. Plain Bash uses a separate temporary directory.
+		rcSnapshot = await getOrCreateSnapshot(shell, shellEnv);
+		return rcSnapshot;
 	};
 	const prepare = (captureSnapshot: boolean, modulesInit?: string) =>
 		Promise.all([

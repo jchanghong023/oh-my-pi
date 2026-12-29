@@ -73,7 +73,11 @@ async function freeService(t: Context, keys: readonly string[] = [key]) {
 			"从测试目录发出经过身份验证的刷新请求",
 			discovery,
 		);
-		return (jsonl(run.stdout).find(line => Array.isArray(line.models))?.models ?? []) as { selector: string }[];
+		return (jsonl(run.stdout).find(line => Array.isArray(line.models))?.models ?? []) as {
+			selector: string;
+			pricingStatus: string;
+			cost: { input: number; output: number };
+		}[];
 	};
 	return { fixture, paid, newest, env, chats, refresh, serverOrigin: server.origin };
 }
@@ -166,11 +170,13 @@ export default [
 			await settings(t, { modelRoles: { default: free } });
 			const run = (...args: string[]) => t.cli([...modelArgs, ...args, "-p", "Answer the fixture."], { env });
 			t.step("目录乱序，较新可确认免费的聊天型号优先");
+			const initial = await refresh();
 			t.check(
-				(await refresh()).some(m => m.selector === free),
+				initial.some(m => m.selector === free),
 				"用户可选目录中存在稳定名称",
 				free,
 			);
+			t.equal(initial.find(m => m.selector === `opencode-go/${a}`)?.pricingStatus, "free");
 			const preferred = await run();
 			t.check(
 				preferred.code === 0 && preferred.stdout.includes(`fixture reply from ${a}`),
@@ -193,7 +199,10 @@ export default [
 				{ ...newest, cost: paid.cost },
 				row(replacement, "2026-12-25"),
 			);
-			await refresh();
+			const repriced = (await refresh()).find(m => m.selector === `opencode-go/${a}`);
+			t.equal(repriced?.pricingStatus, "fixed");
+			t.equal(repriced?.cost.input, 1);
+			t.equal(repriced?.cost.output, 1);
 			const updated = await run();
 			t.check(
 				updated.code === 0 && updated.stdout.includes(`fixture reply from ${replacement}`),

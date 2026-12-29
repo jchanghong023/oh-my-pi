@@ -1,4 +1,4 @@
-import { errorMessage, isCompanyOffline } from "@oh-my-pi/pi-utils";
+import { errorMessage } from "@oh-my-pi/pi-utils";
 import { clearPluginRootsAndCaches, resolveOrDefaultProjectRegistryPath } from "../discovery/helpers.js";
 import type { ExtensionReloadResult } from "../extensibility/extensions/runner";
 import type { MarketplaceManager } from "../extensibility/plugins/marketplace/manager";
@@ -75,9 +75,6 @@ async function runMarketplaceVerb(
 		await output(text);
 		return false;
 	};
-	if (verb === "upgrade" && isCompanyOffline()) {
-		return reject("OMP cannot check for or install plugin updates in offline mode.");
-	}
 	const listMarketplaces = async (short: boolean) => {
 		const marketplaces = await mgr.listMarketplaces();
 		const lines = marketplaces.map(m => `  ${m.name}  ${m.sourceUri}`).join("\n");

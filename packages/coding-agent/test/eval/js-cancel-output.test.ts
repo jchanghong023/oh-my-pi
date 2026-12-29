@@ -123,11 +123,16 @@ it(
 		const sessionId = `js-raw-stdout:${crypto.randomUUID()}`;
 		const options = { session, sessionId, timeoutMs: WORKER_FIXTURE_TIMEOUT_MS };
 		const first = await executeJs(
-			'const rawFs = await import("node:fs"); const preserved = 42; console.log("normal output"); rawFs.writeSync(1, "unterminated native output");',
+			`const rawFs = require("node:fs");
+const preserved = 42;
+console.log("normal output");
+rawFs.writeSync(1, "unterminated native output");
+console.log("after raw output");`,
 			options,
 		);
 		expect(first.exitCode).toBe(0);
 		expect(first.output).toContain("normal output");
+		expect(first.output).toContain("after raw output");
 
 		const second = await executeJs("console.log(preserved);", options);
 		expect(second.exitCode).toBe(0);

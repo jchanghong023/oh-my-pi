@@ -1,10 +1,9 @@
-import { afterEach, describe, expect, spyOn, test, vi } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as Module from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
-import * as dirs from "../src/dirs";
 import {
 	type BunRunResult,
 	type EnsureRuntimeInstalledOptions,
@@ -309,29 +308,6 @@ test("terminates a running install's tree when the process quits", async () => {
 });
 
 // #10120: process crashes and legacy mkdir locks must not wedge later installs.
-test.each(["blocked", "empty"])("reuses a complete fallback runtime with a %s shared directory", async state => {
-	const fallback = path.dirname(await makeNodeModules({ demo: { manifest: { version: "1.0.0" }, files: [] } }));
-	const parent = path.join(await tempDir(), "shared");
-	const runtimeDir = path.join(parent, "runtime");
-	if (state === "blocked") await Bun.write(parent, "file");
-	else await fs.mkdir(runtimeDir, { recursive: true });
-	const alternate = spyOn(dirs, "intranetFallbackPath").mockImplementation(file =>
-		file === runtimeDir ? fallback : undefined,
-	);
-	try {
-		const result = await ensureRuntimeInstalled({
-			runtimeDir,
-			install: { dependencies: { demo: "1.0.0" } },
-			onPhase() {
-				throw new Error("runtime already installed");
-			},
-		});
-		expect(result).toBe(fallback);
-	} finally {
-		alternate.mockRestore();
-	}
-});
-
 describe("ensureRuntimeInstalled install lock", () => {
 	const probe = "omp-runtime-fixture";
 

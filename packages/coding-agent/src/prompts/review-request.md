@@ -7,7 +7,7 @@
 
 ### Repository
 
-`{{repository}}` — not the session cwd. File paths are relative to it; reviewers MUST run version-control commands there and resolve `read` paths against it.
+`{{repository}}` — MUST pass this root to every reviewer. Reviewers MUST run version-control commands there and resolve `read` paths against it.
 {% endif %}
 
 ### Changed Files ({{ files | length }} files, +{{totalAdded}}/-{{totalRemoved}} lines)
@@ -56,7 +56,7 @@ Group files by locality, e.g.:
 Reviewer MUST:
 1. Focus ONLY on assigned files
 {% if localReview %}
-2. MUST work from the selected repository root (`git rev-parse --show-toplevel` or `jj root`), including for `read`. Pass both paths of each rename (old → new) together in `<paths>`.
+2. {% if not repository %}The session cwd is the repository root. {% endif %}Pass both paths of each rename (old → new) together in `<paths>`.
 {% if localReview == "base-branch" %}
    Run with the two refs in Mode, in order:
    ```sh

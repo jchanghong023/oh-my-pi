@@ -313,7 +313,41 @@ fn kill(interp: &mut Interp<'_>, vals: &[Value]) -> PResult<Ret> {
 		}
 		Ok(one(Value::Int(n)))
 	}
-	#[cfg(not(unix))]
+	#[cfg(windows)]
+	{
+		use crate::perl::WINDOWS_SIGNALS;
+		let Some((sig, targets)) = vals.split_first() else { return Err(interp.die_msg("Not enough arguments for kill")); };
+		let (signal, group) = if sig.looks_like_number() {
+			let n = sig.to_i64();
+			let signal = WINDOWS_SIGNALS.iter().find(|&&(_, code)| i64::from(code) == n.saturating_abs());
+			if n != 0 && signal.is_none() {
+				interp.set_errno_code(libc::EINVAL);
+				return Ok(one(Value::Int(0)));
+			}
+			(signal, n < 0)
+		} else {
+			let s = interp.stringify(sig)?;
+			let s = s.to_string_lossy();
+			let name = s.strip_prefix('-').unwrap_or(&s);
+			let name = name.strip_prefix("SIG").unwrap_or(name);
+			let signal = WINDOWS_SIGNALS.iter().find(|&&(key, _)| key == name)
+				.ok_or_else(|| interp.die_msg(format!("Unrecognized signal name \"{s}\"")))?;
+			(Some(signal), s.starts_with('-'))
+		};
+		let mut n = 0;
+		for pid in targets {
+			if !pid.looks_like_number() { return Err(interp.die_msg("Can't kill a non-numeric process ID")); }
+			// Only $$ is virtual here. Never signal a Windows process or group.
+			if group || pid.to_i64() != i64::from(std::process::id()) {
+				interp.set_errno_code(libc::ENOSYS);
+				continue;
+			}
+			if let Some(&(name, code)) = signal { interp.raise_signal(name, code)?; }
+			n += 1;
+		}
+		Ok(one(Value::Int(n)))
+	}
+	#[cfg(not(any(unix, windows)))]
 	{ let _ = vals; interp.set_errno_code(libc::ENOSYS); Ok(one(Value::Int(0))) }
 }
 

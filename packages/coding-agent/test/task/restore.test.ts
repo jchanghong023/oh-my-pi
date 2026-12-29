@@ -499,6 +499,7 @@ describe("restoreSession (omp --restore)", () => {
 		try {
 			await expect(restoreSession(firstRun)).rejects.toThrow("Interrupted before second registration");
 			expect(followUp).toHaveBeenCalledTimes(1);
+			expect(followUp.mock.calls[0]![0].id).toBe("Cut");
 			await manager.dispose({ timeoutMs: 0 });
 			await first.close();
 

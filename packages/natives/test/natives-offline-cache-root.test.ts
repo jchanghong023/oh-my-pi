@@ -148,6 +148,32 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 		}
 	});
 
+	it("rejects a shared-memory config root when no persistent addon path remains", () => {
+		process.env.OMP_OFFLINE = "1";
+		process.env.OMP_CONFIG_ROOT = path.resolve(SHM_ROOT, "config");
+		expect(() => offlineRoot.resolveNativeDirs()).toThrow("PI_NATIVES_DIR");
+	});
+
+	it("checks the final embedded addon even under a persistent override and config root", () => {
+		process.env.OMP_OFFLINE = "1";
+		const override = path.join(home, "custom");
+		process.env.PI_NATIVES_DIR = override;
+		const relative = path.join("1.0.0", "embedded-hash", "addon.node");
+		const paths: { realpathSync(target: fs.PathLike): string } = fs;
+		const linked = new Set([path.join(override, relative)]);
+		const resolveSymlink = spyOn(paths, "realpathSync").mockImplementation(target =>
+			linked.has(String(target)) ? path.resolve(SHM_ROOT, "addon.node") : String(target),
+		);
+		try {
+			const persistent = path.join(configRoot, "natives");
+			expect(offlineRoot.resolveNativeDirs(relative)).toEqual({ nativesDir: override, addonCacheDir: persistent });
+			linked.add(path.join(persistent, relative));
+			expect(() => offlineRoot.resolveNativeDirs(relative)).toThrow("PI_NATIVES_DIR");
+		} finally {
+			resolveSymlink.mockRestore();
+		}
+	});
+
 	it("keeps an executable XDG cache root for the addon", () => {
 		delete process.env.OMP_CONFIG_ROOT;
 		process.env.OMP_OFFLINE = "1";

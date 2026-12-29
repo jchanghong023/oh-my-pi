@@ -1,14 +1,14 @@
 # `--max-context` 真实模型手动验收
 
-适用范围：开发机能访问 OpenCode Go，但没有目标内网网关。用源码版 OMP 和真实 `opencode-go/beam-contributor` 验证业务恢复流程。只有 OMP 到本地代理这一段受限；代理将请求转换后发给 Beam。这不是内网真机验收，也不属于自动化测试。
+适用范围：开发机能访问 OpenCode Go，但没有目标内网网关。用源码版 OMP 和真实 `opencode-go/free` 验证业务恢复流程。主代理、子代理和各角色都经过本地 `openai/free` 入口，只有 OMP 到本地代理这一段受限。代理启动时刷新目录，转发时由 `opencode-go/free` 选择实际型号并在可安全重试时切换免费候选，禁用其他备用模型。这不是内网真机验收，也不属于自动化测试。
 
 ## 启动与取证
 
-在仓库根目录安装锁定依赖，确认 Bun、当前源码所需的原生插件和 OpenCode Go 登录可用。复测前确认 Beam Contributor 仍免费且账户可用。只使用合成数据，不发送公司资料。Windows PowerShell 示例：
+在仓库根目录安装锁定依赖，确认 Bun、当前源码所需的原生插件和 OpenCode Go 登录可用。没有可用免费候选或凭据时，停止验收并记录环境阻断，不指定其他型号。只使用合成数据，不发送公司资料。Windows PowerShell 示例：
 
 ```powershell
 $proxy = (Resolve-Path .\packages\coding-agent\test\max-context-proxy.ts).Path
-$dir = New-Item -ItemType Directory -Path (Join-Path $env:TEMP "omp-beam-$([guid]::NewGuid())")
+$dir = New-Item -ItemType Directory -Path (Join-Path $env:TEMP "omp-free-$([guid]::NewGuid())")
 Set-Location $dir
 bun $proxy --no-context-files --no-extensions --no-tools
 ```
@@ -18,7 +18,8 @@ bun $proxy --no-context-files --no-extensions --no-tools
 - 在另一个终端进入同一工作目录，运行 `Get-Content .\test-proxy.log -Wait`。`WS/full` 是全量，`WS/delta` 是增量，`HTTP/zstd` 是压缩上传。`original` 是原始字节数，`wire` 是实际传输字节数。`forward` 只代表代理放行，不表示模型成功。以模型最终回答和会话事件为准。
 - 长消息推荐追加 `--mode rpc`，由本机调用方通过标准输入输出逐行收发 JSON。不要把长文本放到命令行，或让终端粘贴将其转为附件。收到 `ready` 后发送 `{"type":"prompt","message":"实际消息"}`，用 JSON 序列化整段文本，每条命令占一行。等 `agent_end` 后再发下一轮。`message_end` 中查看助手的文本、`stopReason` 和用量。
 - 发送 `{"type":"get_state"}`，读取对应响应的 `data.contextUsage.contextWindow`、`data.contextUsage.tokens` 和 `data.sessionFile`。退出前保存必要的脱敏事件和用量记录；脚本退出后清理临时会话目录。工作目录里的代理日志和合成资料另行清理。
-- 需要 `@compress` 时，启动前在该空目录的 `.omp/config.yml` 写入 `{"modelRoles":{"compress":"openai/beam-contributor"}}`。这里的 `openai` 是本地代理入口，实际后端仍为 Beam。不要更改日常配置。其余场景不设置此角色。
+- 需要 `@compress` 时，启动前在该空目录的 `.omp/config.yml` 写入 `{"modelRoles":{"compress":"openai/free"}}`。不要直接填远端名称，否则会绕过本地网关。不要更改日常配置。其余场景不设置此角色。
+- 本地入口沿用启动时免费入口公布的窗口。下文的 98k、30k、16k 和 400k 都是上限，实际窗口取模型窗口与上限的较小值。若窗口不足导致提前压缩、无法触发目标分支，记录该场景未覆盖。
 
 ## 容量、传输和自动压缩
 
@@ -50,4 +51,4 @@ bun $proxy --max-context 400k --no-context-files --no-extensions --tools task,wa
 
 要求主助手一次并行派两个只读子任务，不自行代读。一个读 `city.txt`；另一个在同一轮并行完整读取六个文件（如 `packet0.txt:1-107:raw`），只报告各文件首尾标记。主助手等待两者并汇总。
 
-核对等待信息中的子任务窗口为 400k。对照代理时间戳、子会话记录和最终汇总：大任务确实遭遇 403 并自行恢复，小任务不受阻、独立完成，主助手最终返回 Porto 和全部 12 个正确标记。若只读首尾、分批读取或未出现 403，只能确认并行执行，不能判定独立恢复通过。
+核对等待信息中的子任务窗口与主会话一致，且不超过 400k。对照代理时间戳、子会话记录和最终汇总：大任务确实遭遇 403 并自行恢复，小任务不受阻、独立完成，主助手最终返回 Porto 和全部 12 个正确标记。若只读首尾、分批读取或未出现 403，只能确认并行执行，不能判定独立恢复通过。

@@ -686,7 +686,7 @@ export class AgentTranscriptViewerModel {
 		}
 		const current = untrack(this.blocks);
 		const shared = current[0]?.kind === "sharedContext" ? current[0] : undefined;
-		if (init && !this.deps.remote && (init.context || undefined) !== shared?.context) {
+		if (init && (init.context || undefined) !== shared?.context) {
 			const next = [...current, ...added];
 			if (shared) next.shift();
 			if (init.context) next.unshift({ kind: "sharedContext", id: init.id, context: init.context });

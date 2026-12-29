@@ -76,16 +76,23 @@ export default [
 					// The null JSON frame decodes but throws in the real frame consumer.
 					code: `var rawFs = require("node:fs"); var frameRetained = 21792;
 rawFs.writeSync(1, "\\n\\x01omp-worker\\x01null\\n");
+await tool.write({ path: "frame-payload.txt", content: "0123456789abcdef".repeat(65536) + "END\\n" });
 print("AFTER-BAD-FRAME");`,
 				}),
 			];
 		});
-		const client = await rpc(t, [...fixture.args, "--no-session", "--tools", "eval"], { env: fixture.env });
+		const client = await rpc(t, [...fixture.args, "--no-session", "--tools", "eval,write"], { env: fixture.env });
 		await sendPrompt(t, client, "frame-faults", "Run the isolated stdout fault fixture");
 		const [after, retained, closed] = ["bad-frame", "retained", "worker-exit"].map(id =>
 			fixture.chats.map(chat => toolText(chat, id)).find(Boolean),
 		);
 		t.check(after?.includes("AFTER-BAD-FRAME"), "读取端处理坏帧后仍交付同一调用的后续输出", after);
+		const payload = await Bun.file(nodePath.join(t.cwd, "frame-payload.txt")).text();
+		t.check(
+			payload === `${"0123456789abcdef".repeat(65536)}END\n`,
+			"分块传输的大型工具参数完整写入文件",
+			payload.length,
+		);
 		t.check(/\b21821\b/.test(retained ?? ""), "后续帧完成，内核原有变量仍存在", retained);
 		t.check(
 			/JS worker crashed.*exited with code 17/is.test(closed ?? ""),

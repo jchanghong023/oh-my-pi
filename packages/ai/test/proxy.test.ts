@@ -127,6 +127,9 @@ describe("getProxyForProvider", () => {
 		["github-copilot", { PI_PROXY_GITHUB_COPILOT: PROXY }, PROXY],
 		["fallback", { PI_PROXY: PROXY }, PROXY],
 		["specific", { PI_PROXY: "http://fallback:1", PI_PROXY_SPECIFIC: PROXY }, PROXY],
+		["blank", { PI_PROXY_BLANK: "   ", PI_PROXY: ` ${PROXY} ` }, PROXY],
+		["quoted", { PI_PROXY_QUOTED: ' "" ', PI_PROXY: PROXY }, PROXY],
+		["empty", { PI_PROXY: " '' " }, undefined],
 		["unset", {}, undefined],
 	] as const)("resolves the proxy for %s", (provider, env, expected) => {
 		Object.assign(Bun.env, env);
@@ -135,6 +138,14 @@ describe("getProxyForProvider", () => {
 });
 
 describe("getProxyForUrl", () => {
+	it("skips empty provider, global and protocol settings before using ALL_PROXY", () => {
+		Bun.env.PI_PROXY_OPENAI = "''";
+		Bun.env.PI_PROXY = ' "" ';
+		Bun.env.HTTPS_PROXY = "  ";
+		Bun.env.ALL_PROXY = PROXY;
+		expect(getProxyForUrl("openai", new URL("https://api.openai.com/v1"))).toBe(PROXY);
+	});
+
 	it("uses protocol-specific standard proxy variables", () => {
 		Bun.env.HTTPS_PROXY = "http://secure-proxy:8080";
 		Bun.env.HTTP_PROXY = "http://plain-proxy:8080";
@@ -352,6 +363,14 @@ describe("installGlobalProxyFetch", () => {
 		installGlobalProxyFetch();
 		await fetch("https://api.anthropic.com/v1/oauth/token");
 		expect(calls[0].proxy).toBeUndefined();
+	});
+
+	it("lets provider fetch use the Windows system proxy when PI_PROXY is quoted empty", async () => {
+		__setWindowsSystemProxyReader(() => ({ https: PROXY }));
+		Bun.env.PI_PROXY = ' "" ';
+		installGlobalProxyFetch();
+		await wrapFetchForProxy(globalThis.fetch, "anthropic")("https://api.anthropic.com/v1/messages");
+		expect(calls[0].proxy).toBe(PROXY);
 	});
 
 	it.skipIf(process.platform !== "win32")("queries the Windows static proxy from the OS system directory", () => {

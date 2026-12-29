@@ -2,14 +2,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
-	directoryExists,
 	getPluginsDir,
 	getPluginsLockfile,
 	getPluginsNodeModules,
 	getPluginsPackageJson,
 	getProjectDir,
 	getProjectPluginOverridesPath,
-	isCompanyOffline,
 	isEnoent,
 	logger,
 	normalizePathForComparison,
@@ -100,21 +98,15 @@ function gitInstallSpec(original: string, source: GitSource): string {
 	return withRef;
 }
 
-function findGitPackageName(
-	source: GitSource,
-	deps: Record<string, string>,
-	ignoreGitHubPathCase = false,
-): string | undefined {
-	const ignorePathCase = ignoreGitHubPathCase && source.host === "github.com";
-	const sourcePath = ignorePathCase ? source.path.toLowerCase() : source.path;
+function findGitPackageName(source: GitSource, deps: Record<string, string>): string | undefined {
 	for (const [key, value] of Object.entries(deps)) {
 		if (typeof value !== "string") {
 			continue;
 		}
 		const installedSource = parseGitUrl(value);
-		if (installedSource?.host !== source.host || installedSource.port !== source.port) continue;
-		const installedPath = ignorePathCase ? installedSource.path.toLowerCase() : installedSource.path;
-		if (installedPath === sourcePath) return key;
+		if (installedSource && installedSource.host === source.host && installedSource.path === source.path) {
+			return key;
+		}
 	}
 	return undefined;
 }
@@ -553,23 +545,6 @@ export class PluginManager {
 			validatePackageName(spec.packageName);
 		}
 
-		const offline = isCompanyOffline();
-		const pkgJsonPath = getPluginsPackageJson();
-		const depsBefore = options.dryRun && !offline ? {} : await this.#readDeps(pkgJsonPath);
-		const existingActualName = gitSource
-			? findGitPackageName(gitSource, depsBefore, offline)
-			: extractPackageName(spec.packageName);
-		if (offline && existingActualName) {
-			const name = existingActualName;
-			if (
-				gitSource ||
-				Object.keys(depsBefore).some(dependency => extractPackageName(dependency) === name) ||
-				(await directoryExists(path.join(getPluginsNodeModules(), name), { strict: true }))
-			) {
-				throw new Error(`Cannot replace installed plugin "${name}" from an online source in offline mode.`);
-			}
-		}
-
 		if (options.dryRun) {
 			return {
 				name: spec.packageName,
@@ -582,6 +557,8 @@ export class PluginManager {
 		}
 
 		await this.#ensurePackageJson();
+
+		const pkgJsonPath = getPluginsPackageJson();
 		const packageJsonBefore = await Bun.file(pkgJsonPath).text();
 		// Snapshot bun's lockfile so the rollback path can restore the pin. Every
 		// step below — `bun install`, `bun update`, feature/extension validation,
@@ -589,7 +566,11 @@ export class PluginManager {
 		// lockfile pointing at its pre-install state. Absent before install means
 		// "remove on rollback".
 		const bunLockBefore = await readPluginsBunLock();
+		const depsBefore = await this.#readDeps(pkgJsonPath);
 		const packageInstallSpec = gitSource ? gitInstallSpec(spec.packageName, gitSource) : spec.packageName;
+		const existingActualName = gitSource
+			? findGitPackageName(gitSource, depsBefore)
+			: extractPackageName(spec.packageName);
 		const packageSnapshot = await this.#snapshotInstalledPackage(existingActualName);
 
 		// `actualName` is hoisted so the rollback handler can clean up the right

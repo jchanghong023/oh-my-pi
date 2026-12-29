@@ -277,14 +277,16 @@ describe("vibe worker spawn options", () => {
 				parentSessionKey: "restarted-parent:1",
 			};
 
-			expect(
-				await VibeSessionRegistry.global().rehydrate(restartedParent, async () => ({
-					refused: "the host workspace is unavailable",
-				})),
-			).toBe(1);
-			await expect(AgentLifecycleManager.global().ensureLive(id)).rejects.toThrow(
-				"cannot be resumed: the host workspace is unavailable",
+			const lifecycle = AgentLifecycleManager.global();
+			lifecycle.setPersistedSubagentReviverFactory(
+				async ref => {
+					expect(ref.parentSessionKey).toBe(restartedParent.parentSessionKey);
+					return { refused: "the host workspace is unavailable" };
+				},
+				() => 0,
 			);
+			expect(await VibeSessionRegistry.global().rehydrate(restartedParent)).toBe(1);
+			await expect(lifecycle.ensureLive(id)).rejects.toThrow("cannot be resumed: the host workspace is unavailable");
 
 			vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async options =>
 				finishedVibeRun({
@@ -307,6 +309,7 @@ describe("vibe worker spawn options", () => {
 				VibeSessionRegistry.global().send(otherParent, { session: id, message: "continue" }),
 			).rejects.toThrow("no longer resolves to this parent session");
 		} finally {
+			AgentLifecycleManager.resetGlobalForTests();
 			await jobs.dispose({ timeoutMs: 100 });
 			await manager.close();
 		}

@@ -131,7 +131,7 @@ export const cfgBrowserTern = register({
 		group: "Grep & Browser",
 		label: "Tern Browser",
 		description:
-			'Inside a Tern pane, open browser tabs as picture-in-pictures before trying the relay or Browser CDP URL. If no Tern window can host them, use omp\'s own browser. An explicit app or relay-only session takes precedence. Subagents skip Tern unless an open passes app: "tern". Set PI_BROWSER_TERN=0 or PI_BROWSER_TERN=1 to override.',
+			"If Tern cannot host a new tab, use the first configured option: Browser Relay, Browser CDP URL, cmux, then omp's own browser (WebKit or Chromium). Inside a Tern pane, new tabs open as picture-in-pictures. An explicit app or relay-only session takes precedence. Subagents skip automatic Tern selection for new tabs. Set PI_BROWSER_TERN=0 or PI_BROWSER_TERN=1 to override.",
 	},
 });
 

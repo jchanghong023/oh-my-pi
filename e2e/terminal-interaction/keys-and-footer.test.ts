@@ -148,13 +148,23 @@ export default [
 			t.equal(requestDelta.test(end), delta);
 		}),
 	),
-	test("Git 底栏将同一文件的暂存与未暂存变更计为一次", async (t: Context) => {
-		await saveModels(t);
+	test("Git 底栏将同一文件的暂存与未暂存变更计为一次，隐藏计数仍保留变更颜色", async (t: Context) => {
+		const agent = await saveModels(t);
 		await initGitProject(t, "footer-branch", { "tracked.txt": "baseline\n" });
 		const target = path.join(t.cwd, "tracked.txt");
 		const clean = await openEditor(t, ["--no-session"]);
+		function branchColor(ui: typeof clean, frame: string) {
+			const rows = frame.split("\n");
+			const row = rows.findLastIndex(line => line.includes("git footer-branch"));
+			const line = rows[row]!;
+			const col = Bun.stringWidth(line.slice(0, line.indexOf("footer-branch")));
+			const cell = ui.cell(col, row);
+			t.equal(cell?.text, "f");
+			return cell?.fg;
+		}
 		const cleanFooter = await clean.wait("git footer-branch");
 		t.check(!cleanFooter.includes("Changes:"), "干净分支没有变更计数", cleanFooter);
+		const cleanColor = branchColor(clean, cleanFooter);
 		await clean.close();
 		await Bun.write(target, "staged change\n");
 		await git(t, t.cwd, "add", "tracked.txt");
@@ -162,6 +172,17 @@ export default [
 		const dirty = await openEditor(t, ["--no-session"]);
 		const dirtyFooter = await dirty.wait(/git footer-branch[^\n]*Changes: \d+/);
 		t.equal(dirtyFooter.match(/git footer-branch[^\n]*Changes: (\d+)/)?.[1], "1");
+		const dirtyColor = branchColor(dirty, dirtyFooter);
+		t.check(dirtyColor !== cleanColor, "有变更时分支颜色不同于干净分支", dirtyFooter);
+		await dirty.close();
+		await Bun.write(
+			path.join(agent, "config.yml"),
+			"statusLine:\n  segmentOptions:\n    git:\n      showStaged: false\n      showUnstaged: false\n      showUntracked: false\n",
+		);
+		const hidden = await openEditor(t, ["--no-session"]);
+		const hiddenFooter = await hidden.wait("git footer-branch");
+		t.check(!hiddenFooter.includes("Changes:"), "关闭计数后仅显示分支", hiddenFooter);
+		t.equal(branchColor(hidden, hiddenFooter), dirtyColor);
 	}),
 	test("缩窄圆角输入框后仍能编辑多行粘贴草稿，放大恢复路径", async (t: Context) => {
 		await saveModels(t);

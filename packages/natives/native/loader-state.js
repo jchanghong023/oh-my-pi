@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import packageJson from "../package.json" with { type: "json" };
 import { embeddedAddon } from "./embedded-addon.js";
-import { resolveNativeDirs } from "./offline-root.js";
+import { isSharedMemoryPath, resolveNativeDirs } from "./offline-root.js";
 import { bindingsHaveReleaseIdentity, bindingsReleaseVersion, containsVersionStamp } from "./version-sentinel.js";
 
 /**
@@ -797,8 +797,6 @@ export function initLoaderContext(overrides = {}) {
 	const packageVersion = packageJson.version;
 	const nativeDir = overrides.nativeDir ?? path.join(import.meta.dir, "..", "native");
 	const execDir = path.dirname(process.execPath);
-	const { nativesDir, addonCacheDir } = resolveNativeDirs();
-	const versionedDir = path.join(addonCacheDir, packageVersion);
 	const userDataDir =
 		platform === "win32"
 			? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "omp")
@@ -821,6 +819,10 @@ export function initLoaderContext(overrides = {}) {
 		!normalizedNativeDir.includes("\\node_modules\\") &&
 		!normalizedNativeDir.includes("/node_modules/");
 	const addonFilename = `pi_natives.${platformTag}.node`;
+	const file = matchingEmbeddedAddonFile({ isCompiledBinary, platformTag, packageVersion });
+	const addonPath = file ? embeddedAddonPath(packageVersion, file) : path.join(packageVersion, addonFilename);
+	const { nativesDir, addonCacheDir } = resolveNativeDirs(addonPath);
+	const versionedDir = path.join(addonCacheDir, packageVersion);
 	const leafPackageDir =
 		isCompiledBinary || isWorkspaceLoad
 			? null
@@ -915,6 +917,10 @@ export function loadNative() {
 
 	for (const candidate of runtimeCandidates) {
 		try {
+			if (isSharedMemoryPath(candidate)) {
+				errors.push(`${candidate}: native addon requires a persistent path outside /dev/shm`);
+				continue;
+			}
 			startupMarker(`native:require:${path.basename(candidate)}`);
 			const bindings = openNativeAddon(candidate);
 			validateLoadedBindings(ctx, bindings, candidate);

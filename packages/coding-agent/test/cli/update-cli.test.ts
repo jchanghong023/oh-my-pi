@@ -20,6 +20,7 @@ import { asGlobalFetch } from "../helpers/fetch-mock";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
 import { withEnv } from "../helpers/Ucodingagen4";
 import { usePlatformEnv } from "../helpers/ucodingagen14";
+import { withArch } from "../helpers/update-architecture";
 import { signedManifestRoutes, TEST_RELEASE_KEY } from "./build-manifest-fixture";
 
 const npmjs = fixedNpmRegistry();
@@ -58,18 +59,6 @@ const urlsOf = (requests: RecordedRequest[]) => requests.map(request => request.
 
 /** A shell script standing in for a release binary that reports `version`. */
 const exeFor = (version: string) => `#!/bin/sh\necho omp/${version}\n`;
-
-/** Run `fn` with `process.arch` reporting `arch` until its promise settles. */
-async function withArch<T>(arch: string, fn: () => T | Promise<T>): Promise<T> {
-	const descriptor = Object.getOwnPropertyDescriptor(process, "arch");
-	if (!descriptor) throw new Error("process.arch descriptor missing");
-	Object.defineProperty(process, "arch", { ...descriptor, value: arch });
-	try {
-		return await fn();
-	} finally {
-		Object.defineProperty(process, "arch", descriptor);
-	}
-}
 
 afterEach(() => {
 	vi.restoreAllMocks();

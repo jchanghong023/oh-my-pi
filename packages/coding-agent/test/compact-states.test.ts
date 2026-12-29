@@ -526,6 +526,10 @@ describe("compact terminal states", () => {
 		await term.waitFor(() => tool("old.ts") === moved);
 		await mark("restored");
 		expect(tool("obsolete.ts")).toContain(glyph("tool.delete"));
+		const batch = await begin("edit", { input: "[a.ts]\nMV b.ts\n[c.ts]\nREM\n[c.ts]\nREM" });
+		await mark("multiple source sections");
+		expect(tool("a.ts")).toContain("a.ts → b.ts (2 files)");
+		await batch({});
 	});
 	scenario("compaction names the stop key and reports cancellation", async mark => {
 		await dispatch({ type: "auto_compaction_start", action: "context-full", reason: "threshold" });

@@ -5,7 +5,8 @@ import {
 	OUTPUT_FIT_HEADWAY_TOKENS,
 	type Tokenizer,
 } from "@oh-my-pi/pi-agent-core";
-import type { Context, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import { collapsedExchangeNote, collapsedToolCall } from "@oh-my-pi/pi-agent-core/compaction";
+import type { Context, Message, Model, SimpleStreamOptions, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import reminder from "../prompts/system/context-limit.md" with { type: "text" };
 import { assistantTurnProducedOutput } from "./messages";
 import { textContent } from "./transcript/transcript-entry";
@@ -164,6 +165,26 @@ export function clipUserText(text: string, length: number): string {
 		: "[... omitted ...]";
 }
 
+function compactResult(call: ToolCall, result: ToolResultMessage): ToolResultMessage {
+	const first = result.content[0];
+	// An accepted projection can itself need shrinking. Don't erase its original target.
+	if (first?.type === "text" && first.text.startsWith("[collapsed 1 tool call (") && result.content.length === 1)
+		return result;
+	const note = collapsedExchangeNote(call);
+	const status = result.isError ? "error" : "completed";
+	let detail = "";
+	if (first?.type === "text") {
+		if (first.text.length <= 160) detail = `\n${first.text}`;
+		// A read can contain a short finding followed by a long repeated-read notice.
+		else if (call.name === "task" || call.name === "read") detail = `\n${clipUserText(first.text, 160)}`;
+	}
+	return {
+		...result,
+		providerMetadata: undefined,
+		content: [{ type: "text", text: `${note} ${status}${detail}` }],
+	};
+}
+
 function project(
 	messages: Message[],
 	tokenizer: Tokenizer,
@@ -183,6 +204,47 @@ function project(
 		} else if (message.role === "user") users.push(i);
 	}
 	if (remaining < MESSAGE_FRAMING_TOKENS) throw new Error(NO_CONTEXT_ROOM);
+
+	// Reserve progress before large user submissions can exhaust the budget. Upgrade
+	// these pairs to their original form only after fitting decisions and other calls.
+	const exchanges = new Map<number, number>();
+	let userReserve = 0;
+	for (const index of users) {
+		userReserve += cost(messages[index]!);
+		const question = messages[index - 1];
+		if (question?.role === "assistant" && !question.content.some(part => part.type === "toolCall"))
+			userReserve += cost(question);
+		if (userReserve >= remaining / 2) {
+			userReserve = Math.floor(remaining / 2);
+			break;
+		}
+	}
+	for (let i = messages.length - 2; i >= 0; i--) {
+		const message = messages[i]!;
+		if (message.role !== "assistant" || messages[i + 1]!.role !== "toolResult") continue;
+		const calls = message.content.filter(part => part.type === "toolCall");
+		const pending = new Map(calls.map(call => [call.id, call]));
+		const compact: Message[] = [{ ...message, content: calls.map(collapsedToolCall), providerPayload: undefined }];
+		let originalCost = cost(message);
+		for (let j = i + 1; j < messages.length; j++) {
+			const result = messages[j]!;
+			if (result.role !== "toolResult") break;
+			const call = pending.get(result.toolCallId);
+			if (!call || call.name !== result.toolName || kept.has(j)) break;
+			pending.delete(call.id);
+			compact.push(compactResult(call, result));
+			originalCost += cost(result);
+		}
+		if (pending.size || compact.length !== calls.length + 1 || messages[i + compact.length]?.role === "toolResult")
+			continue;
+		const compactCost = compact.reduce((sum, item) => sum + cost(item), 0);
+		const minimum = Math.min(originalCost, compactCost);
+		if (minimum > remaining - userReserve) continue;
+		for (let j = 0; j < compact.length; j++)
+			kept.set(i + j, originalCost <= compactCost ? messages[i + j]! : compact[j]!);
+		remaining -= minimum;
+		exchanges.set(i, originalCost - minimum);
+	}
 
 	// Give both ends a share even when the most recent submission alone is enormous.
 	const first = users[0];
@@ -223,25 +285,19 @@ function project(
 			remaining -= cost(question);
 		}
 	}
+	for (const [index, extra] of exchanges) {
+		if (!extra || extra > remaining) continue;
+		kept.set(index, messages[index]!);
+		for (let j = index + 1; messages[j]?.role === "toolResult"; j++) kept.set(j, messages[j]!);
+		remaining -= extra;
+	}
 	for (let i = messages.length - 1; i >= 0 && remaining > 0; i--) {
 		const message = messages[i]!;
-		if (kept.has(i) || message.role !== "assistant") continue;
-		const calls = message.content.filter(part => part.type === "toolCall");
-		let total = cost(message);
-		let end = i + 1;
-		while (end < messages.length && messages[end]!.role === "toolResult") {
-			total += cost(messages[end++]!);
-		}
-		if (total > remaining || end - i - 1 !== calls.length) continue;
-		if (calls.length) {
-			const pending = new Set(calls.map(call => call.id));
-			for (let j = i + 1; j < end; j++) {
-				const result = messages[j]!;
-				if (result.role === "toolResult") pending.delete(result.toolCallId);
-			}
-			if (pending.size) continue;
-		}
-		for (let j = i; j < end; j++) kept.set(j, messages[j]!);
+		if (kept.has(i) || message.role !== "assistant" || message.content.some(part => part.type === "toolCall"))
+			continue;
+		const total = cost(message);
+		if (total > remaining) continue;
+		kept.set(i, message);
 		remaining -= total;
 	}
 	if (!kept.size) throw new Error(NO_CONTEXT_ROOM);

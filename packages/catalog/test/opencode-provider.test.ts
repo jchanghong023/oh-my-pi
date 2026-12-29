@@ -7,7 +7,7 @@ import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
-import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
+import { getBundledModels, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import {
 	fetchWellKnownModels,
 	MODELS_DEV_PROVIDER_DESCRIPTORS,
@@ -518,6 +518,13 @@ describe("OpenCode provider discovery", () => {
 				"undated-chat": "",
 			};
 			expect(candidates(resolved.models)).toEqual(expected);
+			const model = (id: string) => resolved.models.find(row => row.id === id)!;
+			expect(getModelPricingStatus(model("beam-contributor"))).toBe("free");
+			expect(getModelPricingStatus(model("conflicting"))).toBe("fixed");
+			expect(model("cache-charge").cost.cacheWrite).toBe(1);
+			for (const id of ["go-allowance", "tiered", "unknown-rate", "image-charge", "subq-savant-1.4-free"]) {
+				expect(getModelPricingStatus(model(id))).not.toBe("free");
+			}
 			expect(ids(resolved.models)).toContain("priced-free");
 			expect(ids(resolved.models)).toContain("subq-savant-1.4-free");
 			expect(ids(resolved.models)).not.toContain("free");
@@ -525,12 +532,25 @@ describe("OpenCode provider discovery", () => {
 			const cached = await resolveProviderModels(manager([]), "offline");
 			expect(candidates(cached.models)).toEqual(expected);
 
-			const updated = await resolveProviderModels(manager([paid, { ...free, id: "undated-chat" }]), "online");
-			expect(candidates(updated.models)).toEqual({ "undated-chat": "" });
-			expect(ids(updated.models)).not.toContain("beam-contributor");
-			expect(candidates((await resolveProviderModels(manager([]), "offline")).models)).toEqual({
-				"undated-chat": "",
-			});
+			const billed = {
+				...dated,
+				id: "beam-contributor",
+				cost: { text: { input: { price: 0.5, cache: { read: 0.05, write: 0.75 } }, output: { price: 2 } } },
+			};
+			const staticModels = [model("beam-contributor")];
+			const rows = [paid, billed, { ...free, id: "undated-chat" }];
+			const updated = await resolveProviderModels({ ...manager(rows), staticModels }, "online");
+			const offline = await resolveProviderModels({ ...manager([]), staticModels }, "offline");
+			for (const { models } of [updated, offline]) {
+				expect(candidates(models)).toEqual({ "undated-chat": "" });
+				const beam = models.find(row => row.id === billed.id)!;
+				expect(beam.cost).toMatchObject({ input: 0.5, output: 2, cacheRead: 0.05, cacheWrite: 0.75 });
+				expect(beam.pricingStatus).toBeUndefined();
+				expect(getModelPricingStatus(beam)).toBe("fixed");
+			}
+			const removed = await resolveProviderModels(manager([paid]), "online");
+			expect(ids(removed.models)).not.toContain("beam-contributor");
+			expect(candidates(removed.models)).toEqual({});
 		});
 	});
 

@@ -9,10 +9,10 @@ import {
 } from "../tiny/models";
 import {
 	ensureSmolLmWeights,
+	findSmolLmWeightsDir,
 	getSmolLmModelDir,
 	SMOLLM_LABEL,
 	SMOLLM_TOTAL_BYTES,
-	smolLmWeightsReady,
 } from "../predict/smollm-weights";
 import { shutdownTinyTitleClient, tinyTitleClient, tinyWorkerUsesMlx } from "../tiny/title-client";
 
@@ -85,13 +85,15 @@ export function resolveModels(model: string | undefined, mlx = tinyWorkerUsesMlx
 }
 
 async function listModels(json: boolean | undefined): Promise<void> {
+	const target = getSmolLmModelDir();
+	const readyDir = await findSmolLmWeightsDir(target);
 	const wordCompletion = {
 		key: SMOLLM_KEY,
 		label: SMOLLM_LABEL,
 		description: "Word completion (spelling.autocomplete auto/smollm)",
 		bytes: SMOLLM_TOTAL_BYTES,
-		dir: getSmolLmModelDir(),
-		ready: await smolLmWeightsReady(),
+		dir: readyDir ?? target,
+		ready: readyDir !== undefined,
 	};
 	if (json) {
 		writeLine(JSON.stringify({ models: TINY_LOCAL_MODELS, wordCompletion }));
@@ -165,7 +167,7 @@ async function downloadSmolLm(json: boolean | undefined): Promise<DownloadResult
 	if (!json && !process.stdout.isTTY) writeLine(`Downloading ${SMOLLM_LABEL} (${SMOLLM_KEY})...`);
 	const progress = makeProgressReporter(SMOLLM_LABEL, json);
 	try {
-		await ensureSmolLmWeights({
+		const dir = await ensureSmolLmWeights({
 			onProgress: (loaded, file) =>
 				progress.onProgress({
 					progress: (loaded / SMOLLM_TOTAL_BYTES) * 100,
@@ -176,7 +178,7 @@ async function downloadSmolLm(json: boolean | undefined): Promise<DownloadResult
 				}),
 		});
 		progress.finish(true);
-		if (!json && !process.stdout.isTTY) writeLine(`Downloaded ${SMOLLM_LABEL} to ${getSmolLmModelDir()}.`);
+		if (!json && !process.stdout.isTTY) writeLine(`Downloaded ${SMOLLM_LABEL} to ${dir}.`);
 		return { model: SMOLLM_KEY, ok: true };
 	} catch (error) {
 		progress.finish(false);

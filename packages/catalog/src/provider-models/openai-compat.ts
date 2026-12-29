@@ -818,7 +818,12 @@ export function ascendModelManagerOptions(config?: ProviderConfig): ModelManager
 		dynamicModelsAuthoritative: true,
 		withoutBundledReferences: true,
 		skipPublishedEffortLadders: true,
-		mapModel: (_, defaults) => ({ ...defaults, reasoning: true, supportsTools: true }),
+		mapModel: (_, defaults) => ({
+			...defaults,
+			providerType: "ascend-builtin",
+			reasoning: true,
+			supportsTools: true,
+		}),
 	});
 }
 
@@ -2348,6 +2353,21 @@ function isZeroOpenCodeGoRate(rate: unknown): boolean {
 	});
 }
 
+/** The gateway reports text and cache prices per million. Missing text legs are not a zero-price card. */
+function openCodeGoCost(entry: OpenAICompatibleModelRecord): TokenCost | undefined {
+	const text = isRecord(entry.cost) && entry.cost.text;
+	if (!isRecord(text) || !isRecord(text.input) || !isRecord(text.output)) return undefined;
+	const input = text.input.price;
+	const output = text.output.price;
+	const cache = text.input.cache;
+	if (cache !== undefined && !isRecord(cache)) return undefined;
+	const cacheRead = cache?.read ?? 0;
+	const cacheWrite = cache?.write ?? 0;
+	const valid = (rate: unknown): rate is number => typeof rate === "number" && Number.isFinite(rate) && rate >= 0;
+	if (!valid(input) || !valid(output) || !valid(cacheRead) || !valid(cacheWrite)) return undefined;
+	return { input, output, cacheRead, cacheWrite };
+}
+
 /** Live billing evidence, not display pricing (which may fall back to bundled or unknown rates). */
 function openCodeGoFreeReleaseDate(entry: OpenAICompatibleModelRecord): string | undefined {
 	if (entry.type !== "chat" || entry.status === "unavailable") return undefined;
@@ -2406,6 +2426,7 @@ function openCodeModelManagerOptions(
 		providerId,
 		cacheProviderId: resolveModelCacheProviderId(providerId, { apiKey, baseUrl: discoveryBaseUrl }),
 		dynamicModelsAuthoritative: true,
+		dynamicCostAuthoritative: providerId === "opencode-go",
 		// Route pins and capability migrations are cache identity (#8957, #9960, #10543).
 		dropCachedModelIdsOnStaticMismatch: [
 			...apiRouteExactModelIds(providerId),
@@ -2427,7 +2448,7 @@ function openCodeModelManagerOptions(
 		...(apiKey && {
 			fetchDynamicModels: async () => {
 				// Discovery keeps the last occurrence of an id. Every occurrence must agree it is free.
-				const excluded = providerId === "opencode-go" ? new Set<string>() : undefined;
+				const excluded = providerId === "opencode-go" ? new Map<string, TokenCost | undefined>() : undefined;
 				const discovered = await fetchOpenAICompatibleModels<Api>({
 					api: "openai-completions",
 					provider: providerId,
@@ -2439,7 +2460,8 @@ function openCodeModelManagerOptions(
 						const reference = references.get(defaults.id);
 						const name = toModelName(entry.name, reference?.name ?? defaults.name);
 						const releaseDate = excluded && openCodeGoFreeReleaseDate(entry);
-						if (releaseDate === undefined) excluded?.add(defaults.id);
+						const cost = excluded && openCodeGoCost(entry);
+						if (excluded && releaseDate === undefined) excluded.set(defaults.id, cost);
 						// Decision models answer only on System One and reject chat completions.
 						if (entry.type === "decision") {
 							return {
@@ -2457,15 +2479,19 @@ function openCodeModelManagerOptions(
 						const api = resolveApi(defaults.id, defaults.api);
 						const baseUrl = openCodeBaseUrlForApi(api, basePath);
 						const lineage = museSparkLineageSpec(defaults.id);
-						const free = releaseDate !== undefined && { openCodeGoFreeReleaseDate: releaseDate };
-						if (!reference && !lineage) return { ...defaults, name, api, baseUrl, ...free };
+						const billing = excluded && {
+							...(cost && { cost }),
+							pricingStatus: releaseDate !== undefined ? ("free" as const) : undefined,
+							openCodeGoFreeReleaseDate: releaseDate,
+						};
+						if (!reference && !lineage) return { ...defaults, name, api, baseUrl, ...billing };
 						return {
 							...(reference ?? defaults),
 							id: defaults.id,
 							name,
 							api,
 							baseUrl,
-							...free,
+							...billing,
 							// Bare gateway ids often lack metadata: keep the reviewed lineage controls.
 							...(lineage && {
 								provider: providerId,
@@ -2488,7 +2514,10 @@ function openCodeModelManagerOptions(
 				if (!discovered) return null;
 				if (excluded?.size) {
 					for (const model of discovered) {
-						if (excluded.has(model.id)) delete model.openCodeGoFreeReleaseDate;
+						if (model.openCodeGoFreeReleaseDate === undefined || !excluded.has(model.id)) continue;
+						delete model.openCodeGoFreeReleaseDate;
+						delete model.pricingStatus;
+						model.cost = excluded.get(model.id) ?? model.cost;
 					}
 				}
 				// Seeds follow a configured base URL; Go's Jev row keeps its System One endpoint.

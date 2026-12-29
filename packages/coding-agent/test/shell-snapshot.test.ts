@@ -257,6 +257,7 @@ describe("getOrCreateSnapshot", () => {
 		const initFile = path.join(testRoot, "modules.sh");
 		await fs.writeFile(initFile, "module () { :; }\n");
 		expect(await getOrCreateSnapshot(shell, env(), undefined, initFile)).toBeNull();
+		expect(await getOrCreateInitializerSnapshot(initFile)).toBeNull();
 		const plain = await getOrCreateSnapshot(shell, env());
 		if (!plain) throw new Error("Expected a regular snapshot");
 		expect((await replay(plain, "omp_user_fn")).stdout).toBe("from-bashrc\n");

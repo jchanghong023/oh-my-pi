@@ -8046,7 +8046,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	 */
 	setToolActivity(mode: DisplayMode): void {
 		if (mode === "compact" && this.shell.native()) {
-			this.showWarning("Tern 不支持紧凑模式，请使用 /display detailed、concise 或 clean。");
+			this.showWarning("Tern does not support compact mode. Use /display detailed, concise, or clean.");
 			return;
 		}
 		const changed = this.syncDisplayMode(mode);
@@ -8054,7 +8054,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (changed) this.shell.host?.replayHistory();
 		this.showStatus(
 			mode === "compact"
-				? "已切换到紧凑模式 · 查看工具详情：/display detailed"
+				? "Display mode: compact; tool details: /display detailed"
 				: isCleanTranscript(mode)
 					? `Display mode: ${mode}`
 					: `Tool activity: ${mode}`,

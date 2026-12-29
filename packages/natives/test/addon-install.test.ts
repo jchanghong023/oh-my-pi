@@ -21,6 +21,9 @@ it("preserves recovery copies through failure and only sweeps the reinstalled va
 	const failedInstall = await failureOf(
 		installBinary(src, dest, {
 			platform: "win32",
+			async replace() {
+				throw Object.assign(new Error("addon is mapped"), { code: "EBUSY" });
+			},
 			async rename(from, to) {
 				if (typeof to === "string" && from === dest && to.startsWith(`${dest}.old.`)) {
 					await fs.rename(from, to);
@@ -28,7 +31,6 @@ it("preserves recovery copies through failure and only sweeps the reinstalled va
 					return;
 				}
 				if (to === dest) {
-					if (!moved.path) throw Object.assign(new Error("addon is mapped"), { code: "EBUSY" });
 					throw new Error(from === moved.path ? "rollback denied" : "replacement denied");
 				}
 				await fs.rename(from, to);
@@ -56,7 +58,8 @@ it("preserves recovery copies through failure and only sweeps the reinstalled va
 	await expect(
 		installBinary(src, dest, {
 			platform: "win32",
-			async rename() {
+			rename: fs.rename,
+			async replace() {
 				throw new Error("retry replacement denied");
 			},
 		}),
@@ -86,7 +89,8 @@ it("leaves recovery copies created by another build during publication", async (
 
 	const cleanupBackups = await installBinary(src, dest, {
 		platform: "win32",
-		async rename(from, to) {
+		rename: fs.rename,
+		async replace(from, to) {
 			await fs.writeFile(concurrentBackup, "another build's recovery addon");
 			await fs.rename(from, to);
 		},

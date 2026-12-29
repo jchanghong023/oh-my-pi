@@ -390,13 +390,14 @@ function createBridgeAbortShield(source: AbortSignal | undefined): BridgeAbortSh
 	return shield;
 }
 
-export function createCancelledKernelResult(output: string): KernelExecutionResult {
+export function createCancelledKernelResult(output: string, timedOut: boolean): KernelExecutionResult {
 	const outputBytes = Buffer.byteLength(output, "utf-8");
 	const outputLines = output.length > 0 ? 1 : 0;
 	return {
 		output,
 		exitCode: undefined,
 		cancelled: true,
+		timedOut,
 		truncated: false,
 		artifactId: undefined,
 		totalLines: outputLines,

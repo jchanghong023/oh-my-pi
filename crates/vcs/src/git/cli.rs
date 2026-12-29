@@ -758,7 +758,7 @@ fn wait_sync(
 }
 
 struct SyncReader {
-	thread: std::thread::JoinHandle<()>,
+	thread: std::thread::JoinHandle<std::io::Result<()>>,
 	output: Arc<Mutex<OutputCapture>>,
 }
 
@@ -769,27 +769,31 @@ struct SyncReader {
 /// instead of letting it stand in for the whole diff. Diagnostics keep the
 /// established bounded-drain behavior.
 fn collect_sync_reader(reader: Option<SyncReader>, patch_limit: Option<usize>) -> Result<String> {
+	const INCOMPLETE: &str = "git diff: patch output is incomplete";
 	let Some(reader) = reader else {
+		if patch_limit.is_some() {
+			return Err(Error::backend(INCOMPLETE, "could not start the stdout reader"));
+		}
 		return Ok(String::new());
 	};
-	let finished = reader.thread.is_finished();
-	if finished {
-		let _ = reader.thread.join();
+	if reader.thread.is_finished() {
+		let result = reader.thread.join();
+		if let Some(limit) = patch_limit {
+			result
+				.map_err(|_| Error::backend(INCOMPLETE, "stdout reader panicked"))?
+				.map_err(|err| Error::backend(INCOMPLETE, err))?;
+			return reader.output.lock().unwrap().take_patch(limit);
+		}
+	} else if patch_limit.is_some() {
+		// Stop the reader before detaching it: a descendant may hold the pipe
+		// forever.
+		reader.output.lock().unwrap().closed = true;
+		return Err(Error::backend(
+			INCOMPLETE,
+			"a child process kept the output pipe open past the drain grace",
+		));
 	}
-	let mut output = reader.output.lock().unwrap();
-	match patch_limit {
-		Some(_) if !finished => {
-			// Stop the reader before detaching it; it would otherwise poll a
-			// pipe a descendant may hold open forever.
-			output.closed = true;
-			Err(Error::backend(
-				"git diff: patch output is incomplete",
-				"a child process kept the output pipe open past the drain grace",
-			))
-		},
-		Some(limit) => output.take_patch(limit),
-		None => Ok(output.take()),
-	}
+	Ok(reader.output.lock().unwrap().take())
 }
 
 /// Drain a child stream on a helper thread, mirroring [`read_capped`].
@@ -819,24 +823,29 @@ fn read_capped_sync(
 	mut stream: impl std::io::Read + AsRawPipe,
 	limit: usize,
 	output: &Mutex<OutputCapture>,
-) {
+) -> std::io::Result<()> {
 	let mut buf = [0u8; 8 * 1024];
 	while !output.lock().unwrap().closed {
-		match sync_pipe_ready(&stream) {
-			Ok(true) => {},
+		let read = match sync_pipe_ready(&stream) {
+			Ok(true) => stream.read(&mut buf),
 			Ok(false) => continue,
-			Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-			Err(_) => break,
-		}
-		let n = match stream.read(&mut buf) {
-			Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-			Ok(0) | Err(_) => break,
+			Err(err) => Err(err),
+		};
+		let n = match read {
+			Ok(0) => return Ok(()),
 			Ok(n) => n,
+			Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+			// PeekNamedPipe reports EOF as ERROR_BROKEN_PIPE after the last writer
+			// exits.
+			#[cfg(windows)]
+			Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+			Err(err) => return Err(err),
 		};
 		if !output.lock().unwrap().append(&buf[..n], limit) {
 			break;
 		}
 	}
+	Ok(())
 }
 
 /// Only this thread reads the pipe, so readable bytes cannot be consumed
@@ -850,6 +859,8 @@ fn sync_pipe_ready(stream: &impl AsRawPipe) -> std::io::Result<bool> {
 		unsafe { libc::poll(&raw mut fd, 1, READER_POLL_INTERVAL.as_millis() as libc::c_int) };
 	if ready < 0 {
 		Err(std::io::Error::last_os_error())
+	} else if fd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+		Err(std::io::Error::other("git output pipe poll failed"))
 	} else {
 		Ok(ready > 0)
 	}
@@ -1344,7 +1355,11 @@ mod tests {
 			std::thread::sleep(Duration::from_millis(10));
 		}
 		assert!(reader.thread.is_finished(), "reader thread survived output collection");
-		reader.thread.join().expect("reader finished");
+		reader
+			.thread
+			.join()
+			.expect("reader finished")
+			.expect("read output");
 		drop(write);
 	}
 

@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { __ompSetGrammarDir, type WasmGrammarInfo, type WasmGrammarQuery, wasmGrammarFor } from "@oh-my-pi/pi-natives";
 import { resolveCacheRoot, resolveRuntimeCachePath } from "@oh-my-pi/pi-natives/offline-root";
 import { getNativeGrammarsDir, logger, withFileLock } from "@oh-my-pi/pi-utils";
-import { selectedCachePath, withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
+import { pinGrammarCache, selectedCachePath, withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import {
 	getActiveProfile,
 	getConfigRootDir,
@@ -137,7 +137,10 @@ async function installLocked(info: WasmGrammarInfo, dir: string, dest: string): 
 				LOCK_OPTIONS,
 			);
 			// Grammar lookup uses one native directory, shared by all languages.
-			if (target !== dir) __ompSetGrammarDir(target);
+			if (target !== dir) {
+				__ompSetGrammarDir(target);
+				pinGrammarCache(dir, target);
+			}
 			return true;
 		});
 	} catch (error) {

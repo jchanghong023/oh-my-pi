@@ -222,6 +222,17 @@ const make = (name, outcome, options) => test(name, async t => {
 	note(outcome + ".ready", { cwd: t.cwd, config: t.env.OMP_CONFIG_ROOT, profile: t.profile, port, pid });
 	if (outcome === "failure") t.check(false, "文件应保留", "文件已丢失");
 	if (outcome === "timeout" || outcome === "cancel") await abort.promise;
+	if (outcome === "cancel") {
+		const resume = Promise.withResolvers();
+		process.once("message", () => resume.resolve());
+		note("cancel.acquiring");
+		await resume.promise;
+		const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(name) });
+		t.defer(async () => {
+			await server.stop(true);
+			note("late.closed", existsSync(t.cwd));
+		});
+	}
 }, options);
 export default [
 	make("结束后清理", "success"),
@@ -403,6 +414,13 @@ export default [
 		t.check(read("slow.start").profile !== t.profile, "慢任务与快任务使用不同 Profile", t.profile);
 		done();
 	}),
+	test("整机独占任务", async t => {
+		const done = start(t, "exclusive");
+		for (const name of ["slow", "fast", "next"]) {
+			t.check(seen(name + ".cleanup") && !existsSync(read(name + ".start").cwd), "独占任务等待已有任务清理", name);
+		}
+		done();
+	}, { exclusive: true }),
 	test("空闲通道接续", async t => {
 		const done = start(t, "next");
 		const fast = read("fast.start");
@@ -411,13 +429,6 @@ export default [
 		t.check(!seen("slow.cleanup") && existsSync(read("slow.start").cwd), "慢任务尚未结束", read("slow.start"));
 		done();
 	}),
-	test("整机独占任务", async t => {
-		const done = start(t, "exclusive");
-		for (const name of ["slow", "fast", "next"]) {
-			t.check(seen(name + ".cleanup") && !existsSync(read(name + ".start").cwd), "独占任务等待已有任务清理", name);
-		}
-		done();
-	}, { exclusive: true }),
 ];
 `,
 		);
@@ -520,6 +531,8 @@ export default [
 				);
 				if (run.proc.exitCode !== null) t.check(false, "取消前子用例仍在运行", await run.result);
 				run.proc.send("cancel");
+				await t.wait(() => marked(root, "cancel.acquiring"), "取消时仍在创建服务");
+				run.proc.send("finish-acquisition");
 			}
 			const result = await run.result;
 			t.check(
@@ -544,6 +557,7 @@ export default [
 					summary(t, result.stdout, "lifecycle", 1, 1, 0, 0);
 				} else {
 					t.check(/cancel|取消/i.test(JSON.stringify(evidence)), "取消和超时有不同诊断", evidence);
+					t.equal(await marker<boolean>(root, "late.closed"), true);
 				}
 			}
 		}
@@ -559,6 +573,10 @@ export default [
 	test("断言和清理分别失败", async t => {
 		note("dirty", t.profile);
 		t.defer(() => { throw new Error("FIXTURE_CLEANUP_REFUSED"); });
+		t.defer(async () => {
+			Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("stuck") });
+			await Promise.withResolvers().promise;
+		});
 		await until(t, "healthy");
 		t.check(false, "预期原值", "实际坏值");
 	}),
@@ -577,7 +595,7 @@ export default [
 		await t.wait(
 			() => run.stderr().includes("CLEANUP") || run.proc.exitCode !== null,
 			"运行器单独报告清理异常",
-			5000,
+			12_000,
 		);
 		if (run.proc.exitCode !== null) t.check(false, "另一通道仍在等待时报告清理异常", await run.result);
 		await put(root, "fixture/release", "true");
@@ -599,6 +617,11 @@ export default [
 		t.check(evidence, "原失败证据仍然保留", result);
 		t.equal(evidence.expected, "预期原值");
 		t.equal(evidence.actual, "实际坏值");
+		t.check(
+			evidence.cleanup.some(message => message.includes("清理超时")),
+			"挂起的清理有明确期限",
+			evidence,
+		);
 		t.check(
 			evidence.cleanup.some(message => message.includes("FIXTURE_CLEANUP_REFUSED")),
 			"诊断额外保留清理异常",

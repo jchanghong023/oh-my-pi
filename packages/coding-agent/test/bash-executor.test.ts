@@ -39,6 +39,7 @@ import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
+import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 import { fileToolSession } from "./helpers/Ucodingagen24";
 
@@ -1102,6 +1103,43 @@ describe("executeBash", () => {
 				});
 			} finally {
 				releaseShellSessions(tempDir);
+			}
+		},
+	);
+
+	it.skipIf(!unix || !fs.existsSync(snapshotBash))(
+		"keeps Bash startup state for agent and manual commands when neither Modules snapshot can be saved",
+		async () => {
+			mockModulesInit();
+			const initFile = useFixtureModulesInit(tempDir);
+			// A regular file cannot contain the snapshot directory.
+			vi.spyOn(dirs, "getAgentCacheSubdir").mockReturnValue(path.join(initFile, "shell-snapshots"));
+			const bash = path.join(tempDir, "bash");
+			fs.symlinkSync(snapshotBash, bash);
+			pinShell(bash, { HOME: tempDir });
+			fs.writeFileSync(
+				path.join(tempDir, ".bashrc"),
+				[
+					'export PATH="/omp-user-bin:$PATH" OMP_USER_VALUE=from-bashrc',
+					`omp_user_fn () { printf '%s:%s\\n' "$OMP_USER_VALUE" "\${PATH%%:*}"; }`,
+					`alias omp_user_alias='omp_user_fn'`,
+				].join("\n"),
+			);
+			for (const useUserShell of [false, true]) {
+				const sessionKey = `${tempDir}-${useUserShell}`;
+				const options = { sessionKey, useUserShell };
+				try {
+					expect(await run("omp_user_alias", options)).toMatchObject({
+						exitCode: 0,
+						output: "from-bashrc:/omp-user-bin\n",
+					});
+					expect(await run("export OMP_USER_VALUE=live\nomp_user_alias", options)).toMatchObject({
+						exitCode: 0,
+						output: "live:/omp-user-bin\n",
+					});
+				} finally {
+					releaseShellSessions(sessionKey);
+				}
 			}
 		},
 	);

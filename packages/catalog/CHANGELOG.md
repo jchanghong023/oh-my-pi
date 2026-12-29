@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- OpenCode Go 已转收费的模型不再沿用旧的免费标识；同名自定义 Ascend 服务保留显式配置的识图能力。
 - Codex consumers can use `Usage.cacheReadMissing` to distinguish a missing cache-read count from a cache miss ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz)).
 - Custom chat endpoints named `local`, `web`, `cloudflare-workers-ai`, `liquid`, `nace`, or `typesafe` in `models.yml` now appear in chat model listings ([#23825](https://github.com/can1357/oh-my-pi/issues/23825), [#24484](https://github.com/can1357/oh-my-pi/pull/24484) by [@baisiqi6](https://github.com/baisiqi6)).
 - Claude on Stencil no longer rejects and resends turns after changes to tools, the system prompt, or earlier messages. It preserves the prompt cache when you change the thinking level or toggle tools mid-conversation, and can display thinking titles or progress updates between tool calls.

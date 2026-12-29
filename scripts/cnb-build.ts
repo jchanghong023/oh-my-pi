@@ -11,16 +11,11 @@ const root = path.resolve(import.meta.dir, "..");
 const linux = process.platform === "linux";
 const host = linux ? "Linux" : "Windows";
 
-export function cnbBinaryBuildArgs(platform: keyof typeof CNB_RELEASE_PLATFORMS): string[] {
-	const { target, x64Variant } = CNB_RELEASE_PLATFORMS[platform];
-	return ["scripts/ci-release-build-binaries.ts", "--targets", target, "--x64-variant", x64Variant];
-}
-
 async function capture(command: string[], env: NodeJS.ProcessEnv): Promise<string> {
-	const proc = Bun.spawn(command, { cwd: root, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-	const [out, err, code] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+	const proc = Bun.spawn(command, { cwd: root, env, stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+	const [out, code] = await Promise.all([proc.stdout.text(), proc.exited]);
 	if (code !== 0) throw new Error(`${host} ${path.basename(command[0]!)} failed (${code}).`);
-	return (out || err).trim();
+	return out.trim();
 }
 
 async function runBun(env: NodeJS.ProcessEnv, ...args: string[]): Promise<void> {
@@ -48,7 +43,7 @@ async function verifySource(env: NodeJS.ProcessEnv, expectedCommit: string): Pro
 
 async function buildCnbHost(stage: string, commit: string, assets: readonly CnbAssetName[]): Promise<void> {
 	const platform = linux ? "linux" : "win32";
-	const { binary, sdk } = CNB_RELEASE_PLATFORMS[platform];
+	const { binary, sdk, target, x64Variant } = CNB_RELEASE_PLATFORMS[platform];
 	if (!assets.length || assets.some(name => name !== binary && name !== sdk)) {
 		throw new Error(`Invalid ${host} asset selection.`);
 	}
@@ -60,7 +55,7 @@ async function buildCnbHost(stage: string, commit: string, assets: readonly CnbA
 	await runBun(env, "install", "--frozen-lockfile");
 	await runBun(env, "scripts/build-release-native.ts");
 	if (assets.includes(binary)) {
-		await runBun(env, ...cnbBinaryBuildArgs(platform));
+		await runBun(env, "scripts/ci-release-build-binaries.ts", "--targets", target, "--x64-variant", x64Variant);
 		await fs.copyFile(path.join(root, "packages/coding-agent/binaries", binary), path.join(stage, binary));
 	}
 	if (assets.includes(sdk)) await runBun(env, "scripts/pack-sdk.ts", path.join(stage, sdk));

@@ -5,6 +5,11 @@ provider "ascend" {
 	automatic-default #false
 	dynamic-models-authoritative #true
 	skip-cross-provider-reference-fills #true
+}
+
+// Only the built-in discovery manager identifies this deployment. A models.yml
+// provider named "ascend" need not share its capabilities or limits.
+provider "ascend-builtin" {
 	disable-strict-tools #true
 	pricing-status "unknown"
 

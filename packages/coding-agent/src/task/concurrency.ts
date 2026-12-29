@@ -9,17 +9,28 @@ export function taskConcurrencyLimit(session: Pick<ToolSession, "asyncJobManager
 	);
 }
 
-const permitsBySession = new WeakMap<ToolSession, SpawnPermit>();
+interface SessionPermit extends SpawnPermit {
+	readonly availableSlots: number;
+}
 
-/** A ToolSession is shared by its launchers; nested sessions retain their own gate. */
-export function subagentPermit(session: ToolSession): SpawnPermit {
-	const existing = permitsBySession.get(session);
+const permitsBySession = new WeakMap<object, SessionPermit>();
+
+/** Restore and tool launchers share a session manager; nested sessions have their own. */
+export function subagentPermit(
+	session: Pick<ToolSession, "sessionManager" | "asyncJobManager" | "settings">,
+): SessionPermit {
+	const key = session.sessionManager ?? session;
+	const existing = permitsBySession.get(key);
 	if (existing) return existing;
 	const manager = session.asyncJobManager;
 	const gate = new Semaphore(taskConcurrencyLimit(session));
 	const resize = () => gate.resize(taskConcurrencyLimit(session));
 	let unwatch: (() => void) | undefined;
-	const permit: SpawnPermit = {
+	const permit: SessionPermit = {
+		get availableSlots() {
+			resize();
+			return gate.availableSlots;
+		},
 		acquire(signal) {
 			resize();
 			const acquired = gate.acquire(signal);
@@ -36,6 +47,6 @@ export function subagentPermit(session: ToolSession): SpawnPermit {
 			gate.release();
 		},
 	};
-	permitsBySession.set(session, permit);
+	permitsBySession.set(key, permit);
 	return permit;
 }

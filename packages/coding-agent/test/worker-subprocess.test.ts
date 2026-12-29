@@ -225,10 +225,20 @@ describe("worker stdout frame dispatch", () => {
 		sub.inbound.add(message => received.push(message));
 		const result = { type: "result", id: "last", value: new Map([[1, new Uint8Array([0, 255])]]) };
 		const broken = `${WORKER_STDOUT_FRAME_PREFIX}{\n${WORKER_STDOUT_BINARY_FRAME_PREFIX}AA==\n`;
-		controller.enqueue(new TextEncoder().encode(broken + encodeWorkerStdoutFrame(result).trimEnd()));
+		const large = { type: "result", id: "large", value: "0123456789abcdef".repeat(65536) };
+		const next = { type: "pong", id: "next" };
+		const encoder = new TextEncoder();
+		const bytes = encoder.encode(encodeWorkerStdoutFrame(large));
+		controller.enqueue(encoder.encode(broken));
+		for (let offset = 0; offset < bytes.length - 1; offset += 1024) {
+			controller.enqueue(bytes.subarray(offset, Math.min(offset + 1024, bytes.length - 1)));
+		}
+		const tail = `\n${encodeWorkerStdoutFrame(next)}${encodeWorkerStdoutFrame(result).trimEnd()}`;
+		controller.enqueue(encoder.encode(tail.slice(0, -4)));
+		controller.enqueue(encoder.encode(tail.slice(-4)));
 		controller.close();
 		await sub.stdoutDrained;
-		expect(received).toEqual([result]);
+		expect(received).toEqual([large, next, result]);
 	});
 
 	it("delivers the last queued result before reporting EOF from a still-running worker", async () => {
@@ -257,12 +267,15 @@ describe("worker stdout frame dispatch", () => {
 		const scanner = new WorkerStdoutLineScanner(line => lines.push(line), 64);
 		const first = encodeWorkerStdoutFrame({ type: "pong", id: "after" });
 		const later = encodeWorkerStdoutFrame({ type: "pong", id: "later" });
-		scanner.push("x".repeat(128));
+		scanner.push("a".repeat(32));
+		scanner.push("b".repeat(32));
+		scanner.push(`\n${"x".repeat(64)}`);
+		scanner.push("x");
 		scanner.push("still unterminated");
 		scanner.push(`end\n${first}tail`);
 		scanner.push("y".repeat(128) + `\n${later}`);
 		scanner.flush();
-		expect(lines).toEqual(["", first.slice(1, -1), "", later.slice(1, -1)]);
+		expect(lines).toEqual(["a".repeat(32) + "b".repeat(32), "", first.slice(1, -1), "", later.slice(1, -1)]);
 	});
 
 	it("preserves a frame whose UTF-8 bytes straddle reads", async () => {

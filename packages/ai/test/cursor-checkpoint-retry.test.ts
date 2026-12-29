@@ -2,6 +2,7 @@ import { expect, it } from "bun:test";
 import * as http2 from "node:http2";
 import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
+import type { RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import {
 	AgentClientMessageSchema,
 	type AgentRunRequest,
@@ -93,6 +94,45 @@ async function withServer<T>(
 		server.close();
 	}
 }
+
+it.each([
+	{ status: 413, body: "", resume: false, size: true },
+	{ status: 403, body: "Request entity too large", resume: false, size: true },
+	{ status: 403, body: "Permission denied", resume: false, size: false },
+	{ status: 413, body: "", resume: true, size: false },
+	{ status: 403, body: "Payload too large", resume: true, size: false },
+])("handles HTTP/2 Cursor $status $body (resume: $resume)", async ({ status, body, resume, size }) => {
+	const requestBudget: RequestBudget = { httpOnly: false };
+	let requests = 0;
+	let bytes = 0;
+	const result = await withServer(
+		stream => {
+			requests++;
+			stream.once("data", (chunk: Buffer) => {
+				if (resume && requests === 1) {
+					stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
+					stream.end(Buffer.concat([textDeltaFrame("partial"), checkpointFrame()]));
+					return;
+				}
+				bytes = chunk.readUInt32BE(1) + 5;
+				stream.respond({ ":status": status });
+				stream.end(body);
+			});
+		},
+		model =>
+			streamCursor(model, context, {
+				apiKey: "test-token",
+				transport: "http2",
+				requestBudget,
+				providerRetryWait: async () => {},
+			}).result(),
+	);
+	expect(result.errorMessage).toContain(`HTTP ${status}`);
+	expect(requests).toBe(resume ? 2 : 1);
+	if (resume) expect(result.content).toContainEqual(expect.objectContaining({ type: "text", text: "partial" }));
+	if (size) expect(requestBudget.rejected).toEqual({ bytes, incremental: false, remote: true });
+	else expect(requestBudget.rejected).toBeUndefined();
+});
 
 it("resumes from the latest replay-safe checkpoint after an incomplete stream", async () => {
 	const requestIds: string[] = [];

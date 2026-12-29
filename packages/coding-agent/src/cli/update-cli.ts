@@ -2810,7 +2810,7 @@ export async function updateViaBinaryAt(
 			() => acquireFileLock(targetPath, { signal }),
 			signal,
 		);
-		if (options.cnb && options.recheckCnbOffer && process.platform === "linux") {
+		if (options.cnb && options.recheckCnbOffer) {
 			const comparison = options.cnb.updatedAt.getTime() - (await cnbInstalledTime(targetPath));
 			if (comparison < 0 || (comparison === 0 && !options.recheckCnbOffer.force)) {
 				await unlinkIfExists(tempPath);

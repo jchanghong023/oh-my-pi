@@ -47,7 +47,10 @@ describe("compact replay with live user interaction", () => {
 						term.feed("\x1b[111;6u");
 						await term.waitFor(
 							rows =>
-								mode.displayMode === target && (target === "compact" ? hasSummary(rows) : compactRows() === 0),
+								mode.displayMode === target &&
+								(target === "compact"
+									? hasSummary(rows) && rows.some(row => row.includes("Display mode: compact"))
+									: compactRows() === 0),
 						);
 						capture.frame(target);
 					}

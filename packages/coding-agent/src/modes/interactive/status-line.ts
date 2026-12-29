@@ -995,11 +995,10 @@ export class SessionStatusLine implements StatusLineModel {
 					head?.kind === "ref" ? (head.branch ?? head.refName ?? "HEAD") : head ? "detached" : null;
 				const branch = git ? headBranch(git.headSync()) : ((await repository.label()) ?? null);
 				// A colocated jj repository shows its own label; pull requests follow the git branch beneath it.
-				const operational = git ?? vcs.repo(gitCwd)?.asGit();
-				const prBranch = git ? branch : operational ? headBranch(operational.headSync()) : null;
+				const prBranch = git ? branch : wantsPr ? headBranch(vcs.repo(gitCwd)?.asGit()?.headSync()) : null;
 				const status =
-					operational && typeof operational.statusPorcelain === "function"
-						? await operational
+					git && typeof git.statusPorcelain === "function"
+						? await git
 								.statusPorcelain({ untracked: "all", nulTerminated: true })
 								.then(porcelainChangeCounts)
 								.catch(() => null)

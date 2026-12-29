@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as Module from "node:module";
 import * as path from "node:path";
-import { findReadyCachePath, withCacheFallback } from "./cache-fallback";
+import { isSharedMemoryPath, offlineFromEnv } from "@oh-my-pi/pi-natives/offline-root";
 import { withFileLock } from "./file-lock";
 import { isEexist, isEnoent } from "./fs-error";
 import * as postmortem from "./postmortem";
@@ -521,30 +521,35 @@ export async function ensureRuntimeInstalled(options: EnsureRuntimeInstalledOpti
 			? Object.keys(install.dependencies).slice(0, 1)
 			: [options.probePackage].flat();
 	if (probePackages.length === 0) throw new Error(`Runtime install at ${runtimeDir} declares no dependencies`);
-	const manifests = probePackages.map(probePackage => path.join("node_modules", probePackage, "package.json"));
-	const allInstalled = async (dir: string): Promise<boolean> =>
-		(await Promise.all(manifests.map(manifest => Bun.file(path.join(dir, manifest)).exists()))).every(Boolean);
+	const modules = path.join(runtimeDir, "node_modules");
+	if (
+		process.platform === "linux" &&
+		offlineFromEnv() &&
+		(isSharedMemoryPath(runtimeDir) ||
+			isSharedMemoryPath(modules) ||
+			probePackages.some(name => isSharedMemoryPath(path.join(modules, name))))
+	) {
+		throw new Error(`Runtime install requires a persistent directory outside /dev/shm: ${runtimeDir}`);
+	}
+	const manifests = probePackages.map(probePackage => path.join(modules, probePackage, "package.json"));
+	const allInstalled = async (): Promise<boolean> =>
+		(await Promise.all(manifests.map(manifest => Bun.file(manifest).exists()))).every(Boolean);
+	if (await allInstalled()) return runtimeDir;
 
-	return withCacheFallback(runtimeDir, async target => {
-		const ready = await findReadyCachePath(target, allInstalled);
-		if (ready) return ready;
-
-		onPhase?.("initiate");
-		// withFileLock does not create parent directories; the runtime cache dir may
-		// not exist yet on the very first install.
-		await fsp.mkdir(path.dirname(target), { recursive: true });
-		return withFileLock(
-			`${target}.install`,
-			() =>
-				withLegacyInstallLock(target, lockSleepMs, async () => {
-					if (await allInstalled(target)) return target;
-					await writeRuntimeManifest(target, install);
-					onPhase?.("download");
-					await runRuntimeInstall(target, install, timeoutMs);
-					onPhase?.("done");
-					return target;
-				}),
-			{ retries: lockAttempts, retryDelayMs: lockSleepMs },
-		);
-	});
+	onPhase?.("initiate");
+	// withFileLock does not create parent directories on the first install.
+	await fsp.mkdir(path.dirname(runtimeDir), { recursive: true });
+	return withFileLock(
+		`${runtimeDir}.install`,
+		() =>
+			withLegacyInstallLock(runtimeDir, lockSleepMs, async () => {
+				if (await allInstalled()) return runtimeDir;
+				await writeRuntimeManifest(runtimeDir, install);
+				onPhase?.("download");
+				await runRuntimeInstall(runtimeDir, install, timeoutMs);
+				onPhase?.("done");
+				return runtimeDir;
+			}),
+		{ retries: lockAttempts, retryDelayMs: lockSleepMs },
+	);
 }

@@ -8,7 +8,7 @@
  * never runs (issue #1606).
  */
 import * as path from "node:path";
-import { errorMessage, getTinyModelsCacheDir, logger, setProcessName } from "@oh-my-pi/pi-utils";
+import { errorMessage, getTinyModelsCacheDir, getTinyRuntimeDir, logger, setProcessName } from "@oh-my-pi/pi-utils";
 import { findReadyCachePath, withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import { intranetFallbackPath } from "@oh-my-pi/pi-utils/dirs";
 import { claimWorkerStdout } from "../daemon/modules/speech-frames";
@@ -75,11 +75,7 @@ interface ReplyTransport {
 }
 
 function getTinyTitleRuntimeDir(): string {
-	return path.join(
-		path.dirname(getTinyModelsCacheDir()),
-		"tiny-title-runtime",
-		`transformers-${TRANSFORMERS_VERSION.replace(/[^A-Za-z0-9._-]/g, "_")}`,
-	);
+	return path.join(getTinyRuntimeDir(), `transformers-${TRANSFORMERS_VERSION.replace(/[^A-Za-z0-9._-]/g, "_")}`);
 }
 
 /** Stops generation at the first occurrence of `text` in the *generated* tokens.

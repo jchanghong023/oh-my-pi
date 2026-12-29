@@ -511,8 +511,8 @@ interface InputRejection {
 	oversize: boolean;
 }
 
-/** Request allowance shared by the batches of one recall or model rebuild. */
-interface EmbeddingAttemptBudget {
+/** Only overload responses spend this allowance, shared across the operation's batches. */
+export interface EmbeddingAttemptBudget {
 	remaining: number;
 }
 
@@ -535,7 +535,7 @@ function partialQueryEmbeddings(
 async function embedApi(
 	texts: readonly string[],
 	role: EmbeddingRole,
-	budget = role === "query" ? embeddingAttemptBudget() : undefined,
+	budget = embeddingAttemptBudget(),
 ): Promise<EmbeddingResult | null> {
 	const size = embeddingBatchSize();
 	const rows: EmbeddingResult = [];
@@ -635,12 +635,6 @@ async function embedApiBatch(
 		// the attempt via fetchWithRetry. An empty static key attempts without
 		// an Authorization header (local/proxy setups).
 		const response = await withAuth(apiKey, async key => {
-			let attemptCap = configuredMaxAttempts;
-			if (budget) {
-				if (budget.remaining <= 0) return null;
-				attemptCap = Math.min(attemptCap, budget.remaining);
-				budget.remaining--;
-			}
 			const headers: Record<string, string> = {
 				"Content-Type": "application/json",
 				...getOpenRouterHeaders(),
@@ -653,22 +647,22 @@ async function embedApiBatch(
 				headers,
 				body,
 				signal: AbortSignal.timeout(REQUEST_TIMEOUT_BASE_MS + chars * REQUEST_TIMEOUT_MS_PER_CHAR),
-				maxAttempts: attemptCap,
-				onRetry: budget
-					? () => {
-							budget.remaining--;
-						}
-					: undefined,
+				maxAttempts: budget?.remaining ?? configuredMaxAttempts,
 				defaultDelayMs: attempt => 2 ** attempt * 1000,
 				shouldRetryResponse: (_response, detail) => !OVERSIZE_INPUT_PATTERN.test(detail),
-				fetch: (input, init) => {
+				fetch: async (input, init) => {
 					if (allowRemote?.(baseUrl) === false) throw new Error("Remote embedding provider is not allowed");
 					const redirect = requestRedirect?.();
 					// A redirect could replay the POST body outside the approved origin.
-					return fetch(
+					const response = await fetch(
 						input,
 						redirect === undefined ? init : { ...init, redirect: redirect === "error" ? "manual" : redirect },
 					);
+					// onRetry omits the final failed attempt, which must also stop later backfill batches.
+					if (budget && (response.status === 429 || response.status === 503 || response.status === 529)) {
+						budget.remaining--;
+					}
+					return response;
 				},
 			});
 			if (res.status === 401) {
@@ -680,7 +674,6 @@ async function embedApiBatch(
 			}
 			return res;
 		});
-		if (response === null) return null;
 		if (!response.ok) {
 			const detail = await response.text().catch(() => "");
 			logEmbeddingRejection(response.status, detail);

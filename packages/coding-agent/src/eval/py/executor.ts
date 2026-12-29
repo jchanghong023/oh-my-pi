@@ -620,7 +620,8 @@ export async function executePython(code: string, options?: PythonExecutorOption
 		const request = { signal: executionOptions.signal, deadlineMs };
 		if (isCancellationError(err, PythonExecutionCancelledError, request)) {
 			const timedOut = isTimedOutCancellation(err, PythonExecutionCancelledError, request.signal, deadlineMs);
-			return createCancelledKernelResult(timedOut ? `[${formatTimeoutAnnotation(executionOptions.timeoutMs)}]` : "");
+			const timeoutMs = executionOptions.timeoutMs ?? executionOptions.idleTimeoutMs;
+			return createCancelledKernelResult(timedOut ? `[${formatTimeoutAnnotation(timeoutMs)}]` : "", timedOut);
 		}
 		throw err;
 	} finally {

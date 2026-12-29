@@ -197,6 +197,56 @@ it.each([true, false])(
 	2_000,
 );
 
+it.each([
+	{ body: "Request body too large", size: true },
+	{ body: "Permission denied", size: false },
+	{ body: "Invalid API key: payload too large", size: false },
+	{ body: "Rate limited: request entity too large", size: false },
+])("classifies Cursor initial append 403: $body", async ({ body, size }) => {
+	const requestBudget: RequestBudget = { httpOnly: false };
+	const runSse = startCursorRunSse({ onAppend: () => new Response(body, { status: 403 }) });
+	try {
+		const result = await runSse.turn({ requestBudget }).result();
+		expect(result.errorMessage).toContain("HTTP 403");
+		expect(runSse.runSseOpens).toBe(1);
+		if (size) expect(requestBudget.rejected).toEqual({ bytes: expect.any(Number), incremental: false, remote: true });
+		else expect(requestBudget.rejected).toBeUndefined();
+	} finally {
+		runSse.stop();
+	}
+});
+
+it.each([403, 413])("does not replay a Cursor tool when its result upload returns HTTP %i", async status => {
+	let executions = 0;
+	const requestBudget: RequestBudget = { httpOnly: false };
+	const runSse = startCursorRunSse({
+		onRun(controller) {
+			controller.enqueue(listResourcesFrame(1));
+		},
+		onAppend(_request, append) {
+			if (append.appendSeqno !== 0n) return new Response("Payload too large", { status });
+		},
+	});
+	try {
+		const result = await runSse
+			.turn({
+				requestBudget,
+				execHandlers: {
+					async listMcpResources() {
+						executions++;
+						return [];
+					},
+				},
+			})
+			.result();
+		expect(result.errorMessage).toContain(`HTTP ${status}`);
+		expect(executions).toBe(1);
+		expect(requestBudget.rejected).toBeUndefined();
+	} finally {
+		runSse.stop();
+	}
+});
+
 it("does not upload an oversized Cursor tool reply or refit the prompt after starting generation", async () => {
 	const appends: bigint[] = [];
 	let executions = 0;

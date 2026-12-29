@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- 跨语言记忆检索能复用近义问题的结果，不混用手动提供的不同向量；重建时多批请求共用过载重试额度。
+- 跨语言记忆检索能复用近义问题的结果，不混用手动提供的不同向量；公司服务正常响应时可完成全部记忆重建，过载时多批请求共用重试额度。
 - Linux 内网共享内存为空或写入失败时，本地向量检索可复用同一工作环境的持久模型缓存。
 - Embedding requests no longer inherit chat endpoints or keys. Only the official OpenRouter HTTPS origin is eligible for its managed credential when no explicit embedding key is set.
 - Recalling across several memory banks now sends one embedding request, so an overloaded provider is no longer retried once per bank.

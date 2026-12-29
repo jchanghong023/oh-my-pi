@@ -624,7 +624,7 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 			: unembedded.filter(row => refusals.get(row.memoryId) !== embeddedTextDigest(row.content));
 	if (missing.length === 0) return;
 	logger.info("mnemopi: resuming interrupted embedding rebuild", { to: active, count: missing.length });
-	scheduleEmbedding(beam, missing, { commitBatchSize: EMBED_REBUILD_BATCH });
+	scheduleEmbedding(beam, missing, { commitBatchSize: EMBED_REBUILD_BATCH, budget: embeddingAttemptBudget() });
 }
 
 /**

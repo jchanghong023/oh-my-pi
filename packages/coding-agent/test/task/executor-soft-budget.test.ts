@@ -409,6 +409,7 @@ describe("runSubprocess soft request budget", () => {
 			expect(toolOutput.some(text => text.includes(unexecutedEvidence))).toBe(false);
 			// Attempts 4–10 failed; the first resumed work request (attempt 11) earns the notice.
 			expect(calls.slice(0, 11).some(call => call.noticed)).toBe(false);
+			expect(calls[10]?.hasEvidence).toBe(true);
 			expect(calls[11]?.noticed).toBe(true);
 			expect(send.mock.calls.filter(([text]) => text === notice)).toHaveLength(1);
 			expect(calls.slice(0, 13).map(call => call.tools)).toEqual(Array.from({ length: 13 }, () => ["read"]));
@@ -939,7 +940,7 @@ describe("runSubprocess soft request budget", () => {
 		const finishTurn = fake.wakeObserver()?.([ircRecord("PeerAgent", "scan the routes", "msg-1")]);
 		if (!finishTurn) throw new Error("wake turn was not observed");
 
-		burn(fake, 6);
+		for (let i = 1; i <= 6; i++) scanRequest(fake, i);
 		expect(fake.aborts).toBe(1);
 
 		const relay = IrcBus.global().wait("PeerAgent", { from: id }, 1000);
@@ -956,7 +957,14 @@ describe("runSubprocess soft request budget", () => {
 
 	it.each([
 		{
-			name: "valid JSON",
+			name: "valid JSON on the sixth request",
+			schema: reportSchema,
+			deliveredOnSixth: true,
+			reply: '{"summary":"Found the route."}',
+			structured: { status: "valid", data: { summary: "Found the route." } },
+		},
+		{
+			name: "valid JSON during wrap-up",
 			schema: reportSchema,
 			reply: '{"summary":"Found the route."}',
 			structured: { status: "valid", data: { summary: "Found the route." } },
@@ -974,75 +982,81 @@ describe("runSubprocess soft request budget", () => {
 			reply: "",
 			error: "SYSTEM WARNING: Subagent ended without a final message.",
 		},
-	])("a scan wake turn delivers $name to its parent", async ({ schema, reply, error, structured }) => {
-		const id = "WakeStructuredBudgetScan";
-		const manager = new AsyncJobManager({});
-		const delivered: Array<{ text: string; structured: unknown }> = [];
-		manager.registerDeliverySink("Parent", (_jobId, text, job) => {
-			delivered.push({ text, structured: job?.structured });
-		});
-		try {
-			const fake = scoutSession(handle => handle.say(assistantText(reply)));
-			Object.assign(fake.session, { asyncJobManager: manager });
-			AgentRegistry.global().register({
-				id: "Parent",
-				displayName: "Parent",
-				kind: "sub",
-				session: null,
-				status: "idle",
+	])(
+		"a scan wake turn delivers $name to its parent",
+		async ({ schema, reply, error, structured, deliveredOnSixth }) => {
+			const id = "WakeStructuredBudgetScan";
+			const manager = new AsyncJobManager({});
+			const delivered: Array<{ text: string; structured: unknown }> = [];
+			manager.registerDeliverySink("Parent", (_jobId, text, job) => {
+				delivered.push({ text, structured: job?.structured });
 			});
-			AgentRegistry.global().register({
-				id: "PeerAgent",
-				displayName: "PeerAgent",
-				kind: "sub",
-				session: null,
-				status: "idle",
-			});
-			AgentRegistry.global().register({
-				id,
-				displayName: id,
-				kind: "sub",
-				parentId: "Parent",
-				session: fake.session,
-				status: "running",
-			});
-			attachIrcWakeTurnMonitor(fake.session, {
-				id,
-				agent: scanAgent,
-				outputSchema: schema,
-				softRequestBudget: 4,
-				softRequestBudgetNotice: false,
-				reportOnlyOnBudgetStop: true,
-			});
-			const finishTurn = fake.wakeObserver()?.([
-				ircRecord("Parent", "scan the routes", "msg-parent"),
-				ircRecord("PeerAgent", "scan the routes", "msg-peer"),
-			]);
-			if (!finishTurn) throw new Error("wake turn was not observed");
+			try {
+				const fake = scoutSession(handle => handle.say(assistantText(reply)));
+				Object.assign(fake.session, { asyncJobManager: manager });
+				AgentRegistry.global().register({
+					id: "Parent",
+					displayName: "Parent",
+					kind: "sub",
+					session: null,
+					status: "idle",
+				});
+				AgentRegistry.global().register({
+					id: "PeerAgent",
+					displayName: "PeerAgent",
+					kind: "sub",
+					session: null,
+					status: "idle",
+				});
+				AgentRegistry.global().register({
+					id,
+					displayName: id,
+					kind: "sub",
+					parentId: "Parent",
+					session: fake.session,
+					status: "running",
+				});
+				attachIrcWakeTurnMonitor(fake.session, {
+					id,
+					agent: scanAgent,
+					outputSchema: schema,
+					softRequestBudget: 4,
+					softRequestBudgetNotice: false,
+					reportOnlyOnBudgetStop: true,
+				});
+				const finishTurn = fake.wakeObserver()?.([
+					ircRecord("Parent", "scan the routes", "msg-parent"),
+					ircRecord("PeerAgent", "scan the routes", "msg-peer"),
+				]);
+				if (!finishTurn) throw new Error("wake turn was not observed");
 
-			burn(fake, 6);
-			expect(fake.aborts).toBe(1);
+				for (let i = 1; i < 6; i++) scanRequest(fake, i);
+				if (deliveredOnSixth) fake.say(assistantText(reply));
+				else scanRequest(fake, 6);
+				expect(fake.aborts).toBe(1);
 
-			// The parent receives the turn through its wake job; the peer through the relay.
-			const relay = IrcBus.global().wait("PeerAgent", { from: id }, 1000);
-			await finishTurn(undefined);
-			await manager.waitForAll();
-			await manager.drainDeliveries({ timeoutMs: 1000 });
+				// The parent receives the turn through its wake job; the peer through the relay.
+				const relay = IrcBus.global().wait("PeerAgent", { from: id }, 1000);
+				await finishTurn(undefined);
+				await manager.waitForAll();
+				await manager.drainDeliveries({ timeoutMs: 1000 });
 
-			expect(manager.getJob(id)?.status).toBe(error ? "failed" : "completed");
-			expect(delivered).toEqual([
-				{
-					text: expect.stringContaining(error ?? "Found the route."),
-					structured: structured ? expect.objectContaining(structured) : undefined,
-				},
-			]);
-			const body = (await relay)?.body ?? "";
-			if (error) expect(body).toMatch(/^Wake turn failed: /);
-			expect(body).toContain(error ?? "Found the route.");
-		} finally {
-			await manager.dispose({ timeoutMs: 1000 });
-		}
-	});
+				expect(fake.prompts).toHaveLength(deliveredOnSixth ? 0 : 1);
+				expect(manager.getJob(id)?.status).toBe(error ? "failed" : "completed");
+				expect(delivered).toEqual([
+					{
+						text: expect.stringContaining(error ?? "Found the route."),
+						structured: structured ? expect.objectContaining(structured) : undefined,
+					},
+				]);
+				const body = (await relay)?.body ?? "";
+				if (error) expect(body).toMatch(/^Wake turn failed: /);
+				expect(body).toContain(error ?? "Found the route.");
+			} finally {
+				await manager.dispose({ timeoutMs: 1000 });
+			}
+		},
+	);
 });
 
 describe("resolveSoftRequestBudget", () => {

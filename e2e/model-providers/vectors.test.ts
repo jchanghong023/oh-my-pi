@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import * as nodePath from "node:path";
 import { type Context, test } from "../helpers/suite";
 import { terminal } from "../helpers/terminal";
@@ -32,7 +33,7 @@ export default (
 ).map(route =>
 	test(
 		{
-			company: "公司默认向量临时过载时，一次实际召回最多发送四次请求",
+			company: "公司默认向量可分批重建，召回和补齐各自累计四次过载后停止",
 			settings: "显式向量配置优先，且只发送向量专用凭据",
 			environment: "环境变量配置向量地址和凭据时不回退聊天密钥",
 			"no-key": "自定义向量地址无专用密钥时不泄漏公司或通用聊天凭据",
@@ -43,12 +44,20 @@ export default (
 		async (t: Context) => {
 			const official = route === "official-settings" || route === "official-environment";
 			let chats = 0;
+			let phase: "recall" | "rebuild" | "backfill" = "recall";
+			let documentCalls = 0;
 			const server = service(t, wire => {
 				if (wire.path === "/chat/v1/chat/completions") {
 					chats++;
-					return chats === 1 ? toolCall(wire, "recall", { query }) : reply(wire, "Fixture recall complete.");
+					return chats % 2 === 1 ? toolCall(wire, "recall", { query }) : reply(wire, "Fixture recall complete.");
 				}
 				if (wire.path === "/company-vectors/v1/embeddings") {
+					if (phase !== "recall") {
+						if (!JSON.stringify(wire.body.input).includes("fixture document ")) return embeddingReply(wire);
+						documentCalls++;
+						// One overload, two successful batches, then sustained overload across the commit boundary.
+						if (phase === "rebuild" || documentCalls === 2 || documentCalls === 3) return embeddingReply(wire);
+					}
 					return new Response("fixture vector gateway overloaded", {
 						status: 503,
 						headers: { "retry-after": "0" },
@@ -92,6 +101,7 @@ export default (
 						}
 					: {}),
 			};
+			const dbPath = nodePath.join(t.dir, "embedding-fixture.sqlite");
 			await settings(t, {
 				memory: { backend: "mnemopi" },
 				mnemopi: {
@@ -100,7 +110,7 @@ export default (
 					autoRecall: false,
 					autoRetain: false,
 					recallRelevance: "off",
-					dbPath: nodePath.join(t.dir, "embedding-fixture.sqlite"),
+					dbPath,
 					...(route === "settings" || route === "no-key" || route === "official-settings"
 						? {
 								embeddingModel: "openai/text-embedding-3-small",
@@ -111,17 +121,19 @@ export default (
 				},
 			});
 			t.step("启动一次内网对话，外部模型请求真实 recall 工具");
-			const run = await t.cli(
-				[
-					...headless,
-					...(route === "chat-only" ? ["--offline"] : []),
-					"--tools",
-					"recall",
-					"-p",
-					"Search the saved memory for the orchard checklist.",
-				],
-				{ env },
-			);
+			const recall = () =>
+				t.cli(
+					[
+						...headless,
+						...(route === "chat-only" ? ["--offline"] : []),
+						"--tools",
+						"recall",
+						"-p",
+						"Search the saved memory for the orchard checklist.",
+					],
+					{ env },
+				);
+			const run = await recall();
 			t.check(
 				run.code === 0 && run.stdout.includes("Fixture recall complete."),
 				"在实际 recall 工具结果后收到模型最终回复",
@@ -183,6 +195,40 @@ export default (
 				"向量服务收到当前召回的查询文本",
 				vectors.map(r => r.body.input),
 			);
+			if (route !== "company") return;
+
+			t.step("用旧模型的 385 条记忆重新启动，检查所有批次已切换到公司模型");
+			{
+				using db = new Database(dbPath, { readwrite: true });
+				db.run(`WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n < 385)
+					INSERT INTO working_memory(id, content, timestamp)
+					SELECT 'fixture-' || n, 'fixture document ' || n, datetime('now') FROM ids`);
+				db.run(`INSERT INTO memory_embeddings(memory_id, embedding_json, model)
+					SELECT id, '[1,0,0]', 'old-model' FROM working_memory WHERE id LIKE 'fixture-%'`);
+			}
+			phase = "rebuild";
+			const rebuilt = await recall();
+			t.equal(rebuilt.code, 0);
+			t.check(documentCalls > 4, "成功批次不消耗过载限额", documentCalls);
+			{
+				using db = new Database(dbPath, { readwrite: true });
+				t.equal(
+					db
+						.query(
+							"SELECT model, COUNT(*) AS count FROM memory_embeddings WHERE memory_id LIKE 'fixture-%' GROUP BY model",
+						)
+						.all(),
+					[{ model: expectedModel, count: 385 }],
+				);
+				db.run("DELETE FROM memory_embeddings WHERE memory_id LIKE 'fixture-%'");
+			}
+
+			t.step("补齐缺失向量时跨批次累计过载，第四次失败后不再请求后续批次");
+			phase = "backfill";
+			documentCalls = 0;
+			const resumed = await recall();
+			t.equal(resumed.code, 0);
+			t.equal(documentCalls, 6);
 		},
 		{ timeoutMs: 45_000 },
 	),

@@ -453,9 +453,10 @@ function gitSeg(input: SegInput): SegView | null {
 	const count = git.status?.[mask] ?? 0;
 	const branch = opts?.showBranch === false ? null : git.branch;
 	if (!branch && count === 0) return null;
-	const color = count > 0 ? "statusLineGitDirty" : "statusLineGitClean";
+	const dirty = (git.status?.[0b111] ?? 0) > 0;
+	const color = dirty ? "statusLineGitDirty" : "statusLineGitClean";
 	const text = `git${branch ? ` ${branch}` : ""}${count > 0 ? `${branch ? " · " : " "}Changes: ${count}` : ""}`;
-	return view(input, [span(text, color)], [{ t: text, s: color }], undefined, count > 0 ? "warning" : undefined);
+	return view(input, [span(text, color)], [{ t: text, s: color }], undefined, dirty ? "warning" : undefined);
 }
 
 function prSeg(input: SegInput): SegView | null {

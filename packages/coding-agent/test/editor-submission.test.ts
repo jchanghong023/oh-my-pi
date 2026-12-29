@@ -74,6 +74,46 @@ describe("editor submissions", () => {
 		},
 	);
 
+	it("keeps both drafts' recordings and images when the branch changes during an input hook", async () => {
+		const blocked = gate();
+		const h = await setup(pi => pi.on("input", blocked.hold));
+		const manager = h.session.sessionManager;
+		const root = manager.appendMessage({ role: "user", content: "root", timestamp: Date.now() });
+		manager.appendMessage({ role: "user", content: "old branch", timestamp: Date.now() });
+		const { composer } = h.mode;
+		const attach = (name: string) => {
+			const data = Buffer.from(name).toString("base64");
+			const audio = { type: "audio" as const, data, mimeType: "audio/mpeg" };
+			const image = { type: "image" as const, data, mimeType: "image/png" };
+			composer.attachAudio(audio, { link: `${name}.mp3` });
+			composer.attachImage(image, { link: `${name}.png` });
+			return { audio, image };
+		};
+		composer.setText("/requirements original ");
+		const original = attach("original");
+		const submitted = pressEnter(h);
+		let newer;
+		try {
+			await blocked.entered;
+			manager.branch(root);
+			composer.setText("newer ");
+			newer = attach("newer");
+		} finally {
+			blocked.release();
+			await submitted;
+		}
+		expect(composer.pendingAudios).toEqual([newer.audio, original.audio]);
+		expect(composer.pendingAudioLinks).toEqual(["newer.mp3", "original.mp3"]);
+		expect(composer.pendingImages).toEqual([newer.image, original.image]);
+		expect(composer.pendingImageLinks).toEqual(["newer.png", "original.png"]);
+		expect(composer.richText().filter(part => typeof part !== "string")).toMatchObject([
+			{ type: "audio", n: 2, link: "original.mp3" },
+			{ type: "image", n: 2 },
+			{ type: "audio", n: 1, link: "newer.mp3" },
+			{ type: "image", n: 1 },
+		]);
+	});
+
 	it.each(["session_start", "session_switch"] as const)("refreshes plugin commands registered in %s", async event => {
 		const handler = vi.fn(async (_args: string) => {});
 		const h = await setup(pi => {

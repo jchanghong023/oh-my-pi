@@ -21,6 +21,7 @@ async function publisher(t: Context) {
 	]);
 	const env = {
 		...(await isolatedEnv(t)),
+		GIT_TRACE: "1",
 		RELEASE_SANDBOX: t.dir,
 		RELEASE_WORKSPACE: t.cwd,
 		CNB_TOKEN: "e2e-only-fixture-auth-token",
@@ -98,6 +99,39 @@ export default [
 				[],
 			);
 			t.equal(events.filter(([event]) => event === "lookup").length, mode === "missing" ? 1 : 0);
+		}
+	}),
+	test("CNB 忽略 Git 跟踪诊断，但构建后工作树变脏或状态查询失败时不上传", async t => {
+		const p = await publisher(t);
+		for (const [mode, reason] of [
+			["changed", /Windows worktree changed during the build/],
+			["status-failed", /Windows git failed \(128\)/],
+		] as const) {
+			const before = (await p.events()).length;
+			rejected(t, await p.run(mode, win), reason);
+			t.equal((await p.events()).slice(before), [
+				["pull-windows"],
+				["lookup", "fixture-storage/isolated-omp", "e2e-release"],
+				["build-windows-binary", win],
+			]);
+		}
+	}),
+	test("CNB 查询区分非成功状态、命令失败和无效响应，不泄露签名地址或继续构建", async (t: Context) => {
+		const p = await publisher(t);
+		for (const [mode, reason] of [
+			["status-199", /CNB API returned an error status/],
+			["status-300", /CNB API returned an error status/],
+			["cli-failed", /CNB get-release-by-tag failed \(2\)/],
+			["malformed", /unrecognized response/],
+		] as const) {
+			const before = (await p.events()).length;
+			const result = await p.run(mode, win);
+			rejected(t, result, reason);
+			t.check(!(result.stdout + result.stderr).includes("e2e-fixture-signed-url-marker"), "不泄露签名", result);
+			t.equal((await p.events()).slice(before), [
+				["pull-windows"],
+				["lookup", "fixture-storage/isolated-omp", "e2e-release"],
+			]);
 		}
 	}),
 	test("CNB 拒绝非 HTTPS 地址；部分确认失败分别列出附件且不泄露签名 URL 或令牌", async (t: Context) => {

@@ -143,14 +143,15 @@ export function getProxyForProvider(provider: string): string | undefined {
 
 	const normalized = provider.toUpperCase().replace(/[^A-Z0-9]/g, "_");
 	const envKey = `PI_PROXY_${normalized}`;
-	const value = Bun.env[envKey] || Bun.env.PI_PROXY;
+	const providerProxy = proxyEnvValue(Bun.env[envKey]);
+	const value = providerProxy ?? proxyEnvValue(Bun.env.PI_PROXY);
 	proxyCache.set(provider, value);
 	// Once per provider per process: a silently unproxied provider request is
 	// otherwise indistinguishable from a proxied one until the region block
 	// answers 403.
 	logger.debug("provider proxy resolved", {
 		provider,
-		source: Bun.env[envKey] ? envKey : value ? "PI_PROXY" : "none",
+		source: providerProxy ? envKey : value ? "PI_PROXY" : "none",
 		proxy: value ? proxyLogTarget(value) : undefined,
 	});
 	return value;
@@ -159,9 +160,9 @@ export function getProxyForProvider(provider: string): string | undefined {
 function getStandardProxyForUrl(url: URL): string | undefined {
 	const protocolProxy =
 		url.protocol === "https:" || url.protocol === "wss:"
-			? Bun.env.HTTPS_PROXY || Bun.env.https_proxy
-			: Bun.env.HTTP_PROXY || Bun.env.http_proxy;
-	return protocolProxy || Bun.env.ALL_PROXY || Bun.env.all_proxy || undefined;
+			? (proxyEnvValue(Bun.env.HTTPS_PROXY) ?? proxyEnvValue(Bun.env.https_proxy))
+			: (proxyEnvValue(Bun.env.HTTP_PROXY) ?? proxyEnvValue(Bun.env.http_proxy));
+	return protocolProxy ?? proxyEnvValue(Bun.env.ALL_PROXY) ?? proxyEnvValue(Bun.env.all_proxy);
 }
 
 /** Resolves provider-specific and standard proxy variables for a target URL, honoring NO_PROXY. */
@@ -382,14 +383,19 @@ async function readWindowsSystemProxyAsync(): Promise<WindowsSystemProxy | undef
 	}
 }
 
-/** Treat literal empty quotes in proxy environment variables as unset. */
+/** Ignore blanks and literal empty quotes before choosing a proxy tier. */
+function proxyEnvValue(value: string | undefined): string | undefined {
+	const trimmed = value?.trim();
+	return trimmed && trimmed !== '""' && trimmed !== "''" ? trimmed : undefined;
+}
+
 export function hasProxyEnvValue(value: string | undefined): value is string {
-	return !!value && value !== '""' && value !== "''";
+	return proxyEnvValue(value) !== undefined;
 }
 
 /** Bare host:port and HTTP(S) proxies are usable by Bun HTTP fetch, SOCKS is not. */
 function isHttpProxy(value: string | undefined): boolean {
-	return hasProxyEnvValue(value) && !/^(?!https?:\/\/)[a-z][a-z\d+.-]*:\/\//i.test(value);
+	return value !== undefined && !/^(?!https?:\/\/)[a-z][a-z\d+.-]*:\/\//i.test(value);
 }
 
 /** WinInet permits `*` anywhere in a bypass host pattern. */
@@ -447,10 +453,12 @@ function systemProxyForUrl(
 ): string | false | undefined {
 	const https = url.protocol === "https:" || url.protocol === "wss:";
 	const { http_proxy, HTTP_PROXY, https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY } = Bun.env;
-	const protocolProxy = https ? https_proxy || HTTPS_PROXY : http_proxy || HTTP_PROXY;
+	const protocolProxy = https
+		? (proxyEnvValue(https_proxy) ?? proxyEnvValue(HTTPS_PROXY))
+		: (proxyEnvValue(http_proxy) ?? proxyEnvValue(HTTP_PROXY));
 	const usableProtocolProxy = isHttpProxy(protocolProxy);
-	const unsupportedProtocolProxy = !usableProtocolProxy && hasProxyEnvValue(protocolProxy);
-	const allProxy = all_proxy || ALL_PROXY;
+	const unsupportedProtocolProxy = !usableProtocolProxy && protocolProxy !== undefined;
+	const allProxy = proxyEnvValue(all_proxy) ?? proxyEnvValue(ALL_PROXY);
 	const envProxy = usableProtocolProxy ? protocolProxy : isHttpProxy(allProxy) ? allProxy : undefined;
 	// Yield to Bun's native env routing (including its NO_PROXY syntax). An
 	// unusable scheme-specific value must be replaced explicitly to reach ALL_PROXY.
@@ -841,16 +849,16 @@ function wrapFetchWithDeferredSystemProxy(fetchImpl: FetchImpl): FetchImpl {
  */
 export function installGlobalProxyFetch(): void {
 	if (globalProxyFetchInstalled) return;
-	const configuredProxy = Bun.env.PI_PROXY?.trim();
-	const proxyUrl = hasProxyEnvValue(configuredProxy) ? configuredProxy : undefined;
+	const proxyUrl = proxyEnvValue(Bun.env.PI_PROXY);
+	const anthropicProxy = proxyEnvValue(Bun.env.PI_PROXY_ANTHROPIC);
 	// One line naming every proxy-relevant variable this process can see: a
 	// missing PI_PROXY and a NO_PROXY rule that silences it are otherwise
 	// indistinguishable from a working proxy that the peer rejected.
 	const env = {
 		PI_PROXY: proxyUrl ? proxyLogTarget(proxyUrl) : undefined,
-		PI_PROXY_ANTHROPIC: Bun.env.PI_PROXY_ANTHROPIC ? proxyLogTarget(Bun.env.PI_PROXY_ANTHROPIC) : undefined,
-		HTTPS_PROXY: Bun.env.HTTPS_PROXY || Bun.env.https_proxy ? "set" : undefined,
-		ALL_PROXY: Bun.env.ALL_PROXY || Bun.env.all_proxy ? "set" : undefined,
+		PI_PROXY_ANTHROPIC: anthropicProxy ? proxyLogTarget(anthropicProxy) : undefined,
+		HTTPS_PROXY: hasProxyEnvValue(Bun.env.HTTPS_PROXY) || hasProxyEnvValue(Bun.env.https_proxy) ? "set" : undefined,
+		ALL_PROXY: hasProxyEnvValue(Bun.env.ALL_PROXY) || hasProxyEnvValue(Bun.env.all_proxy) ? "set" : undefined,
 		NO_PROXY: Bun.env.NO_PROXY || Bun.env.no_proxy,
 	};
 	if (!proxyUrl) {

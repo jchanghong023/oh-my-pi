@@ -3240,6 +3240,47 @@ function pendingJobsPolicy(
 	return parentId === undefined || isolated ? undefined : { mode, parentId };
 }
 
+function reportTurns(
+	session: AgentSession,
+	monitor: SubagentRunMonitor,
+	options: {
+		outputSchema?: unknown;
+		outputSchemaMode?: StructuredSubagentSchemaMode;
+		outputSchemaSource?: StructuredSubagentSchemaSource;
+		reportOnlyOnBudgetStop?: boolean;
+	},
+) {
+	const finalizeReportTurn = (text: string): FinalizeSubprocessOutputResult =>
+		finalizeSubprocessOutput({
+			rawOutput: text,
+			exitCode: 0,
+			stderr: "",
+			doneAborted: false,
+			signalAborted: false,
+			reportOnly: true,
+			yieldItems: monitor.yieldInvalidatedByAsync() ? undefined : recordedYields(monitor.progress),
+			outputSchema: options.outputSchema,
+			outputSchemaMode: options.outputSchemaMode,
+			outputSchemaSource: options.outputSchemaSource,
+		});
+
+	const acceptedReportTurn = (
+		stopReason = session.getLastAssistantMessage()?.stopReason,
+	): FinalizeSubprocessOutputResult | undefined => {
+		if (!options.reportOnlyOnBudgetStop && !usesYield(options.outputSchema)) return undefined;
+		if (monitor.yieldCalled() || monitor.hasUnansweredToolResult()) return undefined;
+		// Workpool workers submit a keyed result or error for each item, not a merged report.
+		if (session.getWorkPoolYieldItems().length > 0) return undefined;
+		if (stopReason !== "stop") return undefined;
+		const text = monitor.lastReportTurnText();
+		if (!text?.trim()) return undefined;
+		const finalized = finalizeReportTurn(text);
+		return finalized.exitCode === 0 ? finalized : undefined;
+	};
+
+	return { finalizeReportTurn, acceptedReportTurn };
+}
+
 class PromptDispatchError extends Error {}
 
 /** Failures no retry, reminder or notice turn can recover: they end the run. */
@@ -3296,9 +3337,8 @@ async function driveSessionToResult(
 		pendingJobs?: PendingJobsPolicy;
 	} = {},
 ): Promise<DriveOutcome> {
-	const { solutionSpace, onPromptBusy, restore, continuing, steps, stepReports, pendingJobs } = options;
+	const { solutionSpace, onPromptBusy, restore, continuing, steps, stepReports, pendingJobs, outputSchema } = options;
 	const handedOffJobs: HandedOffJob[] = [];
-	const { outputSchema, outputSchemaMode, outputSchemaSource } = options;
 	const structured = usesYield(outputSchema);
 	const abortSignal = monitor.abortSignal;
 	let exitCode = 0;
@@ -3404,32 +3444,7 @@ async function driveSessionToResult(
 			}
 		});
 
-		const finalizeReportTurn = (text: string): FinalizeSubprocessOutputResult =>
-			finalizeSubprocessOutput({
-				rawOutput: text,
-				exitCode: 0,
-				stderr: "",
-				doneAborted: false,
-				signalAborted: false,
-				reportOnly: true,
-				yieldItems: monitor.yieldInvalidatedByAsync() ? undefined : recordedYields(monitor.progress),
-				outputSchema,
-				outputSchemaMode,
-				outputSchemaSource,
-			});
-
-		/** A valid report delivers the current step. Only the last step's report completes the run. */
-		const acceptedReportTurn = (): FinalizeSubprocessOutputResult | undefined => {
-			if (!structured && !options.reportOnlyOnBudgetStop) return undefined;
-			if (monitor.yieldCalled() || monitor.hasUnansweredToolResult()) return undefined;
-			// Workpool workers submit a keyed result or error for each item, not a merged report.
-			if (session.getWorkPoolYieldItems().length > 0) return undefined;
-			if (session.getLastAssistantMessage()?.stopReason !== "stop") return undefined;
-			const text = monitor.lastReportTurnText();
-			if (!text?.trim()) return undefined;
-			const finalized = finalizeReportTurn(text);
-			return finalized.exitCode === 0 ? finalized : undefined;
-		};
+		const { finalizeReportTurn, acceptedReportTurn } = reportTurns(session, monitor, options);
 
 		const runYieldLadder = (): Promise<void> =>
 			remindUntilYield({
@@ -4559,8 +4574,25 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		// Only a message_end from the agent loop proves the queued parent steer
 		// entered this turn. Receipt alone cannot claim a peer's earlier answer.
 		let ownerPrompted = false;
-		const unsubscribeParentSteer = session.subscribe(event => {
-			if (event.type !== "message_end" || !session.isParentIrcSteer(event.message)) return;
+		const { finalizeReportTurn, acceptedReportTurn } = reportTurns(session, turnMonitor, options);
+		let completedAtBudget: FinalizeSubprocessOutputResult | undefined;
+		let settling = false;
+		const unsubscribeWakeMessages = session.subscribe(event => {
+			if (event.type !== "message_end") return;
+			if (event.message.role === "assistant") {
+				// The monitor just counted this response. Preserve its clean finish before
+				// the budget abort can leave a synthetic abort as the session's last message.
+				if (
+					!settling &&
+					options.reportOnlyOnBudgetStop &&
+					turnMonitor.budgetStopRequested() &&
+					event.message.stopReason === "stop"
+				) {
+					completedAtBudget = acceptedReportTurn(event.message.stopReason);
+				}
+				return;
+			}
+			if (!session.isParentIrcSteer(event.message)) return;
 			ownerPrompted = true;
 			registerWakeJob();
 		});
@@ -4574,6 +4606,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			// same one tool-less wrap-up the driven paths send: no driver runs
 			// here, so ask for the report before the budget failure is settled.
 			// A cancelled or hard-aborted turn gets no wrap-up.
+			settling = true;
 			let budgetReport: FinalizeSubprocessOutputResult | undefined;
 			if (
 				options.reportOnlyOnBudgetStop === true &&
@@ -4589,6 +4622,10 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						session,
 						structured,
 						yielded: () => turnMonitor.yieldCalled(),
+						delivered: () => {
+							budgetReport = completedAtBudget ?? acceptedReportTurn();
+							return budgetReport !== undefined;
+						},
 						stopped: () => turnMonitor.abortSignal.aborted,
 						budgetStop: {
 							requested: () => turnMonitor.budgetStopRequested(),
@@ -4609,20 +4646,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 							.filter(block => block.type === "text")
 							.map(block => block.text)
 							.join("\n");
-						budgetReport = finalizeSubprocessOutput({
-							rawOutput: text,
-							exitCode: 0,
-							stderr: "",
-							doneAborted: false,
-							signalAborted: false,
-							reportOnly: true,
-							yieldItems: turnMonitor.yieldInvalidatedByAsync()
-								? undefined
-								: recordedYields(turnMonitor.progress),
-							outputSchema: options.outputSchema,
-							outputSchemaMode: options.outputSchemaMode,
-							outputSchemaSource: options.outputSchemaSource,
-						});
+						budgetReport = finalizeReportTurn(text);
 					}
 				} catch (error) {
 					logger.warn("IRC wake-turn budget wrap-up failed", {
@@ -4632,7 +4656,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				}
 			}
 			unsubscribeTurn();
-			unsubscribeParentSteer();
+			unsubscribeWakeMessages();
 			const activeSession = turnMonitor.takeActiveSession();
 			if (activeSession) turnMonitor.captureSalvage(activeSession);
 			const lastAssistant = session.getLastAssistantMessage();
@@ -4640,7 +4664,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			const runtimeLimitExceeded = turnMonitor.runtimeLimitExceeded();
 			const budgetExceeded = budgetReport === undefined && turnMonitor.abortKind() === "budget";
 			const aborted =
-				runtimeLimitExceeded || budgetExceeded || (lastAssistant?.stopReason === "aborted" && !yielded);
+				runtimeLimitExceeded ||
+				budgetExceeded ||
+				(!budgetReport && lastAssistant?.stopReason === "aborted" && !yielded);
 			// Two error lanes. `error` carries full diagnostics (a thrown turn
 			// error's stack) for `done.error`, logs, and lifecycle. `errorForPeer`
 			// carries only the short, attributed message: a stack trace injected

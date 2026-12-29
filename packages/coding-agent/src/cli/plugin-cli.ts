@@ -5,7 +5,7 @@
  */
 
 import * as path from "node:path";
-import { APP_NAME, getPluginsNodeModules, getProjectDir, isCompanyOffline, postmortem } from "@oh-my-pi/pi-utils";
+import { APP_NAME, getPluginsNodeModules, getProjectDir, postmortem } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Settings } from "../config/settings";
 import { resolveOrDefaultProjectRegistryPath } from "../discovery/helpers";
@@ -79,11 +79,6 @@ function refuseDryRun(flags: { dryRun?: boolean }, command: string): void {
  * Run a plugin command.
  */
 export async function runPluginCommand(cmd: PluginCommandArgs): Promise<void> {
-	if (cmd.action === "upgrade" && isCompanyOffline()) {
-		console.error(chalk.red("OMP cannot check for or install plugin updates in offline mode."));
-		process.exit(1);
-	}
-
 	const manager = new PluginManager();
 
 	switch (cmd.action) {

@@ -701,7 +701,7 @@ describe("ReviewCommand", () => {
 			const { result } = await review([], { apiCwd: subdir, selectResults: [UNCOMMITTED] });
 			expect(result).toContain("src/app.ts");
 			expect(result).toContain("+1/-0");
-			expect(result).toContain("git rev-parse --show-toplevel");
+			expect(result).toContain(vcs.repo(dir)!.root());
 			expect(result).toContain("git diff -M HEAD --");
 		});
 

@@ -146,9 +146,7 @@ function target(): { repo: string; tag: string; assets: CnbAssetName[] } {
 	return { repo, tag, assets: assets.size ? [...assets] : [...CNB_ASSET_NAMES] };
 }
 
-// Decode one CLI response. Kept pure so an explicit API status failure is never
-// rewritten as a malformed response, and so failures can be tested offline.
-export function cnbResponse(command: string, code: number, out: string): unknown {
+function cnbResponse(command: string, code: number, out: string): unknown {
 	if (code !== 0)
 		throw new Error(
 			`CNB ${command} failed (${code}); check login, permissions, repository and release. Response withheld to protect credentials.`,

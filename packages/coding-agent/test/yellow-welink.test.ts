@@ -104,17 +104,28 @@ it("skips oversized attachments and still forwards later text and files", async 
 			files: Buffer.from(JSON.stringify([{ file_name: name, file_path }])).toString("base64"),
 		};
 	};
+	const longName = "图".repeat(21845) + ".png";
 	const bytes = await messageZip(root, [
 		await file(1, "big.pdf"),
-		{ id: 2, time: 1, text: "later", files: "" },
-		await file(3, "small.txt"),
+		{
+			id: 2,
+			time: 1,
+			text: "caption",
+			files: Buffer.from(
+				JSON.stringify([{ file_name: longName, file_path: path.join(root, "ReceiveFiles", "small.txt") }]),
+			).toString("base64"),
+		},
+		{ id: 3, time: 1, text: "later", files: "" },
+		await file(4, "small.txt"),
 	]);
 	const archive = await openArchive({ bytes, format: "zip" });
 	const paths = [...archive.indexEntries()].map(e => e.path);
-	expect(paths).toContain("files/3_small.txt");
+	expect(paths).toContain("files/4_small.txt");
 	expect(paths).not.toContain("files/1_big.pdf");
 	const text = new TextDecoder().decode((await archive.readFile(paths.find(p => p.endsWith(".md"))!)).bytes);
 	expect(text).toContain("已跳过（big.pdf）");
+	expect(text).toContain("caption");
+	expect(text).toContain(`已跳过（${longName}）`);
 	expect(text).toContain("later");
 });
 

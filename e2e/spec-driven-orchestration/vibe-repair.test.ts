@@ -6,8 +6,13 @@ import { type Context, test } from "../helpers/suite";
 
 interface Entry {
 	customType?: string;
-	data?: { action: string; id: string; childSessionFile?: string };
-	message?: { role: string; toolName?: string; content?: { type: string; name?: string; arguments?: unknown }[] };
+	data?: { action: string; id: string; childSessionFile?: string; cli?: string; turn?: number };
+	content?: string | { type: string; text?: string }[];
+	message?: {
+		role: string;
+		toolName?: string;
+		content?: { type: string; name?: string; arguments?: unknown; text?: string }[];
+	};
 }
 
 const records = modelSessionEntries<Entry>;
@@ -64,6 +69,7 @@ console.log('VIBE-RECHECK-PASSED');
 						? [
 								records(nodePath.join(main.slice(0, -6), row.data.childSessionFile)).then(entries => ({
 									id: row.data!.id,
+									cli: row.data!.cli,
 									entries,
 								})),
 							]
@@ -89,6 +95,7 @@ console.log('VIBE-RECHECK-PASSED');
 			const verifiers = workers
 				.map(worker => ({
 					id: worker.id,
+					cli: worker.cli,
 					runs: toolCalls(worker.entries).filter(
 						part => /^(bash|eval)$/.test(part.name ?? "") && command.test(JSON.stringify(part.arguments)),
 					),
@@ -110,22 +117,30 @@ console.log('VIBE-RECHECK-PASSED');
 				implementers,
 				verifiers,
 			});
+			const verifier = verifiers[0];
+			const result = `<vibe-turn session="${verifier.id}" cli="${verifier.cli}" turn="2" status="completed"`;
 			await t.wait(async () => {
 				const rows = await records(main);
-				const settled = rows.findLastIndex(
-					row => row.data?.id === verifiers[0].id && row.data.action === "turn-settled",
+				const settled = rows.findIndex(
+					row =>
+						row.customType === "vibe-session-lifecycle" &&
+						row.data?.id === verifier.id &&
+						row.data.action === "turn-settled" &&
+						row.data.turn === 2,
 				);
-				return (
-					settled >= 0 &&
-					rows
-						.slice(settled + 1)
-						.some(
-							entry =>
-								(entry.customType === "async-result" ||
-									(entry.message?.role === "toolResult" && entry.message.toolName === "vibe_wait")) &&
-								JSON.stringify(entry).includes(verifiers[0].id),
-						)
-				);
+				if (settled < 0) return false;
+				return rows.some((entry, index) => {
+					if (index <= settled) return false;
+					const content =
+						entry.customType === "async-result"
+							? entry.content
+							: entry.message?.role === "toolResult" && entry.message.toolName === "vibe_wait"
+								? entry.message.content
+								: undefined;
+					return typeof content === "string"
+						? content.includes(result)
+						: content?.some(part => part.type === "text" && part.text?.includes(result));
+				});
 			}, "同一个独立验收者的复验结果回传至主会话");
 			await ui.close();
 		},

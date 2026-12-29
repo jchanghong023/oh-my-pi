@@ -331,6 +331,10 @@ export async function startYellowChat(mode: InteractiveMode) {
 				});
 		}
 		cleanup.defer(watchReplies(session, reply));
+		function onMoved() {
+			cwd = mode.sessionManager.getCwd();
+			refresh();
+		}
 		function resetInput() {
 			sessionId = mode.sessionManager.getSessionId();
 			cwd = mode.sessionManager.getCwd();
@@ -395,10 +399,9 @@ export async function startYellowChat(mode: InteractiveMode) {
 						}
 					}
 					if (signal.aborted || mode.isShuttingDown || session.isSessionTransitioning) continue;
-					// A rejected switch also increments the transition counter. Only a committed
-					// switch (above) or project move can invalidate the input baseline.
-					if (sessionId !== mode.sessionManager.getSessionId() || cwd !== mode.sessionManager.getCwd())
-						resetInput();
+					// A move keeps the conversation and its unread messages.
+					if (sessionId !== mode.sessionManager.getSessionId()) resetInput();
+					else if (cwd !== mode.sessionManager.getCwd()) onMoved();
 					if (!connected || boundaryCheck) continue;
 					if (cursor === undefined) {
 						cursor = history.tail;
@@ -418,11 +421,11 @@ export async function startYellowChat(mode: InteractiveMode) {
 								const current = () =>
 									active(origin) && control === takeover && connected && cwd === mode.sessionManager.getCwd();
 								const result = await control
-									.run(mode, record, batch.pending, current, resetBoundary)
+									.run(mode, record, batch.pending, current, onMoved)
 									.catch(() => (current() ? "命令执行失败，请检查本机状态" : null));
 								if (result !== undefined) {
 									if (result !== null && control === takeover) reply(result);
-									// A committed move or switch baselined at the group tail.
+									// A committed session switch baselined at the group tail.
 									if (cursor !== record.id) break;
 									continue;
 								}

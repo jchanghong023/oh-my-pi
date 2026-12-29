@@ -182,6 +182,11 @@ export function shouldSkipHistory(slashText: string): boolean {
 	return false;
 }
 
+type SubmissionDraft = Pick<
+	SubmittedUserInput,
+	"text" | "richText" | "images" | "imageLinks" | "audios" | "audioLinks"
+>;
+
 /** An image-accepting prompt in the composer's place (see `InteractiveModeContext.promptPasteTarget`). */
 type PromptPasteTarget = NonNullable<InteractiveModeContext["promptPasteTarget"]>;
 
@@ -1869,18 +1874,14 @@ export class InputController {
 	}
 
 	/** Commands that change the conversation's work must stay with their submission origin. */
-	#returnStaleCommandDraft(
-		origin: TuiSubmissionOrigin,
-		draft: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
-		hookText?: string,
-	): boolean {
+	#returnStaleCommandDraft(origin: TuiSubmissionOrigin, draft: SubmissionDraft, hookText?: string): boolean {
 		const taskGoal =
 			parseSlashCommand(draft.text)?.name === "task-goal" ||
 			(hookText !== undefined && parseSlashCommand(hookText)?.name === "task-goal");
 		if (!taskGoal && !isDocumentModeCommand(draft.text) && !(hookText && isDocumentModeCommand(hookText))) {
 			return false;
 		}
-		const { session, focusedAgentId, sessionManager, composer } = this.ctx;
+		const { session, focusedAgentId, sessionManager } = this.ctx;
 		if (
 			!origin.dialogSignal.aborted &&
 			session === origin.session &&
@@ -1890,7 +1891,7 @@ export class InputController {
 			continuesConversation(sessionManager, origin.position)
 		)
 			return false;
-		restoreDetachedDraft(composer, draft.richText ?? draft.text, draft.images, draft.imageLinks);
+		this.#restoreEntriesToEditor([draft]);
 		this.ctx.showStatus(
 			taskGoal
 				? "Conversation changed: task-goal command returned to the editor"
@@ -1900,10 +1901,7 @@ export class InputController {
 	}
 
 	/** Run deferred extension loading and input hooks on the detached draft. */
-	async #prepareSubmissionInput(
-		draft: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
-		origin: TuiSubmissionOrigin,
-	): Promise<boolean> {
+	async #prepareSubmissionInput(draft: SubmissionDraft, origin: TuiSubmissionOrigin): Promise<boolean> {
 		let { text, richText, images, imageLinks } = draft;
 		const isStale = () => this.#returnStaleCommandDraft(origin, draft, text);
 		if (isStale()) return false;
@@ -1937,10 +1935,7 @@ export class InputController {
 	}
 
 	/** Consume real goal-queue input locally before input hooks or destination routing. */
-	#runGoalQueueCommand(
-		draft: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks" | "audios" | "audioLinks">,
-		liveDraft = false,
-	): Promise<string | boolean> | undefined {
+	#runGoalQueueCommand(draft: SubmissionDraft, liveDraft = false): Promise<string | boolean> | undefined {
 		const { text } = draft;
 		if (!text.startsWith("/goal-queue") || parseSlashCommand(text)?.name !== "goal-queue") return undefined;
 		if (draft.audios?.length) {

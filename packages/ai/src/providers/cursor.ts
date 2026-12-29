@@ -100,6 +100,7 @@ import {
 	REQUEST_SIZE_EXCEEDED,
 	type RequestBudget,
 } from "../utils/request-budget";
+import { gatewayRefusal } from "../utils/request-compression";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
 import { notifyProviderRetry, waitForRetry } from "../utils/retry-wait";
 import { sanitizeSchemaForCursor, toolWireSchema } from "../utils/schema";
@@ -634,7 +635,7 @@ interface CursorHttp1RunTransportOptions {
 	requestId: string;
 	signal?: AbortSignal;
 	requestBudget?: RequestBudget;
-	canRefitPrompt: boolean;
+	canRefitPrompt(): boolean;
 	initialMessage: Uint8Array;
 }
 
@@ -674,7 +675,7 @@ function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): Curso
 		signal.throwIfAborted();
 		initialBody = encodeAppend(0n, options.initialMessage);
 		if (initialBody.byteLength > REQUEST_BODY_LIMIT) {
-			if (options.canRefitPrompt) rejectOversize(budget, initialBody.byteLength, false);
+			if (options.canRefitPrompt()) rejectOversize(budget, initialBody.byteLength, false);
 			throw cursorRunUploadLimitError(initialBody.byteLength);
 		}
 	}
@@ -716,13 +717,25 @@ function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): Curso
 			await response.body?.cancel();
 			return;
 		}
+		const text = await response.text().catch(() => "");
+		// RunSSE can deliver output or execute a tool while the initial append is still awaiting its reply.
 		const boundedRefusal =
-			budget && options.canRefitPrompt && append.seqno === 0n && response.status === 413 && !signal.aborted;
+			budget &&
+			append.seqno === 0n &&
+			!signal.aborted &&
+			!closed &&
+			options.canRefitPrompt() &&
+			(response.status === 413 || (response.status === 403 && gatewayRefusal(response, text, 0) === "size"));
 		if (boundedRefusal) recordSizeRefusal(budget, body.byteLength, false);
-		const error = await response.json().catch(() => undefined);
+		let error: unknown;
+		try {
+			error = JSON.parse(text);
+		} catch {
+			// A gateway may send plain text or HTML instead of a Connect error.
+		}
 		const cause = isRecord(error) ? classifyConnectError(error) : undefined;
 		const message = `Cursor BidiAppend failed with HTTP ${response.status}`;
-		if (boundedRefusal && cause) {
+		if (budget && (response.status === 413 || response.status === 403) && cause) {
 			throw new AIError.ProviderHttpError(`${message}: ${cause.message}`, response.status, { cause });
 		}
 		throw cause ?? new AIError.ProviderHttpError(message, response.status);
@@ -914,7 +927,6 @@ function streamCursorWithWireMode(
 	(async () => {
 		const retryContext = timing?.retry;
 		const requestBudget = options?.requestBudget;
-		const canRefitPrompt = retryContext?.checkpoint === undefined;
 		const relayStates = options?.externalToolExecutor ? options.providerSessionState : undefined;
 		// Prefer separate, individually checked uploads for bounded runs, but retain the live HTTP/2 relay
 		// when an external executor needs to hand tools back to it.
@@ -977,6 +989,7 @@ function streamCursorWithWireMode(
 		// Blocks the discovered-id retry once the turn produced observable output or ran a side effect (streamed
 		// content/tool call, exec bridge, permission reply).
 		let sawProgressOrSideEffect = false;
+		const canRefitPrompt = () => retryContext?.checkpoint === undefined && !sawProgressOrSideEffect;
 		// Reachable from the catch: a stream that dies mid-turn must still close and pair the blocks it left open, and
 		// `state` itself is scoped to the try below.
 		let openBlockState: BlockState | undefined;
@@ -1150,7 +1163,7 @@ function streamCursorWithWireMode(
 				options?.signal?.throwIfAborted();
 				const bytes = CONNECT_HEADER_BYTES + requestBytes.byteLength;
 				if (bytes > REQUEST_BODY_LIMIT) {
-					if (canRefitPrompt) rejectOversize(requestBudget, bytes, false);
+					if (canRefitPrompt()) rejectOversize(requestBudget, bytes, false);
 					throw cursorRunUploadLimitError(bytes);
 				}
 			}
@@ -1402,6 +1415,16 @@ function streamCursorWithWireMode(
 				await (await debugResponseLogPromise)?.close();
 			};
 
+			// HTTP/2 gateway errors are HTTP bodies, not Connect frames. Only inspect an explicit size
+			// refusal: the initial frame's size alone says nothing about the rest of this duplex upload.
+			let forbidden: { headers: http2.IncomingHttpHeaders; text: string } | undefined;
+			const rejectRun = (status: number, size: boolean) => {
+				if (size && requestBudget && canRefitPrompt() && !options?.signal?.aborted && !h2Settled) {
+					recordSizeRefusal(requestBudget, CONNECT_HEADER_BYTES + requestBytes.byteLength, false);
+				}
+				settleH2(new AIError.ProviderHttpError(`Cursor Run failed with HTTP ${status}`, status));
+			};
+
 			runTransport.listen({
 				response: headers => {
 					const protocol = transportMode === "http2" ? "HTTP/2" : "HTTP/1.1";
@@ -1409,9 +1432,19 @@ function streamCursorWithWireMode(
 						`${protocol} ${headers[":status"] ?? ""}`.trim(),
 						headers,
 					);
+					if (transportMode !== "http2" || !requestBudget) return;
+					const status = Number(headers[":status"]);
+					if (status === 413) rejectRun(status, true);
+					else if (status === 403) forbidden = { headers, text: "" };
 				},
 				data: chunk => {
 					void debugResponseLogPromise?.then(log => log?.write(chunk));
+					if (h2Settled) return;
+					if (forbidden) {
+						if (forbidden.text.length + chunk.length > REQUEST_BODY_LIMIT) rejectRun(403, false);
+						else forbidden.text += chunk.toString("utf8");
+						return;
+					}
 					for (const { flags, payload } of frameDecoder.decode(chunk)) {
 						if (requestBudget && h2Settled) break;
 						if (flags & CONNECT_END_STREAM_FLAG) {
@@ -1444,6 +1477,12 @@ function streamCursorWithWireMode(
 				end: () => {
 					// The abort listener closes the transport, which ends it; that end must settle as the caller's abort.
 					const abortError = options?.signal?.aborted ? new AIError.AbortError() : undefined;
+					if (forbidden && !abortError) {
+						const { headers, text } = forbidden;
+						const response = { headers: { has: (name: string) => headers[name] !== undefined }, statusText: "" };
+						rejectRun(403, gatewayRefusal(response, text, 0) === "size");
+						return;
+					}
 					void closeDebugLog()
 						.then(() => settleH2(abortError))
 						.catch(error => settleH2(error));
@@ -1858,6 +1897,11 @@ function streamCursorWithWireMode(
 				baseConversationId !== undefined &&
 				usageState !== undefined &&
 				!usageState.sawTokenDelta &&
+				!(
+					requestBudget &&
+					error instanceof AIError.ProviderHttpError &&
+					(error.status === 403 || error.status === 413)
+				) &&
 				isCursorConversationRejected(error, result.message) &&
 				canRotate
 			) {
@@ -1883,11 +1927,11 @@ function streamCursorWithWireMode(
 				output.errorMessage = error.diagnosticMessage;
 			} else if (
 				error instanceof AIError.ProviderHttpError &&
-				error.status === 413 &&
+				(error.status === 413 || error.status === 403) &&
 				error.cause instanceof ConnectEndStreamError
 			) {
 				output.errorClassificationMessage = result.message;
-				output.errorMessage = `Cursor BidiAppend failed with HTTP 413: ${error.cause.diagnosticMessage}`;
+				output.errorMessage = `Cursor BidiAppend failed with HTTP ${error.status}: ${error.cause.diagnosticMessage}`;
 			}
 			stampTiming();
 			stream.push({ type: "error", reason: result.stopReason, error: output });

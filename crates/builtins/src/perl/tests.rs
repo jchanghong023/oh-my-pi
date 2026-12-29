@@ -19,13 +19,16 @@
 //! `/usr/bin/perl` 5.34 via `tests/corpus/regen.pl`; never edit them by hand.
 //! `PERL_CORPUS` selects cases by substring of `area/name`.
 
-use std::{fmt::Write as _, fs, path::Path};
+use std::fs;
+#[cfg(target_os = "linux")]
+use std::{fmt::Write as _, path::Path};
 
 use tokio_util::sync::CancellationToken;
 
 use crate::host::{run_extra_bytes, run_extra_cancellable};
 
 /// One corpus line.
+#[cfg(target_os = "linux")]
 struct Case {
 	name:   String,
 	script: Option<Vec<u8>>,
@@ -39,6 +42,7 @@ struct Case {
 }
 
 /// Undoes the control-picture encoding of a field.
+#[cfg(target_os = "linux")]
 fn decode(field: &str) -> Vec<u8> {
 	let mut out = Vec::with_capacity(field.len());
 	for ch in field.chars() {
@@ -52,6 +56,7 @@ fn decode(field: &str) -> Vec<u8> {
 	out
 }
 
+#[cfg(target_os = "linux")]
 fn parse(line: &str) -> Result<Case, String> {
 	let mut fields = line.split('\t');
 	let (Some(name), Some(script), Some(stdout)) = (fields.next(), fields.next(), fields.next()) else {
@@ -85,6 +90,7 @@ fn parse(line: &str) -> Result<Case, String> {
 	Ok(case)
 }
 
+#[cfg(target_os = "linux")]
 fn diff(label: &str, expected: &[u8], actual: &[u8], differences: &mut String) {
 	if expected == actual {
 		return;
@@ -117,6 +123,7 @@ fn diff(label: &str, expected: &[u8], actual: &[u8], differences: &mut String) {
 	}
 }
 
+#[cfg(target_os = "linux")]
 async fn run_case(case: &Case) -> Result<String, Box<dyn std::error::Error>> {
 	let cwd = tempfile::tempdir()?;
 	for (path, contents) in &case.files {
@@ -273,6 +280,8 @@ print from_env(), "\n";
 	}
 }
 
+// The differential corpus locks down the bytes produced by Linux /usr/bin/perl.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn corpus() {
 	// Cargo runs tests in the crate; Bazel stages the corpus under the workspace runfiles root.
@@ -320,6 +329,7 @@ async fn corpus() {
 async fn sub_arguments_keep_aliases_context_and_magic() {
 	let cwd = tempfile::tempdir().unwrap();
 	let script = r#"
+binmode STDOUT;
 sub add { $_[0] += $_[1]; return $_[0] }
 my $fn = \&add; my $x = 2; print $fn->($x,3), ':', $x, ':';
 eval { $fn->(1,4) }; print $@ =~ /read-only/ ? 'ro:' : 'bad:';
@@ -345,7 +355,7 @@ sub observe { $_[0]=10; print ':', join(':',@_), ":$z:$hits" } observe($z,bump()
 #[tokio::test]
 async fn escaped_call_storage_and_caller_location() {
 	let cwd = tempfile::tempdir().unwrap();
-	let script = r#"use Scalar::Util qw(weaken);
+	let script = r#"use Scalar::Util qw(weaken); binmode STDOUT;
 sub keeper { my $n=shift; \$n }
 my $a=keeper(4); my $b=keeper(5); print "$$a:$$b:";
 my $w=keeper(6); weaken($w); print defined($w) ? 'bad:' : 'gone:';
@@ -364,7 +374,7 @@ who(5);"#;
 #[tokio::test]
 	async fn deep_mutual_recursion_and_die_unwind() {
 		let cwd = tempfile::tempdir().unwrap();
-		let script = "sub even { my $n = shift; return 1 if $n == 0; odd($n - 1) } \
+		let script = "binmode STDOUT; sub even { my $n = shift; return 1 if $n == 0; odd($n - 1) } \
 sub odd { my $n = shift; return 0 if $n == 0; even($n - 1) } \
 print(even(1500) ? \"even\" : \"odd\", \"\\n\"); \
 eval { die \"boom\\n\" }; print($@ =~ /boom/ ? \"caught\" : \"missed\", \"\\n\");";

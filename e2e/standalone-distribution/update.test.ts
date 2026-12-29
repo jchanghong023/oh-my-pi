@@ -108,6 +108,35 @@ export default [
 		t.equal(await Bun.file(install.relayCall).text(), "candidate");
 		await install.assertNoSwapResidue();
 	}),
+	test("Windows 并发更新：下载期间已安装较新附件，旧下载不能覆盖它", async (t: Context) => {
+		const install = await installation(t);
+		const stale = new Uint8Array(await Bun.file(install.installed).arrayBuffer());
+		const mock = mockRelease(t, stale);
+		const newerAt = new Date(Date.parse(publishedAt) + 1000);
+		const winner = path.join(t.dir, "winner.exe");
+		await Bun.write(winner, install.candidate);
+		await fs.utimes(winner, newerAt, newerAt);
+		t.step("另一安装在旧附件下载结束前完成替换");
+		mock.respondWith(
+			() =>
+				new Response(
+					new ReadableStream<Uint8Array>({
+						async start(controller) {
+							await fs.rename(winner, install.installed);
+							controller.enqueue(stale);
+							controller.close();
+						},
+					}),
+				),
+		);
+		const result = await isolatedCli(t, ["update"], { ...mock.env, ...install.env, JCHTOOLS_UPDATE_SOURCE: "CNB" });
+		t.check(result.code === 0 && result.stdout.includes("Already up to date"), "跳过过期附件并正常退出", result);
+		t.equal(mock.urls(), [metadataUrl, redirectUrl, signedUrl]);
+		t.equal(digest(new Uint8Array(await Bun.file(install.installed).arrayBuffer())), digest(install.candidate));
+		t.equal((await fs.stat(install.installed)).mtime.toISOString(), newerAt.toISOString());
+		t.equal(await Bun.file(install.relayCall).exists(), false);
+		await install.assertNoSwapResidue();
+	}),
 	...downloadFailureCases.map(({ reason, response, diagnostic, retry }) =>
 		test(`默认下载：${reason}，保留原程序并清理临时文件`, async (t: Context) => {
 			const install = await installation(t);

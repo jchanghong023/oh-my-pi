@@ -1,7 +1,7 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { logger, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { sha256Hex16 } from "../../util/ids";
-import { currentEmbeddingModel, embed } from "../embeddings";
+import { currentEmbeddingModel, embed, type EmbeddingAttemptBudget } from "../embeddings";
 import { getMnemopiRuntimeOptions, mnemopiDebugEnabled, withMnemopiRuntimeOptions } from "../runtime-options";
 import type { BeamMemoryState } from "./types";
 
@@ -140,8 +140,16 @@ export function recordRefusedEmbeddings(db: Database, items: readonly EmbedItem[
 	for (const item of items) statement.run(item.memoryId, model, embeddedTextDigest(item.content));
 }
 
-async function runEmbedding(beam: BeamMemoryState, items: readonly EmbedItem[]): Promise<void> {
-	const matrix = await embed(items.map(item => item.content));
+async function runEmbedding(
+	beam: BeamMemoryState,
+	items: readonly EmbedItem[],
+	budget?: EmbeddingAttemptBudget,
+): Promise<void> {
+	const matrix = await embed(
+		items.map(item => item.content),
+		"document",
+		budget,
+	);
 	if (matrix === null) return;
 	// Persisting the vectors runs synchronously on the caller's event loop; label it so a
 	// stall is attributable. The embedding itself is awaited above, outside the label.
@@ -180,7 +188,7 @@ async function runEmbedding(beam: BeamMemoryState, items: readonly EmbedItem[]):
 export function scheduleEmbedding(
 	beam: BeamMemoryState,
 	items: readonly EmbedItem[],
-	{ commitBatchSize = items.length }: { commitBatchSize?: number } = {},
+	{ commitBatchSize = items.length, budget }: { commitBatchSize?: number; budget?: EmbeddingAttemptBudget } = {},
 ): void {
 	const cleaned = items.filter(item => item.content.trim() !== "");
 	if (cleaned.length === 0) return;
@@ -188,7 +196,8 @@ export function scheduleEmbedding(
 		for (let offset = 0; offset < cleaned.length; offset += commitBatchSize) {
 			const batch = cleaned.length <= commitBatchSize ? cleaned : cleaned.slice(offset, offset + commitBatchSize);
 			try {
-				await runEmbedding(beam, batch);
+				await runEmbedding(beam, batch, budget);
+				if (budget?.remaining === 0) return;
 			} catch (error) {
 				// Stop if persistence fails (e.g. the store closed). The next open finds the missing rows.
 				logger[mnemopiDebugEnabled() ? "warn" : "debug"]("mnemopi: background embedding failed", {

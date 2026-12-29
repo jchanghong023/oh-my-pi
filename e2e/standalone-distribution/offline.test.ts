@@ -43,28 +43,12 @@ export default [
 		);
 	}),
 	test(
-		"公司内网拒绝独立版和插件的手动更新及检查，也不能强制在线覆盖插件",
+		"公司内网拒绝独立版主程序的手动更新及检查",
 		async (t: Context) => {
 			const mock = mockRelease(t);
-			const packageName = "standalone-e2e-plugin";
-			const pluginRoot = path.join(t.env.OMP_CONFIG_ROOT, "profiles", t.profile, "plugins");
-			const plugin = path.join(pluginRoot, "node_modules", packageName);
-			await fs.mkdir(plugin, { recursive: true });
-			const manifest = path.join(pluginRoot, "package.json");
-			const installed = path.join(plugin, "package.json");
-			const pin = JSON.stringify({ dependencies: { [packageName]: "1.0.0" } });
-			const old = JSON.stringify({ name: packageName, version: "1.0.0", description: "installed fixture" });
-			await Bun.write(manifest, pin);
-			await Bun.write(installed, old);
-			await Bun.write(path.join(pluginRoot, "bunfig.toml"), `[install]\nregistry = ${JSON.stringify(mock.local)}\n`);
 			const env = { ...mock.env, OMP_OFFLINE: "1", PATH: t.cwd, PATHEXT: ".EXE" };
 
-			for (const args of [
-				["update"],
-				["update", "--check"],
-				["update", "--plugins"],
-				["update", "--plugins", "--check"],
-			]) {
+			for (const args of [["update"], ["update", "--check"]]) {
 				t.step(`公司内网执行 omp ${args.join(" ")}`);
 				const result = await isolatedCli(t, args, env);
 				t.check(
@@ -73,36 +57,6 @@ export default [
 					result,
 				);
 			}
-			for (const args of [
-				["plugin", "install", `${packageName}@2.0.0`],
-				["install", `${packageName}@2.0.0`, "--force"],
-			]) {
-				t.step(`公司内网执行 omp ${args.join(" ")}`);
-				const result = await isolatedCli(t, args, env);
-				t.check(
-					result.code !== 0 &&
-						result.stderr.includes(
-							`Cannot replace installed plugin "${packageName}" from an online source in offline mode`,
-						),
-					"拒绝在线覆盖已安装的插件，即使指定 --force",
-					result,
-				);
-			}
-			t.equal(mock.urls(), []);
-			t.equal(await Bun.file(manifest).text(), pin);
-			t.equal(await Bun.file(installed).text(), old);
-
-			t.step("本地目录仍可以替换该插件");
-			const local = path.join(t.cwd, "local-plugin");
-			await fs.mkdir(local);
-			await Bun.write(path.join(local, "package.json"), JSON.stringify({ name: packageName, version: "2.0.0" }));
-			const linked = await isolatedCli(t, ["plugin", "install", "./local-plugin"], env);
-			t.check(
-				linked.code === 0 && linked.stdout.includes(`Linked ${packageName}`),
-				"公司内网仍允许从本地目录替换",
-				linked,
-			);
-			t.equal((await Bun.file(installed).json()).version, "2.0.0");
 			t.equal(mock.urls(), []);
 		},
 		{ timeoutMs: 45_000 },

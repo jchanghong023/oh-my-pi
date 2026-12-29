@@ -118,9 +118,6 @@ export function diffStats(diff: string): { added: number; removed: number } {
 // TUI Renderer
 // ═══════════════════════════════════════════════════════════════════════════
 
-/** One inspection per tool args object; both valid and incomplete payloads are memoized. */
-const editInputTargets = new WeakMap<object, { input: string; target?: InspectedInputEntry }>();
-
 interface HashlineInputEntry {
 	path: string;
 	op?: Operation;
@@ -220,7 +217,7 @@ export function getPatchInputMode(input: string): "apply_patch" | "sloppy" | und
 	return dialect === "historical_sloppy" ? "sloppy" : dialect;
 }
 
-function getEditInputEntries(input: string, resolvedMode?: EditMode): readonly InspectedInputEntry[] {
+export function getEditInputEntries(input: string, resolvedMode?: EditMode): readonly InspectedInputEntry[] {
 	const mode = resolvedMode ?? getPatchInputMode(input);
 	try {
 		return mode && mode !== "hashline" ? displayInputFileEntries(mode, input) : getHashlineInputSections(input);
@@ -229,30 +226,12 @@ function getEditInputEntries(input: string, resolvedMode?: EditMode): readonly I
 	}
 }
 
-/** Extract the first file operation from a freeform edit for the single-line summary. */
-export function getEditInputTarget(args: object, input: string): InspectedInputEntry | undefined {
-	const cached = editInputTargets.get(args);
-	if (cached?.input === input) return cached.target;
-	const target = getEditInputEntries(input)[0];
-	editInputTargets.set(args, { input, target });
-	return target;
-}
-
 /** Extract display targets using the existing parsers for supported freeform edit modes. */
 export function getEditInputPaths(input: string, resolvedMode?: EditMode): readonly string[] {
 	const paths: string[] = [];
 	for (const entry of getEditInputEntries(input, resolvedMode)) {
 		if (entry.path) paths.push(entry.path);
 		if (entry.rename && entry.rename !== entry.path) paths.push(entry.rename);
-	}
-	return paths;
-}
-
-/** Distinct source files of an edit input; move destinations and repeated sections are not counted. */
-export function getEditInputSourcePaths(input: string, resolvedMode?: EditMode): string[] {
-	const paths: string[] = [];
-	for (const entry of getEditInputEntries(input, resolvedMode)) {
-		if (entry.path && !paths.includes(entry.path)) paths.push(entry.path);
 	}
 	return paths;
 }

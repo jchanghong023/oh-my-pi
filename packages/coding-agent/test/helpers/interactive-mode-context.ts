@@ -78,7 +78,7 @@ import type {
 	StatusLineModel,
 	WorkingKind,
 } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { DEFAULT_USAGE_ITEMS, type UsageItem } from "../../src/modes/view-model/overlays/usage-row";
+import type { UsageItem } from "../../src/modes/view-model/overlays/usage-row";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -296,14 +296,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 	const shell = frame.shell;
 	shell.setHome(frame.composer.field);
 	shell.focus(frame.composer.field);
-	const display = createDisplay();
-	// InteractiveMode refreshes this signal whenever settings change; a fixture without its
-	// loop must read through the same Settings instance instead of freezing a snapshot.
-	const liveUsageItems = ((): ReadonlySet<UsageItem> => usageItems(contextSettings)) as typeof display.usageItems;
-	liveUsageItems.set = () => {};
-	liveUsageItems.update = () => {};
-	liveUsageItems.peek = liveUsageItems;
-	(display as { usageItems: typeof display.usageItems }).usageItems = liveUsageItems;
+	const display = createDisplay(contextSettings);
 	// Detailed keeps the upstream card projection for controller tests; a test
 	// about the mode default or an explicit setting selects it below.
 	const displayMode = signal<DisplayMode>("detailed");
@@ -639,7 +632,12 @@ export interface ContextDisplay {
 
 const displays = new WeakMap<object, ContextDisplay>();
 
-function createDisplay(): ContextDisplay {
+function createDisplay(contextSettings: Settings): ContextDisplay {
+	// Without InteractiveMode's refresh loop, read the current settings on every access.
+	const liveUsageItems = (): ReadonlySet<UsageItem> => usageItems(contextSettings);
+	liveUsageItems.set = () => {};
+	liveUsageItems.update = () => {};
+	liveUsageItems.peek = liveUsageItems;
 	return {
 		toolOutputExpanded: signal(false),
 		toolActivity: signal<ToolActivityMode>("detailed"),
@@ -647,7 +645,7 @@ function createDisplay(): ContextDisplay {
 		hideThinkingBlock: signal(false),
 		proseOnlyThinking: signal(true),
 		expandThinkingBlocks: signal(false),
-		usageItems: signal<ReadonlySet<UsageItem>>(new Set(DEFAULT_USAGE_ITEMS)),
+		usageItems: liveUsageItems,
 	};
 }
 

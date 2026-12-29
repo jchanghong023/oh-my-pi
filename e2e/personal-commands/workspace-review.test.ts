@@ -21,7 +21,7 @@ interface Editor {
 	wait(text: string): Promise<string>;
 }
 
-async function selectScope(ui: Editor, number: 6 | 7) {
+async function selectScope(ui: Editor, number: 2 | 6 | 7) {
 	await submit(ui, "/review");
 	await ui.wait(menu[number - 1]);
 	for (let i = 1; i < number; i++) await ui.keys("down");
@@ -65,21 +65,26 @@ async function reviewFromSubdirectory(t: Context, expected: string[][], baseline
 		const users = messages.filter(m => m.role === "user").map(m => modelText(m.content));
 		const results = messages.filter(m => m.role === "tool").map(m => modelText(m.content));
 		if (users.some(text => text.includes(assignment))) {
+			const root = messages
+				.map(message => modelText(message.content))
+				.join("\n")
+				.match(/(?:Repository root: |### Repository\s+)`([^`]+)`/)?.[1];
+			if (!root || path.relative(t.cwd, root)) return { content: "Missing or incorrect checkout root." };
 			const reads = inventory.filter(([status]) => !baseline || status === "untracked" || status === "restored");
 			if (baseline && !results.length) {
 				const paths = inventory
 					.filter(([status]) => status !== "untracked" && status !== "restored")
 					.flatMap(([, file, old]) => (old ? [old, file] : [file]));
 				return invokeTool("net-diff", "bash", {
-					intent: "Reading assigned changes against the pinned upstream revision",
-					command: `git -C .. diff -M ${baseline} -- ${paths.join(" ")}`,
+					intent: "Reading assigned changes from the selected checkout",
+					command: `git -C "${root.replaceAll("\\", "/")}" diff -M ${baseline} -- ${paths.join(" ")}`,
 				});
 			}
 			const next = reads[results.length - (baseline ? 1 : 0)];
 			if (next)
 				return invokeTool(`file-${results.length}`, "read", {
 					intent: "Reading current workspace content",
-					path: path.join(t.cwd, next[1]),
+					path: path.join(root, next[1]),
 				});
 			if (results.length === reads.length + (baseline ? 1 : 0)) {
 				evidence = results.join("\n");
@@ -92,14 +97,15 @@ async function reviewFromSubdirectory(t: Context, expected: string[][], baseline
 		const review = users.find(text => text.includes("Code Review Request"));
 		if (!review || results.length) return { content: reply };
 		request = review;
-		inventory = review
-			.split("\n")
-			.map(line => line.trim())
-			.filter(line => line.startsWith('["') && line.endsWith("]"))
-			.map(line => JSON.parse(line));
-		const root = t.cwd.replaceAll("\\", "/").toLowerCase();
-		if (!review.replaceAll(/\\+/g, "/").toLowerCase().includes(root) || (baseline && !review.includes(baseline)))
-			return { content: reply };
+		inventory =
+			baseline === "HEAD"
+				? Array.from(review.matchAll(/^\|([^|]+)\|\+\d+\/-\d+\|/gm), ([, file]) => ["changed", file])
+				: review
+						.split("\n")
+						.map(line => line.trim())
+						.filter(line => line.startsWith('["') && line.endsWith("]"))
+						.map(line => JSON.parse(line));
+		if (baseline && !review.includes(baseline)) return { content: reply };
 		if (
 			inventory.some(
 				([, file, old]) => !expected.some(([, current, previous]) => file === current && old === previous),
@@ -126,12 +132,17 @@ async function reviewFromSubdirectory(t: Context, expected: string[][], baseline
 		path.join(t.dir, "sessions"),
 	]);
 	await ui.wait("Plain Fixture");
-	await selectScope(ui, baseline ? 7 : 6);
+	await selectScope(ui, baseline === "HEAD" ? 2 : baseline ? 7 : 6);
 	await ui.wait(reply);
 	t.capture("workspace inventory", request);
 	if (baseline) t.equal(inventory.sort(), expected.sort());
 	else t.equal(inventory.map(([, file]) => file).sort(), expected.map(([, file]) => file).sort());
-	t.check(!/sentinel|diff --git|@@ -|<diff>|Diff Previews/.test(request), "主模型没有收到文件内容或差异预览", request);
+	// JJ instructions contain `diff --git`; only a patch header starts a line with it.
+	t.check(
+		!/sentinel|^diff --git |@@ -|<diff>|Diff Previews/m.test(request),
+		"主模型没有收到文件内容或差异预览",
+		request,
+	);
 	await t.wait(() => evidence.length > 0, "审查员按仓库根目录及所选基线读取文件", 15_000);
 	t.equal(await workspaceState(t), before);
 	return evidence;
@@ -373,6 +384,28 @@ export default [
 			await t.wait(async () => !(await ui.screen()).includes(menu[0]), "取消后关闭审查菜单");
 		}
 		t.equal(requests, []);
+	}),
+	test("从子目录审查未提交改动时审查员能读取仓库根目录和子目录的净差异", async (t: Context) => {
+		await initGitProject(t, "topic", { "src/inside.txt": "inside\n", "outside.txt": "outside\n" });
+		await Bun.write(path.join(t.cwd, "outside.txt"), "staged-sentinel\n");
+		await git(t, t.cwd, "add", "outside.txt");
+		await Bun.write(path.join(t.cwd, "outside.txt"), "outside-sentinel\n");
+		await Bun.write(path.join(t.cwd, "src/inside.txt"), "inside-sentinel\n");
+		const evidence = await reviewFromSubdirectory(
+			t,
+			[
+				["changed", "outside.txt"],
+				["changed", "src/inside.txt"],
+			],
+			"HEAD",
+		);
+		t.check(
+			evidence.includes("+outside-sentinel") &&
+				evidence.includes("+inside-sentinel") &&
+				!evidence.includes("staged-sentinel"),
+			"审查员按所传根目录读取两个文件的最终改动，不包含中间暂存版本",
+			evidence,
+		);
 	}),
 	test("全仓库审查在干净且没有 upstream 的仓库从子目录读取全部现存代码", async (t: Context) => {
 		await initGitProject(t, "topic", { "src/inside.txt": "inside-sentinel\n", "outside.txt": "outside-sentinel\n" });

@@ -4,38 +4,10 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
-import { cnbBinaryBuildArgs } from "./cnb-build";
 import { detectHostMusl, resolveLocalHostAddon } from "./host-detect";
 import { hasVersionStampSlot, stampNativeVersion } from "./stamp-native-version";
 
 const root = path.resolve(import.meta.dir, "..");
-
-async function dryRun(args: string[], releaseTargets = "") {
-	const child = Bun.spawn([process.execPath, ...args, "--dry-run"], {
-		cwd: root,
-		env: { ...process.env, RELEASE_TARGETS: releaseTargets },
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	const [exitCode, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
-	const plans = Array.from(stdout.matchAll(/^DRY RUN Bun\.build target=(\S+) outfile=(\S+) native=(\S+) /gm), match =>
-		match.slice(1),
-	);
-	return { exitCode, plans, stderr, stdout };
-}
-
-for (const [platform, target, binary, native] of [
-	["linux", "bun-linux-x64-baseline", "omp-linux-x64", "linux-x64:baseline"],
-	["win32", "bun-windows-x64", "omp-windows-x64.exe", "win32-x64:modern"],
-] as const) {
-	it(`plans the CNB ${platform} binary with its release addon ISA`, async () => {
-		const result = await dryRun(cnbBinaryBuildArgs(platform), "linux-arm64,win32-arm64");
-		expect(result).toMatchObject({
-			exitCode: 0,
-			plans: [[target, `packages/coding-agent/binaries/${binary}`, native]],
-		});
-	});
-}
 
 // The Windows SDK cases live in e2e/fork-release-tooling; Linux also checks the libc variant.
 const supportsSdk = process.platform === "linux" && process.arch === "x64";

@@ -10,8 +10,15 @@ function redirects(target: string) {
 	return /\.(?:db|sqlite3?)$/i.test(target) ? databases : redirected;
 }
 
+// The native loader keeps one directory until explicitly redirected, even after LRU eviction.
+let activeGrammarCache: { target: string; fallback: string } | undefined;
+
+export function pinGrammarCache(target: string, fallback: string): void {
+	activeGrammarCache = { target, fallback };
+}
+
 export function selectedCachePath(target: string): string {
-	const previous = redirects(target).get(target);
+	const previous = activeGrammarCache?.target === target ? activeGrammarCache.fallback : redirects(target).get(target);
 	return previous && previous === intranetFallbackPath(target) ? previous : target;
 }
 

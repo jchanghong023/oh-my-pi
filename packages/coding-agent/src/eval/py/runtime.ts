@@ -381,8 +381,6 @@ export function enumerateEvalPythonRuntimes(cwd: string, baseEnv: Record<string,
 		"python3.11",
 		"python3.10",
 		"python3.9",
-		"python3",
-		"python",
 	]) {
 		for (const pythonPath of $whichAll(command, { PATH: env.PATH, cwd })) {
 			if (seen.has(pythonPath)) continue;

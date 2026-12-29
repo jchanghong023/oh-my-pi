@@ -13,6 +13,9 @@ describe("resolveCliArgv", () => {
 		],
 		["subcommand-shaped option value", ["--model", "acp"], ["launch", "--model", "acp"]],
 		["POSIX separator", ["--", "acp"], ["launch", "--", "acp"]],
+		["tool list before a command", ["--tools", "read,bash", "update"], ["update"]],
+		["inline tool list before a command", ["--tools=read,bash", "update"], ["update"]],
+		["command-shaped tool name", ["--tools", "update"], ["launch", "--tools", "update"]],
 		[
 			"keeps the one-shot JSON prompt named yellow-welink",
 			["--print", "--mode", "json", "yellow-welink"],
@@ -53,6 +56,7 @@ describe("resolveCliArgv", () => {
 		[["--max-context", "bad", "update", "--check"], "--max-context", "update"],
 		[["--max-context=30k", "update", "--check"], "--max-context", "update"],
 		[["--pi=false", "update", "--check"], "--pi", "update"],
+		[["--tools", "--pi=false", "update"], "--pi", "update"],
 		[["--welink=false", "yellow-welink", "start"], "--welink", "yellow-welink"],
 		[["--yellow-welink", "yellow-welink", "start"], "--yellow-welink", "yellow-welink"],
 		[["--yellow-welink=false", "yellow-welink", "start"], "--yellow-welink", "yellow-welink"],

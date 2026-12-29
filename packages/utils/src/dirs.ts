@@ -23,6 +23,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { isMainThread } from "node:worker_threads";
 import {
+	isSharedMemoryPath,
 	LINUX_SHARED_MEMORY_ROOT,
 	offlineFromEnv as isCompanyOffline,
 	resolveCacheRoot,
@@ -1233,7 +1234,7 @@ function resolveAbsoluteDir(value: string | undefined): string | undefined {
 	if (!trimmed) return undefined;
 	let p = trimmed;
 	if (p === "~") p = os.homedir();
-	else if (p.startsWith("~/") || p.startsWith("~\\")) p = os.homedir() + p.slice(1);
+	else if (p.startsWith("~/") || p.startsWith("~\\")) p = path.join(os.homedir(), p.slice(2));
 	return path.isAbsolute(p) ? path.normalize(p) : undefined;
 }
 
@@ -1255,6 +1256,11 @@ export function setWorktreesDir(dir: string | undefined): string | undefined {
 	return worktreesDirOverride;
 }
 
+/** Resolve an explicit worktree base without applying the managed-directory default. */
+export function resolveWorktreeBase(setting: string | undefined): string | undefined {
+	return resolveAbsoluteDir(process.env.OMP_WORKTREE_DIR) ?? resolveAbsoluteDir(setting);
+}
+
 /**
  * Get the agent-managed worktrees directory. Resolution order: the
  * `OMP_WORKTREE_DIR` env var, then the {@link setWorktreesDir} override (the
@@ -1263,11 +1269,7 @@ export function setWorktreesDir(dir: string | undefined): string | undefined {
  * ignored and resolution falls through.
  */
 export function getWorktreesDir(): string {
-	return (
-		resolveAbsoluteDir(process.env.OMP_WORKTREE_DIR) ??
-		worktreesDirOverride ??
-		dirs.rootSubdir(WORKTREES_SUBDIR, "data")
-	);
+	return resolveWorktreeBase(worktreesDirOverride) ?? dirs.rootSubdir(WORKTREES_SUBDIR, "data");
 }
 
 /** Get the SSH control socket directory (~/.omp/ssh-control). */
@@ -1437,7 +1439,10 @@ export function getFastembedCacheDir(): string {
 
 /** Get the on-demand fastembed runtime install root (~/.omp/cache/fastembed-runtime). */
 export function getFastembedRuntimeDir(): string {
-	return path.join(dirs.rootDirs.cache, "cache", "fastembed-runtime");
+	const runtime = path.join(dirs.rootDirs.cache, "cache", "fastembed-runtime");
+	return isCompanyOffline() && isSharedMemoryPath(runtime)
+		? path.join(dirs.configRoot, "cache", "fastembed-runtime")
+		: runtime;
 }
 
 /**
@@ -1610,6 +1615,11 @@ export function getModelCatalogCachePath(agentDir?: string): string {
 /** Get the tiny title model cache directory (~/.omp/agent/cache/tiny-models; XDG default: $XDG_CACHE_HOME/omp/cache/tiny-models). */
 export function getTinyModelsCacheDir(agentDir?: string): string {
 	return path.join(getAgentCacheDir(agentDir), "tiny-models");
+}
+
+/** Keep executable dependencies separate from the relocatable model weights. */
+export function getTinyRuntimeDir(): string {
+	return dirs.persistentAgentCacheSubdir(path.join("cache", "tiny-title-runtime"));
 }
 
 /** Get the persistent speech runtime install root (a sibling of the model cache on disk). */

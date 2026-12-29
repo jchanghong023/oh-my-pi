@@ -32,7 +32,7 @@ import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
 import vibeTurnResultTemplate from "../prompts/tools/vibe-turn-result.md" with { type: "text" };
-import { AgentLifecycleManager, type PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
+import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { SessionManager, SessionPersistenceIndeterminateError } from "../session/session-manager";
@@ -61,12 +61,7 @@ import {
 } from "./lifecycle";
 import { type VibeCli } from "../tools/details/vibe";
 
-import {
-	cfgTaskAgentAccountPools,
-	cfgTaskAgentIdleTtlMs,
-	cfgTaskAgentModelOverrides,
-	cfgTaskMaxRuntimeMs,
-} from "../task/settings";
+import { cfgTaskAgentAccountPools, cfgTaskAgentModelOverrides, cfgTaskMaxRuntimeMs } from "../task/settings";
 /**
  * CLI flavor → bundled agent type. This IS the model-tier mapping: `sonic`
  * carries `model: "@smol"` (the configured fast/low-latency role) and `task`
@@ -823,7 +818,7 @@ export class VibeSessionRegistry {
 	}
 
 	/** Reconcile resumable and terminal workers from the persisted parent journal. */
-	async rehydrate(session: VibeParentSession, revive?: PersistedSubagentReviverFactory): Promise<number> {
+	async rehydrate(session: VibeParentSession): Promise<number> {
 		const sessionFile = session.getSessionFile();
 		const sessionManager = session.sessionManager;
 		if (!sessionFile || !sessionManager) return 0;
@@ -898,9 +893,8 @@ export class VibeSessionRegistry {
 				(existing.status === "idle" || existing.status === "parked");
 			const blockedByCollision = Boolean(existing && !existingIsResumable);
 			const { agent, modelOverride, modelRole } = this.#resolveWorker(session, spawn.cli);
-			let ref: AgentRef;
 			if (!existing) {
-				ref = registry.register({
+				registry.register({
 					id: spawn.id,
 					displayName: spawn.id,
 					kind: "sub",
@@ -917,28 +911,7 @@ export class VibeSessionRegistry {
 				existing.parentSessionKey === undefined &&
 				session.parentSessionKey !== undefined
 			) {
-				ref = registry.register({ ...existing, sessionStorage, parentSessionKey: session.parentSessionKey });
-			} else {
-				ref = existing;
-			}
-			if (revive && !blockedByCollision && ref.status === "parked") {
-				const lifecycle = AgentLifecycleManager.global();
-				if (!lifecycle.has(ref.id, ref)) {
-					// Bind to the worker, not the process default: the parent may use a private registry.
-					lifecycle.adopt(
-						ref.id,
-						{
-							idleTtlMs: Math.trunc(Number(cfgTaskAgentIdleTtlMs.get(session.settings)) || 0),
-							revive: async expected => {
-								const restore = await revive(expected);
-								if (typeof restore === "function") return restore(expected);
-								const reason = restore ? `: ${restore.refused}` : ".";
-								throw new ToolError(`Vibe worker "${expected.id}" cannot be resumed${reason}`);
-							},
-						},
-						ref,
-					);
-				}
+				registry.register({ ...existing, sessionStorage, parentSessionKey: session.parentSessionKey });
 			}
 			this.#records.set(key, {
 				id: spawn.id,

@@ -214,10 +214,7 @@ fn config_signals(map: &mut HashEntries) {
 		(name.strip_prefix("SIG").unwrap_or(name), signal as i32)
 	}));
 	#[cfg(windows)]
-	signals.extend([
-		("ABRT", libc::SIGABRT), ("FPE", libc::SIGFPE), ("ILL", libc::SIGILL),
-		("INT", libc::SIGINT), ("SEGV", libc::SIGSEGV), ("TERM", libc::SIGTERM),
-	]);
+	signals.extend_from_slice(crate::perl::WINDOWS_SIGNALS);
 	signals.sort_unstable_by_key(|&(_, number)| number);
 	let mut names = String::new();
 	let mut numbers = String::new();

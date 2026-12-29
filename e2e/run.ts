@@ -157,8 +157,16 @@ async function schedule(cases: Selected[]) {
 			for (const item of cases.slice(next)) await blocked(item, "已取消");
 			break;
 		}
-		const item = cases[next];
-		if (!item.exclusive || !active.size) {
+		let index = next;
+		if (active.size && cases[next].exclusive) {
+			while (index < cases.length && cases[index].exclusive) index++;
+			if (index === cases.length) {
+				await Promise.race(active.values());
+				continue;
+			}
+		}
+		const item = cases[index];
+		if (active.size < profiles.length) {
 			const leases: FileLockHandle[] = [];
 			let owner: string | undefined;
 			for (const profile of profiles) {
@@ -171,7 +179,8 @@ async function schedule(cases: Selected[]) {
 			}
 			if (owner && (!item.exclusive || leases.length === profiles.length)) {
 				const profile = owner;
-				next++;
+				if (index === next) next++;
+				else cases.splice(index, 1);
 				const job = execute(root, item, profile, cancel.signal)
 					.then(save)
 					.catch(error => problem(item.spec, `${item.name}: ${error}`))
@@ -214,4 +223,6 @@ try {
 	for (const [spec, row] of counts)
 		console.log(`${spec} pass=${row.PASS} fail=${row.FAIL} skip=${row.SKIP} blocked=${row.BLOCKED} ${row.ms}ms`);
 	process.exitCode = failed || cancel.signal.aborted ? 1 : 0;
+	// A timed-out callback can retain a live socket or timer after all leases have been released.
+	if (quarantine.size) setTimeout(() => process.exit(1), 1000).unref();
 }

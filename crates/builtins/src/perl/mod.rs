@@ -19,6 +19,13 @@ use clap::Parser;
 
 use crate::host::{Host, Utility};
 
+/// Signals advertised by Config and deliverable to the interpreter itself.
+#[cfg(windows)]
+const WINDOWS_SIGNALS: &[(&str, i32)] = &[
+	("ABRT", libc::SIGABRT), ("FPE", libc::SIGFPE), ("ILL", libc::SIGILL),
+	("INT", libc::SIGINT), ("SEGV", libc::SIGSEGV), ("TERM", libc::SIGTERM),
+];
+
 /// Perl's argument vector, handed off intact to the `perlrun` parser.
 #[derive(Debug, Parser)]
 #[command(name = "perl", disable_help_flag = true, disable_version_flag = true)]
@@ -60,8 +67,7 @@ mod parser;
 mod regex;
 mod rx;
 mod sprintf;
-// The differential corpus locks down the bytes produced by Linux /usr/bin/perl.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests;
 mod translit;
 mod value;

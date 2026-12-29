@@ -40,8 +40,10 @@ let capped;
 try { await source.diffText({ binary: true }); } catch (error) { refused = String(error); }
 try { await source.diffText({ binary: true, files: ["blob.bin"], maxBytes: 8 }); } catch (error) { capped = String(error); }
 const binary = await source.diffText({ binary: true, files: ["blob.bin"] });
-await target.applyPatch(binary, {});
-console.log(JSON.stringify({ display, refused, capped }));
+const exact = await source.diffText({ binary: true, files: ["blob.bin"], maxBytes: Buffer.byteLength(binary) });
+await target.applyPatch(exact, {});
+const clean = await target.diffText({ binary: true, files: ["mixed.txt"] });
+console.log(JSON.stringify({ display, refused, capped, clean }));
 `,
 		);
 		t.step("从公开 VCS SDK 获取可重放补丁并在独立工作树应用它");
@@ -54,6 +56,7 @@ console.log(JSON.stringify({ display, refused, capped }));
 			details,
 		);
 		t.check(/exceed|too large|limit/i.test(details.capped), "过小的输出上限不能返回截断补丁", details);
+		t.check(details.clean === "", "正常关闭且无差异时返回空补丁，不能误报读取失败", details);
 		t.equal(new Uint8Array(await Bun.file(path.join(target, "blob.bin")).arrayBuffer()), updated);
 		t.equal(await Bun.file(path.join(target, "mixed.txt")).text(), "base\n");
 	}),

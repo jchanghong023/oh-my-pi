@@ -22,4 +22,5 @@ export interface NativeDirs {
 	 */
 	addonCacheDir: string;
 }
-export function resolveNativeDirs(): NativeDirs;
+export function isSharedMemoryPath(directory: string): boolean;
+export function resolveNativeDirs(addonPath?: string): NativeDirs;

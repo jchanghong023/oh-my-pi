@@ -27,7 +27,7 @@ export default class Update extends Command {
 		const { flags } = await this.parse(Update);
 		initTheme();
 		if (flags.canary && flags.stable) throw new CliUsageError("--canary and --stable are mutually exclusive");
-		if (isCompanyOffline()) {
+		if (!flags.plugins && isCompanyOffline()) {
 			console.error(chalk.red("OMP cannot check for or install updates in offline mode."));
 			process.exitCode = 1;
 			return;

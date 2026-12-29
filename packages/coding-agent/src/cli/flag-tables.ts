@@ -331,6 +331,8 @@ export function flagConsumesValue(flag: string, next: string | undefined): boole
 	const valueLike = !next.startsWith("-");
 	// Checked before STRING_VALUE_FLAGS, which also contains them.
 	if (flag === "--max-context" || EXTENSION_SHADOWABLE_STRING_FLAGS.has(flag)) return valueLike;
+	// A tool list must not hide the end of options or a conflicting PI launch.
+	if (flag === "--tools" && (next === "--" || next === "--pi" || next.startsWith("--pi="))) return false;
 	// Known string flags consume any successor (`--system-prompt --foo` ⇒ the prompt is `--foo`).
 	if (STRING_VALUE_FLAGS.has(flag)) return true;
 	if (OPTIONAL_VALUE_FLAGS.has(flag)) return optionalFlagTakes(OPTIONAL_FLAGS[flag], next);

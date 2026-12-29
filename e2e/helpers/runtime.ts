@@ -135,6 +135,11 @@ export async function execute(root: string, item: Selected, profile: string, can
 	const cleanup: string[] = [];
 	const deferred: (() => void | Promise<void>)[] = [];
 	const pending = new Set<Promise<ExecResult>>();
+	let body: Promise<void> | undefined;
+	let drained = false;
+	const cleanupError = (error: unknown) => {
+		cleanup.push(String(error));
+	};
 	const secrets = new Set<string>();
 	const captures = new Map<string, string>();
 	let status: Status = "PASS";
@@ -205,7 +210,10 @@ export async function execute(root: string, item: Selected, profile: string, can
 				throw new Blocked(reason);
 			},
 			defer(fn) {
-				deferred.push(fn);
+				if (drained) {
+					// A cancelled body can outlive even its cleanup deadline.
+					void Promise.resolve().then(fn).catch(cleanupError);
+				} else deferred.push(fn);
 			},
 			secret(value) {
 				if (value) secrets.add(value);
@@ -272,7 +280,8 @@ export async function execute(root: string, item: Selected, profile: string, can
 			await item.body(t);
 			if (!checks) throw new Mismatch("至少一次可观察结果断言", "空测试：没有执行断言");
 		};
-		await Promise.race([run(), aborted.promise]);
+		body = run();
+		await Promise.race([body, aborted.promise]);
 	} catch (error) {
 		status =
 			error instanceof Blocked || cancellation.aborted || (real && [...captures.values()].some(modelBlocked))
@@ -283,19 +292,29 @@ export async function execute(root: string, item: Selected, profile: string, can
 	} finally {
 		clearTimeout(timeout);
 		controller.abort();
-		await Promise.allSettled(pending);
-		for (const dispose of deferred.reverse()) {
+		// Reserve time for subsequent disposers even when an external callback never settles.
+		const deadline = performance.now() + 15_000;
+		const dispose = async (label: string, fn: () => unknown, limit = 6000) => {
+			const ms = Math.max(0, Math.min(limit, Math.ceil(deadline - performance.now())));
+			const expired = Promise.withResolvers<never>();
+			const timer = setTimeout(() => expired.reject(new Error(`${label}清理超时 ${ms}ms`)), ms);
 			try {
-				await dispose();
+				await Promise.race([fn(), expired.promise]);
 			} catch (error) {
-				cleanup.push(String(error));
+				cleanupError(error);
+			} finally {
+				clearTimeout(timer);
 			}
+		};
+		// Let in-flight acquisitions register their disposers before removing their workspace.
+		if (body) await dispose("用例退出", () => body?.catch(() => {}), 2000);
+		if (pending.size) await dispose("子进程", () => Promise.allSettled(pending));
+		for (let fn = deferred.pop(); fn; fn = deferred.pop()) {
+			if (performance.now() >= deadline) drained = true;
+			await dispose("资源", fn);
 		}
-		try {
-			await project?.remove();
-		} catch (error) {
-			cleanup.push(String(error));
-		}
+		drained = true;
+		if (project) await dispose("临时项目", () => project?.remove());
 	}
 	const clean = (value: unknown) => {
 		let text = typeof value === "string" ? value : Bun.inspect(value, { depth: 5, colors: false });

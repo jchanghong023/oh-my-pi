@@ -100,6 +100,25 @@ describe("status line VCS refresh", () => {
 		expect(text).toContain("Changes: 2");
 	});
 
+	it("pairs a colocated jj bookmark with jj changes even when Git has its own porcelain status", async () => {
+		const cwd = "/repo/colocated";
+		vi.spyOn(utils, "getProjectDir").mockReturnValue(cwd);
+		const git = gitRepo(cwd, () => refHead("git-branch"), undefined, {
+			statusPorcelain: async () => " M git-only.ts\0",
+		});
+		const jj = {
+			kind: () => "jj",
+			asGit: () => null,
+			label: async () => "jj-bookmark",
+			statusSummary: async () => ({ ...CLEAN, unstaged: 2 }),
+		} as unknown as VcsRepo;
+		mockRepos(git, jj);
+
+		const text = await paint(statusLine(statusSession(), gitBar));
+		expect(text).toContain("jj-bookmark");
+		expect(text).toContain("Changes: 2");
+	});
+
 	it("reads nothing while the terminal shows the checkout itself", async () => {
 		const statusSummary = statuses({ staged: 1, unstaged: 0, untracked: 0 });
 		const { line } = gitLine("/repo/homed", "homed-branch", statusSummary);

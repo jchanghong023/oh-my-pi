@@ -1,12 +1,14 @@
 import * as path from "node:path";
+import { startLocalRelay } from "../../packages/collab-web/scripts/local-relay";
 import { saveTaskModelConfig } from "../helpers/project";
 import { type Context, test } from "../helpers/suite";
 import { invokeTool, localModel, openEditor, submit } from "./fixture";
 
 export default [
 	{ failure: false, label: "子代理会话直接显示共享派工和独立任务，正常提交的结果只显示一次" },
+	{ failure: false, guest: true, label: "协作访客无需展开即可依次读完子代理的共享要求和独立任务" },
 	{ failure: true, label: "子代理提交部分结果后遇到真实请求错误，保留部分结果及失败提示" },
-].map(({ failure, label }) =>
+].map(({ failure, guest, label }) =>
 	test(label, async (t: Context) => {
 		const shared = "Shared directive: retain the file evidence.";
 		const task = "Individual assignment: report the assigned evidence.";
@@ -72,27 +74,51 @@ export default [
 			});
 		});
 		await saveTaskModelConfig(agent, { retry: { enabled: false } });
-		const ui = await openEditor(t, ["--session-dir", path.join(t.dir, "sessions")]);
-		await ui.wait("Plain Fixture");
-		await submit(ui, initial);
-		await ui.wait(main);
+		const host = await openEditor(t, ["--session-dir", path.join(t.dir, "sessions")]);
+		await host.wait("Plain Fixture");
+		await submit(host, initial);
+		await host.wait(main);
 		await t.wait(() => childRequest, "实际派工请求包含共享要求和独立任务", 10_000);
-		await submit(ui, "/hub");
-		await ui.wait(new RegExp(`${worker} ${failure ? "failed" : "completed"}`));
+		let ui = host;
+		if (guest) {
+			const relay = startLocalRelay();
+			t.defer(() => relay.stop());
+			await host.resize(160, 60);
+			await submit(host, `/collab view ${relay.url}`);
+			const invitation = /join "([^"\s]+)"/;
+			const link = (await host.wait(invitation)).match(invitation)?.[1];
+			t.check(link, "主持端显示只读协作链接", "未找到链接");
+			t.secret(link);
+			ui = await openEditor(t, ["--no-session"]);
+			await ui.wait("Plain Fixture");
+			await submit(ui, `/join ${link}`);
+			await ui.wait("collab guest:2");
+			// Guests can open the local Agent Hub, but /hub is host-only.
+			await ui.keys("ctrl+s");
+			await ui.wait("Agent Hub");
+		} else {
+			await submit(ui, "/hub");
+			await ui.wait(new RegExp(`${worker} ${failure ? "failed" : "completed"}`));
+		}
 		await ui.keys("1");
 		await ui.wait("2:activity");
 		await ui.wait(worker);
 		await ui.keys("enter");
-		await t.wait(async () => !(await ui.screen()).includes("Agent Hub"), "打开已完成子代理的会话");
+		if (guest) {
+			// The remote transcript stays inside Agent Hub; local sessions replace it.
+			await ui.wait(new RegExp(`Agent Hub\\s+·\\s+${worker}`));
+		} else {
+			await t.wait(async () => !(await ui.screen()).includes("Agent Hub"), "打开已完成子代理的会话");
+		}
 		const result = await ui.wait(failure ? error : outcome);
-		t.check(
-			result.includes(shared) && result.includes(task) && result.indexOf(shared) < result.indexOf(task),
-			"子代理画面按顺序呈现完整派工要求和任务",
-			result,
-		);
 		// Compact's separate activity panel can summarize the yield arguments.
 		// Count submitted answers in the transcript, not tool-argument echoes.
 		const transcript = result.split(/^[^\n]*F4 工具记录[^\n]*$/m)[0] ?? result;
+		t.check(
+			transcript.includes(shared) && transcript.indexOf(shared) < transcript.indexOf(task),
+			"子代理画面按顺序呈现完整派工要求和任务",
+			result,
+		);
 		if (failure) {
 			const failed = await ui.wait(error);
 			t.check(

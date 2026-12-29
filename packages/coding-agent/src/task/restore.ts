@@ -43,7 +43,7 @@ import { extractSessionInit } from "../session/session-manager";
 import { customSessionStorage } from "../session/session-storage";
 import { collectSubSessions } from "../session/sub-sessions";
 import type { EventBus } from "../utils/event-bus";
-import { taskConcurrencyLimit } from "./concurrency";
+import { subagentPermit } from "./concurrency";
 import { runSubagentFollowUpTurn } from "./executor";
 import { persistedAgentDefinition, persistedAgentRequestBudget } from "./persisted-revive";
 import { readStepProgress } from "./steps";
@@ -118,13 +118,18 @@ export async function restoreSession(session: AgentSession, options: RestoreOpti
 		if (session.sessionManager.getSessionFile() !== sessionFile) return { turn: false, subagents: [] };
 	}
 	if (manager && revivals.length > 0) {
-		// If not everyone can start together, let descendants start first: a
-		// resumed parent may wait on them while holding its own slot.
-		if (revivals.length > availableRevivalSlots(session, manager) && manager instanceof AsyncJobManager) {
+		// Preserve parent-first registration when the whole tree fits. Otherwise
+		// a parent waiting on a child could hold the last slot in either pool.
+		if (
+			revivals.some(({ ref }) => ref.parentId && ref.parentId !== MAIN_AGENT_ID) &&
+			(manager.availableSlots < revivals.length || subagentPermit(session).availableSlots < revivals.length)
+		) {
 			startQueuedRevivals(session, manager, revivals, options);
 		} else {
 			for (const revival of revivals) startRevival(session, manager, revival, revivals, options);
 		}
+		// Let immediately granted permits mark their jobs running before the parent resumes.
+		await Promise.resolve();
 	}
 	if (subagents.length > 0) logger.info("Restored interrupted subagents", { ids: subagents });
 	const turn = await session.restoreInterruptedTurn(continuingOf(MAIN_AGENT_ID, revivals));
@@ -199,17 +204,19 @@ async function findRevivals(session: AgentSession, sessionFile: string): Promise
 
 function startQueuedRevivals(
 	session: AgentSession,
-	manager: AsyncJobManager,
+	manager: AsyncJobManagerApi,
 	revivals: readonly Revival[],
 	options: RestoreOptions,
 ): void {
-	const owners = new Set<string>();
-	for (const { ref } of revivals) {
-		if (ref.parentId) owners.add(ref.parentId);
-	}
 	const pending = new Map<string, () => void>();
-	for (const { id } of revivals) {
-		if (owners.has(id)) pending.set(id, manager.deferRestoredOwnerDelivery(id));
+	if (manager instanceof AsyncJobManager) {
+		const owners = new Set<string>();
+		for (const { ref } of revivals) {
+			if (ref.parentId) owners.add(ref.parentId);
+		}
+		for (const { id } of revivals) {
+			if (owners.has(id)) pending.set(id, manager.deferRestoredOwnerDelivery(id));
+		}
 	}
 	try {
 		for (let i = revivals.length - 1; i >= 0; i--) {
@@ -227,27 +234,15 @@ function startQueuedRevivals(
 	}
 }
 
-function availableRevivalSlots(session: AgentSession, manager: AsyncJobManagerApi): number {
-	const available = manager.availableSlots;
-	const limit = taskConcurrencyLimit(session);
-	if (available === 0 || limit === 0) return available;
-	let remaining = limit;
-	for (const job of manager.getRunningJobs()) {
-		if (job.type === "task" && job.agentId !== undefined && !job.queued && --remaining === 0) return 0;
-	}
-	return Math.min(available, remaining);
-}
-
-/** Wait for capacity without losing the registered id or claiming a slot while queued. */
+/** The root background-job cap is independent of the session's task permit. */
 function waitForRevivalSlot(
-	session: AgentSession,
 	manager: AsyncJobManagerApi,
 	signal: AbortSignal,
 	markRunning: AsyncJobRunContext["markRunning"],
 ): Promise<void> {
 	const { promise, resolve, reject } = Promise.withResolvers<void>();
 	const unsubscribe = manager.onJobsChanged(() => {
-		if (availableRevivalSlots(session, manager) === 0) return;
+		if (manager.availableSlots === 0) return;
 		cleanup();
 		try {
 			resolve(markRunning());
@@ -285,16 +280,23 @@ function startRevival(
 		"task",
 		id,
 		async ({ jobId, signal, markRunning }) => {
+			const permit = subagentPermit(session);
+			let acquired = false;
+			let admitted = false;
 			try {
+				await permit.acquire(signal);
+				acquired = true;
+				signal.throwIfAborted();
 				const admission =
-					availableRevivalSlots(session, manager) === 0
-						? waitForRevivalSlot(session, manager, signal, markRunning)
-						: markRunning();
+					manager.availableSlots === 0 ? waitForRevivalSlot(manager, signal, markRunning) : markRunning();
 				if (admission) await admission;
 				signal.throwIfAborted();
+				admitted = true;
+				return await resume(signal);
 			} catch (error) {
 				// A queued revival has no live turn to persist this kill.
 				if (
+					!admitted &&
 					manager.getJob(jobId)?.status === "cancelled" &&
 					signal.reason !== ASYNC_JOB_MANAGER_SHUTDOWN_REASON &&
 					signal.reason !== INTERRUPTED_TURN_ERROR
@@ -302,38 +304,41 @@ function startRevival(
 					await AgentLifecycleManager.global().release(id, ref, { tombstone: true });
 				}
 				throw error;
+			} finally {
+				if (acquired) permit.release();
 			}
-			const result = await runSubagentFollowUpTurn({
-				id,
-				agent: persistedAgentDefinition(ref.displayName, init),
-				message: init.task,
-				restore: true,
-				continuing,
-				steps,
-				workPoolYieldItems: init.workPoolYieldItems,
-				// A workpool worker's `session_init` keeps its first batch's keyed schema; the batch
-				// it was cut off in is the one its items name, and its yields are keyed to those.
-				outputSchema: init.workPoolYieldItems
-					? buildWorkPoolOutputSchema(init.workPoolYieldItems)
-					: init.outputSchema,
-				outputSchemaMode: init.outputSchemaMode,
-				// A revived definition always reports `source: "user"`, so the tool-less
-				// budget wrap-up of a restored bundled scan comes from its spawn contract.
-				reportOnlyOnBudgetStop: init.reportOnlyOnBudgetStop,
-				signal,
-				eventBus: options.eventBus,
-				subagentEventBus: options.subagentEventBus,
-				artifactsDir: path.dirname(sessionFile),
-				maxRuntimeMs: cfgTaskMaxRuntimeMs.get(session.settings),
-				...persistedAgentRequestBudget(ref.displayName, init, session.settings),
-			});
-			const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
-			const structuredOutput = result.structuredOutput;
-			if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {
-				throw new AsyncJobError(text, structuredOutput);
-			}
-			return structuredOutput ? { text, structured: structuredOutput } : text;
 		},
 		{ id, agentId: id, ownerId: ref.parentId, queued: true, admitted: true },
 	);
+
+	async function resume(signal: AbortSignal) {
+		const result = await runSubagentFollowUpTurn({
+			id,
+			agent: persistedAgentDefinition(ref.displayName, init),
+			message: init.task,
+			restore: true,
+			continuing,
+			steps,
+			workPoolYieldItems: init.workPoolYieldItems,
+			// A workpool worker's `session_init` keeps its first batch's keyed schema; the batch
+			// it was cut off in is the one its items name, and its yields are keyed to those.
+			outputSchema: init.workPoolYieldItems ? buildWorkPoolOutputSchema(init.workPoolYieldItems) : init.outputSchema,
+			outputSchemaMode: init.outputSchemaMode,
+			// A revived definition always reports `source: "user"`, so the tool-less
+			// budget wrap-up of a restored bundled scan comes from its spawn contract.
+			reportOnlyOnBudgetStop: init.reportOnlyOnBudgetStop,
+			signal,
+			eventBus: options.eventBus,
+			subagentEventBus: options.subagentEventBus,
+			artifactsDir: path.dirname(sessionFile),
+			maxRuntimeMs: cfgTaskMaxRuntimeMs.get(session.settings),
+			...persistedAgentRequestBudget(ref.displayName, init, session.settings),
+		});
+		const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
+		const structuredOutput = result.structuredOutput;
+		if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {
+			throw new AsyncJobError(text, structuredOutput);
+		}
+		return structuredOutput ? { text, structured: structuredOutput } : text;
+	}
 }

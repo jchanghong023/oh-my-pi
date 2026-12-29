@@ -28,6 +28,8 @@ export function attachment(files: string) {
 	return null;
 }
 
+const maxMemberBytes = 128 * 1024 * 1024;
+const maxBatchBytes = 256 * 1024 * 1024;
 const cachePath = /(^|[\\/])(ReceiveFiles|originalImgfiles)([\\/]|$)/i;
 const originalPath = /(^|[\\/])originalImgfiles([\\/]|$)/i;
 const attachmentDescriptor = /\/:um_begin\{(.*?)\}\/:um_end/s;
@@ -76,7 +78,7 @@ async function cachedFile(account: string, info: Record<string, unknown>, name: 
 		if (!cachePath.test(entry) || !names.has(path.basename(entry).toLowerCase())) continue;
 		if (direct && !originalPath.test(entry)) continue;
 		const found = await local(path.join(root, entry));
-		if (!found || found.size > 128 * 1024 * 1024) continue;
+		if (!found || found.size > maxMemberBytes) continue;
 		const hash = new Bun.CryptoHasher("md5");
 		try {
 			for await (const chunk of Bun.file(found.file).stream()) hash.update(chunk);
@@ -104,11 +106,19 @@ export async function resolveAttachment(account: string, { text, files }: Pick<M
 	return { image, name, found: await cachedFile(account, info, name, image, md5) };
 }
 
+interface PendingAttachment {
+	index: number;
+	found: CachedFile;
+	member: string;
+	reference: string;
+	missing: string;
+}
+
 export async function messageZip(account: string, messages: Message[]) {
-	const entries = new Map<string, string | Uint8Array>();
 	const lines: string[] = [];
-	// Leave room for the transcript and ZIP headers even with incompressible files.
-	let size = messages.reduce((bytes, m) => bytes + Buffer.byteLength(m.text) + 128, 256);
+	const pending: PendingAttachment[] = [];
+	const descriptions = new Map<number, string>();
+	// Reserve every line, including later captions and skipped files, before admitting any attachment.
 	for (const { id, time, text, files } of messages) {
 		const stamp = "[" + format(time, "yyyy-MM-dd HH:mm:ss") + "]";
 		const file = await resolveAttachment(account, { text, files });
@@ -121,30 +131,64 @@ export async function messageZip(account: string, messages: Message[]) {
 		const caption = text.replace(attachmentDescriptor, "").trim();
 		if (caption && caption !== name) lines.push(stamp + " " + caption);
 		const label = stamp + (image ? " [图片] " : " [文件] ");
-		if (found) {
-			const member = "files/" + id + "_" + name;
-			const cost = found.size + 3 * Buffer.byteLength(member) + 76;
-			if (found.size > 128 * 1024 * 1024 || size + cost > 256 * 1024 * 1024 || entries.size >= 9999) {
-				lines.push(label + "附件超出内网收件大小限制，已跳过（" + name + "）");
-				continue;
-			}
-			const bytes = await Bun.file(found.file).bytes().catch(ignoreUnavailableAttachment);
-			if (bytes) {
-				size += cost;
-				entries.set(member, bytes);
-				lines.push(label + member);
-				continue;
-			}
-		}
-		lines.push(label + "未取到本地文件" + (name ? "（" + name + "）" : ""));
+		const index = lines.length;
+		const missing = label + "未取到本地文件";
+		const description = found ? label + "附件超出内网收件大小限制，已跳过" : missing;
+		const detail = name ? "（" + name + "）" : "";
+		lines.push(description + detail);
+		if (detail) descriptions.set(index, detail);
+		if (!found || found.size > maxMemberBytes) continue;
+		const member = "files/" + id + "_" + name;
+		if (Buffer.byteLength(member) > 0xffff) continue;
+		pending.push({ index, found, member, reference: label + member, missing });
 	}
 	const first = messages[0];
 	const suffix = messages.length === 1 ? "" : "-" + messages[messages.length - 1].id;
-	entries.set(
-		"messages/" + format(first.time, "yyyy-MM-dd_HHmmss") + "_" + first.id + suffix + ".md",
-		lines.join("\n") + "\n",
-	);
-	return encodeArchive("zip", entries);
+	const transcript = "messages/" + format(first.time, "yyyy-MM-dd_HHmmss") + "_" + first.id + suffix + ".md";
+	let reserved = lines.reduce((sum, line) => sum + Buffer.byteLength(line) + 1, 0);
+	// Drop optional filename details before letting attachment metadata overflow the Markdown member.
+	for (const [index, detail] of descriptions) {
+		if (reserved <= maxMemberBytes) break;
+		reserved -= Buffer.byteLength(detail);
+		lines[index] = lines[index].slice(0, -detail.length);
+		descriptions.delete(index);
+	}
+	if (reserved > maxMemberBytes) throw new TransferError("消息正文超过内网收件单项 128 MiB 限制");
+
+	async function pack(allowCompression: boolean) {
+		const entries = new Map<string, string | Uint8Array>();
+		const records = lines.slice();
+		let markdown = reserved;
+		// The ZIP writer stores incompressible data verbatim. On overflow, budget both
+		// filename copies, local/central headers and the end record without compression.
+		let used = reserved + (allowCompression ? 0 : 22 + 76 + 2 * Buffer.byteLength(transcript));
+		for (const { index, found, member, reference, missing } of pending) {
+			if (entries.size >= 9999) break;
+			const previous = Buffer.byteLength(lines[index]);
+			const delta = Buffer.byteLength(reference) - previous;
+			const cost = delta + (allowCompression ? 0 : 76 + 2 * Buffer.byteLength(member));
+			if (markdown + delta > maxMemberBytes || used + cost + found.size > maxBatchBytes) continue;
+			const bytes = await Bun.file(found.file).bytes().catch(ignoreUnavailableAttachment);
+			if (!bytes) {
+				const replacement = missing + (descriptions.get(index) ?? "");
+				const change = Buffer.byteLength(replacement) - previous;
+				records[index] = replacement;
+				markdown += change;
+				used += change;
+				continue;
+			}
+			if (bytes.byteLength > maxMemberBytes || used + cost + bytes.byteLength > maxBatchBytes) continue;
+			entries.set(member, bytes);
+			records[index] = reference;
+			markdown += delta;
+			used += cost + bytes.byteLength;
+		}
+		entries.set(transcript, records.join("\n") + "\n");
+		return encodeArchive("zip", entries);
+	}
+
+	const archive = await pack(true);
+	return archive.byteLength <= maxBatchBytes ? archive : pack(false);
 }
 
 function scanLine(line: string, target: boolean, filename: string) {

@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, isFsError, pathExists } from "@oh-my-pi/pi-utils/fs-error";
-import { removeWithRetries } from "@oh-my-pi/pi-utils/temp";
+import { removeWithRetries, renameWithRetries } from "@oh-my-pi/pi-utils/temp";
 
 export async function cleanupStaleTemps(dir: string): Promise<void> {
 	const entries = await fs.readdir(dir);
@@ -16,44 +16,22 @@ export async function cleanupStaleTemps(dir: string): Promise<void> {
 
 interface AddonInstallHost {
 	platform: NodeJS.Platform;
+	replace: typeof renameWithRetries;
 	rename: typeof fs.rename;
 }
 
-const localHost: AddonInstallHost = { platform: process.platform, rename: fs.rename };
-
-// A freshly built addon replaces a file that a dev CLI, test worker, or gate run
-// may still have mapped. Windows refuses to delete a loaded image, so retry the
-// replacement briefly (holders are usually short-lived), then move the locked
-// file aside instead of failing the whole build.
-const REPLACE_RETRY_BUDGET_MS = 2_000;
-const REPLACE_RETRY_INITIAL_MS = 10;
-const REPLACE_RETRY_MAX_MS = 250;
+const localHost: AddonInstallHost = { platform: process.platform, replace: renameWithRetries, rename: fs.rename };
 
 function isWindowsLockError(err: unknown, platform: NodeJS.Platform): boolean {
 	if (platform !== "win32" || !isFsError(err)) return false;
 	return err.code === "EPERM" || err.code === "EBUSY" || err.code === "EACCES";
 }
 
-async function replaceWithRetries(tempPath: string, dest: string, host: AddonInstallHost): Promise<void> {
-	const deadline = Date.now() + REPLACE_RETRY_BUDGET_MS;
-	for (let attempt = 0; ; attempt++) {
-		try {
-			await host.rename(tempPath, dest);
-			return;
-		} catch (err) {
-			if (!isWindowsLockError(err, host.platform)) throw err;
-			const remaining = deadline - Date.now();
-			if (remaining <= 0) throw err;
-			await Bun.sleep(Math.min(remaining, REPLACE_RETRY_MAX_MS, REPLACE_RETRY_INITIAL_MS * 2 ** attempt));
-		}
-	}
-}
-
 async function publishBinary(tempPath: string, dest: string, host: AddonInstallHost): Promise<string | undefined> {
 	const filename = path.basename(dest);
 	try {
 		// Atomic rename leaves the old inode available to readers on Linux/macOS.
-		await replaceWithRetries(tempPath, dest, host);
+		await host.replace(tempPath, dest);
 		return;
 	} catch (replaceErr) {
 		if (!isWindowsLockError(replaceErr, host.platform)) {
@@ -61,6 +39,7 @@ async function publishBinary(tempPath: string, dest: string, host: AddonInstallH
 		}
 	}
 
+	// Windows may still have the addon mapped after retries. Keep it recoverable until verification.
 	const asidePath = `${dest}.old.${process.pid}.${Date.now()}`;
 	let movedAside = false;
 	try {

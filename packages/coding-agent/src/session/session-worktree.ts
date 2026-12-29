@@ -1,19 +1,17 @@
 /** Session relocation and exit policy for worktrees `/wt` creates or reuses. */
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { sanitizeDisplayLines, sanitizeDisplayWarnings, shortenPath } from "../utils/render-utils";
-import { $which, hashPath, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { $which, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import type { SettingValueOf } from "../config/registry";
 import type { Settings } from "../config/settings";
-import { cfgWorktreeBase, type cfgWorktreeOnExit } from "../task/settings";
+import type { cfgWorktreeOnExit } from "../task/settings";
 import { formatIsolationBackend } from "../task/worktree";
 import type { SessionWorktree, WorktreeBackend } from "../worktree/backend";
 import { gitWorktree } from "../worktree/git";
 import { sessionWorktreeMarker, withSessionWorktreeLock } from "../worktree/git-managed";
-import { resolveAvailableWorktreePath } from "../worktree/paths";
 import { creationBackend, worktreeBackend, worktreeOrigin } from "../worktree/worktrees";
 import type { AgentSession } from "./agent-session";
 
@@ -172,27 +170,6 @@ export async function runSessionWorktreeHook(
 		}
 	}
 	return sanitizeDisplayWarnings(warnings.map(warning => `Worktree created, but ${warning}`));
-}
-
-/** `value` as an absolute directory with `~` expanded, or undefined when unset or relative. */
-function explicitDirectory(value: string | undefined): string | undefined {
-	const trimmed = value?.trim();
-	if (!trimmed) return undefined;
-	const expanded =
-		trimmed === "~"
-			? os.homedir()
-			: trimmed.startsWith("~/") || trimmed.startsWith("~\\")
-				? path.join(os.homedir(), trimmed.slice(2))
-				: trimmed;
-	return path.isAbsolute(expanded) ? path.normalize(expanded) : undefined;
-}
-
-/**
- * The managed base only when the user set `OMP_WORKTREE_DIR` or `worktree.base`;
- * unset leaves `/wt` worktrees beside their source checkout.
- */
-function configuredWorktreeBase(settings: Settings): string | undefined {
-	return explicitDirectory(process.env.OMP_WORKTREE_DIR) ?? explicitDirectory(cfgWorktreeBase.get(settings));
 }
 
 /** Ownership marker contents, or undefined when this checkout predates markers. */
@@ -355,31 +332,20 @@ async function createLinkedSessionWorktree(
 	settings: Settings,
 	cwd: string,
 	branch: string,
-	branchRef: string,
 	createdBranch: boolean,
 	baseCommit: string,
 	session: string | undefined,
 ): Promise<SessionWorktreeResult> {
-	const sourceRoot = repository.info().repoRoot;
-	const primaryRoot = repository.primaryRoot();
-	const slug = branch.replaceAll(/[^A-Za-z0-9._-]+/g, "-");
-	const name = `${slug}-${hashPath(primaryRoot)}`;
-	// An explicit managed base keeps the tree visible to `omp worktree`; otherwise
-	// put it beside the source checkout. A subdirectory's parent would land inside
-	// the source tree.
-	const managedBase = configuredWorktreeBase(settings);
-	const basePath = managedBase ? path.join(managedBase, name) : path.join(path.dirname(sourceRoot), name);
-	const worktreePath = await resolveAvailableWorktreePath(basePath, await repository.worktrees());
-	await fs.mkdir(path.dirname(worktreePath), { recursive: true });
-	if (createdBranch) await repository.createBranch(branch, baseCommit, false);
-	// `clone: false` checks out only the commit: a live-tree clone could carry
-	// staged or untracked files from the source into the new worktree.
-	const result = await repository.worktreeAdd(worktreePath, branchRef, {
-		detach: false,
-		clone: false,
-		keepChanges: false,
+	const checkout = await gitWorktree.create({
+		repository,
+		settings,
+		branch,
+		sourceCwd: cwd,
+		baseCommit,
+		keptChanges: false,
+		cleanSession: { createBranch: createdBranch },
 	});
-	const canonicalPath = await fs.realpath(worktreePath);
+	const canonicalPath = checkout.path;
 	const { gitDir } = vcs.requireGit(canonicalPath).info();
 	// The checkout and branch already exist: a failed marker or owner write only
 	// leaves them unowned, so report the creation and let exit cleanup keep it
@@ -400,13 +366,7 @@ async function createLinkedSessionWorktree(
 		noteOwnershipFailure(error);
 	});
 	const worktree: SessionWorktreeResult = {
-		path: canonicalPath,
-		branch,
-		clonedWith: result.clonedWith ?? undefined,
-		cloneError: result.cloneError ?? undefined,
-		sourceCwd: cwd,
-		baseCommit,
-		keptChanges: false,
+		...checkout,
 		created: true,
 		createdBranch,
 		session,
@@ -488,7 +448,6 @@ export async function createSessionWorktree(
 				settings,
 				cwd,
 				branch,
-				branchRef,
 				createdBranch,
 				baseCommit,
 				options.session,

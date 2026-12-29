@@ -88,8 +88,9 @@ export default [
 			);
 			const chat = (selector: string) =>
 				t.cli([...modelArgs, "--model", selector, "-p", "@pixel.png", "Fixture Ascend multimodal."], {
-					env: trusted,
+					env: { ...trusted, PI_PROXY_ASCEND: ' "" ' },
 				});
+			t.step("供应商代理为空引号时，图文请求仍使用全局代理");
 			const builtIn = await chat(`ascend/${model}`);
 			t.check(
 				builtIn.code === 0 && builtIn.stdout.includes("Fixture Ascend TLS reply."),

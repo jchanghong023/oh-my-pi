@@ -116,11 +116,12 @@ export const WORKER_STDOUT_MAX_LINE_CHARS = 64 * 1024 * 1024;
  * Incremental newline scanner for a worker stdout shared by framed messages
  * and raw/native writes. Each push emits complete lines; an unterminated line
  * past `maxLineChars` is dropped and scanning resyncs at its newline, so
- * frames written after the oversized run still reach the subscriber. The
- * remainder is copied once per push, never once per line.
+ * frames written after the oversized run still reach the subscriber. Scan
+ * only incoming text and join split lines once, at their newline or EOF.
  */
 export class WorkerStdoutLineScanner {
-	#pending = "";
+	#parts: string[] = [];
+	#pendingChars = 0;
 	#dropping = false;
 	#onLine: (line: string) => void;
 
@@ -140,25 +141,37 @@ export class WorkerStdoutLineScanner {
 			this.#dropping = false;
 			start = newline + 1;
 		}
-		this.#pending += text.slice(start);
-		let cursor = 0;
-		for (;;) {
-			const newline = this.#pending.indexOf("\n", cursor);
-			if (newline < 0) break;
-			if (newline - cursor <= this.maxLineChars) this.#onLine(this.#pending.slice(cursor, newline));
-			cursor = newline + 1;
+		while (start < text.length) {
+			const newline = text.indexOf("\n", start);
+			const end = newline < 0 ? text.length : newline;
+			const length = this.#pendingChars + (end - start);
+			if (length > this.maxLineChars) {
+				this.#parts.length = 0;
+				this.#pendingChars = 0;
+				this.#dropping = newline < 0;
+			} else if (newline < 0) {
+				this.#parts.push(text.slice(start));
+				this.#pendingChars = length;
+			} else if (this.#pendingChars === 0) {
+				this.#onLine(text.slice(start, end));
+			} else {
+				if (end > start) this.#parts.push(text.slice(start, end));
+				this.#emitPending();
+			}
+			start = end + 1;
 		}
-		if (cursor > 0) this.#pending = this.#pending.slice(cursor);
-		if (this.#pending.length > this.maxLineChars) {
-			this.#pending = "";
-			this.#dropping = true;
-		}
+	}
+
+	#emitPending(): void {
+		const line = this.#parts.join("");
+		this.#parts.length = 0;
+		this.#pendingChars = 0;
+		this.#onLine(line);
 	}
 
 	/** Emit a final unterminated line at EOF unless it was already dropped. */
 	flush(): void {
-		if (this.#pending && !this.#dropping) this.#onLine(this.#pending);
-		this.#pending = "";
+		if (this.#pendingChars) this.#emitPending();
 		this.#dropping = false;
 	}
 }

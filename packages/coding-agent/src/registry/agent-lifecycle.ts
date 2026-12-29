@@ -265,6 +265,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	}
 
 	readonly #registry: AgentRegistryApi;
+	readonly #roots = new Map<string, () => string>();
+	readonly #workerOwners = new WeakMap<AgentRef, string>();
 	readonly #adopted = new Map<string, AdoptedAgent>();
 	/**
 	 * In-flight park attempts, each bound to the ref it started from. A park is
@@ -344,6 +346,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			onReviverDropped: opts.onReviverDropped,
 		};
 		dropReviver(existing);
+		if (!this.#workerOwners.has(ref)) this.#claimWorker(ref);
 		this.#adopted.set(id, adopted);
 		if (opts.maxIdleAgents !== undefined) this.#maxIdleAgents = opts.maxIdleAgents;
 		this.#armTimer(id, adopted);
@@ -600,6 +603,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	async #reopen(id: string, expected: AgentRef): Promise<AgentSessionHandle> {
 		let pending = this.#reopens.get(id);
 		if (pending?.ref !== expected) {
+			this.#claimColdWorker(expected);
 			pending = { ref: expected, promise: this.#reopenKilled(id, expected) };
 			this.#reopens.set(id, pending);
 		}
@@ -654,6 +658,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		}
 		const reopened = this.#registry.reopen(id, killed);
 		if (!reopened) throw new Error(`Agent "${id}" changed while its transcript was being checked.`);
+		const owner = this.#workerOwners.get(killed);
+		if (owner !== undefined) this.#workerOwners.set(reopened, owner);
 		pending.ref = reopened;
 		await removeAgentTombstone(reopened, sessionFile);
 		return reopened;
@@ -680,6 +686,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			);
 		}
 		if (!revive && ref.status === "parked" && ref.sessionFile && this.#persistedReviverFactory) {
+			if (!prior && this.#reopens.get(id)?.ref !== ref) this.#claimColdWorker(ref);
 			const built = await this.#persistedReviverFactory(ref);
 			// Teardown can complete during the factory await. A late cold revive must
 			// not cold-adopt (and later attach a live session + TTL) into a disposed
@@ -854,9 +861,64 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		if (!options?.tombstone) this.#registry.unregister(id, ref);
 	}
 
+	/** Pin ownership to a runtime at spawn, not to every transcript that runtime has ever opened. */
+	trackRoot(instanceKey: string, currentId: () => string): () => void {
+		this.#roots.set(instanceKey, currentId);
+		return () => this.#roots.delete(instanceKey);
+	}
+
+	#claimWorker(ref: AgentRef): void {
+		const parentKey = ref.parentSessionKey;
+		if (parentKey !== undefined && this.#roots.has(parentKey)) {
+			this.#workerOwners.set(ref, parentKey);
+			return;
+		}
+		const parent = ref.parentId === undefined ? undefined : this.#registry.get(ref.parentId);
+		if (parent && (parentKey === undefined || parent.session?.instanceKey === parentKey)) {
+			const owner = this.#workerOwners.get(parent);
+			if (owner !== undefined) {
+				this.#workerOwners.set(ref, owner);
+				return;
+			}
+			const key = parent.session?.instanceKey;
+			const rootId = ref.history?.rootSessionId;
+			if (key !== undefined && rootId !== undefined && this.#roots.get(key)?.() === rootId) {
+				this.#workerOwners.set(ref, key);
+				return;
+			}
+		}
+		if (parentKey === undefined) this.#claimColdWorker(ref);
+	}
+
+	// Persisted refs and older spawners may lack a live parent. Resolve once, while
+	// the conversation is open; a later switch must not transfer an existing worker.
+	#claimColdWorker(ref: AgentRef): void {
+		this.#workerOwners.delete(ref);
+		const id = ref.history?.rootSessionId;
+		if (id === undefined) return;
+		let owner: string | undefined;
+		for (const [key, currentId] of this.#roots) {
+			if (currentId() !== id) continue;
+			// Multiple live views of one transcript are not proof of ownership.
+			if (owner !== undefined) return;
+			owner = key;
+		}
+		if (owner !== undefined) this.#workerOwners.set(ref, owner);
+	}
+
+	async releaseRootRuntime(instanceKey: string): Promise<void> {
+		await this.#releaseForShutdown(
+			Date.now() + AGENT_RELEASE_GRACE_MS,
+			ref => this.#workerOwners.get(ref) === instanceKey,
+		);
+	}
+
 	/** Release only the adopted, parking, reopening, or reviving agents of these conversations. Main-thread owner only. */
 	async releaseRootSessions(rootSessionIds: ReadonlySet<string>): Promise<void> {
-		await this.#releaseForShutdown(Date.now() + AGENT_RELEASE_GRACE_MS, rootSessionIds);
+		await this.#releaseForShutdown(Date.now() + AGENT_RELEASE_GRACE_MS, ref => {
+			const rootId = ref.history?.rootSessionId;
+			return rootId !== undefined && rootSessionIds.has(rootId);
+		});
 	}
 
 	/** Teardown everything; disposing the global manager makes its next owner a fresh instance. */
@@ -871,20 +933,16 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		if (AgentLifecycleManager.#global === this) AgentLifecycleManager.#global = undefined;
 	}
 
-	async #releaseForShutdown(deadlineAt: number, rootSessionIds?: ReadonlySet<string>): Promise<void> {
+	async #releaseForShutdown(deadlineAt: number, matchesRoot?: (ref: AgentRef) => boolean): Promise<void> {
 		const refs = new Set<AgentRef>();
-		const matchesRoot = (ref: AgentRef): boolean => {
-			const rootId = ref.history?.rootSessionId;
-			return rootSessionIds === undefined || (rootId !== undefined && rootSessionIds.has(rootId));
-		};
 		const sources =
-			rootSessionIds === undefined ? [this.#adopted, this.#parks] : [this.#adopted, this.#parks, this.#revivals];
+			matchesRoot === undefined ? [this.#adopted, this.#parks] : [this.#adopted, this.#parks, this.#revivals];
 		for (const source of sources) {
 			for (const { ref } of source.values()) {
-				if (matchesRoot(ref)) refs.add(ref);
+				if (!matchesRoot || matchesRoot(ref)) refs.add(ref);
 			}
 		}
-		if (rootSessionIds !== undefined) {
+		if (matchesRoot) {
 			for (const reopen of this.#reopens.values()) {
 				if (!matchesRoot(reopen.ref)) continue;
 				reopen.cancelled = true;
@@ -894,7 +952,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		// A release already in flight deleted its adoption before awaiting dispose/onRelease;
 		// include its ref so a close waits for the worker to finish stopping.
 		for (const [ref, fence] of this.#releasing) {
-			if (fence.kills + fence.removals === 0 || !matchesRoot(ref)) continue;
+			if (fence.kills + fence.removals === 0 || (matchesRoot && !matchesRoot(ref))) continue;
 			refs.add(ref);
 		}
 		// A turn still running (a revived or woken agent) is cut off by this
@@ -904,8 +962,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		const deadline = AbortSignal.timeout(Math.max(0, deadlineAt - Date.now()));
 		const teardown = this.#teardown.signal;
 		// A root close only bounds its own cleanup, never the other roots' revivals.
-		const wait = rootSessionIds === undefined ? teardown : AbortSignal.any([deadline, teardown]);
-		if (rootSessionIds === undefined) {
+		const wait = matchesRoot === undefined ? teardown : AbortSignal.any([deadline, teardown]);
+		if (!matchesRoot) {
 			// When full disposes overlap, worker holds end at their latest deadline.
 			this.#teardownAt = Math.max(this.#teardownAt, deadlineAt);
 			deadline.addEventListener(
@@ -999,6 +1057,9 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	}
 
 	#onRegistryEvent(event: RegistryEvent): void {
+		if (event.type === "registered" && event.ref.kind === "sub" && event.ref.status === "running") {
+			this.#claimWorker(event.ref);
+		}
 		const adopted = this.#adopted.get(event.ref.id);
 		if (!adopted || adopted.ref !== event.ref) return;
 		if (event.type === "removed") {

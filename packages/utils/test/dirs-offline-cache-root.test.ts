@@ -6,9 +6,12 @@ import {
 	__resetDirsFromEnvForTests,
 	__saveDirsForTests,
 	getAgentCacheDir,
+	getFastembedRuntimeDir,
 	getNativeGrammarsDir,
 	getStatsDbPath,
 	getSttRuntimeDir,
+	getTinyModelsCacheDir,
+	getTinyRuntimeDir,
 	intranetFallbackPath,
 	isIntranetStorageError,
 	refreshDirsFromEnv,
@@ -56,6 +59,11 @@ describe("Linux intranet cache root (/dev/shm)", () => {
 		expect(getStatsDbPath()).toBe(path.join(profileRoot, "stats.db"));
 		expect(getNativeGrammarsDir()).toBe(path.join(profileRoot, "natives", "grammars"));
 		expect(getSttRuntimeDir()).toBe(path.join(configRoot, "profiles", "team", "agent", "cache", "stt-runtime"));
+		expect(getTinyModelsCacheDir()).toBe(path.join(profileRoot, "agent", "cache", "tiny-models"));
+		expect(getTinyRuntimeDir()).toBe(
+			path.join(configRoot, "profiles", "team", "agent", "cache", "tiny-title-runtime"),
+		);
+		expect(getFastembedRuntimeDir()).toBe(path.join(configRoot, "profiles", "team", "cache", "fastembed-runtime"));
 		expect(shm.entries.get(path.join(privateRoot, "profiles"))?.mode).toBe(DIRECTORY_MODE | 0o700);
 	});
 

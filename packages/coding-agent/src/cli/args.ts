@@ -16,7 +16,7 @@ import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { BUILTIN_TOOL_NAMES, normalizeToolNames } from "../tools/builtin-names";
 import {
 	BOOLEAN_FLAGS,
-	EXTENSION_SHADOWABLE_STRING_FLAGS,
+	flagConsumesValue,
 	OPTIONAL_FLAGS,
 	optionalFlagTakes,
 	type ParseDeps,
@@ -260,9 +260,7 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 			if (arg === "--skill" && extensionFlags === undefined) result.pendingSkillFlag = true;
 			const required = Object.hasOwn(REQUIRED_VALUE_ERRORS, arg);
 			if (arg === "--trusted-extension") trustedFlagCount++;
-			// For --tools, leave both the end-of-options marker and a conflicting --pi to the parser.
-			const toolListBoundary = arg === "--tools" && (next === "--" || next === "--pi");
-			if (required || EXTENSION_SHADOWABLE_STRING_FLAGS.has(arg) || toolListBoundary ? valueLike : hasValue) {
+			if (required ? valueLike : hasValue && (inlineValue || flagConsumesValue(arg, next))) {
 				const end = pathValueEnd(arg, args, i + 1);
 				STRING_SETTERS[arg](result, args.slice(i + 1, end + 1).join(" "), arg, PARSE_DEPS);
 				i = end;

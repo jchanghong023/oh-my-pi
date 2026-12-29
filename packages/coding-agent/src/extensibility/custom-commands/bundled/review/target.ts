@@ -67,10 +67,10 @@ export function getReviewTargetIssue(target: ResolvedReviewTarget): string | und
 	return undefined;
 }
 
-/** Checkout root for a review whose cwd differs from the session cwd; `undefined` when they match. */
+/** Diff paths need an explicit root unless the session already runs there. */
 export function reviewRepository(reviewCwd: string, sessionCwd: string): string | undefined {
-	if (path.resolve(reviewCwd) === path.resolve(sessionCwd)) return undefined;
-	return vcs.repo(reviewCwd)?.root() ?? reviewCwd;
+	const root = vcs.repo(reviewCwd)?.root() ?? reviewCwd;
+	return path.relative(sessionCwd, root) ? root : undefined;
 }
 
 /** Read staged + unstaged (or jj working-copy) changes; throws when no repository is available. */

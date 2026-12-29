@@ -471,7 +471,7 @@ export default [
 			await ui.dismissWelcome();
 			await ui.paste("/display compact");
 			await ui.keys("Enter");
-			has(t, await ui.wait("Tern 不支持紧凑模式"), "NATIVE_DETAILED_FIXTURE");
+			has(t, await ui.wait("Tern does not support compact mode"), "NATIVE_DETAILED_FIXTURE");
 			const persisted = await Bun.file(config).text();
 			t.check(
 				/toolActivity["']?\s*:\s*["']?compact/.test(persisted),
@@ -535,7 +535,7 @@ export default [
 			["detailed", "Tool activity: detailed"],
 			["concise", "Tool activity: concise"],
 			["clean", "Display mode: clean"],
-			["compact", "已切换到紧凑模式"],
+			["compact", "Display mode: compact; tool details: /display detailed"],
 		] as const) {
 			t.step(`按 Ctrl+Shift+O 切到 ${mode}`);
 			await ui.keys("ctrl+shift+o");
@@ -554,7 +554,7 @@ export default [
 		const clean = await ui.wait("Display mode: clean");
 		t.check(!TITLE.test(clean), "/display clean 也移除紧凑区", clean);
 		await submit(ui, "/display compact");
-		t.equal(activity(t, await ui.wait("已切换到紧凑模式")), rows);
+		t.equal(activity(t, await ui.wait("Display mode: compact; tool details: /display detailed")), rows);
 		// ConPTY clamps requests narrower than 20 columns. The ≤5-column gate
 		// is outside this real terminal's supported dimensions.
 		await ui.resize(20, 30);
@@ -845,6 +845,29 @@ export default [
 		await ui.wait(tasks[0]!);
 		await ui.keys("escape");
 		lacks(t, await ui.wait(folded), tasks[1]!, tasks.at(-1)!);
+	}),
+
+	test("连续调试仅聚合相同操作，线程和调用栈分别保留摘要", async (t: Context) => {
+		const history = savedSession(t);
+		history.user("Inspect the stopped process");
+		history.tool({ name: "debug", args: { action: "threads", i: "List threads" } });
+		history.tool({ name: "debug", args: { action: "threads", i: "Refresh threads" } });
+		history.tool({ name: "debug", args: { action: "stack_trace", i: "Inspect stack" } });
+		await history.write();
+		const { ui } = await launch(t, { file: history.file, rows: 40 });
+		const rows = activity(t, await ui.wait(/等待输入[\s\S]*Inspect stack/));
+		const debug = rows.filter(row => row.includes("debug"));
+		t.equal(debug.length, 2);
+		t.check(
+			debug.some(row => /debug ×2 .*Refresh threads/.test(row)),
+			"仅聚合两次线程查询",
+			rows,
+		);
+		t.check(
+			debug.some(row => row.includes("Inspect stack") && !row.includes("debug ×")),
+			"调用栈单独显示",
+			rows,
+		);
 	}),
 
 	test("阅读布局隐藏过期思考，F4 逐条浏览聚合工具，返回不改草稿", async t => {

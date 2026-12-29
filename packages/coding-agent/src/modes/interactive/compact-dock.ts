@@ -1546,8 +1546,10 @@ export class CompactDock {
 				const args = facts.args();
 				let operation: string | null | undefined;
 				if (call.name === "edit" || call.name === "apply_patch") operation = commonEditOperation(details);
-				else if (call.name === "lsp" && isRecord(args) && typeof args.action === "string") operation = args.action;
-				else if (call.name === "todo" && isRecord(args) && typeof args.op === "string") operation = args.op;
+				else if (isRecord(args)) {
+					if (typeof args.action === "string") operation = args.action;
+					else if (typeof args.op === "string") operation = args.op;
+				}
 				const unanswered =
 					call.name === "ask" &&
 					isUnansweredAskTimeout(details, result?.content.find(part => part.type === "text")?.text);

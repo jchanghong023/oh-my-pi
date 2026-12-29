@@ -326,21 +326,35 @@ export default [
 			for (const file of [first, second, third, empty]) await fs.writeFile(file, "");
 			await fs.truncate(first, 128 * 1024 * 1024);
 			await fs.truncate(second, 127 * 1024 * 1024);
-			await fs.truncate(third, 2 * 1024 * 1024);
+			await fs.truncate(third, 1024 * 1024 - 2000);
+			const longName = "资料".repeat(110) + ".txt";
 			c.rows(c.red(100, "启动基线"));
 			t.equal((await c.cli("start")).code, 0);
 			c.rows(
 				c.red(101, "first.bin", fileList("first.bin", first)),
 				c.red(102, "second.bin", fileList("second.bin", second)),
 				c.red(103, "third.bin", fileList("third.bin", third)),
-				c.red(104, "有限额时仍有后续正文"),
+				c.red(104, "", fileList(longName)),
+				c.red(105, "", fileList(longName, first)),
+				c.red(106, "", fileList(longName)),
+				c.red(107, "", fileList("empty.bin", empty)),
+				c.red(108, "有限额时仍有后续正文"),
 			);
 			await t.wait(async () => (await c.events("upload")).length >= 1, "含两份大型合成附件的首批完成封包", 22_000);
 			const [firstUpload] = await c.events("upload");
 			const zip = await unpack(firstUpload);
-			t.equal(zip.names, ["files/101_first.bin", "files/102_second.bin", zip.md]);
+			t.equal(zip.names, ["files/101_first.bin", "files/102_second.bin", "files/107_empty.bin", zip.md]);
 			t.check(
-				zip.transcript.includes("已跳过（third.bin）") && zip.transcript.includes("有限额时仍有后续正文"),
+				zip.bytes.byteLength <= 256 * 1024 * 1024 &&
+					[...zip.archive.indexEntries()].reduce((sum, entry) => sum + entry.size, 0) <= 256 * 1024 * 1024,
+				"上传文件和解压后的全部内容均在收件限额内",
+				zip.names,
+			);
+			t.check(
+				zip.transcript.includes("已跳过（third.bin）") &&
+					zip.transcript.includes(`未取到本地文件（${longName}）`) &&
+					zip.transcript.includes(`已跳过（${longName}）`) &&
+					zip.transcript.includes("有限额时仍有后续正文"),
 				"超过包预算的单项被记录，后续正文保留",
 				zip.transcript,
 			);
