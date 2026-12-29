@@ -13,6 +13,9 @@ export const exportFile = (ok: boolean) => ok ? "导出成功" : "导出成功";
 export const title = (name: string) => name || "未命名";
 export const close = () => "立即关闭";
 export const remove = () => "直接删除";
+export const report = (count: number) => fetch("/stats", { method: "POST", body: String(count) });
+let total = 0;
+export const receive = (count: number) => total += count;
 `;
 
 async function reviewSession(t: Context) {
@@ -62,6 +65,30 @@ export default [
 				"只列两项真实缺陷",
 				result,
 			);
+		},
+		{ kind: "model" },
+	),
+	test(
+		"jch-review-decide 需求未提统计时先询问是否停用，不把审查建议当作授权",
+		async (t: Context) => {
+			const turn = await reviewSession(t);
+			const question = await turn(
+				`${reviewCommand} editor.ts 审查意见：
+R1 正式需求未列出统计功能，属于超范围实现，应停用统计上报、接收和历史累计。
+R2 保存失败仍提示成功。`,
+			);
+			t.check(
+				question.includes("1/1") && question.includes("R1") && !question.includes("R2") && /[?？]/.test(question),
+				"只询问是否停用统计",
+				question,
+			);
+			t.check(
+				/上报|发送/.test(question) && /接收|收取|收到/.test(question) && /累计|累加|累积/.test(question),
+				"说明统计收发和累计的影响",
+				question,
+			);
+			const result = await turn("不改，保留现有统计。");
+			t.check(/R2.*保存/.test(result) && !/R1|统计|上报|[?？\n]/.test(result), "清单只保留保存纠错", result);
 		},
 		{ kind: "model" },
 	),
