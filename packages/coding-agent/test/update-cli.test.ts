@@ -1039,6 +1039,14 @@ describe("update-cli binary download and patches", () => {
 	});
 });
 
+const noRunningProcesses: updateCli.ForceTerminateSteps = {
+	list: async () => [],
+	confirm: async () => false,
+	terminate: async () => {
+		throw new Error("Unexpected process termination");
+	},
+};
+
 describe("update-cli binary replacement", () => {
 	/** Stages `new binary` as the temp beside `targetPath` (written with `old` unless undefined) and swaps it in. */
 	async function swap(
@@ -1058,17 +1066,7 @@ describe("update-cli binary replacement", () => {
 			backupPath,
 			expectedVersion: "15.1.8",
 			verifyInstalledVersion: async () => verification,
-			forceTerminate:
-				forceTerminate === null
-					? undefined
-					: {
-							list: async () => [],
-							confirm: async () => false,
-							terminate: async () => {
-								throw new Error("Unexpected process termination");
-							},
-							...forceTerminate,
-						},
+			forceTerminate: forceTerminate === null ? undefined : { ...noRunningProcesses, ...forceTerminate },
 		});
 		return { tempPath, backupPath, result };
 	}
@@ -1138,9 +1136,11 @@ describe("update-cli binary replacement", () => {
 		],
 	])("%s", async (_, old, ok, outcome, finalContent) => {
 		const targetPath = path.join(await makeTempDir(), "omp");
-		const { tempPath, backupPath, result } = await swap(targetPath, old, ok);
-
-		expect(await result.then(r => String(r.ok), String)).toMatch(outcome);
+		const { tempPath, backupPath } = await withUpdateTty(false, false, async () => {
+			const attempt = await swap(targetPath, old, ok);
+			expect(await attempt.result.then(r => String(r.ok), String)).toMatch(outcome);
+			return attempt;
+		});
 		expect(await Bun.file(targetPath).text()).toBe(finalContent);
 		expect(await Bun.file(tempPath).exists()).toBe(false);
 		expect(await Bun.file(backupPath).exists()).toBe(false);
@@ -1742,11 +1742,13 @@ describe("update-cli binary replacement", () => {
 
 		// Simulate no running processes without depending on the host's /proc.
 		spyOn(nodeFs.promises, "readdir").mockResolvedValueOnce([]);
-		await withPlatform("linux", async () => {
-			failTargetRenames(targetPath, 1);
-			const { result } = await swap(targetPath, "old", true, "", { confirm, terminate });
-			await expect(result).rejects.toThrow(/EPERM/);
-		});
+		await withPlatform("linux", () =>
+			withUpdateTty(false, false, async () => {
+				failTargetRenames(targetPath, 1);
+				const { result } = await swap(targetPath, "old", true, "", { confirm, terminate });
+				await expect(result).rejects.toThrow(/EPERM/);
+			}),
+		);
 
 		expect(confirm).not.toHaveBeenCalled();
 		expect(terminate).not.toHaveBeenCalled();
@@ -1837,11 +1839,13 @@ describe("update-cli script-shim takeover", () => {
 	});
 
 	it.each([false, true])("restores the original shims on a wrong version (ps1 locked: %p)", async lockPs1 => {
-		const { dir, result } = await takeOver("17.2.12", lockPs1);
-
-		await expect(result).rejects.toThrow(
-			/still reports 17\.2\.12 \(expected 18\.0\.0\); restored previous omp launcher/,
-		);
+		const dir = await withUpdateTty(false, false, async () => {
+			const { dir, result } = await takeOver("17.2.12", lockPs1);
+			await expect(result).rejects.toThrow(
+				/still reports 17\.2\.12 \(expected 18\.0\.0\); restored previous omp launcher/,
+			);
+			return dir;
+		});
 		expect(await Bun.file(path.join(dir, "omp.exe")).exists()).toBe(false);
 		for (const name in shims) expect(await Bun.file(path.join(dir, name)).text()).toBe(shims[name]);
 		expect(await residue(dir)).toEqual([]);
@@ -2096,7 +2100,11 @@ describe("update-cli concurrent binary updates", () => {
 	const fastFetch = serveDownload(build, payload);
 	const verify = async () => ({ ok: true, actual: version });
 	const update = (targetPath: string, fetchImpl: Fetch, verifyInstalledVersion: typeof verify) =>
-		updateCli.updateViaBinaryAt(targetPath, build, { fetchImpl, verifyInstalledVersion });
+		updateCli.updateViaBinaryAt(targetPath, build, {
+			fetchImpl,
+			verifyInstalledVersion,
+			forceTerminate: noRunningProcesses,
+		});
 
 	async function prepare(): Promise<{ dir: string; targetPath: string }> {
 		const dir = await makeTempDir();
@@ -2141,12 +2149,14 @@ describe("update-cli concurrent binary updates", () => {
 			return { ok: false, actual: "0.0.0", path: targetPath };
 		};
 
-		const runA = update(targetPath, fastFetch, failingVerify);
-		await enteredVerify.promise;
-		const runB = update(targetPath, fastFetch, verify);
-		releaseVerify.resolve();
-		await expect(runA).rejects.toThrow(/still reports 0\.0\.0 \(expected 999\.0\.0\)/);
-		await runB;
+		await withUpdateTty(false, false, async () => {
+			const runA = update(targetPath, fastFetch, failingVerify);
+			await enteredVerify.promise;
+			const runB = update(targetPath, fastFetch, verify);
+			releaseVerify.resolve();
+			await expect(runA).rejects.toThrow(/still reports 0\.0\.0 \(expected 999\.0\.0\)/);
+			await runB;
+		});
 
 		expect(await Bun.file(targetPath).bytes()).toEqual(new Uint8Array(payload));
 		expect(await residue(dir)).toEqual([]);

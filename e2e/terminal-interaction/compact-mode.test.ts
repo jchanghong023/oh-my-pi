@@ -39,7 +39,7 @@ function cardCount(screen: string, label: "Edit" | "Write", filename: string): n
 
 interface SavedSession {
 	file: string;
-	assistant(content: Block[]): string;
+	assistant(content: Block[], errorMessage?: string): string;
 	user(text: string): string;
 	answer(text: string): string;
 	branch(id: string): void;
@@ -74,7 +74,7 @@ function savedSession(t: Context, filename = "compact-history.jsonl"): SavedSess
 		time += 1000;
 		return append({ type: "message", message: { timestamp: time, ...fields } });
 	};
-	const assistant = (content: Block[]) =>
+	const assistant = (content: Block[], errorMessage?: string) =>
 		message({
 			role: "assistant",
 			content,
@@ -89,7 +89,8 @@ function savedSession(t: Context, filename = "compact-history.jsonl"): SavedSess
 				totalTokens: 15,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			},
-			stopReason: content.some(block => block.type === "toolCall") ? "toolUse" : "stop",
+			stopReason: errorMessage ? "error" : content.some(block => block.type === "toolCall") ? "toolUse" : "stop",
+			errorMessage,
 		});
 	const result = (id: string, name: string, details: Record<string, unknown> = {}, text = "", isError = false) =>
 		message({
@@ -1110,6 +1111,28 @@ export default [
 		t.equal(cardCount(expanded, "Edit", "current-batch.txt"), 1);
 		t.equal(cardCount(expanded, "Edit", "early-batch.txt"), 0);
 		lacks(t, expanded, "Stale diff that completed last", " · 1/2 · ");
+	}),
+
+	test("恢复失败轮次：OMP 显示失败，结构化 Bash 统计不替代命令摘要", async (t: Context) => {
+		const history = savedSession(t);
+		history.user("Inspect the project");
+		history.tool(
+			{ name: "bash", args: { command: "read project.txt" } },
+			{
+				exitCode: 0,
+				toolCommands: [{ tool: "read", mode: "execute", exitCode: 0, inner: { path: "project.txt" } }],
+			},
+		);
+		history.assistant([], "Fixture provider unavailable");
+		await history.write();
+		const { ui } = await launch(t, { file: history.file });
+		await ui.wait(/omp\s+失败：Fixture provider unavailable/);
+		const rows = activity(t, await ui.wait(/bash\s+read project\.txt/));
+		t.check(
+			rows.some(row => /bash\s+read project\.txt/.test(row)),
+			"无意图时保留命令摘要",
+			rows,
+		);
 	}),
 
 	test("结构化 Bash 文件报告回放：部分失败不生成成功卡，命令文字不能产生差异", async (t: Context) => {

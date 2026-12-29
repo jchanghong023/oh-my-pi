@@ -15,6 +15,7 @@ import { isLocalAgentSession } from "../../session/agent-session-handle";
 import type { AsyncJobSnapshot, AsyncJobSnapshotItem } from "../../session/agent-session-types";
 import {
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
+	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isUserAuthoredMessage,
 	TAN_RESULT_MESSAGE_TYPE,
 } from "../../session/messages";
@@ -173,7 +174,11 @@ function toolRow(
 	const suffix = (file?.countSuffix ?? "") + (intent && intent !== target ? ` · ${intent}` : "");
 	const work =
 		name === "bash" && status === "done" && meta && asyncState !== "running" ? compactBashWork(cwd, meta) : undefined;
-	const targetText = source ? source + (destination ? ` → ${destination}` : "") + suffix : work ? work + suffix : gist;
+	const targetText = source
+		? source + (destination ? ` → ${destination}` : "") + suffix
+		: work
+			? `${gist} · ${work}`
+			: gist;
 	const text = unanswered
 		? "超时，未作答"
 		: autoSubmitted
@@ -288,8 +293,7 @@ function pageFor(key: string, current: number, last: number): number | undefined
 	}
 }
 
-function outcomeOf(messages: readonly AgentMessage[]): string | undefined {
-	const last = messages.findLast((message): message is AssistantMessage => message.role === "assistant");
+function outcomeOf(last: AssistantMessage | undefined): string | undefined {
 	if (!last) return undefined;
 	if (last.stopReason === "error") return `失败：${cleanLine(last.errorMessage ?? "未知错误")}`;
 	if (last.stopReason === "aborted") return "已中断";
@@ -658,9 +662,15 @@ export class CompactDock {
 		const last = end >= start ? messages[end] : undefined;
 		const runActive = this.#viewRunActive();
 		if (this.#outcome === undefined && !runActive) {
-			const modelLast = state.messages[turnTail(state.messages)];
-			if (modelLast?.role === "assistant") this.#outcome = outcomeOf([modelLast]);
-			else if (this.ctx.viewSession.hasAbortedToolCallTail) this.#outcome = "已中断";
+			// Model history drops failed and aborted turns. Their transcript may end in paired tool results.
+			for (let i = end; i >= start; i--) {
+				const message = messages[i];
+				if (message?.role === "toolResult") continue;
+				if (message?.role === "custom" && message.customType === INTERRUPTED_THINKING_MESSAGE_TYPE) continue;
+				if (message?.role === "assistant") this.#outcome = outcomeOf(message);
+				break;
+			}
+			if (!this.#outcome && this.ctx.viewSession.hasAbortedToolCallTail) this.#outcome = "已中断";
 		}
 		this.#reading.set(!this.#outcome && readingAnswer(state.streamMessage ?? last));
 		this.#completed =
@@ -845,7 +855,8 @@ export class CompactDock {
 				if (event.stoppedWaiting) this.#outcome = "已中断";
 				else if (this.#outcome !== "已取消重试") {
 					this.#outcome =
-						outcomeOf(event.messages) ?? (this.ctx.viewSession.hasAbortedToolCallTail ? "已中断" : this.#outcome);
+						outcomeOf(event.messages.findLast(message => message.role === "assistant")) ??
+						(this.ctx.viewSession.hasAbortedToolCallTail ? "已中断" : this.#outcome);
 				}
 				this.#calls.clear();
 				this.#stage = null;

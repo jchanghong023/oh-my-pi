@@ -36,6 +36,8 @@ export interface ProviderDetailsContext {
 	credentialSource?: string;
 	preferWebsockets?: boolean;
 	maxContext?: number;
+	/** When the trace belongs to another model, don't supplement it with the selected model's state. */
+	otherRequestModel?: string;
 	lastTransport?: "http" | "sse" | "websocket";
 	webSocketRequest?: WebSocketRequestInfo;
 	requestBody?: ProviderResponseMetadata["requestBody"];
@@ -65,22 +67,25 @@ export function getProviderDetails(context: ProviderDetailsContext): ProviderDet
 	if (context.model.api === "openai-codex-responses") {
 		const model = context.model as Model<"openai-codex-responses">;
 		const codexDetails = getOpenAICodexTransportDetails(model, context);
-		if (codexDetails.lastTransport) transport = formatCodexTransport(codexDetails);
-		if (transport === "websocket" || (transport === "none" && codexDetails.websocketConnected)) {
-			compression = codexDetails.websocketCompression ?? "unknown";
-		}
 		fields.push({ label: "WebSocket", value: formatCodexWebSocket(codexDetails) });
 		fields.push({ label: "Reuse", value: formatCodexReuse(codexDetails, context.sessionId) });
-		const request = getOpenAICodexWebSocketDebugStats(model, context)?.lastTurn?.request;
-		if (request?.transport === "websocket") {
-			webSocketRequest ??= request.webSocketRequest;
-			codexIncremental = request.previousResponseIdPresent;
-		} else if (request?.compression !== undefined) {
-			const c = request.compression;
-			compression = c ? `${c.encoding}-${c.level}` : "uncompressed";
-			if (c) bodySize = `${(c.originalBytes / 1024).toFixed(1)} → ${(c.compressedBytes / 1024).toFixed(1)} KiB`;
+		if (!context.otherRequestModel) {
+			if (codexDetails.lastTransport) transport = formatCodexTransport(codexDetails);
+			if (transport === "websocket" || (transport === "none" && codexDetails.websocketConnected)) {
+				compression = codexDetails.websocketCompression ?? "unknown";
+			}
+			const request = getOpenAICodexWebSocketDebugStats(model, context)?.lastTurn?.request;
+			if (request?.transport === "websocket") {
+				webSocketRequest ??= request.webSocketRequest;
+				codexIncremental = request.previousResponseIdPresent;
+			} else if (request?.compression !== undefined) {
+				const c = request.compression;
+				compression = c ? `${c.encoding}-${c.level}` : "uncompressed";
+				if (c) bodySize = `${(c.originalBytes / 1024).toFixed(1)} → ${(c.compressedBytes / 1024).toFixed(1)} KiB`;
+			}
 		}
 	}
+	if (context.otherRequestModel) fields.push({ label: "Last request model", value: context.otherRequestModel });
 	if (webSocketRequest) {
 		transport = "websocket";
 		compression = webSocketRequest.compression;

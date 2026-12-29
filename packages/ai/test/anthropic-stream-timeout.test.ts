@@ -123,7 +123,44 @@ describe("anthropic first-event timeout retries", () => {
 		expect(result.responseId).toBe("msg_text_success");
 	});
 
-	it("does not arm the first-event watchdog before the stream connects", async () => {
+	it.each(["timeout", "cancel"])(
+		"shares the first-event deadline across delayed headers and pings: %s",
+		async mode => {
+			vi.useFakeTimers();
+			const controller = new AbortController();
+			let started = false;
+			const { client, calls } = fakeClient((attempt, { options }) =>
+				attempt === 1
+					? mockRequest([{ type: "ping" }], {
+							signal: options?.signal,
+							connectDelayMs: 40_000,
+							hang: true,
+							onStart: () => {
+								started = true;
+							},
+						})
+					: textEvents("recovered"),
+			);
+			const providerRetryWait = retryWait();
+			const pending = streamAnthropic(model, context, {
+				client,
+				providerRetryWait,
+				signal: controller.signal,
+			}).result();
+			await drainMicrotasksUntil(() => calls.length === 1, "Request did not start");
+			vi.advanceTimersByTime(40_000);
+			await drainMicrotasksUntil(() => started, "Delayed stream did not start");
+			vi.advanceTimersByTime(19_999);
+			expect(calls[0].options?.signal?.aborted).toBe(false);
+			if (mode === "cancel") controller.abort();
+			vi.advanceTimersByTime(1);
+			const result = await settleWithinMicrotasks(pending, "First event received a fresh budget after headers");
+			expect(result.stopReason).toBe(mode === "cancel" ? "aborted" : "stop");
+			expect(providerRetryWait).toHaveBeenCalledTimes(mode === "cancel" ? 0 : 1);
+		},
+	);
+
+	it("accepts a first event within the remaining budget after connection", async () => {
 		const { client, calls } = fakeClient((_attempt, { options }) =>
 			mockRequest(textEvents("delayed connect"), { signal: options?.signal, connectDelayMs: 2 }),
 		);

@@ -695,13 +695,16 @@ export class CommandController {
 		} else {
 			const authMode = resolveProviderAuthMode(session.modelRegistry.authStorage, model.provider);
 			const credentialSource = session.modelRegistry.authStorage.keys.describe(model.provider, stats.sessionId);
-			const last = session.requests.last;
-			const trace = last?.provider === model.provider && last.model === model.id ? last : undefined;
+			const trace = session.requests.last;
 			const response = trace?.response;
 			const providerDetails = getProviderDetails({
 				model,
 				sessionId: session.sessionId,
 				maxContext: session.settings.maxContext,
+				otherRequestModel:
+					trace && (trace.provider !== model.provider || trace.model !== model.id)
+						? replaceTabs(sanitizeText(`${trace.provider}/${trace.model}`))
+						: undefined,
 				requestBody: response?.requestBody,
 				webSocketRequest: trace?.webSocketRequest,
 				lastTransport:

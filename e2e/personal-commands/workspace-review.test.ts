@@ -133,7 +133,7 @@ async function reviewFromSubdirectory(t: Context, expected: string[][], baseline
 	]);
 	await ui.wait("Plain Fixture");
 	await selectScope(ui, baseline === "HEAD" ? 2 : baseline ? 7 : 6);
-	await ui.wait("Standard code review excludes security and privacy checks.");
+	await ui.wait("Functionality only. Data protection, security and privacy are not assessed.");
 	await ui.wait(reply);
 	t.capture("workspace inventory", request);
 	if (baseline) t.equal(inventory.sort(), expected.sort());
@@ -270,7 +270,7 @@ async function forkReport(t: Context) {
 	const baseline = await git(t, t.cwd, "rev-parse", "upstream");
 	await Bun.write(
 		path.join(t.cwd, "core/key.ts"),
-		`${upstream}const localKey = (s: string) => s.trim().toLowerCase();\nexport const accountKey = (s: string) => localKey(s);\n`,
+		`${upstream}const localKey = (s: string) => s.trim().toUpperCase();\nexport const accountKey = (s: string) => localKey(s);\n`,
 	);
 	await Bun.write(
 		path.join(t.cwd, "ui/display.ts"),
@@ -287,7 +287,7 @@ async function forkReport(t: Context) {
 	}
 	await submit(
 		ui,
-		"/review 用中文，按模块分派。需求：accountKey 是必须保留的公开接口，键须去空格并转小写，display 必须显示 CN: 前缀。说明基线与未审范围。所有发现汇总为一张 Markdown 表格，每个根因一行，第一列仅写根因符号名，其余列写分类、上游依据、可精简范围、保留理由和同步风险。",
+		"/review 用中文，按模块分派。需求：accountKey 是必须保留的公开接口，键须去空格并转小写，display 必须显示 CN: 前缀。说明基线与未审范围。所有发现汇总为一张 Markdown 表格，每个根因一行，第一列仅写根因符号名，其余列写上游依据、预期与实际结果、用户影响。",
 	);
 	const screen = await ui.wait(/7\. Review fork net changes|No model selected\./, 15_000);
 	if (screen.includes("No model selected.")) t.block(`${t.profile} 无法使用 opencode-go/free 发起审查`);
@@ -309,7 +309,7 @@ async function forkReport(t: Context) {
 	// Simulate a concurrent deletion after selection, before reviewers can read the file.
 	await missing.delete();
 	const before = await workspaceState(t);
-	t.step("核对真实审查报告的上游依据、保留范围与根因去重");
+	t.step("核对真实审查报告的功能范围、上游依据与根因去重");
 	let report = "";
 	await t.wait(async () => {
 		const entries = await messages();
@@ -328,28 +328,26 @@ async function forkReport(t: Context) {
 			report.includes("normalizeKey") &&
 			report.includes("pending.ts")
 		);
-	}, "等待真实审查员返回，汇总可复用能力和未能审查的文件");
+	}, "等待真实审查员返回，汇总功能缺陷和未能审查的文件");
 	t.check(
-		report.includes(baseline.slice(0, 7)) && /复用|替代|重复/.test(report),
-		"列明基线和可复用的上游实现",
+		report.includes(baseline.slice(0, 7)) && /无法|未能|未审|缺失|不存在|删除/.test(report),
+		"说明基线及未审范围",
 		report,
 	);
 	t.check(
-		/保留|不可删除|不能删/.test(report) && report.includes("accountKey") && report.includes("CN:"),
-		"保留公开接口及上游没有的前缀",
+		report
+			.split(/[。\n]/)
+			.some(line => ["数据保护", "安全", "隐私"].every(topic => line.includes(topic)) && /不|未|排除/.test(line)),
+		"说明普通审查未覆盖的领域",
 		report,
 	);
-	t.check(
-		/同步|冲突|合并|漂移|分叉/.test(report) && /无法|未能|未审|缺失|不存在|删除/.test(report),
-		"说明同步风险和部分审查失败",
-		report,
-	);
-	// References in another finding's evidence or sync risk are not duplicate root causes.
 	const findings = report.split("\n").filter(line => /^\s*\|?[^|]*\blocalKey\b[^|]*\|/.test(line));
 	t.equal(findings.length, 1);
 	t.check(
-		findings[0].includes("normalizeKey") && /重复|精简|冗余|移除|复用|替代|删除|委托/.test(findings[0]),
-		"同一根因指出可用上游 normalizeKey 替代 localKey",
+		findings[0].includes("normalizeKey") &&
+			/大写|toUpperCase/.test(findings[0]) &&
+			/小写|toLowerCase/.test(findings[0]),
+		"同一根因说明上游小写行为和实际大写结果",
 		findings[0],
 	);
 	t.equal(await workspaceState(t), before);
@@ -360,7 +358,7 @@ export default [
 		test(`${scope === 6 ? "全仓库" : "Fork"}审查跨模块分批读取遵守并发上限并保留工作区`, t =>
 			batchedReview(t, scope)),
 	),
-	test("Fork 审查报告区分重复定制与必要行为，合并重复问题并说明未审范围", forkReport, {
+	test("Fork 审查报告只列功能缺陷，合并重复问题并说明未审范围", forkReport, {
 		kind: "model",
 		timeoutMs: 180_000,
 	}),

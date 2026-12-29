@@ -13,6 +13,7 @@ import { parseMrUrl } from "../../../../internal-urls/mr-protocol";
 import { parseInternalUrl } from "../../../../internal-urls/parse";
 import reviewCustomRequestTemplate from "../../../../prompts/review-custom-request.md" with { type: "text" };
 import reviewHeadlessRequestTemplate from "../../../../prompts/review-headless-request.md" with { type: "text" };
+import reviewScope from "../../../../prompts/review-scope.md" with { type: "text" };
 import * as gh from "../../../../tools/gh";
 import { ghApiHostArgs, GITHUB_REPO_SEGMENT_PATTERN, parseRepoRef } from "../../../../tools/gh-common";
 import * as glab from "../../../../tools/glab-mr";
@@ -631,9 +632,9 @@ export async function selectReviewChoice(
 }
 
 function dispatchReview(ctx: HookCommandContext, request: string): string {
-	const coverage = "Standard code review excludes security and privacy checks.";
+	const coverage = "Functionality only. Data protection, security and privacy are not assessed.";
 	if (ctx.hasUI) ctx.ui.notify(coverage, "info");
-	return `${request}\n\n${coverage} MUST state this limitation in the final report, even when no defects are found.`;
+	return prompt.render(reviewScope, { request, coverage });
 }
 
 function reviewTargetPrompt(

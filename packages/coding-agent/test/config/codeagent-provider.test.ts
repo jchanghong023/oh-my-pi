@@ -2,7 +2,7 @@ import { expect, mock, test } from "bun:test";
 import { AuthStorage, Effort, type Context, type FetchImpl, streamSimple } from "@oh-my-pi/pi-ai";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { isCompanyOffline, TempDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 
@@ -108,14 +108,14 @@ test("configured CodeAgent discovery sends the employee ID only to the company g
 			const registry = new ModelRegistry(auth, file, {
 				settings: Settings.isolated(),
 				fetch: async (input, init) => {
-					expect(init).toMatchObject({ redirect: "error", proxy: false });
 					requests.push([String(input), new Headers(init?.headers).get("authorization")]);
+					expect(init).toMatchObject({ redirect: "error", proxy: false });
 					return Response.json({ data: [{ id: "extra" }] });
 				},
 			});
 			await registry.refreshProvider(PROVIDER, "online");
 		}
-		expect(requests).toEqual([[`${baseUrl}/models`, `Bearer ${ACCOUNT}`]]);
+		expect(requests).toEqual(isCompanyOffline() ? [] : [[`${baseUrl}/models`, `Bearer ${ACCOUNT}`]]);
 	} finally {
 		auth.close();
 	}

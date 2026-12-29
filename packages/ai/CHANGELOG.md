@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- Anthropic 直连收到响应头后不再重新计算首响应等待时间，只有保活消息时也按原期限超时。
 - Windows 系统代理不再接管以尾点或 IPv4 映射地址表示的本机请求。
 - Ascend 登录密钥按原文使用，不执行命令或展开环境变量，也不发给同名自定义网关。
 - 使用 `--max-context` 时，OpenAI Responses 在临时断线或增量失效后会重新尝试 WebSocket 增量发送，不再一直沿用 HTTP。

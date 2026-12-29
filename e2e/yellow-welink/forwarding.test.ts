@@ -1,16 +1,8 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { openArchive } from "@oh-my-pi/pi-utils/ar";
-import { windowsSystemProgram } from "@oh-my-pi/pi-utils/windows-system-program";
 import { type Context, test } from "../helpers/suite";
-import { type BoundaryEvent, client as createClient, fileList } from "./client";
-
-async function client(t: Context, instance?: string) {
-	const fixture = await createClient(t, instance);
-	// The startup probe needs a valid Windows image; uploads still go through the mock.
-	await fs.copyFile(windowsSystemProgram("where.exe"), fixture.upload);
-	return fixture;
-}
+import { type BoundaryEvent, fileList, forwardingClient as client } from "./client";
 
 async function unpack(upload: BoundaryEvent) {
 	if (!upload.copy) throw new Error("模拟上传进程没有保存传入的 ZIP");

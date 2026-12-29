@@ -24,6 +24,8 @@ import { textContent } from "./transcript/transcript-entry";
 
 type Summarize = (messages: Message[]) => Promise<string | undefined>;
 
+const MIN_CLIP_BYTES = 256;
+
 /** A full replay can elide large inputs to completed calls, never the evidence that they ran. */
 async function reduceCompletedInputs(
 	messages: Message[],
@@ -152,13 +154,24 @@ async function reduceRequest(
 	}[] = [];
 	let largestIndex = 0;
 	for (const role of ["toolResult", "user"] as const) {
-		if (role === "user" && !incremental && candidates.length) break;
+		if (role === "user" && !incremental) {
+			if (candidates.length) break;
+			// A short answer can depend on adjacent options even without a question mark.
+			const discard = (message: Message, i: number) => {
+				const next = messages[i + 1];
+				if (i >= decision || message.role !== "assistant" || !expendableReply(message, next)) return false;
+				return (
+					next?.role !== "user" ||
+					Buffer.byteLength(textContent(message.content)) >= MIN_CLIP_BYTES ||
+					Buffer.byteLength(textContent(next.content)) >= MIN_CLIP_BYTES
+				);
+			};
+			if (messages.some(discard)) return { ...context, messages: messages.filter((m, i) => !discard(m, i)) };
+		}
 		for (const [index, message] of messages.entries()) {
 			if (message.role !== role || (preserveLastUser && index === lastUser)) continue;
 			if (!incremental && index === decision) {
 				if (candidates.length) break;
-				const kept = messages.filter((m, i) => i >= decision || !expendableReply(m));
-				if (kept.length < messages.length) return { ...context, messages: kept };
 				const reduced = await summarizeExchanges(messages, lastUser + 1, summarize);
 				if (
 					reduced &&
@@ -168,7 +181,7 @@ async function reduceRequest(
 			}
 			const text = textContent(message.content, "\n");
 			const size = Buffer.byteLength(text);
-			if (size < 256) continue;
+			if (size < MIN_CLIP_BYTES) continue;
 			const largest = candidates[largestIndex];
 			if (!largest || (largest.message.role === role && size > largest.size)) largestIndex = candidates.length;
 			candidates.push({ index, message, text, size });

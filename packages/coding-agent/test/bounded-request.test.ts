@@ -332,8 +332,8 @@ describe("bounded conversation transport", () => {
 			await using kit = new LeanSessionKit();
 			using socket = wsSession("decision-budget");
 			const { turn, fetch } = await httpReplay(kit, socket, "handoff", { maxContext: 100_000, stateful: true });
-			const goal = "Inventory public routes.";
-			const question = "Keep route A or B?";
+			const goal = `Inventory public routes. ${"Keep private routes out. ".repeat(30)}`;
+			const question = mode === "main" ? `请选择：A 本地，${"详细说明。".repeat(24)}B 远端` : "Keep route A or B?";
 			const focus = "Summarize this for handoff, focusing on health routes.";
 			const log = " observed network evidence".repeat(5_000);
 			const context: Context = {

@@ -448,6 +448,13 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 			expect(runs(otherCounter)).toBe("");
 
 			await registry.refresh("online", { refreshCommandCredentials: true });
+			if (isCompanyOffline()) {
+				expect(requests).toEqual([]);
+				expect(runs(counter)).toBe("");
+				expect(runs(otherCounter)).toBe("");
+				expect(registry.find("gpu-box", "custom-model")?.providerType).toBeUndefined();
+				return;
+			}
 			const credential = field === "apiKey" ? "Bearer probe-key" : "probe-key";
 			expect(requests.sort()).toEqual([
 				["https://gpu.invalid/v1/models", credential],
@@ -484,12 +491,13 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 		expect(probes).toEqual([]);
 		expect(registry.find("gpu-box", "custom-model")?.providerType).toBeUndefined();
 		await registry.refresh("online", explicit);
-		expect(registry.find("gpu-box", "custom-model")?.providerType).toBe("vllm");
+		const offline = isCompanyOffline();
+		expect(registry.find("gpu-box", "custom-model")?.providerType).toBe(offline ? undefined : "vllm");
 
 		const reopened = registryWith({ "gpu-box": { ...provider, baseUrl } }, fetch);
-		expect(reopened.find("gpu-box", "custom-model")?.providerType).toBe("vllm");
+		expect(reopened.find("gpu-box", "custom-model")?.providerType).toBe(offline ? undefined : "vllm");
 		await reopened.refresh("online", explicit);
-		expect(probes).toEqual([[`${baseUrl}/models`, "Bearer probe-key"]]);
+		expect(probes).toEqual(offline ? [] : [[`${baseUrl}/models`, "Bearer probe-key"]]);
 	});
 
 	test("explicit global refresh keeps command credentials on one unambiguous origin", async () => {
@@ -563,17 +571,21 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 			const force = { refreshCommandCredentials: true };
 			await registry.refresh("online", force);
 			expect(registry.find("cross-box", "custom-model")?.providerType).toBeUndefined();
-			expect(registry.find("same-box", "custom-model")?.providerType).toBe("vllm");
-			expect(received.sort()).toEqual([
-				"/cross/v1/models:tenant-key",
-				"/local-models:tenant-key",
-				"/same/v1/models:tenant-key",
-			]);
-			expect(runs(counter)).toBe("1");
+			const offline = isCompanyOffline();
+			expect(registry.find("same-box", "custom-model")?.providerType).toBe(offline ? undefined : "vllm");
+			expect(received.sort()).toEqual(
+				offline ? [] : ["/cross/v1/models:tenant-key", "/local-models:tenant-key", "/same/v1/models:tenant-key"],
+			);
+			expect(runs(counter)).toBe(offline ? "" : "1");
 
 			registry.registerProvider("moved-box", { ...replacement, apiKey: "new-gateway-key" }, "ext");
 			await registry.refresh("online", force);
-			expect(received).toContain("/moved/v1/models:Bearer new-gateway-key");
+			if (offline) {
+				expect(received).toEqual([]);
+				expect(runs(counter)).toBe("");
+			} else {
+				expect(received).toContain("/moved/v1/models:Bearer new-gateway-key");
+			}
 			expect(received.some(request => request.startsWith("secondary:"))).toBe(false);
 		} finally {
 			await Promise.all([primary.stop(true), secondary.stop(true)]);

@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type Context, test } from "../helpers/suite";
 import { terminal } from "../helpers/terminal";
-import { client, fileList, yellowGroup } from "../yellow-welink/client";
+import { client, fileList, forwardingClient, yellowGroup } from "../yellow-welink/client";
 import { mobileInstruction, model, textOf } from "./model";
 
 interface Editor {
@@ -133,7 +133,7 @@ export default [
 	test(
 		"redomp 后台与黄区聊天互不抢锁；第二个 TUI 被拒绝、关闭持有者后可以连接",
 		async (t: Context) => {
-			const c = await client(t);
+			const c = await forwardingClient(t);
 			const m = await model(t, c.env);
 			c.rows(c.red(98, "转发基线"), c.yellow(99, "聊天基线"));
 			const start = await c.cli("start");

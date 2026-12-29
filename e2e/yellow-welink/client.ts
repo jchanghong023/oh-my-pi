@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Database } from "bun:sqlite";
 import { isFileLockHeld } from "@oh-my-pi/pi-utils/file-lock";
+import { windowsSystemProgram } from "@oh-my-pi/pi-utils/windows-system-program";
 import type { Context } from "../helpers/suite";
 
 export const yellowGroup = "0002258844221169783544";
@@ -30,6 +31,13 @@ export interface HistoryRow {
 }
 export function fileList(name: string, file?: string, md5?: string) {
 	return Buffer.from(JSON.stringify([{ file_name: name, file_path: file, file_md5: md5 }])).toString("base64");
+}
+
+export async function forwardingClient(t: Context, instance?: string) {
+	const fixture = await client(t, instance);
+	// The startup probe needs a valid Windows image; uploads still go through the mock.
+	await fs.copyFile(windowsSystemProgram("where.exe"), fixture.upload);
+	return fixture;
 }
 
 export async function client(t: Context, instance = "owner") {

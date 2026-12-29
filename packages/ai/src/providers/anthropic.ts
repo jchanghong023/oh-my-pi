@@ -2370,7 +2370,10 @@ const streamAnthropicOnce = (
 
 				try {
 					let requestTimeout: NodeJS.Timeout | undefined;
+					let firstEventDeadlineMs: number | undefined;
 					if (firstEventTimeoutMs !== undefined && firstEventTimeoutMs > 0) {
+						// Direct Anthropic attempts share one budget across headers and the first non-ping event.
+						if (!transport) firstEventDeadlineMs = Date.now() + firstEventTimeoutMs;
 						requestTimeout = setTimeout(
 							() => activeAbortTracker.abortLocally(firstEventTimeoutAbortError),
 							firstEventTimeoutMs,
@@ -2456,7 +2459,10 @@ const streamAnthropicOnce = (
 							: undefined;
 					const timedAnthropicStream = iterateWithIdleTimeout(streamResponse.events, {
 						idleTimeoutMs,
-						firstItemTimeoutMs: firstEventTimeoutMs,
+						firstItemTimeoutMs:
+							firstEventDeadlineMs === undefined
+								? firstEventTimeoutMs
+								: Math.max(1, firstEventDeadlineMs - Date.now()),
 						errorMessage: idleTimeoutAbortError.message,
 						firstItemErrorMessage: firstEventTimeoutAbortError.message,
 						onIdle: () => activeAbortTracker.abortLocally(idleTimeoutAbortError),

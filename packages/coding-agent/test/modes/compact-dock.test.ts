@@ -305,6 +305,7 @@ describe("CompactDock six-row content", () => {
 		};
 		finish(bash, { details });
 		context.presentFileChanges(bash.call!.id, "bash", details);
+		expect(dock.render(120).find(row => row.tool?.name === "bash")?.text).toStartWith("format project files");
 		expect(dock.handleKey("f4")).toBe(true);
 		expect(dock.render(120).map(row => row.tool?.name)).toEqual(["bash"]);
 	});
@@ -1094,6 +1095,15 @@ describe("CompactDock branch replay", () => {
 		expect(rows.find(row => row.tag === "omp")?.text).toContain("已完成");
 		expect(rows.find(row => row.tag === "omp")?.text).not.toContain("失败");
 		expect(rows.find(row => row.tag === "think")).toBeUndefined();
+	});
+
+	it.each(["error", "aborted"] as const)("restores a transcript-only %s outcome", stopReason => {
+		const user: AgentMessage = { role: "user", content: "go", timestamp: 1 };
+		const { dock } = makeDock({ messages: [user] });
+		dock.restore({ messages: [user, { ...assistant, stopReason, errorMessage: "boom" }] });
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toContain(
+			stopReason === "error" ? "失败：boom" : "已中断",
+		);
 	});
 
 	it("keeps a live-only failure outcome across an empty same-branch replay", () => {

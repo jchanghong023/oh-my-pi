@@ -189,15 +189,22 @@ function compactResult(call: ToolCall, result: ToolResultMessage): ToolResultMes
 const kRecoveryNotice = Symbol("recovery-notice");
 const kActionReceipt = Symbol("action-receipt");
 
-function isQuestion(message: Message): boolean {
-	return message.role === "assistant" && message.content.some(p => p.type === "text" && /？|\?(?:\s|$)/u.test(p.text));
+function isQuestion(message: Message, answer: Message | undefined): boolean {
+	if (message.role !== "assistant") return false;
+	if (message.content.some(p => p.type === "text" && /？|\?(?:\s|$)/u.test(p.text))) return true;
+	// A short reply such as “选 A” can refer to a labeled option in a long, declarative message.
+	if (answer?.role !== "user") return false;
+	const label = textContent(answer.content).match(/\b([A-Z]|\d+)\b[。.!！\s]*$/u)?.[1];
+	if (!label) return false;
+	const option = new RegExp(`\\b${label}\\b`);
+	return message.content.some(p => p.type === "text" && option.test(p.text));
 }
 
-export function expendableReply(message: Message): boolean {
+export function expendableReply(message: Message, answer: Message | undefined): boolean {
 	return (
 		message.role === "assistant" &&
 		!(kActionReceipt in message) &&
-		!isQuestion(message) &&
+		!isQuestion(message, answer) &&
 		!message.content.some(part => part.type === "toolCall")
 	);
 }
@@ -288,7 +295,11 @@ function project(
 	for (let n = users.length - 1; n > 0; n--) {
 		const index = users[n]!;
 		const question = messages[index - 1];
-		if (question?.role !== "assistant" || !isQuestion(question) || question.content.some(p => p.type === "toolCall"))
+		if (
+			question?.role !== "assistant" ||
+			!isQuestion(question, messages[index]) ||
+			question.content.some(p => p.type === "toolCall")
+		)
 			continue;
 		const pairCost = cost(question) + (index === latest ? 0 : cost(messages[index]!));
 		if (endpoints + pairCost > remaining + Math.min(noticeCost, headroom)) continue;

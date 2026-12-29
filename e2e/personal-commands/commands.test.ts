@@ -18,6 +18,23 @@ async function checkLocalChanges(t: Context, cwd: string, label: string) {
 }
 
 export default [
+	test("切换模型后会话详情仍标明上次请求的模型、传输和正文大小", async (t: Context) => {
+		await localModel(t, () => ({ content: "Session transport recorded." }));
+		const ui = await openEditor(t, ["--no-session", "--no-title"]);
+		await ui.resize(150, 80);
+		await ui.wait("Plain Fixture");
+		await submit(ui, "Send a short reply.");
+		await ui.wait("Session transport recorded.");
+		await submit(ui, "/model acceptance/reason-fixture");
+		await ui.wait("Reason Fixture");
+		await submit(ui, "/session");
+		const report = await ui.wait(/Uploaded body:\s+\d/);
+		t.check(report.includes("Model: reason-fixture"), "当前选择为新模型", report);
+		t.check(report.includes("Last request model: acceptance/plain-fixture"), "上次请求仍属于原模型", report);
+		t.check(report.includes("Transport: sse"), "上次请求使用 SSE", report);
+		t.check(report.includes("Compression: none"), "上次请求未压缩", report);
+		t.check(/Original body:\s+\d/.test(report), "显示原始正文大小", report);
+	}),
 	test("工作树切换复用原目录，新分支从干净提交创建且不带走两端改动", async (t: Context) => {
 		await saveModels(t);
 		await initGitProject(t, "source-branch", { "tracked.txt": "committed\n" });
