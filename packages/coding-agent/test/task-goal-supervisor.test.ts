@@ -157,7 +157,7 @@ describe("TaskGoalSupervisor continuations", () => {
 		expect(harness.checks).toHaveLength(1);
 	});
 
-	it("rechecks at idle when a continuation send is rejected as busy", async () => {
+	it("does not repeat acceptance when a continuation send is rejected as busy", async () => {
 		let idle = true;
 		let attempts = 0;
 		const harness = createHarness({
@@ -181,15 +181,12 @@ describe("TaskGoalSupervisor continuations", () => {
 		await flush();
 		expect(harness.checks).toHaveLength(1);
 
-		// The busy span ends: the pending goal gets its deferred review, not a
-		// permanent pending phase.
 		idle = true;
 		harness.supervisor.onIdle();
 		await flush();
-		expect(harness.checks).toHaveLength(2);
-		expect(stateOf(harness).phase).toBe("checking");
-		await resolveCheck(harness, 1, { kind: "pass" });
-		expect(stateOf(harness).phase).toBe("complete");
+		expect(harness.checks).toHaveLength(1);
+		expect(attempts).toBe(1);
+		expect(stateOf(harness).phase).toBe("pending");
 	});
 
 	it("does not retry a non-busy send failure while the host is busy", async () => {
@@ -283,9 +280,17 @@ describe("TaskGoalSupervisor busy host", () => {
 		idle = true;
 		harness.supervisor.onIdle();
 		await flush();
+		expect(harness.checks).toHaveLength(1);
+		expect(stateOf(harness).phase).toBe("pending");
+
+		await startRun(harness);
+		idle = false;
+		await rejectCheck(harness, 1);
+		idle = true;
+		harness.supervisor.onIdle();
+		await flush();
 		expect(harness.checks).toHaveLength(2);
-		await resolveCheck(harness, 1, { kind: "pass" });
-		expect(stateOf(harness).phase).toBe("complete");
+		expect(stateOf(harness).phase).toBe("pending");
 	});
 
 	it("does not start a fresh initial acceptance on idle", async () => {
@@ -428,7 +433,7 @@ describe("TaskGoalSupervisor invalidation", () => {
 		expect(harness.supervisor.pause()).toBe(false);
 	});
 
-	it("a cancelled initial check starts fresh only when the returning view reports idle", async () => {
+	it("does not restart a cancelled check when the returning view reports idle", async () => {
 		const harness = createHarness();
 		harness.supervisor.set("失焦取消验收");
 		await startRun(harness);
@@ -447,12 +452,11 @@ describe("TaskGoalSupervisor invalidation", () => {
 		expect(harness.checks).toHaveLength(1);
 
 		harness.supervisor.onIdle();
-		expect(harness.checks).toHaveLength(2);
-		await resolveCheck(harness, 1, { kind: "pass" });
-		expect(stateOf(harness).phase).toBe("complete");
+		expect(harness.checks).toHaveLength(1);
+		expect(stateOf(harness).phase).toBe("pending");
 	});
 
-	it("remembers an idle notification while a detach-cancelled check is still settling", async () => {
+	it("ignores idle while a detach-cancelled check is still settling", async () => {
 		const harness = createHarness();
 		harness.supervisor.set("返回主会话后验收");
 		await startRun(harness);
@@ -466,6 +470,8 @@ describe("TaskGoalSupervisor invalidation", () => {
 
 		await resolveCheck(harness, 0, { kind: "continue", message: "旧验收不得要求续办。" });
 		expect(harness.sends).toEqual([]);
+		expect(harness.checks).toHaveLength(1);
+		await startRun(harness);
 		expect(harness.checks).toHaveLength(2);
 		await resolveCheck(harness, 1, { kind: "pass" });
 		expect(stateOf(harness).phase).toBe("complete");

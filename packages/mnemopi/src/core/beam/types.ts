@@ -204,8 +204,6 @@ export interface RecallEnhancedOptions extends RecallOptions {
 	/** Set `false` to bypass the enhanced-recall result cache for this call. */
 	useCache?: boolean;
 	includeFacts?: boolean;
-	/** A supplied vector from the same query and model (e.g. precomputed in a batch), not a ranking override. */
-	queryEmbeddingDerived?: boolean;
 }
 
 export interface MemoryRow {

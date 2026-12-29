@@ -1329,7 +1329,7 @@ export interface AgentTool<
 	 * The coding-agent wrapper calls this once with the final approval args, even without a prompt
 	 * or restricted folders. Restriction queries and approval details may then read the binding.
 	 */
-	bindApprovalTargets?: (args: unknown) => void;
+	bindApprovalTargets?: (args: unknown) => void | Promise<void>;
 
 	/**
 	 * Query paths a call reads beyond its working directory, matched against restricted folders when

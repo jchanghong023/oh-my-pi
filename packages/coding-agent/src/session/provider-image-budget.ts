@@ -1019,20 +1019,25 @@ export function fitBoundedContextImages(context: Context, model: Model, totalByt
 	return prepareContextImages(context, model, { model, ratio: Math.max(0, totalBytes) / used });
 }
 
-/** One-shot vision calls have no session recovery loop. Refit once after a size refusal. */
-export async function completeBoundedImageRequest(
+/** One-shot calls have no recovery loop. Refit images once, but never silently trim audio. */
+export async function completeBoundedMediaRequest(
 	model: Model,
 	context: Context,
 	maxContext: number,
+	media: "image" | "audio",
 	send: (context: Context, options?: SimpleStreamOptions) => Promise<AssistantMessage>,
 ): Promise<AssistantMessage> {
 	const contextWindow = limitContextWindow(model.contextWindow, maxContext) ?? maxContext;
+	const clipHint = media === "audio" ? " Read a shorter clip with :<start>-<end>:transcript." : "";
 	const tokenizer = new Tokenizer(model);
 	const request = (outgoing: Context, requestBudget: RequestBudget) => {
 		const input = countFramingTokens(outgoing, tokenizer) + tokenizer.countMessages(outgoing.messages);
 		const estimatedPromptTokens = Math.ceil(input * 1.1) + outgoing.messages.length * MESSAGE_FRAMING_TOKENS;
 		const room = contextWindow - estimatedPromptTokens - OUTPUT_FIT_HEADWAY_TOKENS;
-		if (room <= 0) throw new Error(`Image request does not fit the ${contextWindow}-token context window.`);
+		if (room <= 0) {
+			const label = media === "audio" ? "Audio" : "Image";
+			throw new Error(`${label} request does not fit the ${contextWindow}-token context window.${clipHint}`);
+		}
 		return send(outgoing, {
 			maxTokens: Math.min(model.maxTokens || room, room),
 			estimatedPromptTokens,
@@ -1043,6 +1048,12 @@ export async function completeBoundedImageRequest(
 	const budget: RequestBudget = { httpOnly: false };
 	const response = await request(context, budget);
 	if (response.stopReason !== "error" || !budget.rejected) return response;
+	if (media === "audio") {
+		return {
+			...response,
+			errorMessage: `${response.errorMessage ?? "Audio upload exceeds the request budget."}${clipHint}`,
+		};
+	}
 	const imageBytes = boundedImageBytes(context, model);
 	const { bytes, remote } = budget.rejected;
 	// The gateway can reject requests below our local upload cap.

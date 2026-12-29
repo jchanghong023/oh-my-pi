@@ -1,5 +1,4 @@
-import { authPolicyFor, providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { allowsLoginAt, authPolicyFor, providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
 import { $env, $envExact, logger } from "@oh-my-pi/pi-utils";
 import {
 	type ApiKeyResolver,
@@ -35,12 +34,6 @@ type OAuthKeyEncoder = NonNullable<ProviderDefinition["getApiKey"]>;
 
 /** A stored API key chosen for a request, and whether it leaves the request's service tier unserved. */
 type StoredApiKeyChoice = { selection: ApiKeySelection; serviceTierUnavailable: boolean };
-
-/** A CodeAgent employee ID is only valid for the bundled model at its original gateway. */
-function usesCodeAgentLogin(target?: Pick<AuthApiKeyOptions, "baseUrl" | "modelId">): boolean {
-	const bundled = target?.modelId ? getBundledModel("codeagent", target.modelId) : undefined;
-	return bundled !== undefined && target?.baseUrl === bundled.baseUrl;
-}
 
 /**
  * Default config value resolver that checks env vars and treats as literal.
@@ -261,7 +254,11 @@ export class KeyCascade implements KeysApi {
 		if (providerPauseReason(provider, this.#hasExplicitAscendAuth(provider)) !== undefined) return undefined;
 		if (this.#deps.overrides.runtimeKey(provider) !== undefined) return { kind: "runtime", concrete: true };
 		if (this.#deps.overrides.configKey(provider) !== undefined) return { kind: "config", concrete: true };
-		if (provider === "codeagent" && model && !usesCodeAgentLogin(model)) return undefined;
+		if (model && !allowsLoginAt(provider, model.baseUrl)) {
+			return this.#deps.overrides.fallbackKey(provider) !== undefined
+				? { kind: "config", concrete: true }
+				: undefined;
+		}
 		const bearing = this.#getAuthBearingCredentials(provider);
 		const concrete = bearing.length > 0 || this.#envConcrete(provider);
 		if (bearing.some(credential => credential.type === "oauth")) return { kind: "oauth", concrete: true };
@@ -312,8 +309,10 @@ export class KeyCascade implements KeysApi {
 			return await this.#deps.overrides.resolve(configKey);
 		}
 
-		// Provider-only discovery cannot use CodeAgent's saved employee ID.
-		if (provider === "codeagent") return undefined;
+		if ((provider === "codeagent" || options?.baseUrl !== undefined) && !allowsLoginAt(provider, options?.baseUrl)) {
+			const fallback = this.#deps.overrides.fallbackKey(provider);
+			return fallback === undefined ? undefined : this.#deps.overrides.resolve(fallback);
+		}
 		await this.#deps.pool.adoptExternalChanges();
 
 		// Precedence: a deliberate OAuth/login credential wins, then an explicit env var,
@@ -358,11 +357,7 @@ export class KeyCascade implements KeysApi {
 				!this.isKeylessFallback(provider, credential),
 		);
 		if (loginApiKeySelection) {
-			// Device-bound logins (e.g. a CodeAgent employee ID) are literal secrets,
-			// never environment or command references.
-			return providerDeviceBound(provider)
-				? loginApiKeySelection.credential.key
-				: this.#deps.overrides.resolve(loginApiKeySelection.credential.key);
+			return this.#storedKey(provider, loginApiKeySelection.credential);
 		}
 
 		const fallbackKey = this.#deps.overrides.fallbackKey(provider);
@@ -487,6 +482,17 @@ export class KeyCascade implements KeysApi {
 			: { apiKey };
 	}
 
+	#storedKey(provider: string, credential: ApiKeyCredential): string | Promise<string | undefined> {
+		// Bound logins are literal secrets, not environment or command references.
+		if (
+			providerDeviceBound(provider) ||
+			(credential.source === "login" && authPolicyFor(provider)?.endpointBoundLogin)
+		) {
+			return credential.key;
+		}
+		return this.#deps.overrides.resolve(credential.key);
+	}
+
 	/** Pin a chosen stored API key to the session and resolve its bearer. */
 	async #useStoredApiKey(
 		provider: string,
@@ -499,9 +505,7 @@ export class KeyCascade implements KeysApi {
 			this.#deps.affinity.recordSelection(provider, sessionId, "api_key", selection.index, sessionBasis);
 		}
 		const credentialId = this.#deps.pool.entries(provider)[selection.index]?.id;
-		const apiKey = providerDeviceBound(provider)
-			? selection.credential.key
-			: await this.#deps.overrides.resolve(selection.credential.key);
+		const apiKey = await this.#storedKey(provider, selection.credential);
 		if (apiKey === undefined) return undefined;
 		return { apiKey, credentialId, ...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}) };
 	}
@@ -588,9 +592,12 @@ export class KeyCascade implements KeysApi {
 			return this.#unstoredKey(provider, await this.#deps.overrides.resolve(configKey), options);
 		}
 
-		// An employee ID is a login for a bundled CodeAgent model at its original gateway,
-		// not a provider-wide fallback for discovery, added models, or configured endpoints.
-		if (provider === "codeagent" && !usesCodeAgentLogin(options)) return undefined;
+		if (!allowsLoginAt(provider, options?.baseUrl)) {
+			const fallback = restricted ? undefined : this.#deps.overrides.fallbackKey(provider);
+			return fallback === undefined
+				? undefined
+				: this.#unstoredKey(provider, await this.#deps.overrides.resolve(fallback), options);
+		}
 
 		// Precedence: a deliberate OAuth/login credential wins, then an explicit env var,
 		// then a stored static api_key (which may be a stale broker-migrated copy) as a last resort.

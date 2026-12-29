@@ -59,7 +59,7 @@ import type { ToolSession } from "../tools";
 import { routeWriteThroughBridge } from "../tools/acp-bridge";
 import { earlierCalls, type FileTouchingTool, fileWriteOrder } from "../tools/earlier-calls";
 import { approvalTargetKey } from "../tools/approval-targets";
-import { strictestApproval, truncateForPrompt } from "../tools/approval";
+import { approvalRestrictions, strictestApproval, truncateForPrompt } from "../tools/approval";
 import {
 	deleteFileWithFallback,
 	hasFileWriteFallback,
@@ -72,6 +72,7 @@ import {
 	type DocumentWriteScope,
 	documentWriteError,
 	enforceDocumentWrite,
+	isDocumentMode,
 	resolveDocumentWriteScope,
 } from "../tools/plan-mode-guard";
 import { ToolError } from "../tools/tool-errors";
@@ -685,9 +686,33 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		return strictestApproval(targets.map(target => router.writeTier(target, undefined, this.session)));
 	};
 
+	readonly #documentTargets = new WeakMap<object, string[]>();
+
+	// Only serialize edits behind earlier calls when folder restrictions need the final disk targets.
+	get bindApprovalTargets() {
+		return !this.#magic &&
+			isDocumentMode(this.session) &&
+			approvalRestrictions(this.session.settings, this.session.cwd)
+			? this.#bindDocumentTargets
+			: undefined;
+	}
+
+	readonly #bindDocumentTargets = async (args: unknown): Promise<void> => {
+		const scope = resolveDocumentWriteScope(this.session);
+		if (!scope || !isRecord(args)) return;
+		const { native } = this.#openSession(false, scope);
+		try {
+			native.setArgsJson(JSON.stringify(args));
+			native.finish();
+			this.#documentTargets.set(args, await native.documentTargets());
+		} finally {
+			native.close();
+		}
+	};
+
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const { paths, fileOps } = this.#inspect(args);
-		const lines = paths.map(target => `File: ${truncateForPrompt(target)}`);
+		const lines = this.#withDocumentTargets(args, paths).map(target => `File: ${truncateForPrompt(target)}`);
 		for (const op of fileOps) {
 			if (op.kind === "move" && op.to !== undefined) {
 				lines.push(`Move: ${truncateForPrompt(op.path)} → ${truncateForPrompt(op.to)}`);
@@ -722,7 +747,15 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		const { paths, fileOps } = this.#inspect(args);
 		const targets = [...paths];
 		for (const op of fileOps) if (op.kind === "move" && op.to !== undefined) targets.push(op.to);
-		return targets;
+		return this.#withDocumentTargets(args, targets);
+	}
+
+	#withDocumentTargets(args: unknown, paths: string[]): string[] {
+		const staged = isRecord(args) && this.#documentTargets.get(args);
+		if (!staged) return paths;
+		const known = new Set(paths.map(file => path.resolve(this.session.cwd, file)));
+		const additional = staged.filter(file => !known.has(file));
+		return additional.length ? [...paths, ...additional] : paths;
 	}
 
 	matcherDigest(args: unknown): string | undefined {
@@ -943,6 +976,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 				lspBatchId: batch?.id,
 				lspFlush: batch?.flush ?? false,
 				documentMode: documentScope?.mode,
+				approvedTargets: this.#documentTargets.get(params),
 			};
 			outcome = await editSession.apply(request, async (_error, request) => {
 				if (rawSnapshot !== undefined && (await Bun.file(request.path).text()) !== rawSnapshot) {

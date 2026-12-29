@@ -49,15 +49,20 @@ export async function editChangePreview(
 	before: string | Uint8Array,
 	after: string,
 ): Promise<Pick<EditToolDetails, "diff" | "diffOmitted" | "firstChangedLine">> {
-	const preview =
-		before.length + after.length <= MAX_DIFF_INPUT_CHARS
-			? await editDiffPreview(
-					normalizeText(typeof before === "string" ? before : new TextDecoder().decode(before)),
-					normalizeText(after),
-					path,
-					MAX_DIFF_LINE_EDITS,
-				)
-			: null;
+	if (before.length + after.length > MAX_DIFF_INPUT_CHARS) {
+		// A later batch flush can format an edit back to its exact pre-image.
+		const unchanged =
+			typeof before === "string"
+				? before === after
+				: before.byteLength === Buffer.byteLength(after) && Buffer.from(after).equals(before);
+		return unchanged ? { diff: "" } : { diff: "", diffOmitted: true };
+	}
+	const preview = await editDiffPreview(
+		normalizeText(typeof before === "string" ? before : new TextDecoder().decode(before)),
+		normalizeText(after),
+		path,
+		MAX_DIFF_LINE_EDITS,
+	);
 	return preview
 		? {
 				diff: boundCardText(preview.diff),

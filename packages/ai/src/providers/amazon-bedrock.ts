@@ -53,6 +53,7 @@ import type { RawHttpRequestDump } from "../utils/http-inspector";
 import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { toolWireSchema } from "../utils/schema/wire";
 import { notifyProviderRetry } from "../utils/retry-wait";
+import { armPromptDispatch } from "../utils/transport-fetch";
 import { invalidateAwsCredentialCache, resolveAwsCredentials } from "./aws-credentials";
 import { decodeEventStream } from "./aws-eventstream";
 import { signRequest } from "./aws-sigv4";
@@ -314,6 +315,7 @@ async function sendBedrockRequest(
 	let response: Response;
 	let responseBody: string | undefined;
 	try {
+		armPromptDispatch(options);
 		response = await fetchWithRetry(url, {
 			method: "POST",
 			headers: requestHeaders,

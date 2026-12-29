@@ -112,8 +112,7 @@ export interface TurnUsageSummary {
 
 /**
  * A turn's clock and totals. {@link observe} starts a turn at its prompt; {@link add} sums its
- * requests and returns the turn's summary on the message that ends the run (any stop but
- * `toolUse`), then starts the sums over.
+ * requests and returns the turn's summary when the reply ends the run, then resets the sums.
  */
 export class TurnUsageTally {
 	#startedAt: number | undefined;
@@ -132,6 +131,12 @@ export class TurnUsageTally {
 		this.#clearSums();
 	}
 
+	protected static prompt(message: AgentMessage) {
+		if (message.role === "user" && message.attribution !== "agent") return message;
+		if (message.role === "developer" && message.synthetic) return message;
+		if (message.role === "custom" && isUserTurnInitiator(message)) return message;
+	}
+
 	/**
 	 * Start a turn at `message` when it is one's prompt: a user message the user wrote (not an
 	 * agent's assignment or advisor redirect), a custom message that initiated the run for the user,
@@ -140,18 +145,9 @@ export class TurnUsageTally {
 	 * nothing. Returns whether a turn started.
 	 */
 	observe(message: AgentMessage): boolean {
-		if (message.role === "user") {
-			if (message.attribution === "agent") return false;
-			this.#startedAt = message.timestamp;
-		} else if (message.role === "developer") {
-			if (!message.synthetic) return false;
-			this.#startedAt = message.userInitiated ? message.timestamp : undefined;
-		} else if (message.role === "custom") {
-			if (!isUserTurnInitiator(message)) return false;
-			this.#startedAt = message.timestamp;
-		} else {
-			return false;
-		}
+		const prompt = TurnUsageTally.prompt(message);
+		if (!prompt) return false;
+		this.#startedAt = prompt.role === "developer" && !prompt.userInitiated ? undefined : prompt.timestamp;
 		this.#clearSums();
 		return true;
 	}
@@ -163,12 +159,12 @@ export class TurnUsageTally {
 		}
 	}
 
-	add(message: AssistantMessage): TurnUsageSummary | undefined {
+	add(message: AssistantMessage, continued = false): TurnUsageSummary | undefined {
 		const { usage } = message;
 		this.#input += billedInput(usage);
 		this.#output += billedOutput(usage);
 		this.#cost += usage.cost.total;
-		if (message.stopReason === "toolUse") return undefined;
+		if (continued || message.stopReason === "toolUse") return undefined;
 		const summary =
 			this.#input + this.#output > 0 || this.#cost > 0
 				? {

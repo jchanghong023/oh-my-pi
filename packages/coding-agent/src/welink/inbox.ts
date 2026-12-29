@@ -9,7 +9,7 @@ import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import { getAgentCacheDir, isCompanyOffline, isIntranetStorageError } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
-import { ImageInputTooLargeError, InvalidImageDataError } from "../utils/image-input";
+import { imageBytesDecodeFailureReason, ImageInputTooLargeError, InvalidImageDataError } from "../utils/image-input";
 import { loadHeifImageInput, loadTranscodedImageInput, parseTranscodedImageMimeType } from "../utils/image-loading";
 import { createCollector, WeLinkInboxError } from "./green-trans";
 
@@ -133,13 +133,12 @@ async function unpack(bytes: Uint8Array, host: WeLinkHost, signal: AbortSignal) 
 		};
 		const converted = cache ? await withCacheFallback(cache, writeEntry) : await writeEntry("");
 		signal.throwIfAborted();
-		if (mimeType) images.push({ type: "image", mimeType, data: content.toBase64() });
-		else if (transcode) {
-			if (converted) images.push({ type: "image", mimeType: converted.mimeType, data: converted.data });
-			else {
-				logger.warn("WeLink inbox skipped image", { stage: "image", format: ext });
-				host.warn("WeLink 已跳过无法解析的图片");
-			}
+		if (mimeType && (await imageBytesDecodeFailureReason(content, mimeType)) === null) {
+			images.push({ type: "image", mimeType, data: content.toBase64() });
+		} else if (converted) images.push({ type: "image", mimeType: converted.mimeType, data: converted.data });
+		else if (mimeType || transcode) {
+			logger.warn("WeLink inbox skipped image", { stage: "image", format: ext });
+			host.warn("WeLink 已跳过无法解析的图片");
 		} else if (ext !== ".pdf") texts.push(new TextDecoder().decode(content));
 	}
 	return { text: texts.join("\n\n"), images };

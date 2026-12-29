@@ -128,32 +128,39 @@ describe("InteractiveMode pre-quit extension gate", () => {
 		expectClosed();
 	});
 
-	it("keeps the exit lifetime live after a recording write fails, then ends it on retry", async () => {
-		const start = SessionRecorder.start;
-		vi.spyOn(SessionRecorder, "start").mockImplementationOnce(options =>
-			start({ ...options, path: path.join(h.dir, "failing.ompcast") }),
-		);
-		await h.mode.toggleRecording();
-		const stop = SessionRecorder.prototype.stop;
-		vi.spyOn(SessionRecorder.prototype, "stop").mockImplementationOnce(async function (this: SessionRecorder) {
-			await stop.call(this);
-			throw new Error("recording disk full");
-		});
-		const showError = vi.spyOn(h.mode, "showError");
-		const exitSignal = h.mode.exitSignal;
-		const stopReceiving = vi.fn();
-		exitSignal.addEventListener("abort", stopReceiving);
+	it.each(["operator", "extension"])(
+		"keeps the exit lifetime live after a recording write fails on %s quit",
+		async origin => {
+			const start = SessionRecorder.start;
+			vi.spyOn(SessionRecorder, "start").mockImplementationOnce(options =>
+				start({ ...options, path: path.join(h.dir, "failing.ompcast") }),
+			);
+			await h.mode.toggleRecording();
+			const stop = SessionRecorder.prototype.stop;
+			vi.spyOn(SessionRecorder.prototype, "stop").mockImplementationOnce(async function (this: SessionRecorder) {
+				await stop.call(this);
+				throw new Error("recording disk full");
+			});
+			const showError = vi.spyOn(h.mode, "showError");
+			const exitSignal = h.mode.exitSignal;
+			const stopReceiving = vi.fn();
+			exitSignal.addEventListener("abort", stopReceiving);
 
-		await h.mode.shutdown();
-		expectOpen();
-		expect(showError).toHaveBeenCalledWith("Could not close session: recording disk full");
-		expect(exitSignal.aborted).toBe(false);
-		expect(stopReceiving).not.toHaveBeenCalled();
+			if (origin === "extension") {
+				h.mode.requestShutdown();
+				await h.term.waitFor(() => showError.mock.calls.length > 0);
+				await h.mode.checkShutdownRequested();
+			} else await h.mode.shutdown();
+			expectOpen();
+			expect(showError).toHaveBeenCalledWith("Could not close session: recording disk full");
+			expect(exitSignal.aborted).toBe(false);
+			expect(stopReceiving).not.toHaveBeenCalled();
 
-		await h.mode.shutdown();
-		expectClosed();
-		expect(stopReceiving).toHaveBeenCalledTimes(1);
-	});
+			await h.mode.shutdown();
+			expectClosed();
+			expect(stopReceiving).toHaveBeenCalledTimes(1);
+		},
+	);
 
 	it("cancels before anything is stopped and asks again on the next quit", async () => {
 		beforeShutdown = () => (attempts === 1 ? { cancel: true } : undefined);

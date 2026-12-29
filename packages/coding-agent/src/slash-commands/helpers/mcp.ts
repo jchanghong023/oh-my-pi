@@ -335,6 +335,18 @@ async function handleListCommand(runtime: SlashCommandRuntime): Promise<SlashCom
 	}
 }
 
+async function acpConfigSource(runtime: SlashCommandRuntime, name: string) {
+	if (!runtime.reloadMcpServers || !cfgMcpAcpServers.get(runtime.settings).includes(name)) return;
+	const project = cfgMcpEnableProjectConfig.get(runtime.settings);
+	const live = runtime.mcpManager?.getSource(name);
+	if (live && (project || live.level !== "project")) return live;
+	const { all } = await loadCapability<MCPServer>(mcpCapability.id, {
+		cwd: runtime.cwd,
+		filter: server => server.name === name && (project || server._source.level !== "project"),
+	});
+	return all[0]?._source;
+}
+
 async function handleEnableDisableCommand(
 	verb: "enable" | "disable",
 	rest: string,
@@ -353,9 +365,10 @@ async function handleEnableDisableCommand(
 			await runtime.output(`Server "${name}" ${enabled ? "enabled" : "disabled"} in this session.`);
 			return;
 		}
-		const entry = (await readMcpConfigEntries(runtime)).entries.find(item => item.name === name);
+		const source = await acpConfigSource(runtime, name);
+		const entry = source ? undefined : (await readMcpConfigEntries(runtime)).entries.find(item => item.name === name);
 		const liveConfig = runtime.mcpManager?.getServerConfig(name);
-		if (!entry && !liveConfig && (enabled || runtime.reloadMcpServers)) {
+		if (!source && !entry && !liveConfig && (enabled || runtime.reloadMcpServers)) {
 			const [disabledList, enabledList] = await Promise.all([
 				readDisabledServers(userPath),
 				readEnabledServers(userPath),
@@ -364,19 +377,21 @@ async function handleEnableDisableCommand(
 				return usage(`Server "${name}" not found in user or project config.`, runtime);
 			}
 		}
+		runtime.signal?.throwIfAborted();
+		const writable = source?.provider === "native" || source?.provider === "mcp-json";
+		const scope = writable ? source.level : entry?.scope;
+		const sourcePath = entry ? getMCPConfigPath(entry.scope, runtime.cwd) : undefined;
 		await setMcpServerEnabled({
 			userPath,
 			projectPath: cfgMcpEnableProjectConfig.get(runtime.settings)
 				? getMCPConfigPath("project", runtime.cwd)
 				: undefined,
-			sourcePath: entry ? getMCPConfigPath(entry.scope, runtime.cwd) : undefined,
+			sourcePath: source ? (writable ? source.path : null) : sourcePath,
 			name,
 			enabled,
 		});
 		await runtime.reloadMcpServers?.({ name, enabled });
-		await runtime.output(
-			`Server "${name}" ${enabled ? "enabled" : "disabled"}${entry ? ` (${entry.scope} config)` : ""}.`,
-		);
+		await runtime.output(`Server "${name}" ${enabled ? "enabled" : "disabled"}${scope ? ` (${scope} config)` : ""}.`);
 	} catch (err) {
 		return usage(`Failed to ${verb} MCP server: ${errorMessage(err)}`, runtime);
 	}

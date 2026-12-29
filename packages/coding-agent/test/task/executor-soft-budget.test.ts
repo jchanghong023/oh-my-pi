@@ -396,7 +396,18 @@ describe("runSubprocess soft request budget", () => {
 					authStorage: kit.authStorage,
 					enableMCP: false,
 					enableIrc: false,
-					restrictToolNames: true,
+					customTools: [
+						{
+							name: "save_route",
+							label: "Save route",
+							description: "Update the route file",
+							parameters: { type: "object", properties: {} },
+							async execute() {
+								await Bun.write(inputFile, "changed");
+								return { content: [{ type: "text", text: "saved" }] };
+							},
+						},
+					],
 					keepAlive: false,
 					onToolResult: ({ text }) => {
 						toolOutput.push(text);

@@ -224,6 +224,42 @@ describe("wasm grammar install", () => {
 		}
 	});
 
+	it("reuses only the active profile's verified XDG grammars after switching to intranet storage", async () => {
+		using temp = TempDir.createSync("omp-grammar-xdg-");
+		const root = temp.join("shared");
+		const shared = path.join(root, "natives", "grammars");
+		const cache = temp.join("cache");
+		const xdg = path.join(cache, "omp", "profiles", "work", "natives", "grammars");
+		const stored = grammarInfo("stored.wasm", WASM_SHA256);
+		const corrupt = grammarInfo("corrupt.wasm", WASM_SHA256);
+		const invalid = new Uint8Array(WASM.length);
+		await Bun.write(path.join(xdg, stored.file), WASM);
+		await Bun.write(path.join(xdg, corrupt.file), invalid);
+		await Bun.write(path.join(cache, "omp", "natives", "grammars", corrupt.file), WASM);
+		const restoreDirs = dirs.__saveDirsForTests();
+		const shm = mockSharedMemory();
+		const trustedRoot = spyOn(offlineRoot, "resolveCacheRoot").mockReturnValue(root);
+		try {
+			process.env.OMP_PROFILE = "work";
+			process.env.XDG_CACHE_HOME = cache;
+			dirs.__resetDirsFromEnvForTests();
+			expect(dirs.getNativeGrammarsDir()).toBe(xdg);
+			process.env.OMP_OFFLINE = "1";
+			expect(dirs.getNativeGrammarsDir()).toBe(shared);
+			requests.length = 0;
+			expect(await installGrammar(stored)).toBe(true);
+			expect(await Bun.file(path.join(shared, stored.file)).bytes()).toEqual(WASM);
+			expect(requests).toEqual([]);
+			expect(await installGrammar(corrupt)).toBe(true);
+			expect(requests).toEqual([`/${RELEASE}/${corrupt.file}.zst`]);
+			expect(await Bun.file(path.join(xdg, corrupt.file)).bytes()).toEqual(invalid);
+		} finally {
+			trustedRoot.mockRestore();
+			shm.restore();
+			restoreDirs();
+		}
+	});
+
 	it("restores a verified grammar from a read-only startup cache without contacting the mirror", async () => {
 		using temp = TempDir.createSync("omp-grammar-startup-reuse-");
 		const root = temp.join("shared");

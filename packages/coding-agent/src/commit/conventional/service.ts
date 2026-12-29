@@ -3,6 +3,7 @@ import * as path from "node:path";
 import type { VcsNumstatEntry } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { getCommitCacheDbPath } from "@oh-my-pi/pi-utils";
+import { canUseCompanyModels } from "../../config/company-models";
 import { openModelRuntime } from "../../config/model-runtime";
 import { Settings } from "../../config/settings";
 import { loadCliExtensionProviders } from "../../sdk";
@@ -104,8 +105,8 @@ async function createOmpInference(
 			: null;
 		return new OmpCommitInference({
 			primary,
-			smol,
-			forcePrimaryForEveryRole: options.modelOverride !== undefined,
+			message: canUseCompanyModels(settings) ? primary : smol,
+			map: smol,
 			config,
 			cache,
 			authStorage,

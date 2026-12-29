@@ -29,6 +29,61 @@ async function openLogin(t: Context, env: Record<string, string>, provider: stri
 }
 
 export default [
+	test("CodeAgent 同网关其他型号可复用工号，改址后仅使用显式密钥", async (t: Context) => {
+		const server = service(t, wire => {
+			if (wire.path.endsWith("/models")) return Response.json({ data: [{ id: "fixture-extra" }] });
+			return reply(wire, "Gateway fixture reply");
+		});
+		const env = await fence(t, server.origin, { "http://10.242.201.214:8317": "/company" });
+		t.secret(employee);
+		const imported = await t.cli(["auth", "import", "-"], {
+			env,
+			stdin: JSON.stringify({
+				version: 1,
+				credentials: [{ provider: "codeagent", credential: { type: "api_key", key: employee, source: "login" } }],
+			}),
+		});
+		t.equal(imported.code, 0);
+		const file = nodePath.join(t.env.OMP_CONFIG_ROOT, "profiles", t.profile, "agent", "models.yml");
+		const call = async (baseUrl: string, apiKey?: string) => {
+			const codeagent = {
+				baseUrl,
+				api: "openai-completions",
+				apiKey,
+				auth: "oauth",
+				authHeader: true,
+				models: [{ id: "fixture-extra", contextWindow: 131072, maxTokens: 1024 }],
+				discovery: { type: "openai-models-list" },
+			};
+			await Bun.write(file, JSON.stringify({ providers: { codeagent } }));
+			return t.cli([...modelArgs, "--model", "codeagent/fixture-extra", "-p", "Fixture gateway prompt."], { env });
+		};
+		const official = await call("http://10.242.201.214:8317/v1/");
+		t.check(official.code === 0 && official.stdout.includes("Gateway fixture reply"), "同网关对话成功", official);
+		const chat = server.requests.find(r => r.path === "/company/v1/chat/completions");
+		t.equal(chat?.auth, `Bearer ${employee}`);
+		t.equal(chat?.body.model, "fixture-extra");
+		const custom = `${server.origin}/custom/v1`;
+		const denied = await call(custom);
+		t.check(denied.code !== 0, "未给新地址配置密钥时不可用", denied);
+		const leaks = server.requests.filter(r => r.path.startsWith("/custom/") && r.auth);
+		t.equal(leaks, []);
+		const key = crypto.randomUUID();
+		t.secret(key);
+		const separate = await call(custom, key);
+		t.check(separate.code === 0 && separate.stdout.includes("Gateway fixture reply"), "自定义密钥可用", separate);
+		const requests = server.requests.filter(r => r.path.startsWith("/custom/") && r.auth);
+		t.check(
+			requests.some(r => r.path.endsWith("/chat/completions")),
+			"自定义地址收到对话请求",
+			requests,
+		);
+		t.check(
+			requests.every(r => r.auth === `Bearer ${key}`),
+			"自定义地址仅收到指定的密钥",
+			requests,
+		);
+	}),
 	test("CodeAgent 首个原始流事件推进终端诊断，并可在原始流窗口查看", async (t: Context) => {
 		const prompt = "Fixture inspect held CodeAgent stream.";
 		const encoder = new TextEncoder();

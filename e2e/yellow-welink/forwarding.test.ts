@@ -1,8 +1,16 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { openArchive } from "@oh-my-pi/pi-utils/ar";
+import { windowsSystemProgram } from "@oh-my-pi/pi-utils/windows-system-program";
 import { type Context, test } from "../helpers/suite";
-import { client, fileList, type BoundaryEvent } from "./client";
+import { type BoundaryEvent, client as createClient, fileList } from "./client";
+
+async function client(t: Context, instance?: string) {
+	const fixture = await createClient(t, instance);
+	// The startup probe needs a valid Windows image; uploads still go through the mock.
+	await fs.copyFile(windowsSystemProgram("where.exe"), fixture.upload);
+	return fixture;
+}
 
 async function unpack(upload: BoundaryEvent) {
 	if (!upload.copy) throw new Error("模拟上传进程没有保存传入的 ZIP");
@@ -55,6 +63,13 @@ export default [
 				noClient.code !== 0 && noClient.stderr.includes("请先启动并登录 WeLink"),
 				"客户端不可用时不启动",
 				noClient,
+			);
+			await fs.writeFile(c.upload, "damaged executable");
+			const broken = await c.cli("start");
+			t.check(
+				broken.code !== 0 && broken.stderr.includes("无法启动 GreeneTrans"),
+				"损坏的上传工具在就绪前被拒绝",
+				broken,
 			);
 			await fs.rm(c.upload);
 			const noUpload = await c.cli("start");
@@ -210,8 +225,23 @@ export default [
 			);
 			t.equal((await c.events("upload")).length, 1);
 			t.equal((await c.cli("stop")).code, 0);
+			t.equal((await c.cli("start")).code, 0);
+			const resumed = await c.cli("status");
+			t.check(resumed.stdout.includes("上传成功"), "原群重启保留最近上传", resumed);
+			t.equal((await c.cli("stop")).code, 0);
+			c.rows({ id: 108, group: "65684", name: "redomp", text: "新群历史" });
+			t.equal((await c.cli("start")).code, 0);
+			const switched = await c.cli("status");
+			t.check(
+				switched.stdout.includes("群聊 redomp") &&
+					switched.stdout.includes("最近消息 无") &&
+					switched.stdout.includes("最近上传 无"),
+				"新群不沿用原群消息和上传结果",
+				switched,
+			);
+			t.equal((await c.cli("stop")).code, 0);
 		},
-		{ exclusive: true, timeoutMs: 40_000 },
+		{ exclusive: true, timeoutMs: 55_000 },
 	),
 
 	test(
@@ -270,8 +300,22 @@ export default [
 			t.equal(failedUploads.length, 1);
 			c.rows(c.red(106, "重新选择原群时的静默基线"));
 			await fs.writeFile(attachment, "modified after failed upload");
-			// Even an exact receipt written before this retry is not a receipt for this attempt.
 			const originalName = failedUploads[0].name!;
+			const zip = path.join(c.env.LOCALAPPDATA, "omp", "yellow-welink", originalName);
+			await fs.rename(zip, `${zip}.saved`);
+			t.equal((await c.cli("start", { USERNAME: "synthetic-user" })).code, 0);
+			await t.wait(
+				async () => {
+					const status = await c.cli("status");
+					return status.stdout.includes("原包丢失") && status.stdout.includes("待发 3 条");
+				},
+				"已上传但未确认的原包丢失时保留整队，提示恢复",
+				6000,
+			);
+			t.equal((await c.cli("stop")).code, 0);
+			t.equal((await c.events("upload")).length, 1);
+			await fs.rename(`${zip}.saved`, zip);
+			// Even an exact receipt written before this retry is not a receipt for this attempt.
 			await c.confirm(originalName);
 			await c.control("upload.mode", "wrong");
 			const restarted = await c.cli("start", { USERNAME: "synthetic-user" });

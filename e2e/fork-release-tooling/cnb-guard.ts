@@ -1,8 +1,11 @@
+import os from "node:os";
 import * as path from "node:path";
 
 // Run the coordinator and both host build entries, isolating all external tools.
 const sandbox = Bun.env.RELEASE_SANDBOX;
 if (!sandbox) throw new Error("CNB fixture requires a release sandbox");
+const user = os.userInfo();
+Object.defineProperty(os, "userInfo", { value: () => ({ ...user, homedir: sandbox }) });
 const linux = Bun.env.RELEASE_WSL_BUILD === "1";
 if (linux) Object.defineProperty(process, "platform", { value: "linux" });
 const bin = path.join(sandbox, "bin");

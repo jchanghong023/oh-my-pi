@@ -153,7 +153,8 @@ describe("daemon predict module", () => {
 		// Open the real n-gram engine before simulating a SmolLM worker that
 		// loads successfully but stops on its first prediction.
 		expect(await suggestion(unit)).toBe("orbit");
-		vi.spyOn(smollmWeights, "smolLmWeightsReady").mockResolvedValue(true);
+		let available = path.join(dir, "models", "smollm");
+		vi.spyOn(smollmWeights, "smolLmWeightsReady").mockImplementation(async candidate => candidate === available);
 		const now = Date.now();
 		const clock = vi.spyOn(Date, "now").mockReturnValue(now);
 		let stopsOnComplete = true;
@@ -178,7 +179,10 @@ describe("daemon predict module", () => {
 		expect(await call(unit, "sync", {})).toEqual({ ingested: 1 });
 		expect((await call(unit, "complete", query))?.suffix).toBe("orbit");
 
+		// A second client reuses the unit in intranet mode, with only its fallback populated.
 		clock.mockReturnValue(now + 60_000);
+		available = path.join(dir, "persistent");
+		query.modelDirs = [path.join(dir, "shared"), available];
 		expect((await call(unit, "complete", query))?.suffix).toBe("uibble");
 	});
 

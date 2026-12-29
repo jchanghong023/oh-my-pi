@@ -220,6 +220,12 @@ export default [
 			const recovery = await model.call(next++, PRIMARY, "Make an attempt with no report.");
 			recovery.write({}, "stop");
 		}
+		await submit(ui, "Report any remaining uncertainty.");
+		say(await model.call(next++, PRIMARY, "Report any remaining uncertainty."), "I cannot confirm completion.");
+		const conflicting = await model.call(next++, REVIEWER, "I cannot confirm completion.");
+		say(conflicting, '{"kind":"pending","kind":"authorization"}');
+		await ui.wait(PENDING);
+		t.equal(model.calls.length, next);
 		await submit(ui, "Continue and report any blockers.");
 		say(
 			await model.call(next++, PRIMARY, "Continue and report any blockers."),

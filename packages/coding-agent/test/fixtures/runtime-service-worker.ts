@@ -108,6 +108,23 @@ const probe: RuntimeProbe = async (op, ...args) => {
 			return true;
 		case "register":
 			return registerBody(manager(args[0]), String(args[1]), args[2] === true);
+		case "delayedAdmission": {
+			const jobs = manager(args[0]);
+			const permit = jobs.taskConcurrencyOverride ?? null;
+			const release = Promise.withResolvers<string | AsyncJobRunResult>();
+			const id = jobs.register(
+				"task",
+				"delayed",
+				async ({ markRunning }) => {
+					await release.promise;
+					if ((await markRunning(permit)) === "retry") return "recheck permit";
+					return "started";
+				},
+				{ queued: true },
+			);
+			bodies.set(id, { finish: release });
+			return id;
+		}
 		case "tryRegister": {
 			const jobs = manager(args[0]);
 			try {

@@ -364,6 +364,8 @@ export declare class EditSession {
   setArgsJson(argsJson: string): void
   /** Arguments are complete; triggers the final untrimmed preview. */
   finish(): void
+  /** Resolve document targets for approval without writing or publishing snapshots. */
+  documentTargets(): Promise<Array<string>>
   /**
    * Stage and apply the finished edit through `writer`. Never rejects for
    * engine failures: those come back as `isError` outcomes carrying the
@@ -2971,6 +2973,8 @@ export interface EditApplyRequest {
   lspFlush: boolean
   /** Enforce the document mode's fixed layout against staged paths. */
   documentMode?: 'requirements' | 'solution'
+  /** Physical document targets checked before approval, in stage order. */
+  approvedTargets?: Array<string>
 }
 
 /**

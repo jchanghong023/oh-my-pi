@@ -21,7 +21,15 @@ const packageVersion = "3.4.5";
 const releaseContract = "packages/coding-agent/src/cli/cnb-release-contract.ts";
 const sdkSource = "packages/coding-agent/src/sdk-entry.ts";
 const sdkContents = "export const answer = 42;\n";
+const runtimePrompt = "packages/coding-agent/src/prompts/bench/template.md";
+const developmentFiles = {
+	"packages/snapcompact/research/bench_tool.py": "print('benchmark')\n",
+	"packages/metaharness/adapters/scope/tasks/targeted-test/task.json": "{}",
+	"packages/metaharness/adapters/scope/tasks/targeted-test/repo/src/slug.ts": "export {};\n",
+};
 const fixtureFiles = {
+	...developmentFiles,
+	[runtimePrompt]: "runtime prompt\n",
 	"packages/coding-agent/package.json": '{"version":"18.2.0"}',
 	"packages/natives/package.json": `{"version":"${packageVersion}"}`,
 	[sdkSource]: sdkContents,
@@ -122,6 +130,7 @@ export default [
 			addons: [canonicalAddon],
 		});
 		t.equal(await Bun.file(path.join(unpacked, sdkSource)).text(), sdkContents);
+		t.equal(await Bun.file(path.join(unpacked, runtimePrompt)).text(), fixtureFiles[runtimePrompt]);
 		t.equal(
 			await Bun.file(path.join(unpacked, "packages/typescript-edit-benchmark/package.json")).text(),
 			fixtureFiles["packages/typescript-edit-benchmark/package.json"],
@@ -129,7 +138,10 @@ export default [
 		for (const excluded of [
 			untracked,
 			"scripts/compile-sdk-host.ts",
-			...Object.keys(fixtureFiles).filter(file => /\/(test|bench|examples)\/|fixtures\.tar\.gz$/.test(file)),
+			...Object.keys(developmentFiles),
+			...Object.keys(fixtureFiles).filter(
+				file => file !== runtimePrompt && /\/(test|bench|examples)\/|fixtures\.tar\.gz$/.test(file),
+			),
 		]) {
 			t.check(!(await Bun.file(path.join(unpacked, excluded)).exists()), `${excluded} 不在 SDK`, excluded);
 		}

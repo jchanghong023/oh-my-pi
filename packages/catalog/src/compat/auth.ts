@@ -3,6 +3,7 @@
  * provider display metadata, env-var fallbacks and the declarative login /
  * refresh flow that `@oh-my-pi/pi-ai`'s registry engines interpret.
  */
+import { providerBaseUrl } from "./providers";
 import rules from "./rules.json";
 import type { CompiledAuthProvider } from "./types";
 
@@ -68,6 +69,14 @@ export function providerListedFrom(provider: string): number | undefined {
 /** Whether `provider`'s logins must stay on this machine (`device-bound #true`). */
 export function providerDeviceBound(provider: string): boolean {
 	return byId[provider]?.deviceBound === true;
+}
+
+/** Discovery and inference must agree on which endpoint can receive a saved login. */
+export function allowsLoginAt(provider: string, baseUrl: string | undefined): boolean {
+	return (
+		!byId[provider]?.endpointBoundLogin ||
+		(baseUrl !== undefined && baseUrl.replace(/\/+$/, "") === providerBaseUrl(provider))
+	);
 }
 
 /** The account risk a new login must accept first (`login-warning "<text>"`), if declared. */

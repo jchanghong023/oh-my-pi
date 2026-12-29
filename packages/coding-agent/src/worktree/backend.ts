@@ -65,6 +65,6 @@ export interface WorktreeBackend {
 	create(start: WorktreeStart): Promise<SessionWorktree>;
 	inspect(worktree: SessionWorktree): Promise<WorktreeInspection>;
 	remove(worktree: SessionWorktree, moved: boolean): Promise<void>;
-	managed(cwd?: string, warn?: (message: string) => void): Promise<ManagedWorktree[]>;
+	managed(): Promise<ManagedWorktree[]>;
 	locations(cwd: string): Promise<WorktreeLocation[]>;
 }

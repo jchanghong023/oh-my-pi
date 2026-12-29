@@ -6,6 +6,82 @@ import { client, yellowGroup } from "../yellow-welink/client";
 import { enter, model, setTakeover, textOf } from "./model";
 
 export default [
+	...(["验收", "前台压缩"] as const).map(work =>
+		test(
+			`手机 /stop 中断${work}，不应用迟到结果`,
+			async (t: Context) => {
+				const c = await client(t);
+				const m = await model(t, c.env, { compaction: { enabled: false, keepRecentTokens: 1 } });
+				await fs.writeFile(c.reply, "");
+				c.rows(c.yellow(100, "历史基线"));
+				const ui = await terminal(t, [...m.args, "--yellow-welink"], { env: m.env, cols: 128, rows: 38 });
+				await ui.wait("WeLink 仅接收");
+				const review = work === "验收";
+				const held = Promise.withResolvers<void>();
+				if (!review) {
+					m.plans.push({
+						text: [
+							"EARLIER_DISCUSSION",
+							"The local project contains a collection of weather observations from three field stations.",
+							"North Ridge reported a short gap around noon while its battery was being replaced.",
+							"At Lake View, the rain gauge was recalibrated after the morning readings.",
+							"The downtown sensor had a stable connection throughout the day.",
+							"We agreed to preserve the raw timestamps and annotate missing values rather than interpolate.",
+							"The summary should compare only the intervals where all stations reported measurements.",
+							"An appendix will list maintenance windows, calibration changes and the source filenames.",
+							"Before publishing the report, check that the chart legend uses the same units as the table.",
+						].join("\n"),
+					});
+				}
+				m.plans.push({ text: "PRIMARY_REPLY_COMPLETE" });
+				if (review) {
+					m.plans.push({
+						gate: held.promise,
+						text: JSON.stringify({ kind: "continue", message: "LATE_CONTINUE" }),
+					});
+					await enter(ui, "/vibe");
+					await ui.wait("Vibe mode enabled.");
+					await enter(ui, "/task-goal set Verify the isolated phone fixture.");
+				} else {
+					// With one retained token, soft compaction summarizes history and the split turn in parallel.
+					m.plans.push(
+						{ gate: held.promise, text: "LATE_HISTORY_SUMMARY" },
+						{ gate: held.promise, text: "LATE_PREFIX_SUMMARY" },
+					);
+					await enter(ui, "Provide background for the local summary.");
+					await ui.wait("EARLIER_DISCUSSION");
+					await enter(ui, "Keep this latest question.");
+					await ui.wait("PRIMARY_REPLY_COMPLETE");
+					await enter(ui, "/compact soft");
+				}
+				const expectedRequests = review ? 2 : 4;
+				await t.wait(() => m.requests.length === expectedRequests, `${work}已请求模型`, 12_000);
+				if (!review) {
+					const summaries = m.requests
+						.slice(2)
+						.map(req => textOf(req.messages.filter(msg => msg.role === "user").at(-1)));
+					const history = summaries.findIndex(text => text.includes("EARLIER_DISCUSSION"));
+					t.check(
+						history !== -1 && summaries[1 - history].includes("Keep this latest question."),
+						"历史和当前轮前缀分别进入压缩",
+						summaries,
+					);
+				}
+				await setTakeover(ui, "on");
+				c.rows(c.yellow(101, "/status"), c.yellow(102, "/stop"));
+				const result = review ? "目标已暂停" : "已请求停止前台压缩";
+				await t.wait(async () => (await c.events("reply")).some(e => e.text?.includes(result)), result, 8000);
+				if (!review) t.equal((await c.events("reply"))[0].text?.includes("任务：忙碌"), true);
+				await ui.wait(review ? "目标已暂停" : "Soft compaction cancelled");
+				held.resolve();
+				c.rows(c.yellow(103, "/status"));
+				await t.wait(async () => (await c.events("reply")).length === 3, "停止后可查询状态", 8000);
+				t.equal((await c.events("reply"))[2].text?.includes("任务：空闲"), true);
+				t.equal(m.requests.length, expectedRequests);
+			},
+			{ exclusive: true, timeoutMs: 50_000 },
+		),
+	),
 	test(
 		"群命令逐条处理，不进模型：帮助、状态、目录、停止和新建会话",
 		async (t: Context) => {

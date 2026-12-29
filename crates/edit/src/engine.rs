@@ -145,6 +145,8 @@ pub enum HeaderKind {
 pub struct StagedFile {
 	/// Display path as authored (after suffix / tag recovery).
 	pub display:            String,
+	/// Original header when a snapshot tag substituted a different path.
+	pub tag_origin:         Option<String>,
 	/// Resolved target location.
 	pub location:           Location,
 	pub op:                 FileOp,
@@ -196,6 +198,7 @@ impl StagedFile {
 	pub fn new(display: impl Into<String>, location: impl Into<Location>, op: FileOp) -> Self {
 		Self {
 			display: display.into(),
+			tag_origin: None,
 			location: location.into(),
 			op,
 			move_to: None,

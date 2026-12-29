@@ -18,7 +18,8 @@ set -e
 #   --ref <tag>    Binary mode: a published CNB release tag (default `omp`).
 #                  Source mode: a tag, commit or branch.
 #   -r <tag>       Shorthand for --ref
-#   --uninstall    Remove omp; keep state unless confirmed interactively
+#   --uninstall    Remove the standalone binary and any Bun and npm global installs
+#                  of @oh-my-pi/pi-coding-agent; keep state unless confirmed interactively
 #   --purge        Uninstall and delete entire state directories, including
 #                  nested directories, without asking. State is preserved
 #                  when OMP_CONFIG_ROOT is set to a valid path in this shell.
@@ -90,25 +91,16 @@ explicit_config_root() {
 }
 
 install_finish() {
-    if [ -n "$SOURCE_TMP_DIR" ]; then
-        rm -rf "$SOURCE_TMP_DIR" || :
-        SOURCE_TMP_DIR=""
-    fi
+    if [ -n "$SOURCE_TMP_DIR" ]; then rm -rf "$SOURCE_TMP_DIR" || :; fi
     if [ -n "$SMOKE_STDERR" ]; then rm -f -- "$SMOKE_STDERR" || :; fi
     if [ -n "$SOURCE_RECORD_TMP" ]; then rm -f -- "$SOURCE_RECORD_TMP" || :; fi
-    if [ -n "$TMP_BINARY" ]; then
-        if [ "$CANDIDATE_VERIFIED" != true ]; then
-            rm -f "$TMP_BINARY" || :
-            TMP_BINARY=""
-        elif [ -n "$REUSED_CANDIDATE" ] && [ -f "$REUSED_CANDIDATE" ] && [ ! -L "$REUSED_CANDIDATE" ] &&
-            [ "$(file_sha256 "$REUSED_CANDIDATE" 2>/dev/null)" = "$EXPECTED_DIGEST" ]; then
-            # A failed mv after a reuse left this run's copy beside the original.
-            # Drop only the copy we created while a verified original still
-            # matches: repeated failures then cannot pile up duplicates, and
-            # neither the original nor another run's file is ever touched.
-            rm -f "$TMP_BINARY" || :
-            TMP_BINARY=""
-        fi
+    [ -n "$TMP_BINARY" ] || return 0
+    # Retain a failed swap's verified download unless the original still matches.
+    if [ "$CANDIDATE_VERIFIED" != true ] || {
+        [ -f "$REUSED_CANDIDATE" ] && [ ! -L "$REUSED_CANDIDATE" ] &&
+        [ "$(file_sha256 "$REUSED_CANDIDATE" 2>/dev/null)" = "$EXPECTED_DIGEST" ]
+    }; then
+        rm -f "$TMP_BINARY" || :
     fi
 }
 
@@ -556,16 +548,52 @@ is_glibc_x64_host() {
 
 # Bind the source record to the same file installed by this script so an
 # external replacement cannot inherit its source.
+identity_format='%d:%i:%s:%y:%Y'
 installed_binary_identity() {
-    stat -Lc '%d:%i:%s:%y:%Y' -- "$1"
+    stat -Lc "$identity_format" -- "$1"
 }
 
 record_install_source() {
-    # For a custom source, a missing or stale record costs a digest comparison.
+    # Only a current record can establish a deliberate change of source.
     if SOURCE_RECORD_TMP="$(mktemp "${INSTALL_DIR}/.omp.source.XXXXXX")" &&
         printf '%s\n%s\n' "$RELEASE_URL" "$1" >"$SOURCE_RECORD_TMP" &&
         mv -fT -- "$SOURCE_RECORD_TMP" "${INSTALL_DIR}/.omp.install-source"; then
         SOURCE_RECORD_TMP=""
+    fi
+}
+
+# A missing launcher may be between backup and replacement. Check the
+# kernel's lock table, not the persistent lock file's mere existence.
+update_idle() {
+    path_exists "$1" || return 0
+    device_inode=$(stat -Lc '%Hd %Ld %i' -- "$1") || return 1
+    key=$(printf '%02x:%02x:%s' $device_inode) || return 1
+    grep -qF " $key " /proc/locks && return 1
+    [ "$?" -eq 1 ]
+}
+
+# Run the swap on stdin under a record lock compatible with omp update's
+# whole-file OFD write lock. Plain BSD flock is independent on Linux.
+run_locked_swap() {
+    if flock --help 2>/dev/null | grep -q -- '--fcntl'; then
+        flock --fcntl -w 5 9 || return 1
+        sh -es -- "$@"
+    else
+        # POSIX record locks also conflict with OFD locks and work on older
+        # kernels. Exec the swap in the lock-owning process, not a child.
+        python_cmd="$(command -v python3 || command -v python)" || {
+            echo "Locking requires flock with --fcntl or Python with fcntl." >&2
+            return 1
+        }
+        "$python_cmd" -ES -c '
+import sys
+sys.path.remove("")
+import fcntl, os, signal
+signal.alarm(5)
+fcntl.lockf(9, fcntl.LOCK_EX)
+signal.alarm(0)
+os.execvp("sh", ["sh", "-es", "--"] + sys.argv[1:])
+' "$@"
     fi
 }
 
@@ -649,6 +677,7 @@ install_binary() {
     BEIJING_TIME=$(LC_ALL=C TZ=UTC-8 date -d "@$UPDATED_EPOCH" '+%Y-%m-%dT%H:%M:%S')
     echo "Published binary time: ${BEIJING_TIME%T*} ${BEIJING_TIME#*T} (Beijing time, UTC+08:00)"
     already_installed=false
+    INSTALLED_ID=""
     if [ -f "${INSTALL_DIR}/omp" ] && [ -x "${INSTALL_DIR}/omp" ]; then
         if [ -n "$REF" ]; then
             # Selecting a release explicitly requests its exact attachment.
@@ -659,16 +688,20 @@ install_binary() {
             [ "$UPDATED_EPOCH" -le "${INSTALLED_ID##*:}" ]; then
             # Ordinary installation never replaces a newer or same-age file.
             # The timestamp alone does not show that the local file works.
-            if [ -z "$source_spec" ]; then
+            INSTALLED_SOURCE=""
+            if [ -n "$source_spec" ] && [ -f "${INSTALL_DIR}/.omp.install-source" ]; then
+                INSTALLED_SOURCE="$(cat "${INSTALL_DIR}/.omp.install-source" 2>/dev/null)" || INSTALLED_SOURCE=""
+            fi
+            if [ -z "$source_spec" ] || { [ "$UPDATED_EPOCH" -lt "${INSTALLED_ID##*:}" ] &&
+                [ "${INSTALLED_SOURCE#*'
+'}" != "$INSTALLED_ID" ]; }; then
                 echo "Skipped download: the CNB attachment is not newer than ${INSTALL_DIR}/omp."
                 echo "To reinstall the selected release, run the installer with --binary --ref $RELEASE_TAG."
                 report_path_hint
                 return
             fi
             # For an explicitly selected source, only skip when it matches.
-            if { [ -f "${INSTALL_DIR}/.omp.install-source" ] &&
-                INSTALLED_SOURCE="$(cat "${INSTALL_DIR}/.omp.install-source" 2>/dev/null)" &&
-                [ "$INSTALLED_SOURCE" = "$(printf '%s\n%s' "$RELEASE_URL" "$INSTALLED_ID")" ]; } ||
+            if [ "$INSTALLED_SOURCE" = "$(printf '%s\n%s' "$RELEASE_URL" "$INSTALLED_ID")" ] ||
                 { CHECKSUM="$(file_sha256 "${INSTALL_DIR}/omp" 2>/dev/null)" && [ "$CHECKSUM" = "$EXPECTED_DIGEST" ]; }; then
                 already_installed=true
             fi
@@ -786,18 +819,38 @@ install_binary() {
     retry_install_step "Could not set the release timestamp on $TMP_BINARY." touch -m -d "@$UPDATED_EPOCH" -- "$TMP_BINARY"
     CANDIDATE_ID="$(installed_binary_identity "$TMP_BINARY" 2>/dev/null)" || CANDIDATE_ID=""
 
-    # Treat omp as the exact destination, never as a directory to move into.
-    # mv replaces the directory entry, so any running omp keeps the old inode;
-    # warn once before replacing, then proceed without waiting or killing.
+    # Publish without clobbering a concurrent install; only a swap needs a helper.
     warn_running_omp
     while :; do
-        if mv -fT -- "$TMP_BINARY" "${INSTALL_DIR}/omp"; then
+        if ! path_exists "${INSTALL_DIR}/omp" && update_idle "${INSTALL_DIR}/omp.lock" &&
+            ln -T -- "$TMP_BINARY" "${INSTALL_DIR}/omp" 2>/dev/null; then
+            CANDIDATE_VERIFIED=false
+            break
+        fi
+        # Download, verification and user prompts all run outside the lock.
+        if run_locked_swap "$TMP_BINARY" "${INSTALL_DIR}/omp" "$REF" "$INSTALLED_ID" "$UPDATED_EPOCH" "$identity_format" \
+            9>>"${INSTALL_DIR}/omp.lock" <<'SWAP'
+if [ -z "$3" ] && [ -f "$2" ] && [ -x "$2" ]; then
+    current_id="$(stat -Lc "$6" -- "$2")"
+    if [ "$current_id" != "$4" ] && [ "$5" -le "${current_id##*:}" ]; then
+        exit 42
+    fi
+fi
+exec mv -fT -- "$1" "$2"
+SWAP
+        then
             TMP_BINARY=""
             break
         else
             replace_exit="$?"
         fi
-        printf '%s\n' "Failed to replace ${INSTALL_DIR}/omp." "Verified download retained: ${REUSED_CANDIDATE:-$TMP_BINARY}" "A later install reuses it when this release's digest still matches; delete it after a successful install." >&2
+        if [ "$replace_exit" -eq 42 ]; then
+            echo "Skipped replacement: another install provided this or a newer attachment."
+            CANDIDATE_VERIFIED=false
+            report_path_hint
+            return
+        fi
+        printf '%s\n' "Failed to lock or replace ${INSTALL_DIR}/omp." "Verified download retained: ${REUSED_CANDIDATE:-$TMP_BINARY}" "A later install reuses it when this release's digest still matches; delete it after a successful install." >&2
         if ! confirm_install_retry; then
             exit "$replace_exit"
         fi
@@ -1086,7 +1139,7 @@ remove_state() {
             echo ""
             echo "Kept omp's state (sessions, settings, credentials, caches, worktrees):"
             printf '  %s\n' "$@"
-            echo "To delete it as well, re-run with --purge."
+            echo "Back up any work you need before deleting the listed directories manually."
             return 0
         fi
     fi
@@ -1100,8 +1153,7 @@ remove_state() {
     echo "✓ Deleted omp's state"
 }
 
-# Remove the standalone binary in INSTALL_DIR, if present. Keep separately
-# installed packages on that path; otherwise retain package-only cleanup.
+# Remove the standalone binary in INSTALL_DIR and global Bun and npm installs.
 # Homebrew installs are left to brew.
 uninstall_omp() {
     removed=""
@@ -1116,15 +1168,11 @@ uninstall_omp() {
     if [ -f "${INSTALL_DIR}/.omp.install-source" ] || [ -L "${INSTALL_DIR}/.omp.install-source" ]; then
         rm -f -- "${INSTALL_DIR}/.omp.install-source"
     fi
-    if [ -n "$removed" ]; then
-        echo "Bun and npm global packages were left untouched."
-    else
-        if uninstall_bun_package; then
-            removed=1
-        fi
-        if uninstall_npm_package; then
-            removed=1
-        fi
+    if uninstall_bun_package; then
+        removed=1
+    fi
+    if uninstall_npm_package; then
+        removed=1
     fi
     if command -v brew >/dev/null 2>&1 && brew list --formula omp >/dev/null 2>&1; then
         brewed=1

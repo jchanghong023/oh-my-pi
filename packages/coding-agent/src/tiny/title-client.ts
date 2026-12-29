@@ -1,7 +1,7 @@
 /**
  * Client for the per-model tiny-model workers.
  *
- * Each (model, backend, device, dtype) is one `infer` unit in the omp daemon
+ * Each (model, backend, device, dtype, cache) is one `infer` unit in the omp daemon
  * (`daemon/modules/infer.ts`), backed by the ONNX worker (`worker.ts`) or,
  * with `PI_TINY_DEVICE=mlx`, the MLX worker (`mlx-server.py`). This client
  * opens the unit, attaches a tunnel, and speaks the worker protocol over it;
@@ -10,7 +10,7 @@
  * message-level `chat` requests.
  */
 import * as os from "node:os";
-import { $env, logger, prompt } from "@oh-my-pi/pi-utils";
+import { $env, getTinyModelsCacheDir, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Setting } from "../config/registry";
 import { isSettingsInitialized, settings } from "../config/settings";
 
@@ -130,10 +130,10 @@ function tinyModelEnv(): Record<string, string> {
 	);
 }
 
-/** Identity of the resolved device/dtype; a worker started under a different key is stale. */
-export function tinyModelEnvKey(): string {
-	const env = tinyModelEnv();
-	return `${env.PI_TINY_DEVICE ?? ""}|${env.PI_TINY_DTYPE ?? ""}`;
+/** A resident pipeline cannot populate a different client's model cache. */
+export function tinyModelEnvKey(env = tinyModelEnv()): string {
+	const cache = Bun.hash.wyhash(getTinyModelsCacheDir()).toString(16);
+	return `${env.PI_TINY_DEVICE ?? "auto"}:${env.PI_TINY_DTYPE ?? "auto"}:${cache}`;
 }
 
 /**
@@ -165,13 +165,13 @@ function tinyIdleMs(): number | undefined {
 	return idleMs > 0 ? idleMs : undefined;
 }
 
-/** Unit key of one (model, backend, device, dtype) worker. */
+/** Unit key of one (model, backend, device, dtype, cache) worker. */
 function tinyUnitKey(
 	modelKey: TinyLocalModelKey,
 	backend: TinyWorkerBackend,
 	modelEnv: Record<string, string>,
 ): string {
-	return `tiny:${modelKey}:${backend}:${modelEnv.PI_TINY_DEVICE ?? "auto"}:${modelEnv.PI_TINY_DTYPE ?? "auto"}`;
+	return `tiny:${modelKey}:${backend}:${tinyModelEnvKey(modelEnv)}`;
 }
 
 /** Daemon open spec for the ONNX worker serving `modelKey` with the resolved device/dtype env. */

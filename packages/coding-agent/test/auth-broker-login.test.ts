@@ -43,7 +43,8 @@ it("rejects a local extension file for a remote login", async () => {
 	await expect(runAuthBrokerCommand({ action: "login", flags })).rejects.toThrow("cannot be combined with --via");
 });
 
-it.each(["codeagent", "google-ai-ultra"])("directs %s to ordinary local login and logout", async provider => {
+it("directs Google AI Ultra to ordinary local login and logout", async () => {
+	const provider = "google-ai-ultra";
 	await expect(runAuthBrokerCommand({ action: "login", flags: { provider } })).rejects.toThrow("Use /login");
 	await expect(
 		runAuthBrokerCommand({ action: "login", flags: { provider, via: "user@broker", dryRun: true } }),

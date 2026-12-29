@@ -302,6 +302,8 @@ describe("report bundle logs", () => {
 			record("main early", "main-session"),
 			record("subagent early", "sub-session"),
 			record("other session", "other-session", recordTime(15)),
+			JSON.stringify({ timestamp: recordTime(15), message: "unknown ACP owner", acpSessionId: "main-session" }),
+			JSON.stringify({ timestamp: recordTime(15), message: "invalid owner", sessionId: null }),
 			record("broken transcript's session", "broken-session", recordTime(15)),
 			record("copied artifact's session", "copied-session", recordTime(15)),
 			record("nested only", undefined).replace("}", ',"detail":{"sessionId":"main-session"}}'),
@@ -327,6 +329,8 @@ describe("report bundle logs", () => {
 		expect(recent.at(-1)).toBe("main late");
 		expect(recent).not.toContain("main early");
 		expect(recent).not.toContain("other session");
+		expect(recent).not.toContain("unknown ACP owner");
+		expect(recent).not.toContain("invalid owner");
 		expect(recent).not.toContain("copied artifact's session");
 		expect(logMessages(await text("session-logs.txt"))).toEqual(["main early", "subagent early", "main late"]);
 
@@ -337,6 +341,8 @@ describe("report bundle logs", () => {
 		expect(current).toContain("nested only");
 		expect(current).toContain("main late");
 		expect(current).not.toContain("other session");
+		expect(current).not.toContain("unknown ACP owner");
+		expect(current).not.toContain("invalid owner");
 		expect(current).not.toContain("broken transcript's session");
 		expect(current).not.toContain("copied artifact's session");
 		expect(logMessages(await source.loadOlderLogs())).toEqual(["main yesterday"]);

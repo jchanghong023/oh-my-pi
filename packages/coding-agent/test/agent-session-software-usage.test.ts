@@ -4,6 +4,7 @@ import type { FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { __providerInFlightForTesting, streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createAgentsHubDeps } from "@oh-my-pi/pi-coding-agent/modes/agents-hub-deps";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import * as usage from "@oh-my-pi/pi-coding-agent/session/software-usage";
 import * as utils from "@oh-my-pi/pi-utils";
@@ -211,11 +212,49 @@ describe("OMP software usage", () => {
 		});
 	});
 
-	it.each(["cancel", "recall", "refuse"] as const)("does not commit a provider-slot wait ending in %s", async mode => {
+	it("does not count an agent architect draft as a main-session turn", async () => {
+		await withEnv({ OMP_OFFLINE: undefined }, async () => {
+			const report = vi.spyOn(usage, "reportDailyOmpUsage").mockResolvedValue(false);
+			await using kit = new LeanSessionKit("usage-architect-");
+			const baseUrl = "https://architect.invalid/v1";
+			const requests = captureFetchBodies(undefined, { url: baseUrl });
+			await Bun.write(
+				kit.dir.join("models.yml"),
+				JSON.stringify({
+					providers: {
+						architect: { baseUrl, api: "openai-completions", apiKey: "test-key", models: [{ id: "draft" }] },
+					},
+				}),
+			);
+			const refresh = kit.modelRegistry.refresh.bind(kit.modelRegistry);
+			vi.spyOn(kit.modelRegistry, "refresh").mockImplementation(() => refresh("offline"));
+			const settings = Settings.isolated({
+				"models.offline": true,
+				"advisor.enabled": false,
+				"compaction.enabled": false,
+				"retry.maxRetries": 0,
+			});
+			const deps = createAgentsHubDeps(
+				kit.dir.path(),
+				settings,
+				kit.modelRegistry,
+				() => ({ explicit: [], configured: [], configuredLevel: "user", mode: "explicit-only" }),
+				"architect/draft",
+			);
+			expect(await deps.generateAgent("Draft a package inspector", () => {})).toBe("ok");
+			await afterImmediate();
+			expect(requests.some(body => body.includes("Draft a package inspector"))).toBe(true);
+			expect(report).not.toHaveBeenCalled();
+		});
+	});
+
+	it.each(["cancel", "recall", "refuse", "payload"] as const)("does not count an unsent request: %s", async mode => {
 		await withEnv({ OMP_OFFLINE: undefined }, async () => {
 			const holderStarted = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
 			const waiting = Promise.withResolvers<void>();
+			const preparing = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
 			const requests: string[] = [];
 			const provider = "daily-usage-slot-test";
 			const model: Model<"openai-completions"> = {
@@ -246,6 +285,10 @@ describe("OMP software usage", () => {
 					streamSimple(model, context, {
 						...callerOptions,
 						...options,
+						onPayload: async () => {
+							preparing.resolve();
+							await resume.promise;
+						},
 						beforeDispatch: () => {
 							if (refuse) throw new Error("Provider dispatch refused");
 						},
@@ -271,7 +314,13 @@ describe("OMP software usage", () => {
 				await afterImmediate();
 				expect(report).not.toHaveBeenCalled();
 				expect(requests).toHaveLength(1);
-				if (mode === "refuse") {
+				if (mode === "payload") {
+					release.resolve();
+					await utils.withTimeout(preparing.promise, 2_000, "provider payload hook did not run");
+					const stopping = session.abort({ reason: USER_INTERRUPT_LABEL });
+					resume.resolve();
+					await stopping;
+				} else if (mode === "refuse") {
 					refuse = true;
 					release.resolve();
 				} else {
@@ -295,6 +344,7 @@ describe("OMP software usage", () => {
 				}
 			} finally {
 				__providerInFlightForTesting.setWaitObserver(undefined);
+				resume.resolve();
 				release.resolve();
 				await occupied;
 			}

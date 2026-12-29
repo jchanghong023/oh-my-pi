@@ -7,6 +7,7 @@ import {
 	getStatsDbPath,
 	getStatsStorageScope,
 	intranetFallbackPath,
+	isInitialIntranetFallbackPath,
 	resolveLinuxPrivateCacheRoot,
 } from "@oh-my-pi/pi-utils/dirs";
 
@@ -15,7 +16,7 @@ export function persistentStatsDbPath(): string {
 	return path.join(path.dirname(getAutoQaDbPath()), "stats.db");
 }
 
-function scopedFilename(): string {
+export function scopedFilename(): string {
 	return `stats-${getStatsStorageScope()}.db`;
 }
 
@@ -47,6 +48,15 @@ export function preferredStatsDbPath(): string {
 	if (!intranetFallbackPath(base)) return base;
 	const scoped = path.join(path.dirname(base), scopedFilename());
 	return safeStatsFile(scoped, true) ? scoped : path.join(getConfigRootDir(), "stats.db");
+}
+
+/** An unsafe scoped file or sidecar bypasses the shared directory even when the directory itself is usable. */
+export function isStatsFallbackPath(filename: string): boolean {
+	if (isInitialIntranetFallbackPath(filename)) return true;
+	const persistent = intranetFallbackPath(getStatsDbPath());
+	return (
+		!!persistent && (filename === persistent || filename === path.join(path.dirname(persistent), scopedFilename()))
+	);
 }
 
 /** Discover an existing shared-memory DB without creating or changing permissions in ordinary mode. */

@@ -12,10 +12,10 @@ import {
 	hasRecurringTariff,
 } from "@oh-my-pi/pi-catalog/models";
 import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
-import { $envpos, getConfigRootDir, isEnoent, VERSION } from "@oh-my-pi/pi-utils";
+import { $envpos, getConfigRootDir, isEnoent, isIntranetStorageError, VERSION } from "@oh-my-pi/pi-utils";
 import { fallbackCacheSync, selectedCachePath, withCacheFallbackSync } from "@oh-my-pi/pi-utils/cache-fallback";
 import { ChunkedInsert } from "./chunked-insert";
-import { legacySharedStatsDbPath, persistentStatsDbPath, preferredStatsDbPath } from "./db-paths";
+import { isStatsFallbackPath, legacySharedStatsDbPath, persistentStatsDbPath, preferredStatsDbPath } from "./db-paths";
 import { classifyAgentType, type ParseSessionResult, readResetFork, type SessionParserState } from "./parser";
 import { ensureRollupSchema, getDailyActivityFromRollup } from "./rollup";
 import {
@@ -212,15 +212,36 @@ function openStatsDb(filename: string): Database {
 	}
 }
 
+export class StatsStorageError extends Error {
+	constructor() {
+		super("OMP 共享内存与个人缓存均不可用，统计同步失败");
+	}
+}
+
+// Classify before the generic cache helper removes the native lock/SQLite error details.
+function openFallbackStatsDb(filename: string): Database {
+	try {
+		return openStatsDb(filename);
+	} catch (error) {
+		if (isIntranetStorageError(error)) throw new StatsStorageError();
+		throw error;
+	}
+}
+
 /** Only called outside a transaction. Stats are re-derived from transcripts, never by copying a live WAL. */
 export function fallbackStatsDb(filename: string, error: unknown): void {
 	if (db?.inTransaction || (db && db.filename !== filename)) throw error;
-	db = fallbackCacheSync(filename, error, openStatsDb, closeDb);
+	db = fallbackCacheSync(filename, error, openFallbackStatsDb, closeDb);
 }
 
 /** Publish only a fully initialized connection. Opening and switching are synchronous. */
 export async function initDb(): Promise<Database> {
-	return (db ??= withCacheFallbackSync(preferredStatsDbPath(), openStatsDb));
+	if (db) return db;
+	const preferred = preferredStatsDbPath();
+	db = withCacheFallbackSync(preferred, filename =>
+		filename !== preferred || isStatsFallbackPath(filename) ? openFallbackStatsDb(filename) : openStatsDb(filename),
+	);
+	return db;
 }
 
 const FRUSTRATION_VERDICTS_SCHEMA = `
@@ -1321,6 +1342,42 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 export function getDataVersion(): number | null {
 	if (!db) return null;
 	return db.query<{ data_version: number }, []>("PRAGMA data_version").get()?.data_version ?? null;
+}
+
+/** Backfills may have dropped cursors while the corresponding usage still lives in the rollup or its dirty queue. */
+export function storedSessionFiles(): string[] {
+	return db!
+		.query<{ session_file: string }, []>(
+			`SELECT session_file FROM file_offsets
+			 UNION SELECT session_file FROM session_rollup
+			 UNION SELECT session_file FROM session_dirty`,
+		)
+		.all()
+		.map(row => row.session_file);
+}
+
+export function removeMissingSessions(files: string[]): number {
+	const database = db!;
+	return database.transaction(() => {
+		let changes = 0;
+		for (const table of [
+			"messages",
+			"user_messages",
+			"tool_calls",
+			"tool_approvals",
+			"snapcompact_compactions",
+			...SPOTLIGHT_TABLES,
+			"file_offsets",
+			"session_rollup",
+			"session_dirty",
+		]) {
+			const remove = database.query(`DELETE FROM ${table} WHERE session_file = ?`);
+			for (const file of files) changes += remove.run(file).changes;
+		}
+		// A retained fork may now own entries that were deduplicated against the removed parent.
+		database.query("INSERT OR REPLACE INTO meta (key, value) VALUES ('session_reconciliation', 'pending')").run();
+		return changes;
+	})();
 }
 
 export function prepareSessionSync(): boolean {

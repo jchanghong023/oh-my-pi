@@ -3,7 +3,7 @@
  *
  * omp used to read the user-level config of Claude Code, Codex, OpenCode, Cursor, Windsurf
  * and Copilot once `enabledProviders` (or a legacy `skills|commands.enable*User` toggle, or
- * `CLAUDE_CONFIG_DIR`) opted in; it reads only their project-level config now. On the first
+ * `CLAUDE_CONFIG_DIR`) opted in. Claude user skills are still discovered, so omit them. On the first
  * interactive launch after that change, a user who had opted in sees, per tool, what they
  * were inheriting and may symlink or copy it into the agent dir. A marker file in omp's state
  * dir (the agent dir unless XDG relocates it) records that the offer ran; users who never
@@ -38,12 +38,7 @@ import type { InteractiveModeContext } from "./types";
 const FOREIGN_PROVIDERS = ["claude", "claude-plugins", "codex", "opencode", "cursor", "windsurf", "github"];
 
 /** Legacy toggles that admitted one capability of one tool's `~/` config on their own. */
-const LEGACY_TOGGLES = [
-	"skills.enableClaudeUser",
-	"skills.enableCodexUser",
-	"commands.enableClaudeUser",
-	"commands.enableOpencodeUser",
-];
+const LEGACY_TOGGLES = ["skills.enableCodexUser", "commands.enableClaudeUser", "commands.enableOpencodeUser"];
 
 /** Names listed per kind before the offer collapses the rest into a count. */
 const MAX_LISTED = 8;
@@ -140,7 +135,6 @@ function toolLayouts(home: string, env: Env): ToolLayout[] {
 			root: claude,
 			sources: [
 				{ kind: "context", path: path.join(claude, "CLAUDE.md") },
-				{ kind: "skill", path: path.join(claude, "skills"), toggles: ["skills.enableClaudeUser"] },
 				{ kind: "command", path: path.join(claude, "commands"), toggles: ["commands.enableClaudeUser"] },
 				{ kind: "mcp", path: claudeJson },
 				{ kind: "mcp", path: path.join(claude, "mcp.json") },
@@ -202,7 +196,7 @@ function toolLayouts(home: string, env: Env): ToolLayout[] {
 	];
 }
 
-/** A raw setting by dotted id, nested (`skills: { enableClaudeUser }`) or flat (`"skills.enableClaudeUser"`). */
+/** A raw setting by dotted id, nested (`skills: { enableCodexUser }`) or flat (`"skills.enableCodexUser"`). */
 function rawSetting(layer: RawSettings, id: string): unknown {
 	if (id in layer) return layer[id];
 	let value: unknown = layer;
@@ -459,7 +453,7 @@ function display(text: string): string {
 
 /** The offer for one tool: what it held, what cannot be kept, and the question. */
 function describe(found: InheritedConfig, agentDir: string): string {
-	const lines = [`omp no longer reads ${found.tool.label} config from ${shortenPath(found.tool.root)}.`];
+	const lines = [`omp no longer reads the following ${found.tool.label} config from ${shortenPath(found.tool.root)}.`];
 	if (found.items.length > 0) {
 		// One line per kind: column padding only lines up in monospace, and Tern draws dialogs proportionally.
 		lines.push("You were inheriting:");

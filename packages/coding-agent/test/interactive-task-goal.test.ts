@@ -592,10 +592,10 @@ describe("InteractiveMode /task-goal", () => {
 							break;
 						case "history move": {
 							const later = h.session.sessionManager.getLeafId()!;
-							expect(await h.session.navigateTree(earlier!, { exactLeaf: true })).toMatchObject({
+							expect(await h.session.navigateTree(earlier!)).toMatchObject({
 								cancelled: false,
 							});
-							expect(await h.session.navigateTree(later, { exactLeaf: true })).toMatchObject({
+							expect(await h.session.navigateTree(later)).toMatchObject({
 								cancelled: false,
 							});
 							break;
@@ -636,7 +636,7 @@ describe("InteractiveMode /task-goal", () => {
 			},
 		);
 
-		it("rejects an addition from a worker view and preserves the main queue on return", async () => {
+		it("rejects worker-view additions but hands off the main queue without leaving the worker", async () => {
 			const latePass = Promise.withResolvers<void>();
 			const primary = immediatePrimary(h);
 			const workerModel = createMockModel();
@@ -677,11 +677,14 @@ describe("InteractiveMode /task-goal", () => {
 				expect(workerModel.calls).toHaveLength(0);
 				expect(reviews.calls[0]!.signal?.aborted).toBe(false);
 				latePass.resolve();
+				await waitUntil(
+					() => reviews.calls.length === 2,
+					"the next main goal to reach review while viewing the worker",
+				);
 				await waitForState(h, "complete");
-				expect(reviews.calls).toHaveLength(1);
-				expect(userTexts(h.session)).toEqual([first]);
+				expect(primary.calls).toHaveLength(2);
+				expect(h.mode.viewSession).toBe(worker);
 				await h.mode.unfocusSession();
-				await waitUntil(() => primary.calls.length === 2, "the main session to take its queued goal");
 				await waitForStatus(h, "目标已完成");
 				expect(userTexts(h.session)).toEqual([first, next]);
 				expect(workerModel.calls).toHaveLength(0);

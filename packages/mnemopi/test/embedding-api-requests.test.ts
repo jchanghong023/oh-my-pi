@@ -1,12 +1,7 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
 import { initBeam } from "@oh-my-pi/pi-mnemopi/core/beam";
-import {
-	EMBEDDING_PROBE_TEXT,
-	embed,
-	embedQueries,
-	resetEmbeddingProviderForTests,
-} from "@oh-my-pi/pi-mnemopi/core/embeddings";
+import { EMBEDDING_PROBE_TEXT, embed, resetEmbeddingProviderForTests } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
 import { withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import { type EmbeddingRequest, embeddingServer, owned } from "./helpers/Umnemopi1";
@@ -41,13 +36,12 @@ describe("embedding batch requests", () => {
 		else expect(matrix?.map(row => row?.[0])).toEqual(TEXTS.map(Number));
 	});
 
-	it("keeps and caches completed query batches when a later batch fails", async () => {
+	it("rejects the entire query matrix when a later batch fails", async () => {
 		using server = cappedServer(2);
 		await withMnemopiRuntimeOptions({ embeddings: { ...options(server.url, 1), queryPrefix: "" } }, async () => {
-			expect((await embedQueries(["1", "2"])).map(row => (row === null ? null : row[0]))).toEqual([1, null]);
-			expect((await embedQueries(["1", "2"])).map(row => row?.[0])).toEqual([1, 2]);
+			expect(await embed(["1", "2"], "query")).toBeNull();
 		});
-		expect(server.requests.map(request => request.input)).toEqual([["1"], ["2"], ["2"]]);
+		expect(server.requests.map(request => request.input)).toEqual([["1"], ["2"]]);
 	});
 
 	it("rejects fewer embeddings than requested", async () => {

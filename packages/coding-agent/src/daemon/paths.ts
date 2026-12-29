@@ -1,7 +1,8 @@
 /** Filesystem layout of the single per-user omp daemon. */
+import { lstatSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { ipcEndpoint } from "@oh-my-pi/pi-natives";
+import { FileLock, ipcEndpoint } from "@oh-my-pi/pi-natives";
 import { resolveCacheRoot } from "@oh-my-pi/pi-natives/offline-root";
 import { getDaemonDir, hasFsCode, isCompanyOffline, isEacces, isEisdir, isEnoent } from "@oh-my-pi/pi-utils";
 import { DAEMON_DEFAULT_DIR_ENV, DAEMON_DIR_ENV, DAEMON_TCP_ENV } from "./protocol";
@@ -17,13 +18,7 @@ export class DaemonSocketUnavailableError extends Error {
 	}
 }
 
-function localEndpoint(name: "daemon" | "touch"): string {
-	const dir = path.resolve(daemonDir());
-	const normal = ipcEndpoint(dir, name);
-	if (process.platform !== "linux" || path.dirname(normal) === dir) return normal;
-
-	// Both modes share the daemon lock and must agree on its endpoints.
-	// Shorten the filename first; relocate only if the persistent path still cannot fit.
+function preferredEndpoint(dir: string, name: "daemon" | "touch", normal: string): string {
 	const compact = ipcEndpoint(dir, name === "daemon" ? "d" : "t");
 	if (path.dirname(compact) === dir) return compact;
 	const shared = resolveCacheRoot(undefined, true);
@@ -35,14 +30,45 @@ function localEndpoint(name: "daemon" | "touch"): string {
 	return ipcEndpoint(shared, `${name}-${id}`);
 }
 
+function localEndpoint(name: "daemon" | "touch", bind: boolean): string {
+	const dir = path.resolve(daemonDir());
+	const normal = ipcEndpoint(dir, name);
+	if (process.platform !== "linux" || path.dirname(normal) === dir) return normal;
+
+	const preferred = preferredEndpoint(dir, name, normal);
+	// An older daemon, or one started without shared memory, still owns the
+	// original socket. Never select a leftover socket as a new bind address.
+	if (
+		!bind &&
+		preferred !== normal &&
+		!isCompanyOffline() &&
+		!lstatSync(preferred, { throwIfNoEntry: false }) &&
+		FileLock.isHeld(daemonLockPath()) &&
+		lstatSync(normal, { throwIfNoEntry: false })?.isSocket()
+	)
+		return normal;
+	return preferred;
+}
+
+export function usesRelocatedDaemonSocket(dir: string): boolean {
+	return process.platform === "linux" && path.dirname(ipcEndpoint(dir, "daemon")) !== dir;
+}
+
+/** A miss at a relocated address is not proof that no coordinator is running. */
+export function assertNoRelocatedDaemon(dir = path.resolve(daemonDir())): void {
+	if (usesRelocatedDaemonSocket(dir) && FileLock.isHeld(daemonLockPath(dir))) {
+		throw new Error("The omp daemon holds the runtime lock but its session broker is unreachable");
+	}
+}
+
 /** Unix socket or Windows named pipe the daemon listens on. */
-export function daemonEndpoint(): string {
-	return localEndpoint("daemon");
+export function daemonEndpoint(bind = false): string {
+	return localEndpoint("daemon", bind);
 }
 
 /** Local endpoint for the daemon's shared file-touch broker. */
-export function daemonTouchEndpoint(): string {
-	return localEndpoint("touch");
+export function daemonTouchEndpoint(bind = false): string {
+	return localEndpoint("touch", bind);
 }
 
 /** The daemon's sqlite store. */
@@ -56,8 +82,8 @@ export function daemonTokenPath(): string {
 }
 
 /** Single-instance lock held for the daemon's whole lifetime. */
-export function daemonLockPath(): string {
-	return path.join(daemonDir(), "daemon.lock");
+export function daemonLockPath(dir = daemonDir()): string {
+	return path.join(dir, "daemon.lock");
 }
 
 /**

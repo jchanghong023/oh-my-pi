@@ -357,7 +357,12 @@ async function runPrintModeCore(
 	// behavior of every undispatched command.
 	// Matched with the dispatcher's own parser, so `/compact:focus` and
 	// `/compact focus` are treated alike; `/mcp` dispatches only `reauth`.
-	const PRINT_DISPATCHED_COMMANDS: Record<string, true> = { compact: true, handoff: true, retry: true };
+	const PRINT_DISPATCHED_COMMANDS: Record<string, true> = {
+		compact: true,
+		handoff: true,
+		fasthandleoff: true,
+		retry: true,
+	};
 	/**
 	 * Dispatch a CLI-authored message as a local command, if it is one.
 	 * Only CLI-authored input (`messages`, the positional/-p args) is ever

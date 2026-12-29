@@ -672,6 +672,15 @@ export class Composer {
 		return this.#vim?.mode() ?? null;
 	}
 
+	/** Only a highlighted model with adjustable effort owns Shift+Left/Right. */
+	completionEffort(key: KeyEvent) {
+		if (key.id !== "shift+left" && key.id !== "shift+right") return;
+		const open = this.#completion.peek();
+		if (!open?.mention) return;
+		const item = open.items[open.selected];
+		if (isMentionItem(item) && item.modelEffort?.supported.length) return item.modelEffort;
+	}
+
 	/** Whether the completion popup is open. */
 	completing(): boolean {
 		return this.#completion() !== null;
@@ -2702,18 +2711,15 @@ export class Composer {
 		// A scope that lists nothing has no row to move to or accept: its other keys are the draft's.
 		if (open && open.items.length > 0) {
 			// Shift+Left/Right steps thinking effort on a highlighted model row.
-			if (open.mention && (key.id === "shift+left" || key.id === "shift+right")) {
-				const currentItem = open.items[open.selected];
-				const effort = isMentionItem(currentItem) ? currentItem.modelEffort : undefined;
-				if (effort && effort.supported.length > 0) {
-					const ladder: readonly (Effort | "auto")[] = [AUTO_THINKING, ...effort.supported];
-					const active = open.effortOverride ?? effort.selected;
-					const idx = Math.max(0, ladder.indexOf(active));
-					const delta = key.id === "shift+right" ? 1 : -1;
-					const nextEffort = ladder[Math.max(0, Math.min(ladder.length - 1, idx + delta))]!;
-					this.#completion.set({ ...open, effortOverride: nextEffort, chosen: true });
-					return true;
-				}
+			const effort = this.completionEffort(key);
+			if (effort) {
+				const ladder: readonly (Effort | "auto")[] = [AUTO_THINKING, ...effort.supported];
+				const active = open.effortOverride ?? effort.selected;
+				const idx = Math.max(0, ladder.indexOf(active));
+				const delta = key.id === "shift+right" ? 1 : -1;
+				const nextEffort = ladder[Math.max(0, Math.min(ladder.length - 1, idx + delta))]!;
+				this.#completion.set({ ...open, effortOverride: nextEffort, chosen: true });
+				return true;
 			}
 			const count = open.items.length;
 			let selected: number;

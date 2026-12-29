@@ -50,7 +50,7 @@ export interface MnemopiEmbeddingRuntimeOptions {
 	allowRemote?: (baseUrl: string) => boolean;
 	/** Redirect policy; `"error"` keeps credentials on the configured origin. */
 	requestRedirect?: () => RequestInit["redirect"];
-	/** Total request attempts per embedding call (retryable statuses only). */
+	/** Maximum overload responses across all batches in one operation. */
 	requestMaxAttempts?: number;
 	/** Whether local inference and loading an uncached local model are allowed. */
 	allowLocal?: () => boolean;

@@ -59,6 +59,7 @@ import { deterministicUuid } from "../utils/deterministic-id";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { MIN_COMPRESSED_BODY_BYTES } from "../utils/request-compression";
 import { normalizeSchemaForGoogle, toolWireSchema } from "../utils/schema";
+import { armPromptDispatch } from "../utils/transport-fetch";
 import {
 	CONNECT_COMPRESSED_FLAG,
 	CONNECT_END_STREAM_FLAG,
@@ -311,6 +312,7 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 			});
 			const frame = frameConnectMessage(chatBody, compress ? CONNECT_COMPRESSED_FLAG : 0);
 
+			armPromptDispatch(options);
 			const response = await fetchImpl(chatBaseUrl + CHAT_MESSAGE_PATH, {
 				method: "POST",
 				headers: {

@@ -16,14 +16,15 @@ export interface WorkspaceReviewFile {
 	status: "file" | "added" | "modified" | "deleted" | "renamed" | "untracked" | "restored";
 }
 
-async function isWorkspaceFile(root: string, file: string): Promise<boolean> {
+async function workspaceKind(root: string, file: string) {
 	try {
 		const stat = await fs.lstat(path.join(root, file));
-		return stat.isFile() || stat.isSymbolicLink();
+		if (stat.isFile() || stat.isSymbolicLink()) return "file";
+		if (stat.isDirectory()) return "directory";
 	} catch (error) {
-		if (isEnoent(error) || isEnotdir(error)) return false;
-		throw error;
+		if (!isEnoent(error) && !isEnotdir(error)) throw error;
 	}
+	return undefined;
 }
 
 async function entireRepository(cwd: string) {
@@ -36,7 +37,7 @@ async function entireRepository(cwd: string) {
 		[...paths],
 		16,
 		async (file): Promise<WorkspaceReviewFile | undefined> => {
-			if (reviewExclusionReason(file) || !(await isWorkspaceFile(root, file))) return undefined;
+			if (reviewExclusionReason(file) || (await workspaceKind(root, file)) !== "file") return undefined;
 			return { path: file, status: "file" };
 		},
 	);
@@ -78,6 +79,8 @@ async function forkNet(cwd: string) {
 	const [diff, tree, tracked, others] = await Promise.all([
 		repo.diffText({
 			base: baseline,
+			// Without a top-level pathspec the native index diff can inherit the process cwd.
+			files: [":/"],
 			context: 0,
 			maxInputBytes: 0,
 			skipLargeFiles: true,
@@ -97,6 +100,24 @@ async function forkNet(cwd: string) {
 		tree.filter(entry => !index.has(entry.path) && !untracked.has(entry.path)).map(entry => entry.path),
 	);
 	const extra = new Set(tracked.filter(file => !modes.has(file)));
+	// Native worktree diffs skip submodule HEAD changes. A checked-out
+	// module overrides the index; an uninitialized directory does not.
+	const checkedOut = new Map<string, boolean>();
+	for (const { path: file, mode } of tree) {
+		if (mode !== "160000" || !index.has(file)) continue;
+		const absolute = path.join(root, file);
+		if (!(await fs.exists(path.join(absolute, ".git"))) || !(await fs.lstat(absolute)).isDirectory()) continue;
+		const module = vcs.git(absolute);
+		if (!module || (await fs.realpath(module.info().repoRoot)) !== (await fs.realpath(absolute))) continue;
+		const [before, after] = await Promise.all([repo.resolveRef(`${baseline}:${file}`), module.headSha()]);
+		if (before && after) checkedOut.set(file, before !== after);
+	}
+	// The zero input budget can strip even the mode from a gitlink header.
+	const isGitlink = async (file: string, section = "") => {
+		const mode = /^new(?: file)? mode 160000$/m;
+		if (mode.test(section)) return true;
+		return mode.test(await repo.diffText({ base: baseline, files: [`:(top,literal)${file}`], context: 0 }));
+	};
 	for (const section of splitPatchSections(diff)) {
 		if (!section) continue;
 		const { oldPath, newPath } = parseGitDiffSectionPaths(section);
@@ -107,7 +128,10 @@ async function forkNet(cwd: string) {
 		const source = oldPath && modes.has(oldPath) && !untracked.has(oldPath) ? oldPath : undefined;
 		if (source) missing.delete(source);
 		extra.delete(file);
-		if (!index.has(file) || !(await isWorkspaceFile(root, file))) {
+		if (checkedOut.has(file) && source === file) continue;
+		const kind = index.has(file) ? await workspaceKind(root, file) : undefined;
+		const knownLink = source && modes.get(source) === "160000";
+		if (!kind || (kind === "directory" && !knownLink && !(await isGitlink(file, section)))) {
 			if (source) files.push({ path: source, status: "deleted" });
 		} else if (source && source !== file) {
 			files.push({ path: file, oldPath: source, status: "renamed" });
@@ -115,20 +139,37 @@ async function forkNet(cwd: string) {
 			files.push({ path: file, status: source ? "modified" : "added" });
 		}
 	}
+	for (const [file, changed] of checkedOut) {
+		if (changed) files.push({ path: file, status: "modified" });
+	}
 	const moves = new Map<string, string[]>();
 	for (const file of missing) {
 		if (!extra.size) break;
-		const blob = await repo.readTreeBlob(baseline, file);
-		if (blob.truncated) continue;
-		const key = Bun.SHA256.hash(blob.data, "hex");
+		let key: string;
+		if (modes.get(file) === "160000") {
+			const id = await repo.resolveRef(`${baseline}:${file}`);
+			if (!id) continue;
+			key = `gitlink:${id}`;
+		} else {
+			const blob = await repo.readTreeBlob(baseline, file);
+			if (blob.truncated) continue;
+			key = Bun.SHA256.hash(blob.data, "hex");
+		}
 		const sources = moves.get(key);
 		if (sources) sources.push(file);
 		else moves.set(key, [file]);
 	}
 	for (const file of extra) {
-		if (!(await isWorkspaceFile(root, file))) continue;
-		const data = moves.size ? await workspaceBlob(repo, root, file) : undefined;
-		const oldPath = data && moves.get(Bun.SHA256.hash(data, "hex"))?.pop();
+		const kind = await workspaceKind(root, file);
+		if (!kind || (kind === "directory" && !(await isGitlink(file)))) continue;
+		let oldPath: string | undefined;
+		if (moves.size && kind === "directory") {
+			const id = await repo.resolveRef(`:${file}`);
+			if (id) oldPath = moves.get(`gitlink:${id}`)?.pop();
+		} else if (moves.size) {
+			const data = await workspaceBlob(repo, root, file);
+			if (data) oldPath = moves.get(Bun.SHA256.hash(data, "hex"))?.pop();
+		}
 		if (oldPath) {
 			missing.delete(oldPath);
 			files.push({ path: file, oldPath, status: "renamed" });
@@ -138,9 +179,9 @@ async function forkNet(cwd: string) {
 	}
 	for (const file of missing) files.push({ path: file, status: "deleted" });
 	for (const file of untracked) {
-		if (!(await isWorkspaceFile(root, file))) continue;
+		if ((await workspaceKind(root, file)) !== "file") continue;
 		const mode = modes.get(file);
-		if (mode) {
+		if (mode && mode !== "160000") {
 			const data = await workspaceBlob(repo, root, file, mode);
 			if (data) {
 				const blob = await repo.readTreeBlob(baseline, file, data.length + 1);

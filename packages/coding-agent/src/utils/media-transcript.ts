@@ -84,7 +84,12 @@ export async function transcribeRecording(
 		resolved,
 		{
 			kind: TRANSCRIPT,
-			media: { type: "audio", data: audio.toBase64(), mimeType: "audio/mpeg" },
+			media: {
+				type: "audio",
+				data: audio.toBase64(),
+				mimeType: "audio/mpeg",
+				durationSeconds: measured.durationSec,
+			},
 			systemPrompt: prompt.render(transcribeSystemPrompt),
 			question: prompt.render(transcribeInstruction),
 			journal: { purpose: "media-transcript" },

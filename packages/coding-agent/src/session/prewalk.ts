@@ -521,7 +521,13 @@ export class PrewalkCoordinator {
 			this.#disarmNoop(prewalk);
 			return;
 		}
-		const todoSucceeded = context.toolResults.some(result => result.toolName === "todo" && !result.isError);
+		const todoSucceeded = context.toolResults.some(result => {
+			if (result.toolName === "todo") return !result.isError;
+			// A later shell command can fail after todo succeeds, or mask a failed todo.
+			return toolCommandDispatches(result.toolName, result).some(
+				dispatch => dispatch.tool === "todo" && dispatch.mode === "execute" && dispatch.exitCode === 0,
+			);
+		});
 		if (todoSucceeded) this.#todoSeen = true;
 
 		const hasToolResults = context.toolResults.length > 0;

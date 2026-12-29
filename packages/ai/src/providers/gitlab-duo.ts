@@ -6,6 +6,7 @@ import * as AIError from "../error";
 import { ANTHROPIC_THINKING, mapAnthropicToolChoice, standardEffort } from "../stream";
 import type { Api, Context, FetchImpl, Model, ModelSpec, SimpleStreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import { armPromptDispatch } from "../utils/transport-fetch";
 import { createProviderErrorMessage } from "./error-message";
 import type { OpenAICompletionsOptions } from "./openai-completions";
 import type { OpenAIResponsesOptions } from "./openai-responses";
@@ -119,6 +120,7 @@ export function streamGitLabDuo(
 			}
 
 			const directAccess = await getDirectAccessToken(apiKey, options.fetch);
+			armPromptDispatch(options);
 			const headers = {
 				...directAccess.headers,
 				...options.headers,
@@ -214,6 +216,7 @@ export function streamGitLabDuo(
 									sessionId: options.sessionId,
 									promptCacheKey: options.promptCacheKey,
 									statefulResponses: options.statefulResponses,
+									beforePromptDispatch: options.beforePromptDispatch,
 									providerSessionState: options.providerSessionState,
 									onPayload: options.onPayload,
 									onResponse: options.onResponse,

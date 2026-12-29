@@ -432,8 +432,10 @@ async function openBrowser(
 	const existing = getTab(name);
 	const existingKind = existing?.browser.kind;
 	let kind = resolved;
-	if (autoTern && existing && existing.kindTag !== "tern") {
-		kind = existing.browser.kind;
+	// Tern's preference for new tabs must not let name reuse bypass app: "auto"'s relay exclusion.
+	const skipsRelay = params.app === "auto" && existingKind?.kind === "relay";
+	if (autoTern && existingKind && existingKind.kind !== "tern" && !skipsRelay) {
+		kind = existingKind;
 	} else if (
 		existingKind?.kind === "headless" &&
 		params.headed === undefined &&

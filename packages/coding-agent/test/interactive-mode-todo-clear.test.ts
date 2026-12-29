@@ -243,6 +243,38 @@ describe("InteractiveMode todo HUD", () => {
 		expect(customEntries("user_todo_edit")).toEqual(ids);
 	});
 
+	it("restores an expanded list at its first page without expanding a different session", async () => {
+		const { term } = harness;
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		term.resize(120, 17);
+		session.sessionManager.appendMessage(createAssistantMessage("Prepare the first checklist."));
+		const phases = todos(
+			"List",
+			Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`Item-${i + 10}`, "pending"] as const)),
+		);
+		commit(phases);
+		await mode.handleTodoCommand("expand");
+		await settle();
+		const file = session.sessionManager.getSessionFile()!;
+		await term.waitFor(rows => rows.some(row => row.includes("Item-11")));
+		term.press("end");
+		await term.waitFor(rows => rows.some(row => row.includes("Item-39")));
+		await session.sessionManager.newSession();
+		commit(phases);
+		await term.settle();
+		expect(term.text()).toContain("Item-10");
+		expect(term.text()).not.toContain("Item-11");
+		await mode.handleTodoCommand("expand");
+		term.press("end");
+		await term.waitFor(rows => rows.some(row => row.includes("Item-39")));
+		await session.switchSession(file, { keepModel: true });
+		await mode.reloadTodos();
+		await term.settle();
+		expect(term.text()).toContain("Item-11");
+		expect(term.text()).not.toContain("Item-39");
+	});
+
 	it("does not carry a pending dismissal into a new session with identical todos", async () => {
 		vi.useFakeTimers();
 		setDelay(1);

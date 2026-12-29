@@ -63,7 +63,7 @@ describe("auth-broker migrate", () => {
 		restoreDirs();
 	});
 
-	test("does not migrate device-bound OAuth logins or API keys", async () => {
+	test("migrates CodeAgent but not device-bound logins", async () => {
 		const local = await SqliteAuthCredentialStore.open(getAgentDbPath());
 		try {
 			await local.upsertAuthCredential("anthropic", oauth({ refresh: "local-login" }));
@@ -81,11 +81,13 @@ describe("auth-broker migrate", () => {
 				}),
 			),
 		);
-		expect(plan.plan.map((entry: { provider: string }) => entry.provider)).toEqual(["anthropic"]);
-		expect(plan.skipped.map((entry: { provider: string }) => entry.provider)).toEqual([
-			"google-ai-ultra",
-			"codeagent",
+		expect(plan.plan.map((entry: { provider: string }) => entry.provider)).toEqual(["anthropic", "codeagent"]);
+		expect(plan.skipped.map((entry: { provider: string }) => entry.provider)).toEqual(["google-ai-ultra"]);
+		await migrate();
+		expect(broker.store.listAuthCredentials("codeagent").map(row => row.credential)).toEqual([
+			{ type: "api_key", key: "local-test-id" },
 		]);
+		expect(broker.store.listAuthCredentials("google-ai-ultra")).toEqual([]);
 	});
 
 	test("rerun skips an already-migrated org-only row instead of re-uploading a stale refresh token", async () => {

@@ -51,8 +51,6 @@ it("/login and /logout recognize a saved CodeAgent login from another window", a
 		const peer = await AuthStorage.create(path.join(h.dir, "auth.db"));
 		try {
 			await using ui = await nativeShell(h.mode.shell);
-			// Skip other providers' probes; CodeAgent uses real model-bound resolution.
-			spyOn(h.modelRegistry, "getApiKeyForProvider").mockResolvedValue(undefined);
 			await peer.credentials.set("codeagent", { type: "api_key", key: "synthetic", source: "login" });
 			for (const mode of ["logout", "login"] as const) {
 				await h.mode.showOAuthSelector(mode);
@@ -75,7 +73,6 @@ it("/login and /logout mark an employee ID unusable when the CodeAgent gateway i
 	await loginFixture(
 		async h => {
 			await using ui = await nativeShell(h.mode.shell);
-			spyOn(h.session.modelRegistry, "getApiKeyForProvider").mockResolvedValue(undefined);
 			for (const mode of ["login", "logout"] as const) {
 				await h.mode.showOAuthSelector(mode);
 				await waitFor(() => codeAgentItem(ui)?.dot !== "pending");

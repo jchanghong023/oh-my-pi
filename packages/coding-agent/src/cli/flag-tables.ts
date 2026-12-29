@@ -325,14 +325,35 @@ export function isUnknownLongValueCandidate(arg: string): boolean {
 	);
 }
 
+/** String flags rejecting a missing or flag-looking value, with their error. */
+export const REQUIRED_VALUE_ERRORS: Readonly<Record<string, string>> = {
+	"--goal": "--goal requires an objective.",
+	"--preset": "--preset requires a preset name.",
+	"--output-schema": "--output-schema requires a JSON Schema or a file path.",
+	"--output-schema-mode": "--output-schema-mode requires a value (strict or permissive).",
+};
+
+export function isExtensionPathFlag(flag: string): boolean {
+	return flag === "-e" || flag === "--extension" || flag === "--hook" || flag === "--trusted-extension";
+}
+
+/** Unlike arbitrary strings (notably prompts), parsed values cannot absorb session switches. */
+function hasConstrainedValue(flag: string): boolean {
+	return (
+		Object.hasOwn(REQUIRED_VALUE_ERRORS, flag) ||
+		isExtensionPathFlag(flag) ||
+		(STRING_VALUE_FLAGS.has(flag) && !Object.hasOwn(STRING_FIELDS, flag) && !Object.hasOwn(LIST_FIELDS, flag))
+	);
+}
+
 /** Whether option `flag` consumes the next argv token as `parseArgs` does (`omp --model acp`). */
 export function flagConsumesValue(flag: string, next: string | undefined): boolean {
 	if (next === undefined || (flag.startsWith("--") && flag.includes("="))) return false;
 	const valueLike = !next.startsWith("-");
 	// Checked before STRING_VALUE_FLAGS, which also contains them.
 	if (flag === "--max-context" || EXTENSION_SHADOWABLE_STRING_FLAGS.has(flag)) return valueLike;
-	// A tool list must not hide the end of options or a conflicting PI launch.
-	if (flag === "--tools" && (next === "--" || next === "--pi" || next.startsWith("--pi="))) return false;
+	// A missing value must not hide a session switch or turn literal messages into options.
+	if ((next === "--" || /^--(?:pi|welink|yellow-welink)(?:=|$)/.test(next)) && hasConstrainedValue(flag)) return false;
 	// Known string flags consume any successor (`--system-prompt --foo` ⇒ the prompt is `--foo`).
 	if (STRING_VALUE_FLAGS.has(flag)) return true;
 	if (OPTIONAL_VALUE_FLAGS.has(flag)) return optionalFlagTakes(OPTIONAL_FLAGS[flag], next);

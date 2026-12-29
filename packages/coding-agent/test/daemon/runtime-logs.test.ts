@@ -4,7 +4,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
 import { isEnoent, logger, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
-import { getRegisteredSessionLogsDir, hashPath } from "@oh-my-pi/pi-utils/dirs";
+import {
+	getAgentDir,
+	getCustomSessionFilesDir,
+	getRegisteredSessionLogsDir,
+	getSessionsDir,
+	hashPath,
+	setAgentDir,
+} from "@oh-my-pi/pi-utils/dirs";
 import type { LogLevel, RuntimeLogRecord } from "@oh-my-pi/pi-utils/logger";
 import { daemonBuildId } from "../../src/daemon/build";
 import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
@@ -367,44 +374,52 @@ test("sends a scoped error with its own transcript reference during overlapping 
 	await captureBatches(async state => {
 		const previous = process.env.OMP_OFFLINE;
 		process.env.OMP_OFFLINE = "1";
-		const foreground = path.resolve("private", "foreground.jsonl");
-		const background = path.resolve("private", "background.jsonl");
+		await using root = await TempDir.create("omp-log-scope");
+		const previousAgent = getAgentDir();
+		setAgentDir(root.path());
+		const foreground = path.join(getSessionsDir(), "private", "foreground.jsonl");
+		const background = path.join(getSessionsDir(), "private", "background.jsonl");
 		logger.setRuntimeLogSessionFile(() => foreground);
 		try {
 			const client = await daemonClient();
 			logger.startRuntimeLogging();
-			const resume = Promise.withResolvers<void>();
+			const frames = state.links[0].frames;
+			const directory = getCustomSessionFilesDir();
+			await fs.writeFile(directory, "blocked");
+			logger.error("unregistered");
+			await until(() => frames.length || undefined, "failed registration still sends once", 2_000);
+			expect(frames.shift()).toContain("unregistered");
+			await fs.unlink(directory);
 			const pending = logger.withRuntimeLogSessionFile(
 				() => background,
-				async () => {
-					await resume.promise;
-					logger.error("background session error");
-				},
+				() => Promise.resolve().then(() => logger.error("background session error")),
 			);
 			logger.error("foreground session error");
-			resume.resolve();
 			await pending;
 			logger.setRuntimeLogSessionFile(undefined);
 			logger.error("default profile error");
 			await client.request({ op: "ping" });
-			const frames = state.links[0].frames;
-			expect(frames).toHaveLength(3);
-			for (const [index, file, message] of [
-				[0, foreground, "foreground session error"],
-				[1, background, "background session error"],
+			await until(() => (frames.length === 3 ? true : undefined), "scoped log frames", 2_000);
+			const bodies = frames.map(frame => JSON.parse(frame.slice(DAEMON_RUNTIME_LOGS_PREFIX.length)));
+			for (const [file, message] of [
+				[foreground, "foreground session error"],
+				[background, "background session error"],
 			] as const) {
-				expect(frames[index]).not.toContain(file);
-				const scoped = JSON.parse(frames[index].slice(DAEMON_RUNTIME_LOGS_PREFIX.length));
+				expect(await fs.readFile(path.join(directory, hashPath(file)), "utf8")).toBe(file);
+				expect(frames.join("")).not.toContain(file);
+				const scoped = bodies.find(body => body.session?.key === hashPath(file));
 				expect(scoped.session).toEqual({
 					key: hashPath(file),
 					digest: Bun.CryptoHasher.hash("sha256", file, "hex"),
 				});
 				expect(JSON.parse(scoped.records[0].line).message).toBe(message);
 			}
-			const [profile] = JSON.parse(frames[2].slice(DAEMON_RUNTIME_LOGS_PREFIX.length));
-			expect(JSON.parse(profile.line).message).toBe("default profile error");
+			const profile = bodies.find(Array.isArray);
+			expect(profile).toBeDefined();
+			expect(JSON.parse(profile![0].line).message).toBe("default profile error");
 		} finally {
 			logger.setRuntimeLogSessionFile(undefined);
+			setAgentDir(previousAgent);
 			if (previous === undefined) delete process.env.OMP_OFFLINE;
 			else process.env.OMP_OFFLINE = previous;
 		}

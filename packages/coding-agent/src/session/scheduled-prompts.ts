@@ -27,15 +27,22 @@ export interface ScheduledPrompt {
 	/** Session-unique number `/schedule cancel` takes. */
 	readonly id: number;
 	readonly text: string;
+	/** Model input returned by a command already executed for this schedule. */
+	readonly commandText?: string;
 	/** Epoch ms the prompt is sent at. */
 	readonly dueAt: number;
 	readonly createdAt: number;
+}
+
+interface ScheduledHandback extends ScheduledPrompt {
+	readonly reason: string;
 }
 
 /** Payload of a {@link SCHEDULED_PROMPTS_CUSTOM_TYPE} entry. */
 export interface ScheduledPromptsEntryData {
 	readonly nextId: number;
 	readonly prompts: readonly ScheduledPrompt[];
+	readonly handbacks?: readonly ScheduledHandback[];
 }
 
 /** What happened to a due prompt handed to the session. */
@@ -57,6 +64,7 @@ export interface PromptSchedulerHost {
 	persist(data: ScheduledPromptsEntryData): void;
 	deliver(prompt: ScheduledPrompt): Promise<ScheduledPromptDelivery>;
 	cancelDelivery?(prompt: ScheduledPrompt): void;
+	restoreDraft?(prompt: ScheduledHandback, accept: () => void): boolean;
 	clock?: SchedulerClock;
 }
 
@@ -75,6 +83,7 @@ function isScheduledPrompt(value: unknown): value is ScheduledPrompt {
 	return (
 		Number.isSafeInteger(prompt.id) &&
 		typeof prompt.text === "string" &&
+		(prompt.commandText === undefined || typeof prompt.commandText === "string") &&
 		Number.isFinite(prompt.dueAt) &&
 		Number.isFinite(prompt.createdAt)
 	);
@@ -88,15 +97,28 @@ export function readScheduledPrompts(entries: readonly SessionEntry[]): Schedule
 		const entry = entries[i];
 		if (entry.type === "message" && entry.scheduledPromptId !== undefined) delivered.add(entry.scheduledPromptId);
 		if (snapshot || entry.type !== "custom" || entry.customType !== SCHEDULED_PROMPTS_CUSTOM_TYPE) continue;
-		const data = entry.data as { nextId?: unknown; prompts?: unknown } | undefined;
+		const data = entry.data as { nextId?: unknown; prompts?: unknown; handbacks?: unknown } | undefined;
+		const handbacks = Array.isArray(data?.handbacks)
+			? data.handbacks.filter(
+					(item): item is ScheduledHandback =>
+						isScheduledPrompt(item) && "reason" in item && typeof item.reason === "string",
+				)
+			: [];
 		const prompts = Array.isArray(data?.prompts) ? data.prompts.filter(isScheduledPrompt) : [];
-		const highest = prompts.reduce((max, prompt) => Math.max(max, prompt.id), 0);
+		const highest = prompts.reduce(
+			(max, prompt) => Math.max(max, prompt.id),
+			handbacks.reduce((max, prompt) => Math.max(max, prompt.id), 0),
+		);
 		const nextId = Number.isSafeInteger(data?.nextId) ? Math.max(data?.nextId as number, highest + 1) : highest + 1;
-		snapshot = { nextId, prompts };
-		if (prompts.length === 0) return snapshot;
+		snapshot = { nextId, prompts, handbacks };
+		if (prompts.length === 0 && handbacks.length === 0) return snapshot;
 	}
 	if (!snapshot) return { nextId: 1, prompts: [] };
-	return { nextId: snapshot.nextId, prompts: snapshot.prompts.filter(prompt => !delivered.has(prompt.id)) };
+	return {
+		nextId: snapshot.nextId,
+		prompts: snapshot.prompts.filter(prompt => !delivered.has(prompt.id)),
+		handbacks: snapshot.handbacks?.filter(prompt => !delivered.has(prompt.id)),
+	};
 }
 
 /**
@@ -108,6 +130,9 @@ export class PromptScheduler {
 	readonly #clock: SchedulerClock;
 	readonly #listeners = new Set<() => void>();
 	#prompts: ScheduledPrompt[] = [];
+	#transformed?: WeakMap<ScheduledPrompt, ScheduledPrompt>;
+	#handbacks: readonly ScheduledHandback[] = [];
+	#restoreDrafts = false;
 	#nextId = 1;
 	#started = false;
 	#firing = false;
@@ -128,12 +153,29 @@ export class PromptScheduler {
 		return this.#prompts;
 	}
 
+	get restoringDrafts(): boolean {
+		return this.#restoreDrafts;
+	}
+
+	/** Keep the live delivery's identity without mutating earlier journal snapshots. */
+	rememberCommand(prompt: ScheduledPrompt, commandText: string): void {
+		(this.#transformed ??= new WeakMap()).set(prompt, { ...prompt, commandText });
+		this.#persist();
+	}
+
+	commandText(prompt: ScheduledPrompt): string | undefined {
+		return (this.#transformed?.get(prompt) ?? prompt).commandText;
+	}
+
 	/** Re-read the session's snapshot (after a resume, `/new` or a fork). */
 	reload(): void {
 		const data = readScheduledPrompts(this.#host.entries());
 		this.#generation++;
 		this.#retryAt = 0;
 		this.#prompts = [...data.prompts].sort(bySoonest);
+		this.#transformed = undefined;
+		this.#handbacks = data.handbacks ?? [];
+		this.#restoreDrafts = this.#handbacks.length > 0;
 		this.#nextId = data.nextId;
 		this.#changed();
 	}
@@ -169,7 +211,27 @@ export class PromptScheduler {
 		return this.#prompts.includes(prompt);
 	}
 
-	/** The transcript entry for exactly this delivery is now durable. */
+	/** Persist the change of ownership before offering the text to a possibly unavailable editor. */
+	handBack(prompt: ScheduledPrompt, reason: string): void {
+		if (!this.isPending(prompt)) return;
+		const draft = { ...prompt, reason };
+		this.#prompts = this.#prompts.filter(pending => pending !== prompt);
+		this.#handbacks = [...this.#handbacks, draft];
+		this.#persist();
+		this.#offerDraft(draft);
+	}
+
+	#offerDraft(draft: ScheduledHandback): boolean {
+		return (
+			this.#host.restoreDraft?.(draft, () => {
+				if (!this.#handbacks.includes(draft)) return;
+				this.#handbacks = this.#handbacks.filter(item => item !== draft);
+				this.#persist();
+			}) ?? true
+		);
+	}
+
+	/** The exact user message is durable, or a local command handled this delivery. */
 	complete(prompt: ScheduledPrompt): void {
 		if (!this.isPending(prompt)) return;
 		this.#prompts = this.#prompts.filter(pending => pending !== prompt);
@@ -207,7 +269,9 @@ export class PromptScheduler {
 	}
 
 	#persist(): void {
-		this.#host.persist({ nextId: this.#nextId, prompts: this.#prompts });
+		const results = this.#transformed;
+		const prompts = results ? this.#prompts.map(prompt => results.get(prompt) ?? prompt) : this.#prompts;
+		this.#host.persist({ nextId: this.#nextId, prompts, handbacks: this.#handbacks });
 		this.#changed();
 	}
 
@@ -219,10 +283,11 @@ export class PromptScheduler {
 	#arm(): void {
 		this.#cancelTimer?.();
 		this.#cancelTimer = undefined;
-		const next = this.#prompts[0];
-		if (!this.#started || this.#firing || !next) return;
+		if (!this.#started || this.#firing) return;
 		const now = this.#clock.now();
-		const delay = Math.min(MAX_TIMER_MS, Math.max(0, next.dueAt - now, this.#retryAt - now));
+		const dueAt = this.#restoreDrafts ? now : this.#prompts[0]?.dueAt;
+		if (dueAt === undefined) return;
+		const delay = Math.min(MAX_TIMER_MS, Math.max(0, dueAt - now, this.#retryAt - now));
 		this.#cancelTimer = this.#clock.setTimer(() => this.#fire(), delay);
 	}
 
@@ -233,6 +298,15 @@ export class PromptScheduler {
 		const generation = this.#generation;
 		try {
 			this.#retryAt = 0;
+			if (this.#restoreDrafts) {
+				for (const draft of this.#handbacks) {
+					if (!this.#offerDraft(draft)) {
+						this.#retryAt = this.#clock.now() + BUSY_RETRY_MS;
+						return;
+					}
+				}
+				this.#restoreDrafts = false;
+			}
 			for (const due of this.#prompts) {
 				if (!this.#started || due.dueAt > this.#clock.now()) break;
 				if (!this.isPending(due)) continue;

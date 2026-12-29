@@ -1,7 +1,8 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resolvePrimaryModel, resolveSmolModel } from "@oh-my-pi/pi-coding-agent/commit/model-selection";
+import * as companyProvider from "@oh-my-pi/pi-coding-agent/config/company-provider";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
@@ -40,6 +41,11 @@ describe("commit role thinking selection", () => {
 			const smol = await resolveSmolModel(settings, registry, commitModel, "fallback-key");
 			expect(smol.model.id).toBe(defaultModel.id);
 			expect(smol.thinkingLevel).toBe(Effort.Minimal);
+
+			using _ = spyOn(companyProvider, "getCompanyConfigError").mockReturnValue("Invalid Claude settings");
+			settings.setModelRole("commit", "company/Qwen3.6-35B-A3B:low");
+			await expect(resolvePrimaryModel(undefined, settings, registry)).rejects.toThrow("Invalid Claude settings");
+			expect((await resolvePrimaryModel("@smol", settings, registry)).model.id).toBe(defaultModel.id);
 		} finally {
 			authStorage.close();
 		}

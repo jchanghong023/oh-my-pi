@@ -47,8 +47,9 @@ function makeSession(
 	concurrency = 2,
 	freshAgents = false,
 	deliveries?: Array<{ id: string; text: string }>,
+	maxRunningJobs?: number,
 ): ToolSession {
-	const manager = new AsyncJobManager({});
+	const manager = new AsyncJobManager({ maxRunningJobs });
 	if (deliveries) {
 		manager.registerDeliverySink("Main", (id, text) => {
 			deliveries.push({ id, text });
@@ -242,6 +243,10 @@ describe("WorkPool dispatch", () => {
 			expect(workpool.items[5]?.status).toBe("queued");
 			expect(followUp).not.toHaveBeenCalled();
 
+			override = 2;
+			manager.notifyTaskConcurrencyChanged();
+			await until(() => followUp.mock.calls.length > 0);
+			expect(manager.getJob(third!.jobId!)?.status).toBe("running");
 			gates.get(third!.id)!.resolve();
 			await finishPool(session, workpool);
 			expect(workpool.items.map(item => item.status)).toEqual(Array(6).fill("completed"));
@@ -454,6 +459,42 @@ describe("WorkPool dispatch", () => {
 		expect(workpool.status().freshAgents).toBe(true);
 	});
 
+	it("rechecks a pool permit lowered while the batch waited for shared capacity", async () => {
+		const session = makeSession([], 1, true, undefined, 2);
+		const manager = session.asyncJobManager as AsyncJobManager;
+		let limit = 1;
+		manager.getTaskConcurrencyOverride = () => limit;
+		const first = Promise.withResolvers<void>();
+		const shell = Promise.withResolvers<string>();
+		const execute = stubFirstTurns(id => (id === "busy-1" ? first.promise : undefined));
+		const busy = pool(session, "busy");
+		const waiting = pool(session, "waiting");
+		busy.push(["one"]);
+		try {
+			await until(() => execute.mock.calls.length === 1);
+			waiting.push(["two"]);
+			await until(() => waiting.batches[0]?.jobId !== undefined);
+			const bash = manager.register("bash", "busy", () => shell.promise);
+			limit = 2;
+			manager.notifyTaskConcurrencyChanged();
+			const granted = Promise.withResolvers<void>();
+			setImmediate(granted.resolve);
+			await granted.promise;
+			limit = 1;
+			manager.notifyTaskConcurrencyChanged();
+			shell.resolve("done");
+			await manager.getJob(bash)!.promise;
+			expect(manager.availableSlots).toBe(1);
+			expect(waiting.items[0]?.status).toBe("queued");
+			expect(execute).toHaveBeenCalledTimes(1);
+		} finally {
+			first.resolve();
+			shell.resolve("done");
+		}
+		await finishPool(session, waiting);
+		expect(waiting.items[0]?.status).toBe("completed");
+	});
+
 	it("wakes queued fresh work in both pools without exceeding the owning session's cap", async () => {
 		const session = makeSession([], 1, true);
 		const manager = session.asyncJobManager as AsyncJobManager;
@@ -573,7 +614,9 @@ describe("WorkPool dispatch", () => {
 		expect(follow).not.toHaveBeenCalled();
 		expect(unrelatedYield).toEqual(["its own item"]);
 		expect(consume).not.toHaveBeenCalledWith(expect.arrayContaining(["admission-1-b1"]));
-		const summary = manager.getJob(workpool.name)?.resultText;
+		expect(manager.getJob(workpool.name)?.status).toBe("failed");
+		const summary = manager.getJob(workpool.name)?.errorText;
+		expect(summary).toContain("admission#2] completed");
 		expect(summary).toContain("Background job limit reached");
 		expect(summary).not.toContain("history://admission-1");
 		expect(summary).not.toContain("agent://admission-1");
@@ -582,7 +625,8 @@ describe("WorkPool dispatch", () => {
 	});
 
 	it("delivers the batch rejection without worker links when registration succeeds but starting fails", async () => {
-		const session = makeSession([], 1);
+		const cards: CustomMessage[] = [];
+		const session = makeSession(cards, 1);
 		const manager = session.asyncJobManager!;
 		const register = manager.register.bind(manager);
 		const reason = "The remote job manager refused to start the batch";
@@ -609,7 +653,9 @@ describe("WorkPool dispatch", () => {
 		await finishPool(session, workpool);
 
 		expect(launch).not.toHaveBeenCalled();
-		for (const text of [manager.getJob("remote-1-b1")?.errorText, manager.getJob("remote")?.resultText]) {
+		expect(cards.map(cardMode).at(-1)).toBe("failed");
+		expect(manager.getJob("remote")?.status).toBe("failed");
+		for (const text of [manager.getJob("remote-1-b1")?.errorText, manager.getJob("remote")?.errorText]) {
 			expect(text).toContain(reason);
 			expect(text).not.toContain("history://");
 			expect(text).not.toContain("agent://");

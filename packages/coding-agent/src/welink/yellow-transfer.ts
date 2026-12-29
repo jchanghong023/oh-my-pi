@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
 import { format } from "@oh-my-pi/pi-utils/dates";
 import { isEnoent, isFsError } from "@oh-my-pi/pi-utils/fs-error";
+import { dlopen, ptr } from "bun:ffi";
 import { TransferError } from "./yellow-history";
 
 export interface Message {
@@ -226,6 +227,37 @@ export class UploadConfirmation {
 		}
 		// A writer can leave the latest line unterminated. Keep it for the next poll.
 		return scanLine(this.#partial, this.#target, this.filename) === "complete";
+	}
+}
+
+/** Let Windows check the image and execution rights without running any tool code. */
+export function checkUploadTool(tool: string) {
+	const kernel = dlopen("kernel32.dll", {
+		CreateProcessW: {
+			args: ["ptr", "ptr", "ptr", "ptr", "int", "u32", "ptr", "ptr", "ptr", "ptr"],
+			returns: "int",
+		},
+		TerminateProcess: { args: ["u64", "u32"], returns: "int" },
+		CloseHandle: { args: ["u64"], returns: "int" },
+	});
+	try {
+		const application = Buffer.from(`${tool}\0`, "utf16le");
+		const startup = Buffer.alloc(104); // STARTUPINFOW on Windows x64
+		startup.writeUInt32LE(startup.length);
+		const info = new BigUint64Array(3); // PROCESS_INFORMATION: two handles and two DWORD IDs
+		const flags = 0x08000000 | 0x00000400 | 0x00000004; // NO_WINDOW | UNICODE_ENVIRONMENT | SUSPENDED
+		const emptyEnv = Buffer.alloc(4);
+		const { CreateProcessW, TerminateProcess, CloseHandle } = kernel.symbols;
+		if (!CreateProcessW(ptr(application), null, null, null, 0, flags, ptr(emptyEnv), null, ptr(startup), ptr(info)))
+			throw new TransferError("无法启动 GreeneTrans 上传工具，请检查安装及执行权限");
+		try {
+			if (!TerminateProcess(info[0], 0)) throw new TransferError("无法结束 GreeneTrans 启动检查");
+		} finally {
+			CloseHandle(info[1]);
+			CloseHandle(info[0]);
+		}
+	} finally {
+		kernel.close();
 	}
 }
 

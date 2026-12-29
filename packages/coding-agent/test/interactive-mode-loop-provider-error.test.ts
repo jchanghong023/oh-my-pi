@@ -54,7 +54,7 @@ it.each([
 					.getBranch()
 					.filter(entry => entry.type === "message" && entry.message.role === "assistant");
 				expect(replies).toHaveLength(2);
-				expect(await session.navigateTree(replies[0]!.id, { requireIdle: true, exactLeaf: true })).toMatchObject({
+				expect(await session.navigateTree(replies[0]!.id, { requireIdle: true })).toMatchObject({
 					cancelled: false,
 				});
 				vi.useFakeTimers();

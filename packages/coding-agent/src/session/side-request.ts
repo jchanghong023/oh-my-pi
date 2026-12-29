@@ -25,6 +25,7 @@ import {
 	type RoleChainCandidate,
 } from "../config/model-resolver";
 import { formatModelRoleAlias, providerRoleCandidatePool, roleCandidatePool } from "../config/model-roles";
+import { parseModelString } from "../config/model-selector";
 import type { Settings } from "../config/settings";
 import type { CostGateApi } from "./cost-gate";
 import { cfgProvidersMaxInFlightRequests } from "./settings";
@@ -85,8 +86,8 @@ export interface SideRequest {
 
 /**
  * Enforce a local-boundary request's primary selection. Only the role's
- * primary selector decides the boundary; the unfiltered catalog is used only
- * to identify a `local-inference` selection, never to add a candidate the
+ * primary selector decides the boundary; `local/` survives catalog removal.
+ * The unfiltered catalog can identify custom local APIs, never add a candidate the
  * role's accepted pool rejected. A local primary that is missing or
  * incompatible has no verdict rather than falling through online.
  */
@@ -101,9 +102,12 @@ function localBoundaryCandidates(
 	if (resolved.model?.api === "local-inference") return [];
 	const patterns = resolveConfiguredModelPatterns(primary, settings);
 	const skipped = resolved.model ? (resolved.matchedPatternIndex ?? 0) : patterns.length;
-	if (skipped === 0) return chain;
-	const catalog = modelRegistry.getAll("all");
-	for (let index = 0; index < skipped; index++) {
+	let catalog: Model[] | undefined;
+	for (let index = 0; index < patterns.length; index++) {
+		// A custom online provider can match the entire selector as a literal ID.
+		if (parseModelString(patterns[index])?.provider.trim().toLowerCase() === "local") return [];
+		if (index === skipped) break;
+		catalog ??= modelRegistry.getAll("all");
 		if (resolveModelRoleValue(patterns[index], catalog, { settings }).model?.api === "local-inference") return [];
 	}
 	return chain;
@@ -153,7 +157,7 @@ export async function completeSideRequest(
 		const provider = options.getSessionProvider?.();
 		if (provider) pool = providerRoleCandidatePool(request.role, settings, modelRegistry, provider);
 	}
-	let candidates = resolveRoleChain(request.role, settings, pool);
+	let candidates = resolveRoleChain(request.role, settings, pool, modelRegistry);
 	const primary = candidates[0];
 	if (request.localBoundary && primary) {
 		candidates =

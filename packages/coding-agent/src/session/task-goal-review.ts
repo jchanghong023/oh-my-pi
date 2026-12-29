@@ -27,16 +27,37 @@ function extractSoleBalancedObject(text: string): string | undefined {
 	let arrayDepth = 0;
 	let objectStart = -1;
 	let objectEnd = -1;
-	let inString = false;
+	let stringStart = -1;
+	let seenKind = false;
+	let seenMessage = false;
 	for (let index = 0; index < text.length; index++) {
 		const char = text[index]!;
-		if (inString) {
-			if (char === "\\") index++;
-			else if (char === '"') inString = false;
+		if (stringStart !== -1) {
+			if (char === "\\") {
+				index++;
+				continue;
+			}
+			if (char !== '"') continue;
+			const start = stringStart;
+			stringStart = -1;
+			if (objectDepth !== 1) continue;
+
+			// JSON.parse keeps only the last value. Check decoded keys before that loss.
+			let next = index + 1;
+			while (next < text.length && /\s/.test(text[next]!)) next++;
+			if (text[next] !== ":") continue;
+			const key: unknown = JSON.parse(text.slice(start, index + 1));
+			if (key === "kind") {
+				if (seenKind) return undefined;
+				seenKind = true;
+			} else if (key === "message") {
+				if (seenMessage) return undefined;
+				seenMessage = true;
+			}
 			continue;
 		}
 		if (char === '"') {
-			inString = true;
+			stringStart = index;
 		} else if (char === "{") {
 			if (objectDepth === 0) {
 				if (objectEnd !== -1 || arrayDepth !== 0) return undefined;
@@ -55,21 +76,15 @@ function extractSoleBalancedObject(text: string): string | undefined {
 			}
 		}
 	}
-	if (inString || objectDepth !== 0 || arrayDepth !== 0 || objectEnd === -1) return undefined;
+	if (stringStart !== -1 || objectDepth !== 0 || arrayDepth !== 0 || objectEnd === -1) return undefined;
 	return text.slice(objectStart, objectEnd);
 }
 
 function parseTaskGoalVerdict(text: string | undefined): TaskGoalVerdict | undefined {
 	if (!text?.trim()) return undefined;
 	try {
-		return verdictFromParsed(JSON.parse(text));
-	} catch {
-		// Inspect the full response so even malformed fences cannot hide another object.
-	}
-	const extracted = extractSoleBalancedObject(text);
-	if (!extracted) return undefined;
-	try {
-		return verdictFromParsed(JSON.parse(extracted));
+		const extracted = extractSoleBalancedObject(text);
+		return extracted ? verdictFromParsed(JSON.parse(extracted)) : undefined;
 	} catch {
 		return undefined;
 	}

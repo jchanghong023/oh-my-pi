@@ -16,11 +16,14 @@ import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { BUILTIN_TOOL_NAMES, normalizeToolNames } from "../tools/builtin-names";
 import {
 	BOOLEAN_FLAGS,
+	EXTENSION_SHADOWABLE_STRING_FLAGS,
 	flagConsumesValue,
+	isExtensionPathFlag,
 	OPTIONAL_FLAGS,
 	optionalFlagTakes,
 	type ParseDeps,
 	PROFILE_BOOTSTRAP_BOUNDARY_ARG,
+	REQUIRED_VALUE_ERRORS,
 	STRING_SETTERS,
 	type TableFlagFields,
 } from "./flag-tables";
@@ -160,20 +163,6 @@ const PARSE_DEPS: ParseDeps = {
 	thinkingEfforts: CLI_THINKING_LEVELS,
 };
 
-/** String flags rejecting a missing or flag-looking value, with their error. */
-const REQUIRED_VALUE_ERRORS: Readonly<Record<string, string>> = {
-	"--goal": "--goal requires an objective.",
-	"--preset": "--preset requires a preset name.",
-	"--output-schema": "--output-schema requires a JSON Schema or a file path.",
-	"--output-schema-mode": "--output-schema-mode requires a value (strict or permissive).",
-};
-
-const WINDOWS_PATH_VALUE_FLAGS: Readonly<Record<string, true>> = {
-	"--extension": true,
-	"-e": true,
-	"--hook": true,
-	"--trusted-extension": true,
-};
 const WINDOWS_PATH_START_RE =
 	/^(?:[A-Za-z]:[\\/]|\\\\[?]\\(?:[A-Za-z]:[\\/]|UNC[\\/])|\\\\[^\\/]+[\\/][^\\/]+[\\/]|\/\/[?]\/(?:[A-Za-z]:\/|UNC\/)|\/\/[^/]+\/[^/]+\/)/;
 const WINDOWS_MODULE_PATH_SUFFIX_RE = /\.(?:[cm]?[jt]sx?)$/i;
@@ -185,7 +174,7 @@ const WINDOWS_MODULE_PATH_SUFFIX_RE = /\.(?:[cm]?[jt]sx?)$/i;
 function pathValueEnd(flag: string, args: string[], start: number): number {
 	let candidate = args[start];
 	if (
-		!Object.hasOwn(WINDOWS_PATH_VALUE_FLAGS, flag) ||
+		!isExtensionPathFlag(flag) ||
 		!WINDOWS_PATH_START_RE.test(candidate) ||
 		WINDOWS_MODULE_PATH_SUFFIX_RE.test(candidate)
 	) {
@@ -216,6 +205,8 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 	let sawSeparator = false;
 	let trustedFlagCount = 0;
 	let sawToolsFlag = false;
+	let sawOutputSchema = false;
+	let sawExtensionPath = false;
 	for (let i = 0; i < args.length; i++) {
 		let arg = args[i];
 		if (sawSeparator) {
@@ -259,8 +250,11 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		} else if (Object.hasOwn(STRING_SETTERS, arg)) {
 			if (arg === "--skill" && extensionFlags === undefined) result.pendingSkillFlag = true;
 			const required = Object.hasOwn(REQUIRED_VALUE_ERRORS, arg);
-			if (arg === "--trusted-extension") trustedFlagCount++;
-			if (required ? valueLike : hasValue && (inlineValue || flagConsumesValue(arg, next))) {
+			const consume = hasValue && (inlineValue || flagConsumesValue(arg, next));
+			if (arg === "--trusted-extension" && (consume || !hasValue)) trustedFlagCount++;
+			if (arg === "--output-schema") sawOutputSchema = true;
+			if (isExtensionPathFlag(arg)) sawExtensionPath = true;
+			if (required ? valueLike : consume) {
 				const end = pathValueEnd(arg, args, i + 1);
 				STRING_SETTERS[arg](result, args.slice(i + 1, end + 1).join(" "), arg, PARSE_DEPS);
 				i = end;
@@ -268,7 +262,9 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 				result.invalidFlagValues.push(REQUIRED_VALUE_ERRORS[arg]);
 				// The flag-looking token is still its (rejected) value: `--preset --profile work` must
 				// not activate a profile.
-				if (hasValue) i++;
+				if (consume) i++;
+			} else if (hasValue && arg !== "--tools" && !EXTENSION_SHADOWABLE_STRING_FLAGS.has(arg)) {
+				result.invalidFlagValues.push(`${arg} requires a value.`);
 			}
 		} else if (Object.hasOwn(OPTIONAL_FLAGS, arg)) {
 			const config = OPTIONAL_FLAGS[arg];
@@ -300,10 +296,14 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		if (inlineValue && i === flagIndex) args.splice(flagIndex + 1, 1);
 	}
 
+	if (result.welink && result.export !== undefined) {
+		throw new CliUsageError("--welink requires interactive mode and cannot be combined with --export");
+	}
+
 	// `--pi` fixes the tool surface and swaps in the shorter base prompt;
 	// explicit prompt inputs keep their normal priority.
 	if (result.pi) {
-		if (result.noTools === true || sawToolsFlag || result.planYolo === true || result.outputSchema !== undefined) {
+		if (result.noTools === true || sawToolsFlag || result.planYolo === true || sawOutputSchema) {
 			throw new CliUsageError(
 				"--pi fixes the tool surface to read, bash, edit, write, task, wait, and eval; a structured result also needs the yield tool, so --output-schema cannot be combined with --pi. Drop one of --pi, --no-tools, --tools, --plan-yolo, or --output-schema.",
 			);
@@ -316,6 +316,11 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		}
 	}
 	const extensionCount = (result.extensions?.length ?? 0) + (result.hooks?.length ?? 0);
+	if ((result.pi && sawExtensionPath) || (result.noTools && (extensionCount > 0 || trustedFlagCount > 0))) {
+		throw new CliUsageError(
+			`${result.pi ? "--pi" : "--no-tools"} cannot be combined with --extension, -e, --hook, or --trusted-extension`,
+		);
+	}
 	const trustedFlagSwallowed = [...(result.extensions ?? []), ...(result.hooks ?? [])].some(
 		value => value === "--trusted-extension" || value.startsWith("--trusted-extension="),
 	);
@@ -332,11 +337,6 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		if (!path.isAbsolute(trustedPath)) {
 			throw new CliUsageError(`--trusted-extension requires an absolute path: ${trustedPath}`);
 		}
-	}
-	if ((result.pi || result.noTools) && (extensionCount > 0 || trustedFlagCount > 0)) {
-		throw new CliUsageError(
-			`${result.pi ? "--pi" : "--no-tools"} cannot be combined with --extension, -e, --hook, or --trusted-extension`,
-		);
 	}
 	if (result.systemPrompt !== undefined && result.systemPromptTemplate !== undefined) {
 		throw new CliUsageError("--system-prompt and --system-prompt-template cannot be combined");

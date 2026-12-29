@@ -2748,7 +2748,7 @@ async function stampCnbCandidate(
 		} catch {
 			console.log(
 				chalk.yellow(
-					`Could not record the CNB release on ${tempPath}; the installer will verify its contents instead.`,
+					`Could not record the CNB release on ${tempPath}; use -Binary -Ref <tag> to install an older attachment.`,
 				),
 			);
 		}

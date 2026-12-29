@@ -1,5 +1,5 @@
+import { allowsLoginAt } from "@oh-my-pi/pi-catalog/compat/auth";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { stencilCloudTunnelUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { isUnexpectedSocketCloseMessage, resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
 import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
@@ -87,11 +87,19 @@ type TransportFetch = FetchImpl & {
 	[TRANSPORT_FETCH]?: {
 		source?: FetchImpl;
 		beforeDispatch?: () => void;
+		beforePromptDispatch?: () => void;
 		budget?: RequestBudget;
 		pinnedOrigin?: string;
 		directGateway: boolean;
 	};
 };
+
+/** Arm only the inference POST, not earlier probes or provider setup requests. */
+export function armPromptDispatch(options?: { fetch?: FetchImpl; beforePromptDispatch?: () => void }): void {
+	if (!options?.beforePromptDispatch) return;
+	const transport = (options.fetch as TransportFetch | undefined)?.[TRANSPORT_FETCH];
+	if (transport) (transport.budget ?? transport).beforePromptDispatch = options.beforePromptDispatch;
+}
 
 /** Check the bytes selected for HTTP, including an uncompressed resend. */
 function limitHttpBody(send: FetchImpl, budget: RequestBudget): FetchImpl {
@@ -152,10 +160,9 @@ export function transportFetch(
 	deltaTunnel?: { sessionId?: string },
 	budget?: RequestBudget,
 ): FetchImpl {
-	const bundledCodeAgent = model.provider === "codeagent" ? getBundledModel(model.provider, model.id) : undefined;
-	const directGateway = bundledCodeAgent !== undefined && bundledCodeAgent.baseUrl === model.baseUrl;
-	if (directGateway && (model.api !== bundledCodeAgent.api || model.transport !== bundledCodeAgent.transport)) {
-		throw new ConfigurationError("The built-in CodeAgent model must use its gateway's Chat Completions transport");
+	const directGateway = model.provider === "codeagent" && allowsLoginAt(model.provider, model.baseUrl);
+	if (directGateway && (model.api !== "openai-completions" || model.transport !== undefined)) {
+		throw new ConfigurationError("CodeAgent must use its gateway's Chat Completions transport");
 	}
 	const pinnedOrigin =
 		directGateway || (model.provider === "company" && isCompanyOffline()) ? new URL(model.baseUrl).origin : undefined;
@@ -218,7 +225,14 @@ export function transportFetch(
 		if (extraCa) init = withExtraCaInit(init, extraCa);
 		if (proxyUrl || proxyFallback) init = withProxyInit(input, init, proxyUrl, proxyFallback);
 		const session = isRequestDebugEnabled() ? await createFetchRequestDebugSession(input, init) : undefined;
-		if (post && budget) dispatchBudgetedPrompt(budget);
+		if (post) {
+			signal?.throwIfAborted();
+			if (budget) dispatchBudgetedPrompt(budget);
+			else if (stamp.beforePromptDispatch) {
+				stamp.beforePromptDispatch();
+				stamp.beforePromptDispatch = undefined;
+			}
+		}
 		const response = await base(input, init);
 		const result = session ? await session.wrapResponse(response) : response;
 		const body = init?.body;
@@ -242,7 +256,14 @@ export function transportFetch(
 	const result: TransportFetch = budget
 		? wrapFetchForRequestCompression(limitHttpBody(fetch, budget), model, undefined, budget)
 		: fetch;
-	result[TRANSPORT_FETCH] = { source: fetchImpl, beforeDispatch, budget, pinnedOrigin, directGateway };
+	const stamp: NonNullable<TransportFetch[typeof TRANSPORT_FETCH]> = {
+		source: fetchImpl,
+		beforeDispatch,
+		budget,
+		pinnedOrigin,
+		directGateway,
+	};
+	result[TRANSPORT_FETCH] = stamp;
 	return result;
 }
 

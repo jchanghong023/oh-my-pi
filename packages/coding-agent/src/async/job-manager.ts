@@ -478,19 +478,20 @@ export interface AsyncJobFilter {
 	ownerId: string | undefined;
 }
 
+type JobAdmission = void | "retry";
+
 /** What a job body receives from {@link AsyncJobManagerApi.register}. */
 export interface AsyncJobRunContext {
 	jobId: string;
 	signal: AbortSignal;
 	reportProgress: (text: string, details?: AsyncJobDetails) => Promise<void>;
 	/**
-	 * Clear the queued flag once the job actually starts executing. The local
-	 * manager admits synchronously; a worker reaches this manager over the
-	 * thread link, so its job body must await the returned confirmation before
-	 * running real work — a refused admission then surfaces before the work
-	 * starts instead of after it did.
+	 * Claim a shared slot for an accepted job. Await confirmation before doing
+	 * work: another job may have filled the slot while this job was queued.
+	 * If the caller supplies its permit's override (null = configured), a
+	 * change while waiting or in transit requires rechecking the permit first.
 	 */
-	markRunning: () => void | Promise<void>;
+	markRunning: (expectedOverride?: number | null) => JobAdmission | Promise<JobAdmission>;
 }
 
 /** A job body: the work {@link AsyncJobManagerApi.register} runs and tracks. */
@@ -911,6 +912,39 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		else this.#projectHolds.delete(ownerId);
 	}
 
+	#markRunning(job: AsyncJob, expectedOverride?: number | null): JobAdmission | Promise<JobAdmission> {
+		if (!job.queued) return;
+		const { signal } = job.abortController;
+		signal.throwIfAborted();
+		if (expectedOverride !== undefined && expectedOverride !== (this.taskConcurrencyOverride ?? null)) return "retry";
+		if (this.atCapacity) {
+			// Registration rejects new work at capacity. Already accepted work
+			// instead claims a slot synchronously on release or a live resize.
+			const { promise, resolve, reject } = Promise.withResolvers<JobAdmission>();
+			const unwatch = this.onJobsChanged(() => {
+				const changed =
+					expectedOverride !== undefined && expectedOverride !== (this.taskConcurrencyOverride ?? null);
+				if (!signal.aborted && !changed && this.atCapacity) return;
+				unwatch();
+				if (signal.aborted) reject(signal.reason);
+				else if (changed) resolve("retry");
+				else resolve(this.#startQueuedJob(job));
+			});
+			return promise;
+		}
+		this.#startQueuedJob(job);
+	}
+
+	#startQueuedJob(job: AsyncJob): void {
+		job.queued = false;
+		this.#notifyJobsChanged(job.id);
+		logger.info("Async job running", {
+			jobId: job.id,
+			jobType: job.type,
+			waitMs: Math.max(0, Date.now() - job.startTime),
+		});
+	}
+
 	register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string {
 		if (this.#disposed) {
 			throw new Error(options?.parentJob ? RETIRED_SHELL_PARENT : "Async job manager is disposed");
@@ -993,26 +1027,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					jobId: id,
 					signal: abortController.signal,
 					reportProgress,
-					markRunning: () => {
-						if (!job.queued) return;
-						// A queued task body may have registered before the cap
-						// filled (several TaskTool sessions share this root
-						// manager). Re-check at the transition to running so
-						// derived work cannot push the root past the hard cap.
-						const maxRunningJobs = this.#maxRunningJobs;
-						if (this.#runningJobCount() >= maxRunningJobs) {
-							const error = this.#capacityError(maxRunningJobs);
-							abortController.abort(error);
-							throw error;
-						}
-						job.queued = false;
-						this.#notifyJobsChanged(id);
-						logger.info("Async job running", {
-							jobId: id,
-							jobType: type,
-							waitMs: Math.max(0, Date.now() - startTime),
-						});
-					},
+					markRunning: expectedOverride => this.#markRunning(job, expectedOverride),
 				});
 				if (this.#jobs.get(id) !== job) return;
 				job.endTime ??= Date.now();

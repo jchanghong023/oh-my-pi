@@ -132,6 +132,16 @@ async function setFullProcessName(): Promise<void> {
 	setProcessName(APP_NAME);
 }
 
+function isApplicationUpdate(argv: readonly string[]): boolean {
+	if (argv[0] !== "update") return false;
+	// Update takes only boolean flags, so -l can also appear in a short flag group.
+	for (const arg of argv) {
+		if (arg === "--") break;
+		if (arg === "--plugins" || /^-[^-]*l/.test(arg)) return false;
+	}
+	return true;
+}
+
 /**
  * Install proxy routing for all network commands; runtime TLS defaults are
  * not applied to the application updater.
@@ -640,7 +650,7 @@ export async function runCli(argv: string[]): Promise<void> {
 		await Promise.all([
 			setFullProcessName(),
 			// Use the routed command, not raw argv[0]: `--cwd <dir> update` is still an updater.
-			staticRequest ? Promise.resolve() : installNetworkBootstrap(resolved.argv[0] !== "update"),
+			staticRequest ? Promise.resolve() : installNetworkBootstrap(!isApplicationUpdate(resolved.argv)),
 		]);
 
 		if (resolvedArgv[0] === "--smoke-test") {

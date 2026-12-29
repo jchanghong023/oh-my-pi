@@ -7,6 +7,7 @@ import { pinGrammarCache, selectedCachePath, withCacheFallback } from "@oh-my-pi
 import {
 	getActiveProfile,
 	getConfigRootDir,
+	getXdgGrammarSource,
 	intranetFallbackPath,
 	isCompanyOffline,
 	isInitialIntranetFallbackPath,
@@ -127,6 +128,8 @@ async function installLocked(info: WasmGrammarInfo, dir: string, dest: string): 
 					if (await Bun.file(file).exists()) return;
 					const source = target === dir ? (intranetFallbackPath(dir) ?? readableStartupGrammarDir(target)) : dir;
 					if (source && (await reuseInstalledGrammar(info, source, file))) return;
+					const xdg = getXdgGrammarSource(dir);
+					if (xdg && xdg !== target && xdg !== source && (await reuseInstalledGrammar(info, xdg, file))) return;
 					await withDownload(
 						`${info.language} grammar`,
 						tracker => fetchGrammar(info, file, (loaded, total) => tracker.update({ loaded, total })),

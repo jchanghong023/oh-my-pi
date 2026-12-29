@@ -803,6 +803,9 @@ describe("InteractiveMode vibe mode toggle", () => {
 			await waitingForCleanup.promise;
 			await term.settle();
 			expect(session.sessionId).toBe(id);
+			term.press("shift+tab");
+			await term.waitFor(rows => rows.some(row => row.includes("Wait for the session change")));
+			expect(mode.planModeEnabled).toBe(false);
 			await mode.handleVibeModeCommand(undefined, undefined, "team");
 			await term.waitFor(rows => rows.some(row => row.includes("Wait for the session change")));
 			if (memory) {

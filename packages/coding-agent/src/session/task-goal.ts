@@ -8,7 +8,6 @@
  * automatic retry.
  */
 
-import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import unattendedBlock from "../prompts/goals/goal-autopilot-unattended.md" with { type: "text" };
 
 export type TaskGoalPhase = "executing" | "checking" | "pending" | "paused" | "complete";
@@ -50,7 +49,7 @@ export class TaskGoalSupervisor {
 	#request: { token: number; controller: AbortController } | undefined;
 	/** A newer idle epoch arrived while a cancelled request was still settling. */
 	#idleAfterSettle = false;
-	/** An acceptance round was deferred (detach-cancelled, busy-discarded, or ended while detached). */
+	/** A completed round still waiting to start its first check. */
 	#deferredAcceptance = false;
 	#primaryActive = false;
 	#suspended = false;
@@ -73,8 +72,6 @@ export class TaskGoalSupervisor {
 		const state = this.#state;
 		if (!state) return;
 		this.#onChange();
-		// Only a run that ended while detached is caught up here; a
-		// detach-cancelled check stays pending until the host reports idle.
 		if (this.#deferredAcceptance && state.phase === "executing") this.#onIdleEpoch();
 	}
 
@@ -85,9 +82,6 @@ export class TaskGoalSupervisor {
 		this.#invalidate();
 		const state = this.#state;
 		if (state?.phase === "checking") {
-			// A cancelled check is not a verdict: leave it pending until the
-			// returning view reports idle, without sending or completing.
-			this.#deferredAcceptance = true;
 			this.#setState({ ...state, phase: "pending" });
 		}
 	}
@@ -261,11 +255,7 @@ export class TaskGoalSupervisor {
 		const state = this.#state;
 		if (!state || !this.#isCurrent(token) || state.phase !== "checking") return;
 		if (this.#suspended || this.#primaryActive || !this.#isIdle()) {
-			// The host is busy with a run, maintenance or a transition that had no
-			// agent_start to invalidate this request. Applying the verdict now would
-			// mark completion on stale evidence. Discard it and recheck at idle;
-			// nothing is sent and no verdict is reused.
-			this.#deferredAcceptance = true;
+			// Maintenance can make the evidence stale, but this round already used its check.
 			this.#setState({ ...state, phase: "pending" });
 			return;
 		}
@@ -277,7 +267,6 @@ export class TaskGoalSupervisor {
 		}
 		const text =
 			verdict.kind === "authorization" ? TASK_GOAL_AUTHORIZATION : verdict.message + "\n\n" + unattendedBlock;
-		let busyRejected = false;
 		try {
 			await this.#send(text, () => {
 				const current = this.#state;
@@ -290,15 +279,12 @@ export class TaskGoalSupervisor {
 					!this.#primaryActive
 				);
 			});
-		} catch (error) {
-			// Only a typed busy rejection means the host refused to start the
-			// continuation; other failures leave the goal pending without retries.
-			busyRejected = error instanceof AgentBusyError;
+		} catch {
+			// A failed delivery, including a busy rejection, cannot reopen this round.
 		}
 		if (!this.#isCurrent(token)) return;
 		const current = this.#state;
 		if (!current || current.phase === "paused" || current.phase === "complete") return;
 		this.#setState({ ...current, phase: "pending" });
-		if (busyRejected) this.#onIdleEpoch();
 	}
 }

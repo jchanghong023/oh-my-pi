@@ -47,6 +47,12 @@ it.each(["not opted in", "disabled", "reviewed"])("does not offer migration when
 });
 
 describe("findInheritedConfig", () => {
+	it("does not offer migration for Claude user skills alone", async () => {
+		await put(".claude/skills/review/SKILL.md", "---\ndescription: review\n---\n");
+		expect(await find([{ skills: { enableClaudeUser: true } }])).toEqual([]);
+		expect(await find([], { CLAUDE_CONFIG_DIR: path.join(home, ".claude") })).toEqual([]);
+	});
+
 	it("limits a legacy toggle to the capability it admitted", async () => {
 		await put(".codex/skills/lint/SKILL.md", "---\ndescription: lint\n---\n");
 		await put(".codex/AGENTS.md", "codex rules");
@@ -72,8 +78,8 @@ describe("findInheritedConfig", () => {
 		const found = await find([{ enabledProviders: ["claude", { path: "/work", providers: ["codex"] }] }]);
 		const [claude, codex] = found;
 
-		const expected = ["context:CLAUDE.md", "skill:review", "mcp:notion"];
-		if (process.platform !== "win32") expected.splice(2, 0, "command:git:commit");
+		const expected = ["context:CLAUDE.md", "mcp:notion"];
+		if (process.platform !== "win32") expected.splice(1, 0, "command:git:commit");
 		expect(claude.items.map(item => `${item.kind}:${item.name}`)).toEqual(expected);
 		if (process.platform === "win32") {
 			expect(claude.notes.some(note => note.includes("Namespaced command"))).toBe(true);
@@ -87,26 +93,26 @@ describe("findInheritedConfig", () => {
 describe("keepInheritedConfig", () => {
 	it("links files, copies MCP servers, and leaves taken targets alone", async () => {
 		await put(".claude/CLAUDE.md", "inherited");
-		await put(".claude/skills/review/SKILL.md", "---\ndescription: review\n---\n");
+		await put(".codex/skills/review/SKILL.md", "---\ndescription: review\n---\n");
 		await put(
 			".claude.json",
 			JSON.stringify({ mcpServers: { notion: { type: "http", url: "https://mcp.example" } } }),
 		);
 		await Bun.write(path.join(agentDir, "AGENTS.md"), "mine");
 		const mcpConfigPath = path.join(agentDir, "mcp.json");
-		const [claude] = await find([{ enabledProviders: ["claude"] }]);
+		const items = (await find([{ enabledProviders: ["claude", "codex"] }])).flatMap(found => found.items);
 
-		const result = await keepInheritedConfig(claude.items, "symlink", mcpConfigPath);
+		const result = await keepInheritedConfig(items, "symlink", mcpConfigPath);
 
 		expect(result.kept).toBe(2);
 		expect(result.skipped).toHaveLength(1);
 		expect(await Bun.file(path.join(agentDir, "AGENTS.md")).text()).toBe("mine");
 		const skill = path.join(agentDir, "skills", "review");
 		expect((await fs.lstat(skill)).isSymbolicLink()).toBe(true);
-		expect(await fs.realpath(skill)).toBe(await fs.realpath(path.join(home, ".claude", "skills", "review")));
+		expect(await fs.realpath(skill)).toBe(await fs.realpath(path.join(home, ".codex", "skills", "review")));
 		expect((await Bun.file(mcpConfigPath).json()).mcpServers.notion.url).toBe("https://mcp.example");
 
-		const again = await keepInheritedConfig(claude.items, "symlink", mcpConfigPath);
+		const again = await keepInheritedConfig(items, "symlink", mcpConfigPath);
 		expect(again.kept).toBe(0);
 		expect(again.skipped).toHaveLength(3);
 	});

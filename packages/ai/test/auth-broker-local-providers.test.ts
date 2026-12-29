@@ -210,51 +210,32 @@ describe("logins an auth broker stores but does not serve", () => {
 		}
 	});
 
-	test("saving CodeAgent stays in SQLite, and a broker over that database will not serve its key", async () => {
-		const client = new AuthBrokerClient({ url: handle.url, token: TOKEN });
-		const snapshot = await client.fetchSnapshot();
-		if (snapshot.status !== 200) throw new Error("broker returned no snapshot");
-		// Simulate a previously saved remote CodeAgent credential from an older broker.
-		const initialSnapshot = {
-			...snapshot.snapshot,
-			credentials: [
-				{
-					id: 1,
-					provider: "codeagent",
-					credential: { type: "api_key" as const, key: "remote-test-id" },
-					identityKey: null,
-					rotatesInMs: null,
-				},
-			],
-		};
-		const remote = new RemoteAuthCredentialStore({ client, initialSnapshot, streamSnapshots: false });
-		const storage = new AuthStorage(new HybridAuthCredentialStore({ broker: remote, local: await openAgentDb() }));
-		const login = { type: "api_key" as const, key: "local-test-id", source: "login" as const };
+	test("CodeAgent login is shared with a second broker client, not copied to local SQLite", async () => {
+		const storage = await openClient();
+		const login = { type: "api_key" as const, key: "shared-test-id", source: "login" as const };
 		try {
-			await storage.credentials.reload();
-			expect(storage.credentials.get("codeagent")).toBeUndefined();
 			await storage.oauth.login("codeagent", { ...loginCallbacks, onPrompt: async () => login.key });
-			expect(storage.credentials.get("codeagent")).toEqual(login);
-			expect(await readAgentDb("codeagent")).toEqual([login]);
-			expect(brokerStorage.credentials.get("codeagent")).toBeUndefined();
+			expect(brokerStorage.credentials.get("codeagent")).toEqual(login);
+			expect(await readAgentDb("codeagent")).toEqual([]);
+			const peer = await openClient();
+			try {
+				expect(peer.credentials.get("codeagent")).toEqual(login);
+			} finally {
+				peer.close();
+			}
 		} finally {
 			storage.close();
 		}
-
-		// A broker can be served from the same default database that a client writes to.
-		await brokerStorage.credentials.set("codeagent", [login]);
-		const served = await client.fetchSnapshot();
-		if (served.status !== 200) throw new Error("broker returned no snapshot");
-		expect(served.snapshot.credentials.map(entry => entry.provider)).not.toContain("codeagent");
 	});
 
 	test("a broker cannot manage local-only rows in a database it shares with the client", async () => {
 		const client = new AuthBrokerClient({ url: handle.url, token: TOKEN });
 		const login = { type: "api_key" as const, key: "local-test-id" };
-		await brokerStorage.credentials.set("codeagent", [login]);
-		const [local] = brokerStorage.credentials.list("codeagent");
+		const provider = "google-ai-ultra";
+		await brokerStorage.credentials.set(provider, [login]);
+		const [local] = brokerStorage.credentials.list(provider);
 		const id = local!.id;
-		const scope = { providerKey: "codeagent:api_key", blockScope: "test" };
+		const scope = { providerKey: `${provider}:api_key`, blockScope: "test" };
 		await expect(
 			client.upsertCredentialBlock(id, { ...scope, blockedUntilMs: Date.now() + 60_000 }),
 		).rejects.toMatchObject({
@@ -266,7 +247,7 @@ describe("logins an auth broker stores but does not serve", () => {
 			status: 404,
 		});
 		await expect(client.disableCredential(id, "disabled")).rejects.toMatchObject({ status: 404 });
-		expect(brokerStorage.credentials.get("codeagent")).toEqual(login);
+		expect(brokerStorage.credentials.get(provider)).toEqual(login);
 
 		await brokerStorage.credentials.set("anthropic", [{ type: "api_key", key: "broker-test-key" }]);
 		const [ordinary] = brokerStorage.credentials.list("anthropic");

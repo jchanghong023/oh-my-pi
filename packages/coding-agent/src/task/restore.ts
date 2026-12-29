@@ -20,13 +20,7 @@
  */
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
-import {
-	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
-	AsyncJobError,
-	AsyncJobManager,
-	type AsyncJobManagerApi,
-	type AsyncJobRunContext,
-} from "../async";
+import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobError, AsyncJobManager, type AsyncJobManagerApi } from "../async";
 import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage } from "../registry/agent-registry";
@@ -45,6 +39,7 @@ import { collectSubSessions } from "../session/sub-sessions";
 import type { EventBus } from "../utils/event-bus";
 import { subagentPermit } from "./concurrency";
 import { runSubagentFollowUpTurn } from "./executor";
+import { Semaphore } from "./parallel";
 import { persistedAgentDefinition, persistedAgentRequestBudget } from "./persisted-revive";
 import { readStepProgress } from "./steps";
 import { formatTaskResultSummary } from "./result-summary";
@@ -118,18 +113,17 @@ export async function restoreSession(session: AgentSession, options: RestoreOpti
 		if (session.sessionManager.getSessionFile() !== sessionFile) return { turn: false, subagents: [] };
 	}
 	if (manager && revivals.length > 0) {
-		// Preserve parent-first registration when the whole tree fits. Otherwise
-		// a parent waiting on a child could hold the last slot in either pool.
-		if (
-			revivals.some(({ ref }) => ref.parentId && ref.parentId !== MAIN_AGENT_ID) &&
-			(manager.availableSlots < revivals.length || subagentPermit(session).availableSlots < revivals.length)
-		) {
-			startQueuedRevivals(session, manager, revivals, options);
-		} else {
-			for (const revival of revivals) startRevival(session, manager, revival, revivals, options);
+		// Only the head of a nested queue competes for both slots. A live decrease
+		// can make it retry admission, but never behind a parent waiting on it.
+		const nested = revivals.some(({ ref }) => ref.parentId && ref.parentId !== MAIN_AGENT_ID);
+		const queue = nested ? new Semaphore(1) : undefined;
+		for (let i = 0; i < revivals.length; i++) {
+			const revival = revivals[nested ? revivals.length - 1 - i : i]!;
+			const jobId = startRevival(session, manager, revival, revivals, options, queue);
+			if (nested && manager instanceof AsyncJobManager && revivals.some(r => r.ref.parentId === revival.id)) {
+				void manager.getJob(jobId)!.promise.then(manager.deferRestoredOwnerDelivery(revival.id));
+			}
 		}
-		// Let immediately granted permits mark their jobs running before the parent resumes.
-		await Promise.resolve();
 	}
 	if (subagents.length > 0) logger.info("Restored interrupted subagents", { ids: subagents });
 	const turn = await session.restoreInterruptedTurn(continuingOf(MAIN_AGENT_ID, revivals));
@@ -202,66 +196,6 @@ async function findRevivals(session: AgentSession, sessionFile: string): Promise
 	return revivals;
 }
 
-function startQueuedRevivals(
-	session: AgentSession,
-	manager: AsyncJobManagerApi,
-	revivals: readonly Revival[],
-	options: RestoreOptions,
-): void {
-	const pending = new Map<string, () => void>();
-	if (manager instanceof AsyncJobManager) {
-		const owners = new Set<string>();
-		for (const { ref } of revivals) {
-			if (ref.parentId) owners.add(ref.parentId);
-		}
-		for (const { id } of revivals) {
-			if (owners.has(id)) pending.set(id, manager.deferRestoredOwnerDelivery(id));
-		}
-	}
-	try {
-		for (let i = revivals.length - 1; i >= 0; i--) {
-			const revival = revivals[i]!;
-			const jobId = startRevival(session, manager, revival, revivals, options);
-			const release = pending.get(revival.id);
-			if (release) {
-				void manager.getJob(jobId)!.promise.then(release);
-				pending.delete(revival.id);
-			}
-		}
-	} finally {
-		// A failed registration leaves no run to release that owner's pending deliveries.
-		for (const release of pending.values()) release();
-	}
-}
-
-/** The root background-job cap is independent of the session's task permit. */
-function waitForRevivalSlot(
-	manager: AsyncJobManagerApi,
-	signal: AbortSignal,
-	markRunning: AsyncJobRunContext["markRunning"],
-): Promise<void> {
-	const { promise, resolve, reject } = Promise.withResolvers<void>();
-	const unsubscribe = manager.onJobsChanged(() => {
-		if (manager.availableSlots === 0) return;
-		cleanup();
-		try {
-			resolve(markRunning());
-		} catch (error) {
-			reject(error);
-		}
-	});
-	const cleanup = () => {
-		unsubscribe();
-		signal.removeEventListener("abort", onAbort);
-	};
-	const onAbort = () => {
-		cleanup();
-		reject(signal.reason);
-	};
-	signal.addEventListener("abort", onAbort, { once: true });
-	return promise;
-}
-
 /**
  * Register `revival`'s interrupted turn as a background job of its parent, telling it
  * which of its own children in `revivals` go on beside it.
@@ -272,6 +206,7 @@ function startRevival(
 	revival: Revival,
 	revivals: readonly Revival[],
 	options: RestoreOptions,
+	queue: Semaphore | undefined,
 ): string {
 	const { id, ref, sessionFile, init } = revival;
 	const steps = readStepProgress(revival.entries);
@@ -281,15 +216,18 @@ function startRevival(
 		id,
 		async ({ jobId, signal, markRunning }) => {
 			const permit = subagentPermit(session);
-			let acquired = false;
 			let admitted = false;
 			try {
-				await permit.acquire(signal);
-				acquired = true;
-				signal.throwIfAborted();
-				const admission =
-					manager.availableSlots === 0 ? waitForRevivalSlot(manager, signal, markRunning) : markRunning();
-				if (admission) await admission;
+				if (queue) {
+					const waiting = queue.acquire(signal);
+					if (queue.hasWaiters || signal.aborted) await waiting;
+				}
+				try {
+					const admission = permit.start(signal, markRunning);
+					if (admission) await admission;
+				} finally {
+					queue?.release();
+				}
 				signal.throwIfAborted();
 				admitted = true;
 				return await resume(signal);
@@ -305,13 +243,18 @@ function startRevival(
 				}
 				throw error;
 			} finally {
-				if (acquired) permit.release();
+				permit.release();
 			}
 		},
 		{ id, agentId: id, ownerId: ref.parentId, queued: true, admitted: true },
 	);
 
 	async function resume(signal: AbortSignal) {
+		// Another root can replace a parked worker while this job waits. Keep
+		// this check adjacent to the executor's synchronous ensureLive lookup.
+		if (AgentRegistry.global().get(id) !== ref) {
+			throw new Error(`Cannot restore agent "${id}": its session changed while waiting to resume.`);
+		}
 		const result = await runSubagentFollowUpTurn({
 			id,
 			agent: persistedAgentDefinition(ref.displayName, init),

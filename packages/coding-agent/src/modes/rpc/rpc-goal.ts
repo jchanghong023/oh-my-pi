@@ -108,12 +108,8 @@ export class RpcGoalController {
 	#reconcileTask: Promise<void> = Promise.resolve();
 	/** Reconciles queued or running. */
 	#reconcilesPending = 0;
-	/**
-	 * The in-progress change began while a reconcile was queued or running, so that
-	 * reconcile may have read a transcript this change later replaced or rolled back:
-	 * reconcile again (after it) when the change ends, whatever the ids say.
-	 */
-	#changeOverlappedReconcile = false;
+	/** A committed file switch or overlapping reconcile requires reattachment even if the ids match. */
+	#needsReconcile = false;
 	readonly #onContinuationDropped: (() => void) | undefined;
 	readonly #continuationBlocked: (() => boolean) | undefined;
 
@@ -182,7 +178,7 @@ export class RpcGoalController {
 			this.#sessionBeforeChange = this.#session.sessionManager.getSessionId();
 			this.#heldDuringChange = this.#continuationScheduled || this.#continuationWanted();
 		}
-		if (this.#reconcilesPending > 0) this.#changeOverlappedReconcile = true;
+		if (this.#reconcilesPending > 0) this.#needsReconcile = true;
 		this.#continuationScheduled = false;
 		this.#continuationGeneration++;
 		await this.#exitTask;
@@ -206,8 +202,8 @@ export class RpcGoalController {
 		}
 		if (--this.#sessionChanges > 0) return;
 		const switched =
-			this.#changeOverlappedReconcile || this.#session.sessionManager.getSessionId() !== this.#sessionBeforeChange;
-		this.#changeOverlappedReconcile = false;
+			this.#needsReconcile || this.#session.sessionManager.getSessionId() !== this.#sessionBeforeChange;
+		this.#needsReconcile = false;
 		this.#sessionBeforeChange = undefined;
 		this.#heldDuringChange = false;
 		try {
@@ -675,6 +671,8 @@ export class RpcGoalController {
 
 	/** Apply the target's ask policy before an extension can prompt from `session_switch`. */
 	adoptAutopilotBeforeSwitchHook(): void {
+		// AgentSession committed a different file. Copies retain the transcript id.
+		this.#needsReconcile = true;
 		if (this.#session.restrictToolNames) return;
 		const target = this.#session.sessionManager.getModelBranchView().findLast(entry => entry.type === "mode_change");
 		const goal =
@@ -840,7 +838,14 @@ export class RpcGoalController {
 			// promptCustomMessage counts the submission as admitted synchronously, so every
 			// settle report sees it from here on. A continuation that is refused or bails
 			// before its run starts must neither stay counted nor withhold settlement.
-			session.promptCustomMessage({ customType: "goal-continuation", content: prompt, display: false }).then(
+			const autopilot = session.getGoalModeState()?.goal.origin === "goal-autopilot";
+			const message = {
+				customType: "goal-continuation",
+				content: prompt,
+				display: false,
+				...(autopilot ? { details: { autopilotContinuation: true } } : {}),
+			};
+			session.promptCustomMessage(message).then(
 				dispatched => {
 					if (!dispatched) unclaim();
 				},

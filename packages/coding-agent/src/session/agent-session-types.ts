@@ -366,6 +366,8 @@ export interface AgentSessionConfig {
 	skillsSettings?: SkillsSettings;
 	/** Tools are exactly the explicit list (`restrictToolNames` session option); goal and plan mode are unavailable. */
 	restrictToolNames?: boolean;
+	/** Permit explicitly read-only MCP proxies during restricted catalog refreshes. */
+	allowReadOnlyMCP?: boolean;
 	/** The six-tool `--pi` profile also disables Vibe mode. */
 	piMode?: boolean;
 	/** A restricted session admits its bound extensions' tools (`allowRestrictedExtensionTools` session option). */

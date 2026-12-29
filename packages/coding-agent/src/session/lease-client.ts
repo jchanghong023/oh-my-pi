@@ -6,7 +6,7 @@ import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { SESSION_LEASE_WORKER_ARG } from "../cli/worker-selectors";
-import { daemonDir, daemonEndpoint, DaemonSocketUnavailableError } from "../daemon/paths";
+import { assertNoRelocatedDaemon, daemonDir, daemonEndpoint, DaemonSocketUnavailableError } from "../daemon/paths";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient } from "../daemon/protocol";
 import type * as LiveProjectMove from "./live-project-move";
 import { SESSION_LEASES_KIND, type MoveControl, type SessionOwnerInfo } from "./move-control";
@@ -284,24 +284,35 @@ function stalled(endpoint: string): boolean {
 	return Date.now() < (stalls.get(endpoint)?.retryAt ?? 0);
 }
 
-function daemonTarget() {
+interface DaemonTarget {
+	endpoint: string;
+	dir: string;
+	tcp: string | undefined;
+}
+
+function daemonTarget(): DaemonTarget {
 	const tcp = process.env[DAEMON_TCP_ENV];
 	const dir = path.resolve(daemonDir());
 	// The daemon lock and token stay in this directory even when its socket
 	// moves to shared memory. Keep the enrollment key stable across that move.
 	const endpoint = tcp ? `${dir}\u0000${tcp}` : dir;
-	let socket: string | undefined;
-	if (!tcp) {
-		try {
-			socket = daemonEndpoint();
-		} catch (error) {
-			if (!(error instanceof DaemonSocketUnavailableError)) throw error;
-		}
-	}
-	return { endpoint, dir, socket, tcp };
+	return { endpoint, dir, tcp };
 }
 
-function bridge({ endpoint, dir, socket, tcp } = daemonTarget()): LeaseBridge | undefined {
+function leaseSocket(): string | undefined {
+	try {
+		return daemonEndpoint();
+	} catch (error) {
+		if (!(error instanceof DaemonSocketUnavailableError)) throw error;
+	}
+}
+
+function assertOfflineAllowed({ dir, tcp }: DaemonTarget): void {
+	if (tcp || process.platform !== "linux" || (isBunTestRuntime() && !process.env[DAEMON_DIR_ENV])) return;
+	assertNoRelocatedDaemon(dir);
+}
+
+function bridge({ endpoint, dir, tcp } = daemonTarget()): LeaseBridge | undefined {
 	if (stalled(endpoint)) return undefined;
 	const existing = bridges.get(endpoint);
 	if (existing && !existing.lost) return existing;
@@ -311,8 +322,9 @@ function bridge({ endpoint, dir, socket, tcp } = daemonTarget()): LeaseBridge | 
 	// The test runner must never reach the user's daemon, only one a test isolated via the env.
 	if (!tcp && isBunTestRuntime() && !process.env[DAEMON_DIR_ENV]) return undefined;
 	// No daemon to probe; avoid even creating a thread in an offline Unix process.
-	if (!tcp && (!socket || (process.platform !== "win32" && !fs.lstatSync(socket, { throwIfNoEntry: false })))) {
-		return undefined;
+	if (!tcp && process.platform !== "win32") {
+		const socket = leaseSocket();
+		if (!socket || !fs.lstatSync(socket, { throwIfNoEntry: false })) return undefined;
 	}
 	const client = new LeaseBridge(endpoint, dir, tcp);
 	bridges.set(endpoint, client);
@@ -433,6 +445,7 @@ export function claimLease(
 		const granted = client?.request({ method: "claim", params: { profile, key, session } });
 		assertProfile(profile);
 		if (granted === false) return null;
+		if (granted !== true && (!client || client.lost)) assertOfflineAllowed(target);
 		held = { key, profile, session, client: granted === true ? client : undefined, refs: 1, rawHolders: 0, share };
 		heldKeys.set(key, held);
 		if (!held.client && (key.startsWith("session:") || managed)) watchOffline(held, target.endpoint);
@@ -510,7 +523,8 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 				const result = client?.request({ method: "probe", params: { profile, ids } });
 				if (Array.isArray(result)) remote = result;
 				// Losing the socket location is not proof that the daemon's leases expired.
-				else if (!target.tcp && !target.socket) failed = true;
+				else if (!target.tcp && !leaseSocket()) failed = true;
+				else if (!client || client.lost) assertOfflineAllowed(target);
 			}
 		} catch {
 			failed = true;

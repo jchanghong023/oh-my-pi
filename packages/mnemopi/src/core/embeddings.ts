@@ -34,8 +34,9 @@ export type Vector = Float32Array;
 export type EmbeddingMatrix = Vector[];
 
 /**
- * One {@link embed} row per input, in order. A `null` row marks an individually refused input
- * or a query left unembedded when batching stops after a failure.
+ * One {@link embed} row per input, in order. A `null` row is an input a hosted provider refused on
+ * its own (a content filter, or over its size limit even at the shortest window) while the rest of
+ * its request embedded; callers keep such a memory unembedded instead of failing its batch-mates.
  */
 export type EmbeddingResult = (Vector | null)[];
 
@@ -521,17 +522,6 @@ export function embeddingAttemptBudget(): EmbeddingAttemptBudget | undefined {
 	return limit === undefined ? undefined : { remaining: limit };
 }
 
-/** Keep completed query batches usable without spending more requests on a failing provider. */
-function partialQueryEmbeddings(
-	role: EmbeddingRole,
-	rows: EmbeddingResult | undefined,
-	count: number,
-): EmbeddingResult | null {
-	if (role !== "query" || !rows?.length) return null;
-	while (rows.length < count) rows.push(null);
-	return rows;
-}
-
 async function embedApi(
 	texts: readonly string[],
 	role: EmbeddingRole,
@@ -541,7 +531,7 @@ async function embedApi(
 	const rows: EmbeddingResult = [];
 	for (let offset = 0; offset < texts.length; offset += size) {
 		const part = await embedApiFitted(texts.slice(offset, offset + size), role, false, budget);
-		if (part === null) return partialQueryEmbeddings(role, rows, texts.length);
+		if (part === null) return null;
 		rows.push(...part);
 	}
 	return rows;
@@ -790,54 +780,31 @@ export function availableApi(): boolean {
 }
 
 /**
- * Embed recall queries, sending the uncached ones in one request. The runtime scope's
- * `embeddings.queryPrefix` (else `MNEMOPI_EMBEDDING_QUERY_PREFIX`) is prepended, and with
- * `input_type` the inputs are sent as `query`. Cached vectors are reused per prefixed text
- * and embedding source; `null` rows are queries that could not be embedded. Batching keeps
- * a caller that recalls several banks on one provider retry budget instead of one per bank.
- */
-export async function embedQueries(texts: readonly string[]): Promise<EmbeddingResult> {
-	const vectors: EmbeddingResult = texts.map(() => null);
-	if (embeddingsDisabled()) return vectors;
-	const inputs: string[] = [];
-	const slots: number[] = [];
-	const prefix = activeEmbeddingOptions()?.queryPrefix ?? $env.MNEMOPI_EMBEDDING_QUERY_PREFIX ?? "";
-	for (let index = 0; index < texts.length; index++) {
-		const text = texts[index] ?? "";
-		if (text === "") continue;
-		const input = prefix + text;
-		const cached = queryCache.get(queryCacheKey(input));
-		if (cached !== undefined) {
-			vectors[index] = cached;
-			continue;
-		}
-		inputs.push(input);
-		slots.push(index);
-	}
-	if (inputs.length === 0) return vectors;
-	const embedded = await embed(inputs, "query");
-	if (embedded === null) return vectors;
-	for (let position = 0; position < slots.length; position++) {
-		const vector = embedded[position];
-		if (vector == null) continue;
-		vectors[slots[position]!] = vector;
-		queryCache.set(queryCacheKey(inputs[position]!), vector);
-	}
-	return vectors;
-}
-
-/**
  * Embed a recall query. The runtime scope's `embeddings.queryPrefix` (else
  * `MNEMOPI_EMBEDDING_QUERY_PREFIX`) is prepended, and with `input_type` on the query is sent
  * as a `query`. Results are cached per prefixed text and embedding source.
  */
-export async function embedQuery(text: string): Promise<Vector | null> {
-	return (await embedQueries([text]))[0] ?? null;
+export async function embedQuery(text: string, budget?: EmbeddingAttemptBudget): Promise<Vector | null> {
+	if (text === "" || embeddingsDisabled()) {
+		return null;
+	}
+	const input = (activeEmbeddingOptions()?.queryPrefix ?? $env.MNEMOPI_EMBEDDING_QUERY_PREFIX ?? "") + text;
+	const key = queryCacheKey(input);
+	const cached = queryCache.get(key);
+	if (cached !== undefined) {
+		return cached;
+	}
+	const vectors = await embed([input], "query", budget);
+	const vector = vectors?.[0] ?? null;
+	if (vector !== null) {
+		queryCache.set(key, vector);
+	}
+	return vector;
 }
 
 /**
- * Embed `texts` as `role`, one row per input. Returns `null` if embeddings are unavailable
- * or a batch fails, except that queries keep any rows from already completed batches.
+ * Embed `texts` as `role`, one row per input. `null` when nothing could be embedded (embeddings off,
+ * no provider, a failed request); a `null` row is one input a hosted provider refused on its own.
  */
 export async function embed(
 	texts: readonly string[],
@@ -882,10 +849,9 @@ export async function embed(
 	if (model === null || activeEmbeddingOptions()?.allowLocal?.() === false) {
 		return null;
 	}
-	let vectors: EmbeddingMatrix | undefined;
 	try {
 		const size = embeddingBatchSize(DEFAULT_LOCAL_EMBEDDING_BATCH_SIZE);
-		vectors = await withLoopPhase("mnemopi.embed", () => collectMatrix(model.embed(texts.slice(0, size))));
+		const vectors = await withLoopPhase("mnemopi.embed", () => collectMatrix(model.embed(texts.slice(0, size))));
 		for (let offset = size; offset < texts.length; offset += size) {
 			const part = texts.slice(offset, offset + size);
 			vectors.push(...(await withLoopPhase("mnemopi.embed", () => collectMatrix(model.embed(part)))));
@@ -902,7 +868,7 @@ export async function embed(
 			textCount: texts.length,
 			error: String(error),
 		});
-		return partialQueryEmbeddings(role, vectors, texts.length);
+		return null;
 	}
 }
 

@@ -1902,6 +1902,26 @@ impl Shell {
 		}
 	}
 
+	/// Remember the variables under the agent's per-run locale defaults before
+	/// the overlay is installed. Other root runs must not inherit that policy.
+	pub(crate) fn set_locale_defaults(&mut self, store: &mut dyn StateStore, enabled: bool) {
+		self.procs[0].locale_defaults = if enabled {
+			match locale::Defaults::capture(store) {
+				Ok(defaults) => Some(Arc::new(defaults)),
+				Err(err) => {
+					self.k.fail(err);
+					None
+				},
+			}
+		} else {
+			None
+		};
+	}
+
+	pub(crate) fn has_locale_defaults(&self) -> bool {
+		self.procs[0].locale_defaults.is_some()
+	}
+
 	/// Queue a script; see [`VprocSel`] for where it runs. A new subshell
 	/// starts from the shell's global state: it does not see the locals of
 	/// a function the shell is in the middle of (a host submits between
@@ -1999,6 +2019,7 @@ impl Shell {
 		let parent = &self.procs[parent];
 		let mut vp = Vproc::new(vpid, Some(parent_vpid), fds, cwd, Some(Image::default()), true);
 		vp.lineage.clone_from(&parent.lineage);
+		vp.locale_defaults.clone_from(&parent.locale_defaults);
 		let mut route = lineage.unwrap_or(*parent.lineage);
 		route.unit = parent.lineage.unit;
 		let root_run = if parent.parent.is_none() {
@@ -3356,6 +3377,7 @@ impl Vproc {
 			pipestatus: Vec::new(),
 			image,
 			locale_gen: None,
+			locale_defaults: None,
 			out: VecDeque::new(),
 			blocked: None,
 			pending_traps: crate::bash::signal::SigSet::EMPTY,
@@ -3450,6 +3472,7 @@ impl Vproc {
 		});
 		let mut vp = Self::new(vpid, Some(self.vpid), fds, self.cwd.clone(), Some(image), true);
 		vp.locale_gen = locale_gen;
+		vp.locale_defaults.clone_from(&self.locale_defaults);
 		// `$BASH_SUBSHELL`: one more than the parent's (a pipeline stage
 		// or background job adjusts it, `exec::spawn`). The parent's
 		// caught-signal traps stay in the image: the child lists them but

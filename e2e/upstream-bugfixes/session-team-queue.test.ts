@@ -5,7 +5,7 @@ import { terminal } from "../helpers/terminal";
 
 export default [
 	test(
-		"Team 唯一作业名额尚未释放时，不能插入当前轮的两条续派按接收顺序送达",
+		"Team 唯一作业名额尚未释放时，开始流式输出后的续派不能越过启动时排队的续派",
 		async (t: Context) => {
 			const start = "Begin local worker turn W01";
 			const first = "Apply queued change Q01";
@@ -35,6 +35,9 @@ export default function(pi) {
 					if (!tools(chat).includes("vibe_spawn")) {
 						const directive = user.at(-1) ?? "";
 						workerRequests.push(directive);
+						if (workerRequests.length === 1) {
+							await t.wait(() => queued.length === 2, "等待第二条续派回执再结束首轮", 6_000);
+						}
 						return reply(directive.includes(first) ? "QUEUED-CHANGES-DELIVERED" : "INITIAL-WORK-DONE");
 					}
 					const form = ++step;
@@ -49,6 +52,9 @@ export default function(pi) {
 					}
 					if (form === 3) {
 						queued.push(text(chat.messages.find(message => message.tool_call_id === "worker_first")!));
+						t.equal(workerRequests, []);
+						await Bun.write(allow, "continue");
+						await t.wait(() => workerRequests.length === 1, "工作者已开始首轮模型请求", 6_000);
 						return reply("", [call("worker_second", "vibe_send", { session: "QueueWorker", message: next })]);
 					}
 					if (form === 4)
@@ -67,8 +73,6 @@ export default function(pi) {
 				"两个续派均已排队而非转向或拒绝",
 				queued,
 			);
-			t.equal(workerRequests, []);
-			await Bun.write(allow, "continue");
 			await t.wait(
 				() => workerRequests.some(message => message.includes(first) && message.includes(next)),
 				"首轮释放名额后实际收到合并续派",

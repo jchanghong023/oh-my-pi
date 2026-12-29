@@ -608,6 +608,74 @@ async fn requirements_mode_checks_staged_recovery_targets() {
 	}
 }
 
+#[tokio::test]
+async fn document_hashline_recovery_preserves_the_requested_ir() {
+	let mut ws = Workspace::new(EditMode::Hashline);
+	let first = "docs/areq/first/requirements.md";
+	let other = "docs/areq/IR-A/requirements.md";
+	ws.write(first, "first\n");
+	ws.write(other, "other\n");
+	let first_tag = ws.snapshot(first, "first\n", None);
+	let tag = ws.snapshot(other, "other\n", None);
+	ws.config.policy.plan_active = true;
+	ws.config.policy.plan_writable_roots = vec![canonical_key(&ws.cwd().join(DOCUMENT_ROOT))];
+	let input = format!(
+		"[{first}#{first_tag}]\nPUT 1-1:\n+updated\n[docs/areq/IR-B/requirements.md#{tag}]\nPUT \
+		 1-1:\n+wrong\n"
+	);
+	let err = apply_document_patch(&ws, DocumentMode::Requirements, &input)
+		.await
+		.expect_err("the snapshot belongs to another IR");
+	assert_eq!(err.kind(), "plan_mode", "{err}");
+	assert_eq!(ws.read(first).as_deref(), Some("first\n"));
+	assert_eq!(ws.read(other).as_deref(), Some("other\n"));
+
+	let input = format!("[IR-A/requirements.md#{tag}]\nPUT 1-1:\n+correct\n");
+	apply_document_patch(&ws, DocumentMode::Requirements, &input)
+		.await
+		.expect("the matching ID can still recover a short path");
+	assert_eq!(ws.read(other).as_deref(), Some("correct\n"));
+}
+
+#[tokio::test]
+async fn document_approval_rejects_a_changed_target_before_the_first_write() {
+	let ws = solution_workspace();
+	let first = format!("{SOLUTION_IR}/first/design.md");
+	let second = format!("{SOLUTION_IR}/second/design.md");
+	let first_path = ws.write(&first, "one\n");
+	ws.write(&second, "one\n");
+	let input = format!(
+		"*** Begin Patch\n*** Update File: {first}\n@@\n-one\n+two\n*** Update File: \
+		 {second}\n@@\n-one\n+two\n*** End Patch"
+	);
+	let mut session = ws.session();
+	session.set_args_json(&serde_json::json!({ "input": input }).to_string());
+	session.finish();
+	let writer = DiskWriter::default();
+	let result = session
+		.apply(
+			ApplyRequest {
+				document_mode: Some(DocumentMode::Solution),
+				approved_targets: Some(vec![
+					canonical_key(&first_path).into(),
+					ws.cwd().join(SOLUTION_IR).join("previous/design.md").into(),
+				]),
+				..Default::default()
+			},
+			&writer,
+		)
+		.await;
+	assert!(
+		result
+			.unwrap_err()
+			.to_string()
+			.contains("changed after approval")
+	);
+	assert!(writer.requests.lock().is_empty());
+	assert_eq!(ws.read(&first).as_deref(), Some("one\n"));
+	assert_eq!(ws.read(&second).as_deref(), Some("one\n"));
+}
+
 async fn apply_document_patch(
 	ws: &Workspace,
 	mode: DocumentMode,

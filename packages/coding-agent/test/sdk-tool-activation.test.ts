@@ -1338,9 +1338,11 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		vi.spyOn(lspServers, "discoverStartupLspServers").mockImplementation(root => [
 			{ ...(root === target ? targetServer : server), status: "available" },
 		]);
+		const pending = Promise.withResolvers<lspServers.LspWarmupResult>();
 		const warmup = vi
 			.spyOn(lspServers, "warmupLspServers")
-			.mockResolvedValue({ servers: [{ ...targetServer, status: "ready" }] });
+			.mockReturnValueOnce(pending.promise)
+			.mockResolvedValue({ servers: [{ ...server, status: "ready" }] });
 		const { session, lspServers: status } = await createAgentSession({
 			...bareSessionOptions(),
 			cwd,
@@ -1370,8 +1372,14 @@ describe("createAgentSession defaultInactive tool activation", () => {
 
 		cfgLspLazy.set(settings, false);
 		await settleSettingListeners(session);
-		expect(warmup.mock.calls.map(([root]) => root)).toEqual([target]);
-		expect(status).toEqual([{ ...targetServer, status: "ready", error: undefined }]);
+		expect(status).toEqual([{ ...targetServer, status: "connecting" }]);
+
+		await session.moveSession(cwd, cwd);
+		await session.refreshProjectScope();
+		pending.resolve({ servers: [{ ...targetServer, status: "ready" }] });
+		await settleSettingListeners(session);
+		expect(warmup.mock.calls.map(([root]) => root)).toEqual([target, cwd]);
+		expect(status).toEqual([{ ...server, status: "ready", error: undefined }]);
 	});
 
 	it("keeps restricted host tool lists isolated from configured custom capabilities", async () => {

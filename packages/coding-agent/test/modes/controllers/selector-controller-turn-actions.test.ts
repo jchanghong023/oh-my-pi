@@ -33,7 +33,6 @@ function harness(draft = "") {
 	const prompts: Record<string, string> = { u1: "first prompt", u2: "second prompt" };
 	const editor = { text: draft, submitted: [] as string[] };
 	const statuses: [string, ShowStatusOptions | undefined][] = [];
-	const undone = Promise.withResolvers<void>();
 	let leaf = "a2";
 	// A user prompt rewinds past itself and hands its draft back; any other entry becomes the leaf.
 	const navigateTree = vi.fn(async (id: string, _options?: object) => {
@@ -88,11 +87,10 @@ function harness(draft = "") {
 		shell: { native: () => true },
 		showStatus: (message: string, options?: ShowStatusOptions) => {
 			statuses.push([message, options]);
-			if (message === "Rewind undone") undone.resolve();
 		},
 		showError: vi.fn(),
 	} as unknown as InteractiveModeContext;
-	return { controller: new SelectorController(ctx), navigateTree, editor, statuses, undone: undone.promise };
+	return { controller: new SelectorController(ctx), navigateTree, editor, statuses };
 }
 
 describe("SelectorController turn actions", () => {
@@ -115,7 +113,7 @@ describe("SelectorController turn actions", () => {
 		expect(h.editor).toMatchObject({ text: "half-typed", submitted: [] });
 	});
 
-	it("edits a prompt into the editor in place, and the toast's Undo moves back to the old leaf with the draft", async () => {
+	it("edits a prompt into the editor in place", async () => {
 		const h = harness("half-typed");
 
 		await h.controller.runTurnAction("edit", { role: "user", at: 10 });
@@ -124,11 +122,6 @@ describe("SelectorController turn actions", () => {
 		expect(h.editor).toMatchObject({ text: "first prompt", submitted: [] });
 		const [message, options] = h.statuses.at(-1)!;
 		expect(message).toBe("Rewound 2 turns");
-		expect(options?.action).toMatchObject({ act: "undo", label: "Undo" });
-
-		options!.action!.run();
-		await h.undone;
-		expect(h.navigateTree).toHaveBeenLastCalledWith("a2", { requireIdle: true, exactLeaf: true });
-		expect(h.editor.text).toBe("half-typed");
+		expect(options?.action).toBeUndefined();
 	});
 });

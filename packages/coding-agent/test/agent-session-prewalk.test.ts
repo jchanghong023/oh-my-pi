@@ -104,13 +104,13 @@ describe("AgentSession prewalk", () => {
 	const todoTool = stubTool("todo", "listed");
 
 	/** A `bash` tool whose result carries one tool-command dispatch at `tier`. */
-	function commandBash(tool: string, tier: string): AgentTool {
+	function commandBash(tool: string, tier: string, mode = "execute", exitCode = 0): AgentTool {
 		return {
 			...bashTool,
 			async execute() {
 				return {
 					content: [{ type: "text", text: "command output" }],
-					details: { toolCommands: [{ tool, mode: "execute", exitCode: 0, tier }] },
+					details: { toolCommands: [{ tool, mode, exitCode, tier }] },
 				};
 			},
 		};
@@ -689,6 +689,20 @@ describe("AgentSession prewalk", () => {
 			steps: ["record", "bash", "todo", "write"],
 			plan: "PPPPT",
 		},
+		...[
+			{ mode: "execute", exitCode: 0, plan: "PPT" },
+			{ mode: "help", exitCode: 0, plan: "PPPP" },
+			{ mode: "execute", exitCode: 1, plan: "PPPP" },
+		].map(({ mode, exitCode, plan }) => {
+			const tools = [commandBash("todo", "read", mode, exitCode), writeTool, todoTool];
+			return {
+				name: `Bash todo ${mode} with exit code ${exitCode} ${plan === "PPT" ? "opens" : "does not open"} the gate`,
+				tools,
+				registry: tools,
+				steps: ["bash", "write"],
+				plan,
+			};
+		}),
 		{
 			name: "an edit before any todo call does not switch while a todo tool exists; the next edit after todo does",
 			tools: [recordTool, writeTool, todoTool],

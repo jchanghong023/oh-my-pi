@@ -4,7 +4,6 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import {
 	available,
 	embed,
-	embedQueries,
 	embedQuery,
 	getEmbeddingApiCallCountForTests,
 	type LocalModelInitializer,
@@ -230,7 +229,7 @@ describe("optional embeddings", () => {
 		expect(sizes).toEqual([3, 3, 2]);
 	});
 
-	it("keeps completed local query batches but rejects incomplete document batches", async () => {
+	it("rejects incomplete local query and document batches", async () => {
 		using _settings = environment(LOCAL_EMBEDDING_ENV);
 		setLocalModelInitializerForTests(async () => ({
 			async *embed(texts) {
@@ -240,7 +239,7 @@ describe("optional embeddings", () => {
 		}));
 		await withMnemopiRuntimeOptions({ embeddings: { batchSize: 1, queryPrefix: "" } }, async () => {
 			expect(await embed(["available", "unavailable"])).toBeNull();
-			expect(await embedQueries(["available", "unavailable"])).toEqual([new Float32Array([1, 2]), null]);
+			expect(await embed(["available", "unavailable"], "query")).toBeNull();
 		});
 	});
 

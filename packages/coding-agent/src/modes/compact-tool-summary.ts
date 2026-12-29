@@ -151,8 +151,6 @@ export function cleanLine(value: string): string {
 
 /** Request-side file targets of the tools that actually report file operations. */
 function fileTargets(name: string, fields: Fields): string[] {
-	if (name !== "read" && name !== "write" && name !== "edit" && name !== "apply_patch" && name !== "ast_edit")
-		return [];
 	const single = firstText(fields.path, fields.file_path, fields.target);
 	if (name === "ast_edit") {
 		const paths = Array.isArray(fields.paths)
@@ -237,29 +235,31 @@ export function compactBashWork(cwd: string, details: Fields): string | undefine
 	return parts.length ? parts.join(" · ") : undefined;
 }
 
-/** Project only request-side intent, commands and known operation/target fields. */
-export function summarizeCompactTool(name: string, args: unknown, intent?: unknown): CompactToolSummary {
+export function compactFileSummary(name: string, args: unknown, intent?: unknown): CompactFileSummary | undefined {
+	if (name !== "read" && name !== "write" && name !== "edit" && name !== "apply_patch" && name !== "ast_edit")
+		return undefined;
 	const fields = asRecord(args) ?? {};
-	const description = firstText(intent, fields.i, fields.intent, fields.title);
 	const edit = freeformEdit(name, fields);
 	const paths = edit?.path ? undefined : fileTargets(name, fields);
 	const path = paths?.[0] ?? edit?.path;
-	if (path) {
-		const targetIntent =
-			description && cleanLine(description).trim() !== cleanLine(path).trim() ? description : undefined;
-		const count = paths?.length ?? edit?.count ?? 0;
-		const countSuffix = count > 1 ? ` (${count} ${name === "ast_edit" ? "paths" : "files"})` : "";
-		return {
-			detail: join(path + countSuffix, targetIntent),
-			file: {
-				category: name === "read" ? "read" : "write",
-				path,
-				countSuffix,
-				intent: targetIntent,
-				edit: edit?.first,
-			},
-		};
-	}
+	if (!path) return undefined;
+	const description = firstText(intent, fields.i, fields.intent, fields.title);
+	const count = paths?.length ?? edit?.count ?? 0;
+	return {
+		category: name === "read" ? "read" : "write",
+		path,
+		countSuffix: count > 1 ? ` (${count} ${name === "ast_edit" ? "paths" : "files"})` : "",
+		intent: description && cleanLine(description).trim() !== cleanLine(path).trim() ? description : undefined,
+		edit: edit?.first,
+	};
+}
+
+/** Project only request-side intent, commands and known operation/target fields. */
+export function summarizeCompactTool(name: string, args: unknown, intent?: unknown): CompactToolSummary {
+	const file = compactFileSummary(name, args, intent);
+	if (file) return { detail: join(file.path + file.countSuffix, file.intent), file };
+	const fields = asRecord(args) ?? {};
+	const description = firstText(intent, fields.i, fields.intent, fields.title);
 	const command = firstText(fields.command, name === "eval" ? fields.code : undefined);
 	if (command)
 		return { detail: description && cleanLine(description) !== cleanLine(command) ? description : "", command };

@@ -255,7 +255,8 @@ impl PathPolicy {
 		let display = unwrap_hashline_header_path(display);
 		let writable = match (self.address(display), document_target) {
 			(Address::Path, Some((mode, Location::Disk(path)))) => {
-				self.can_collapse_document_parents(display) && self.in_document_root(path, mode)
+				self.can_collapse_document_parents(display)
+					&& self.in_document_root(display, path, mode)
 			},
 			(_, Some(_)) => false,
 			(Address::Url(url), None) => urls.get(url.as_ref()).is_some_and(UrlAnswer::plan_writable),
@@ -285,7 +286,7 @@ impl PathPolicy {
 		})
 	}
 
-	fn in_document_root(&self, absolute: &Path, mode: DocumentMode) -> bool {
+	fn in_document_root(&self, display: &str, absolute: &Path, mode: DocumentMode) -> bool {
 		if !absolute.is_absolute()
 			|| absolute.components().any(|part| match part {
 				Component::ParentDir => true,
@@ -313,17 +314,32 @@ impl PathPolicy {
 			let Some(relative) = strip_physical_prefix(&target, &physical_root) else {
 				return false;
 			};
+			// A link cannot substitute a different IR, SR or document. Recovery
+			// may fill missing leading components, never replace a supplied ID.
+			let authored = expand_path(display, &self.home_dir);
+			let normalized = lexical_normalize(Path::new(&authored));
+			let mut supplied = normalized.components().rev();
+			let mut staged = absolute.components().rev();
+			for part in relative.components().rev() {
+				if !staged
+					.next()
+					.is_some_and(|p| fixed_name_eq(p.as_os_str(), part.as_os_str()))
+				{
+					return false;
+				}
+				if let Some(Component::Normal(name)) = supplied.next()
+					&& !fixed_name_eq(name, part.as_os_str())
+				{
+					return false;
+				}
+			}
 			let mut parts = relative.components();
-			let Some(Component::Normal(ir)) = parts.next() else {
+			let Some(Component::Normal(_)) = parts.next() else {
 				return false;
 			};
 			match (mode, parts.next(), parts.next(), parts.next()) {
 				(DocumentMode::Requirements, Some(Component::Normal(name)), None, None) => {
 					fixed_name_eq(name, "requirements.md")
-						&& absolute
-							.parent()
-							.and_then(Path::file_name)
-							.is_some_and(|authored| fixed_name_eq(authored, ir))
 				},
 				(DocumentMode::Solution, Some(Component::Normal(name)), None, None) => {
 					fixed_name_eq(name, "sr-dependencies.json")

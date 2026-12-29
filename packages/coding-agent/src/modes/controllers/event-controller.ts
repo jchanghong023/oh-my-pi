@@ -86,10 +86,9 @@ import {
 import type { AssistantView, InteractiveModeContext, PendingTool } from "../types";
 import { feedback, noticeFeedback } from "../view-model/chrome/status-notice";
 import { closeOpenWait, displaceableBy, joinNotify, settleOpenWait } from "../utils/displaceable";
-import { TurnUsageTally } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
 import { ComposerPredictionController } from "./composer-prediction-controller";
-import { presentKeyedRow, presentUsageRow, recapBlock, transcriptRequestUsage } from "./event-blocks";
+import { presentKeyedRow, presentUsageRow, recapBlock, TranscriptUsage } from "./event-blocks";
 import type { WaitRun } from "../../ui/tools/wait";
 import { StreamingRevealController } from "./streaming-reveal";
 import { streamingStringKeysForTool, ToolArgsRevealController } from "./tool-args-reveal";
@@ -105,7 +104,7 @@ export interface ParkedAnchors {
 	/** The turn's live `todo` snapshot, taken unsealed. */
 	readonly todo: PendingTool | undefined;
 	/** The turn's clock and partial totals. */
-	readonly turnUsage: TurnUsageTally;
+	readonly turnUsage: TranscriptUsage;
 	readonly backgroundCallIds: readonly string[];
 	/** Omit these blocks (and their pending handles): the focus restore redraws the request or live reply. */
 	readonly transientBlocks: ReadonlySet<TranscriptBlock>;
@@ -385,7 +384,7 @@ export class EventController {
 	/** Edit-like cards still computing the diff preview an approval dialog waits for, by call id. */
 	#previewPending = new Map<string, PromiseWithResolvers<void>>();
 	/** The running turn's clock and token and cost totals: the footer under its last answer, each request's Δ. */
-	#turnUsage = new TurnUsageTally();
+	#turnUsage = new TranscriptUsage();
 	/** When the last completed run ended; stale turn clocks are dropped against it. */
 	#lastAgentEndAt: number | undefined = undefined;
 	// Count of visible assistant content blocks (rendered non-empty text/thinking)
@@ -1977,7 +1976,7 @@ export class EventController {
 	 * guest's main run is the host's, known only from mirrored events and snapshots.
 	 */
 	reconcileTerminalProgress(): void {
-		const mainRunning = this.ctx.collabGuest ? this.#mainRunning : this.ctx.session.isRunActive;
+		const mainRunning = this.mainRunActive;
 		const view = this.ctx.viewSession;
 		const viewRunning = view !== this.ctx.session && hasOpenRun(view);
 		const wasMainRunning = this.#mainRunning;
@@ -1986,6 +1985,10 @@ export class EventController {
 		if (mainRunning || !viewRunning) this.#heldMainStatus = undefined;
 		if (!mainRunning && !viewRunning && wasMainRunning) setRunStatus({ state: "idle" });
 		this.#syncTerminalProgress();
+	}
+
+	get mainRunActive(): boolean {
+		return this.ctx.collabGuest ? this.#mainRunning : this.ctx.session.isRunActive;
 	}
 
 	#trackRetrySupersededAssistantComponent(component: AssistantView | undefined): void {
@@ -2087,6 +2090,7 @@ export class EventController {
 	}
 
 	async #handleMessageStart(event: Extract<AgentSessionEvent, { type: "message_start" }>): Promise<void> {
+		this.#settleTruncatedUsage(event.message);
 		this.#ensureWorkingLoaderWhileStreaming();
 		if (event.message.role === "hookMessage" || event.message.role === "custom") {
 			if (event.message.role === "custom" && !this.ctx.initialChatRendered && !this.ctx.viewSession.isStreaming) {
@@ -2492,7 +2496,7 @@ export class EventController {
 		const todo = this.#displaceableTodo?.tool;
 		this.#displaceableTodo = undefined;
 		const turnUsage = this.#turnUsage;
-		this.#turnUsage = new TurnUsageTally();
+		this.#turnUsage = new TranscriptUsage();
 		this.#streamBlocks = new Set();
 		return {
 			todo,
@@ -2531,7 +2535,7 @@ export class EventController {
 	 * Install the open turn's tally after replay: its clock keeps a still-running turn's prompt→yield
 	 * delta, and only persisted assistant messages have contributed to its totals.
 	 */
-	inheritTurnUsage(tally: TurnUsageTally): void {
+	inheritTurnUsage(tally: TranscriptUsage): void {
 		this.#turnUsage = tally;
 	}
 
@@ -2991,9 +2995,7 @@ export class EventController {
 			}
 			const lastAssistant = lastPostToolAssistantComponent ?? streaming;
 			this.#lastAssistantComponent = lastAssistant;
-			const turnUsage = this.#turnUsage.add(event.message);
-			lastAssistant.turnUsage.set(turnUsage);
-			const request = transcriptRequestUsage(event.message, this.#turnUsage.startedAt, usageItems(settings));
+			const request = this.#turnUsage.record(event.message, lastAssistant.turnUsage, usageItems(settings));
 			if (request) {
 				const readCallIds = groupedReadUsageCallIds(event.message);
 				const usageAttached =
@@ -3436,7 +3438,13 @@ export class EventController {
 		this.ctx.flushPendingCommandOutput();
 	}
 
+	#settleTruncatedUsage(next?: AgentMessage): void {
+		const request = this.#turnUsage.settle(next);
+		if (request) presentUsageRow(this.ctx, request);
+	}
+
 	async #handleAgentEnd(event: Extract<CompactDockEvent, { type: "agent_end" }>): Promise<void> {
+		this.#settleTruncatedUsage();
 		this.#dropStalePendingReply();
 		const viewIsMain = this.ctx.viewSession === this.ctx.session;
 		// Only main's run waits on outside work; a focused worker's end must not consume that stop.

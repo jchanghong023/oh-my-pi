@@ -160,7 +160,7 @@ export function StatusNotice(props: {
 	message: string;
 	/** Theme color the terminal draws the line in. */
 	color?: string;
-	/** An action the toast offers (Undo). */
+	/** An action the toast offers. */
 	action?: { act: string; label: string };
 	/** The native treatment selected by the status policy. */
 	delivery: StatusDelivery;

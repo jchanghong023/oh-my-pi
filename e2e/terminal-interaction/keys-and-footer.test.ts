@@ -7,6 +7,25 @@ const effort = /Reason Fixture[^\n]*[·⋅•][^\n]*\b(off|minimal|min|low|mediu
 const time = String.raw`\d+(?:\.\d+)?(?:ms|s)`;
 
 export default [
+	test("改绑 Shift+Right 时模型补全只调整候选的思考等级，关闭后再调整会话", async t => {
+		const agent = await saveModels(t);
+		await Bun.write(path.join(agent, "keybindings.yml"), '"app.thinking.cycle": shift+right\n');
+		const ui = await openEditor(t, ["--no-session", "--model", "acceptance/reason-fixture", "--thinking", "low"]);
+		await ui.wait(/Reason Fixture[^\n]*\blow\b/);
+		await ui.type("^reason");
+		await ui.wait(/Reason Fixture[\s\S]+Reason Fixture/);
+		await ui.keys("shift+right");
+		const popup = await ui.wait(/Thinking: default \[minimal\]/);
+		const footer = popup.split("\n").find(row => /^[╭┌].*Reason Fixture/.test(row));
+		t.equal(footer?.match(effort)?.[1], "low");
+		await ui.keys("escape");
+		await t.wait(async () => !(await ui.screen()).includes("Thinking:"), "Esc 单独送达并关闭模型补全");
+		await ui.keys("ctrl+u");
+		await t.wait(async () => !(await ui.screen()).includes("^reason"), "已清空模型补全草稿");
+		await ui.keys("shift+right");
+		const changed = await ui.wait(/Reason Fixture[^\n]*\bmed\b/);
+		t.equal(changed.match(effort)?.[1], "med");
+	}),
 	test("Alt+E 在底栏切换思考等级，Ctrl+T 换成不支持思考的临时模型", async (t: Context) => {
 		await saveModels(t);
 		const ui = await openEditor(t, ["--no-session", "--model", "acceptance/reason-fixture", "--thinking", "low"]);

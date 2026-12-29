@@ -263,6 +263,48 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		expect(transcriptText(ctx)).toContain(USAGE_LABEL);
 	});
 
+	it("counts a length continuation once, live and after replay, without losing either request", async () => {
+		cfgDisplayUsageItems.set(settings, ["request.delta", "request.input", "turn.tokens"]);
+		const { ctx, controller, helpers } = createFixture();
+		const first = assistantMessage({ stopReason: "length", completedAt: PROMPT_AT + 40_000 });
+		const last = assistantMessage({ timestamp: PROMPT_AT + 41_000 });
+		await driveAssistantTurn(controller, userMessage(), first, false);
+		expect(elapsedRows(transcriptText(ctx))).toEqual([]);
+		expect(transcriptText(ctx)).not.toContain("this turn");
+		await driveAssistantTurn(controller, developer(false), last);
+		const check = () => {
+			const screen = transcriptText(ctx);
+			expect(elapsedRows(screen)).toEqual([TURN_ELAPSED_LABEL]);
+			expect(screen.match(/4\.2K/g)).toHaveLength(2);
+			expect(screen).toContain("8.5K tok this turn");
+		};
+		check();
+		ctx.shell.transcript.clear();
+		helpers.renderSessionContext({ messages: [userMessage(), first, last] } as SessionContext);
+		check();
+	});
+
+	it("keeps an open length stop pending across a transcript rebuild until the run ends", async () => {
+		const { ctx, controller, helpers, streamState } = createFixture();
+		const last = assistantMessage({ stopReason: "length" });
+		streamState.runStartedAt = PROMPT_AT;
+		helpers.renderSessionContext({ messages: [userMessage(), last] } as SessionContext);
+		expect(elapsedRows(transcriptText(ctx))).toEqual([]);
+		streamState.runStartedAt = undefined;
+		await controller.handleEvent({ type: "agent_end", messages: [last] });
+		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
+	});
+
+	it("shows the final delta when a length stop ends the run without continuation", async () => {
+		const { ctx, controller, helpers } = createFixture();
+		const last = assistantMessage({ stopReason: "length" });
+		await driveAssistantTurn(controller, userMessage(), last);
+		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
+		ctx.shell.transcript.clear();
+		helpers.renderSessionContext({ messages: [userMessage(), last] } as SessionContext);
+		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
+	});
+
 	it("uses a replayed reply's persisted timing, even before the run ends", async () => {
 		const { ctx, controller, helpers, streamState } = createFixture();
 		streamState.runStartedAt = PROMPT_AT;

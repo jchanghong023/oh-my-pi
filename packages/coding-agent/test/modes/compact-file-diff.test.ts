@@ -249,7 +249,7 @@ describe("CompactFileDiff live rendering", () => {
 		},
 	);
 
-	it("drops a reverted edit from the live and restored batch after a different file flushes formatting", async () => {
+	it.each([0, 11_000])("drops a reverted edit after a formatting flush (%i padding lines)", async lines => {
 		initTheme();
 		using tmp = TempDir.createSync("compact-format-edit-");
 		const session = toolSession(tmp.path(), {
@@ -261,8 +261,9 @@ describe("CompactFileDiff live rendering", () => {
 				"lsp.diagnosticsOnEdit": false,
 			}),
 		});
-		const original = "const value = 1;\n";
-		const submitted = "const value=1;\n";
+		const padding = "// unchanged\n".repeat(lines);
+		const original = `const value = 1;\n${padding}`;
+		const submitted = `const value=1;\n${padding}`;
 		await Bun.write(tmp.join("first.ts"), original);
 		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
 		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([
@@ -289,7 +290,7 @@ describe("CompactFileDiff live rendering", () => {
 		const live = makeDiff(() => 30, messages);
 		const first = await new EditTool(session, "replace").execute(
 			"first",
-			{ path: "first.ts", old_string: original.trim(), new_string: submitted.trim() },
+			{ path: "first.ts", old_string: "const value = 1;", new_string: "const value=1;" },
 			undefined,
 			undefined,
 			context(0),
@@ -870,10 +871,31 @@ describe("CompactFileDiff live rendering", () => {
 		expect(text(live)).not.toMatch(/\+\d+\/-\d+/);
 	});
 
+	it("retains file position, omission count, line range and exit key with a long name at 40 columns", async () => {
+		initTheme();
+		const changes = new FileChanges();
+		for (let i = 0; i < 35; i++) {
+			changes.add({ path: path.resolve(i ? `item-${i}.ts` : "long-filename.ts"), before: null, after: "one" });
+		}
+		const diff = makeDiff(() => 4);
+		deliver(diff, {
+			type: "tool_execution_end",
+			toolCallId: "many",
+			toolName: "eval",
+			result: { content: [], details: await changes.details() },
+			isError: false,
+		});
+		diff.toggle();
+		const navigation = Bun.stripANSI(diff.render(40).at(-1)!);
+		expect(navigation).toMatch(/name\.ts · 1\/32 · 省略 3 · 1–3\/3 · Esc$/);
+		expect(Bun.stringWidth(navigation)).toBeLessThanOrEqual(40);
+	});
+
 	it("labels the known line counts when a command changed other files outside the preview", async () => {
 		initTheme();
 		const messages: AgentMessage[] = [{ role: "user", content: "Make changes", timestamp: 1 }];
-		const diff = makeDiff(() => 1, messages);
+		let rows = 1;
+		const diff = makeDiff(() => rows, messages);
 		const event = {
 			type: "tool_execution_end" as const,
 			toolCallId: "batch-edit",
@@ -893,6 +915,10 @@ describe("CompactFileDiff live rendering", () => {
 		messages.push(resultMessage(event, 2));
 		diff.restore(messages);
 		expect(text(diff)).toContain(expected);
+		rows = 10;
+		diff.toggle();
+		expect(text(diff)).toMatch(/known\.ts · 1\/1 · 文件记录省略 3 项.*Esc/);
+		expect(Bun.stripANSI(diff.render(40).at(-1)!)).toMatch(/known\.ts · 1\/1 · 省略 3.*Esc/);
 	});
 
 	it.each(["user", "agent"] as const)("restores a recorded write from a %s prompt as submitted text", attribution => {

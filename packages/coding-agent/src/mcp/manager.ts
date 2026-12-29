@@ -1075,7 +1075,7 @@ export class MCPManager implements MCPManagerApi {
 	 * no-op before the first discovery, which reads the flag itself.
 	 */
 	reconcileProjectConfig(enabled: boolean): Promise<void> {
-		const researchEpoch = this.#research ? this.#epoch : undefined;
+		const epoch = this.#epoch;
 		// Revoke known research links now, rather than waiting for unrelated startup handshakes.
 		const revoked =
 			this.#research && !enabled
@@ -1084,14 +1084,14 @@ export class MCPManager implements MCPManagerApi {
 		const ready = revoked?.length
 			? Promise.all([this.#browserFilterMutationTail, ...revoked.map(name => this.disconnectServer(name))])
 			: this.#browserFilterMutationTail;
-		const reconcile = ready.then(() => this.#applyProjectConfig(enabled, revoked, researchEpoch));
+		const reconcile = ready.then(() => this.#applyProjectConfig(enabled, epoch, revoked));
 		this.#browserFilterMutationTail = reconcile.catch(() => undefined);
 		return reconcile;
 	}
 
-	async #applyProjectConfig(enabled: boolean, revoked?: readonly string[], researchEpoch?: number): Promise<void> {
+	async #applyProjectConfig(enabled: boolean, epoch: number, revoked?: readonly string[]): Promise<void> {
 		await this.#discoveryInFlight;
-		if (researchEpoch !== undefined && researchEpoch !== this.#epoch) return;
+		if (epoch !== this.#epoch) return;
 		const options = this.#discoverOptions;
 		if (!options || (options.enableProjectConfig ?? true) === enabled) return;
 		this.#discoverOptions = { ...options, enableProjectConfig: enabled };
@@ -1105,6 +1105,7 @@ export class MCPManager implements MCPManagerApi {
 			allowedServers: options.allowedServers,
 			settings: options.settings,
 		});
+		if (epoch !== this.#epoch) return;
 		// Disabled project entries claim their names but leave no source behind.
 		// Compare effective membership too, in both directions, without cycling
 		// user servers that remain visible across the toggle.
@@ -1116,13 +1117,13 @@ export class MCPManager implements MCPManagerApi {
 			if (loaded.sources[name]?.level === "project" || !this.#isKnown(name)) affected.add(name);
 		}
 		for (const name of this.#mounts.keys()) affected.delete(name);
-		if (affected.size === 0 || (researchEpoch !== undefined && researchEpoch !== this.#epoch)) return;
+		if (affected.size === 0) return;
 		await Promise.all(
 			[...affected]
 				.filter(name => !revoked?.includes(name) || this.getSource(name)?.level === "project")
 				.map(name => this.disconnectServer(name)),
 		);
-		if (researchEpoch !== undefined && researchEpoch !== this.#epoch) return;
+		if (epoch !== this.#epoch) return;
 		const configs: Record<string, MCPServerConfig> = {};
 		const sources: Record<string, SourceMeta> = {};
 		let reconnect = false;

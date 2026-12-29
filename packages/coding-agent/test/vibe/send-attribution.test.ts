@@ -64,7 +64,8 @@ describe("vibe_send attribution", () => {
 		});
 	}, 1_000);
 
-	it.each([false, true])("sends agent-authored steers only while a worker is streaming: %s", async isStreaming => {
+	it.each(["idle", "streaming", "backlog"])("delivers agent-authored messages in order: %s", async state => {
+		const isStreaming = state !== "idle";
 		const release = Promise.withResolvers<void>();
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
 			await release.promise;
@@ -72,13 +73,18 @@ describe("vibe_send attribution", () => {
 		});
 		const registry = VibeSessionRegistry.global();
 		const spawned = await registry.spawn(parent, { cli: "fast", prompt: "initial work" });
+		if (state === "backlog") {
+			const early = await registry.send(parent, { session: spawned.id, message: "initial constraint" });
+			expect(early.mode).toBe("queued");
+		}
 		const steer = vi.fn(async () => {});
+		const worker = { isStreaming, steer };
 		AgentRegistry.global().register({
 			id: spawned.id,
 			displayName: spawned.id,
 			kind: "sub",
 			parentId: ATTRIBUTION_OWNER,
-			session: { isStreaming, steer } as unknown as AgentSession,
+			session: worker as unknown as AgentSession,
 			status: isStreaming ? "running" : "idle",
 		});
 		const first = manager.getJob(spawned.jobId)?.promise;
@@ -93,7 +99,10 @@ describe("vibe_send attribution", () => {
 				await first;
 			}
 			const outcome = await registry.send(parent, { session: spawned.id, message: "new constraint" });
-			if (isStreaming) {
+			if (state === "backlog") {
+				expect(outcome.mode).toBe("queued");
+				expect(steer).not.toHaveBeenCalled();
+			} else if (isStreaming) {
 				expect(outcome).toEqual({ id: spawned.id, mode: "steered" });
 				expect(steer).toHaveBeenCalledWith("new constraint", undefined, { attribution: "agent" });
 			} else {
@@ -102,8 +111,15 @@ describe("vibe_send attribution", () => {
 				expect(steer).not.toHaveBeenCalled();
 			}
 		} finally {
+			if (worker.isStreaming) {
+				worker.isStreaming = false;
+				AgentRegistry.global().setStatus(spawned.id, "idle");
+			}
 			release.resolve();
 			await first;
+		}
+		if (state === "backlog") {
+			expect((await followUp.promise).message).toBe("initial constraint\n\nnew constraint");
 		}
 	});
 });

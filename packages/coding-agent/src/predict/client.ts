@@ -10,11 +10,13 @@
 import type { PredictedWord } from "@oh-my-pi/pi-natives";
 import type { WordCompletionEngine, WordPredictionBackend } from "../modes/view-model/prompt/word-completion";
 import { getAgentDir, getHistoryDbPath, getPredictStateDir, logger } from "@oh-my-pi/pi-utils";
+import { intranetFallbackPath } from "@oh-my-pi/pi-utils/dirs";
 import { daemonClient } from "../daemon/client";
 import { type DaemonClient, GLOBAL_SCOPE } from "../daemon/protocol";
 import {
 	TEXT_PREDICT_KIND,
 	TEXT_PREDICT_METHODS,
+	type SmolLmModelDirs,
 	type TextPredictCallMethod,
 	type TextPredictCalls,
 	type TextPredictMethod,
@@ -50,6 +52,7 @@ interface PredictSession {
 	daemon: DaemonClient;
 	unitId: string;
 	lease?: string;
+	modelDirs: SmolLmModelDirs;
 }
 
 /** Process-wide access shared by every editor and the submit hook. */
@@ -143,6 +146,7 @@ class TextPredictionClient {
 		timeoutMs: number,
 	): Promise<TextPredictCalls[M]["result"]> {
 		const session = await this.#open();
+		if ("method" in params && params.method === "smollm") params.modelDirs = session.modelDirs;
 		const signal = AbortSignal.timeout(timeoutMs);
 		let reply: TextPredictReply<TextPredictCalls[M]["result"]>;
 		try {
@@ -205,13 +209,14 @@ async function openPredictUnit(agentDir: string): Promise<PredictSession> {
 		modelDir: getSmolLmModelDir(),
 		stateDirs,
 	};
+	const fallback = intranetFallbackPath(params.modelDir);
 	const { unit, lease } = await daemon.open({
 		kind: TEXT_PREDICT_KIND,
 		scope: GLOBAL_SCOPE,
 		key: textPredictKey(agentDir),
 		params,
 	});
-	return { daemon, unitId: unit.id, lease };
+	return { daemon, unitId: unit.id, lease, modelDirs: fallback ? [params.modelDir, fallback] : [params.modelDir] };
 }
 
 let sharedClient: TextPredictionClient | undefined;

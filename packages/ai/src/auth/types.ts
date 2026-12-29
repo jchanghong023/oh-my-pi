@@ -775,6 +775,8 @@ export interface AuthSourceOptions {
 
 /** Options for {@link KeysApi.peek}. */
 export interface AuthPeekOptions {
+	/** Discovery endpoint that will receive the key. */
+	baseUrl?: string;
 	/**
 	 * Fall back to an expired OAuth access token when no stored account holds an
 	 * unexpired one. Only for reads that never send the token, e.g. keying an

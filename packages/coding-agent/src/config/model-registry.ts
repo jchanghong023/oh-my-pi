@@ -13,6 +13,7 @@ import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { OAuthRefreshUnavailableError, SealedCredentialError } from "@oh-my-pi/pi-ai/error";
 import { serviceTierOffersByAccount } from "@oh-my-pi/pi-ai/types";
 import { wrapFetchForProxy } from "@oh-my-pi/pi-ai/utils/proxy";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import type {
 	Api,
 	Context,
@@ -50,6 +51,7 @@ import {
 	clampsContextOverride,
 	resolveMaxContextWindow,
 } from "@oh-my-pi/pi-catalog/compat/context-window";
+import { allowsLoginAt, authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { providerBaseUrl } from "@oh-my-pi/pi-catalog/compat/providers";
 import { hasVertexUrlTemplate, vertexUrlTemplateValues } from "@oh-my-pi/pi-catalog/hosts";
 import { getBundledModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/bundled";
@@ -704,7 +706,7 @@ export class ModelRegistry {
 	/** Cached detections of probe targets: the last fallback of {@link resolveProviderEndpointType}. */
 	#detectedEndpointTypes: Map<string, string> = new Map();
 	/** Shared by overlapping refreshes; an explicit pass can also resolve command credentials. */
-	#endpointProbePass: { allowCommandCredentials: boolean; provider?: string; pending: Promise<boolean> } | undefined;
+	#endpointProbePass: { allowCommandCredentials: boolean; pending: Promise<boolean> } | undefined;
 	/**
 	 * Local providers registered without a models.yml entry (ollama, llama.cpp,
 	 * lm-studio, apple). Their models sort after every other provider's, so a
@@ -1386,30 +1388,18 @@ export class ModelRegistry {
 	}
 
 	/** Fingerprint eligible targets without a fresh cached detection. */
-	async #probeEndpointTypes(allowCommandCredentials: boolean, provider?: string): Promise<boolean> {
-		if (
-			provider !== undefined &&
-			!this.#configEndpointProbes.has(provider) &&
-			!this.#runtimeEndpointProbes.has(provider)
-		) {
-			return false;
-		}
+	async #probeEndpointTypes(allowCommandCredentials: boolean): Promise<boolean> {
 		const active = this.#endpointProbePass;
 		if (active) {
-			if (
-				(active.provider === undefined || active.provider === provider) &&
-				(!allowCommandCredentials || active.allowCommandCredentials)
-			) {
-				return active.pending;
-			}
-			// Let the previous pass cache its results before probing targets it did not cover.
+			if (!allowCommandCredentials || active.allowCommandCredentials) return active.pending;
+			// Let the passive pass cache its results before probing command-backed targets.
 			const changed = await active.pending;
-			return (await this.#probeEndpointTypes(allowCommandCredentials, provider)) || changed;
+			return (await this.#probeEndpointTypes(true)) || changed;
 		}
-		const pending = this.#runEndpointProbes(allowCommandCredentials, provider).finally(() => {
+		const pending = this.#runEndpointProbes(allowCommandCredentials).finally(() => {
 			this.#endpointProbePass = undefined;
 		});
-		this.#endpointProbePass = { allowCommandCredentials, provider, pending };
+		this.#endpointProbePass = { allowCommandCredentials, pending };
 		return pending;
 	}
 
@@ -1450,12 +1440,11 @@ export class ModelRegistry {
 		return overrideBase === undefined || overrideBase === target.baseUrl;
 	}
 
-	async #runEndpointProbes(allowCommandCredentials: boolean, onlyProvider?: string): Promise<boolean> {
+	async #runEndpointProbes(allowCommandCredentials: boolean): Promise<boolean> {
 		const pending: Promise<boolean>[] = [];
 		for (const targets of [this.#configEndpointProbes, this.#runtimeEndpointProbes]) {
 			for (const [provider, target] of targets) {
-				if ((onlyProvider !== undefined && provider !== onlyProvider) || this.#isProviderDisabled(provider))
-					continue;
+				if (this.#isProviderDisabled(provider)) continue;
 				if (!this.#isUnambiguousEndpointProbe(provider, target, allowCommandCredentials)) continue;
 				if (!allowCommandCredentials && this.#probeUsesCommandCredentials(provider, target)) continue;
 				if (readEndpointTypeDetection(provider, target.baseUrl, this.#cacheDbPath)) continue;
@@ -1884,13 +1873,12 @@ export class ModelRegistry {
 				this.#suppressedSelectors.delete(selector);
 			}
 		}
-		const explicit = options?.refreshCommandCredentials === true;
-		const probes =
-			explicit && !this.#staticCatalogOnly && strategy !== "offline"
-				? this.#probeEndpointTypes(true, providerId)
-				: undefined;
-		const discovery = await this.#refreshRuntimeDiscoveries(strategy, new Set([providerId]), undefined, explicit);
-		if (probes && (await probes)) this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
+		const discovery = await this.#refreshRuntimeDiscoveries(
+			strategy,
+			new Set([providerId]),
+			undefined,
+			options?.refreshCommandCredentials === true,
+		);
 		// #reloadStaticModels above may have rebuilt #models from static sources,
 		// dropping models previously discovered by OTHER runtime providers (their
 		// fetchDynamicModels results live only in #models + the SQLite cache, not
@@ -4200,18 +4188,16 @@ export class ModelRegistry {
 			cached ? Date.now() - cached.updatedAt : Number.POSITIVE_INFINITY,
 		);
 		const requiresAuth = !this.#keylessProviders.has(providerConfig.provider);
-		const customAscend =
-			providerConfig.provider === ASCEND_PROVIDER_ID &&
-			providerConfig.baseUrl?.replace(/\/+$/, "") !== providerBaseUrl(ASCEND_PROVIDER_ID);
+		const customGateway = !allowsLoginAt(providerConfig.provider, providerConfig.baseUrl);
 		const scopedCommandKey =
-			customAscend && this.authStorage.keys.source(providerConfig.provider)?.kind !== "runtime"
+			customGateway && this.authStorage.keys.source(providerConfig.provider)?.kind !== "runtime"
 				? this.#customProviderApiKeys.get(providerConfig.provider)
 				: undefined;
 		let scopedKey: Promise<string | undefined> | undefined;
 		if (requiresAuth && willFetch) {
-			const apiKey = customAscend
-				? await (scopedKey = this.#configuredAscendDiscoveryKey())
-				: await this.#peekApiKeyForProvider(providerConfig.provider);
+			const apiKey = customGateway
+				? await (scopedKey = this.#configuredGatewayDiscoveryKey(providerConfig.provider))
+				: await this.#peekApiKeyForProvider(providerConfig.provider, { baseUrl: providerConfig.baseUrl });
 			if (!isAuthenticated(apiKey)) {
 				this.#providerDiscoveryStates.set(providerConfig.provider, {
 					provider: providerConfig.provider,
@@ -4278,11 +4264,11 @@ export class ModelRegistry {
 					providerId,
 					await discoverModelsByProviderType(
 						requestConfig,
-						customAscend
+						customGateway
 							? {
 									fetch: this.#discoveryFetch(providerId),
 									getBearerApiKeyResolver: async () => {
-										const apiKey = await (scopedKey ??= this.#configuredAscendDiscoveryKey());
+										const apiKey = await (scopedKey ??= this.#configuredGatewayDiscoveryKey(providerId));
 										if (!isDiscoveryBearerApiKey(apiKey)) return undefined;
 										if (!isCommandConfigValue(scopedCommandKey)) return apiKey;
 										return async ({ error, lastChance }) => {
@@ -4294,7 +4280,7 @@ export class ModelRegistry {
 										};
 									},
 								}
-							: this.#discoveryContext(providerId),
+							: this.#discoveryContext(providerId, providerConfig.baseUrl),
 					),
 				);
 				this.#lastDiscoveryWarnings.delete(providerId);
@@ -4379,15 +4365,20 @@ export class ModelRegistry {
 		return wrapFetchForProxy(this.#fetch, provider);
 	}
 
-	#discoveryContext(provider: string): DiscoveryContext {
+	#discoveryContext(provider: string, baseUrl?: string): DiscoveryContext {
+		// Caller has checked the gateway. Pin discovery to the same direct transport as inference.
+		const options = authPolicyFor(provider)?.endpointBoundLogin ? { baseUrl } : undefined;
 		return {
-			fetch: this.#discoveryFetch(provider),
+			fetch:
+				provider === "codeagent"
+					? transportFetch(getBundledModelSlice(provider)[0]!, this.#fetch)
+					: this.#discoveryFetch(provider),
 			getBearerApiKeyResolver: async provider => {
-				const apiKey = await this.getApiKeyForProvider(provider);
+				const apiKey = await this.getApiKeyForProvider(provider, undefined, options);
 				if (!isDiscoveryBearerApiKey(apiKey)) {
 					return undefined;
 				}
-				return this.resolver(provider);
+				return this.resolver(provider, options);
 			},
 		};
 	}
@@ -4671,8 +4662,7 @@ export class ModelRegistry {
 	}
 
 	/** The official login is not a fallback for a configured gateway. */
-	async #configuredAscendDiscoveryKey(): Promise<string | undefined> {
-		const provider = ASCEND_PROVIDER_ID;
+	async #configuredGatewayDiscoveryKey(provider: string): Promise<string | undefined> {
 		if (this.authStorage.keys.source(provider)?.kind === "runtime") {
 			const resolved = await this.authStorage.keys.getWithCredential(provider, undefined, { recordAffinity: false });
 			// An empty runtime override can fall through to a saved login.
@@ -4691,10 +4681,10 @@ export class ModelRegistry {
 		const provider = ASCEND_PROVIDER_ID;
 		const officialUrl = providerBaseUrl(provider);
 		const baseUrl = this.#descriptorBaseUrl(provider) ?? officialUrl;
-		const official = baseUrl?.replace(/\/+$/, "") === officialUrl;
+		const official = allowsLoginAt(provider, baseUrl);
 		const peek = official
 			? await this.#resolveBuiltInDiscoveryApiKey(provider, strategy, undefined, true)
-			: await this.#configuredAscendDiscoveryKey();
+			: await this.#configuredGatewayDiscoveryKey(provider);
 		const logins =
 			official && this.authStorage.keys.source(provider)?.kind === "api_key"
 				? this.authStorage.credentials.list(provider)
@@ -4875,10 +4865,9 @@ export class ModelRegistry {
 					providerId === STENCIL_PROVIDER ? undefined : resolvePiNativeModelCacheProviderId(providerId, gateway);
 				// Stencil's gateway roster includes workspace entitlements. Resolve the
 				// bearer before naming its cache, just like direct pass discovery.
-				const apiKey =
-					providerId === ASCEND_PROVIDER_ID
-						? await this.#configuredAscendDiscoveryKey()
-						: await this.#resolveBuiltInDiscoveryApiKey(providerId, strategy, configuredScope, true);
+				const apiKey = authPolicyFor(providerId)?.endpointBoundLogin
+					? await this.#configuredGatewayDiscoveryKey(providerId)
+					: await this.#resolveBuiltInDiscoveryApiKey(providerId, strategy, configuredScope, true);
 				return piNativeModelManagerOptions({
 					providerId,
 					baseUrl: gateway.baseUrl,
@@ -5996,11 +5985,10 @@ export class ModelRegistry {
 				return keep && this.#hasAvailableModelAuth(model) && (kind === "all" || modelKind(model) === kind);
 			});
 		}
-		const availableProviders = new Set(
-			this.#knownStaticProviders().filter(
-				provider => requested.has(provider.toLowerCase()) && isProviderAvailable(provider),
-			),
+		const available = this.#knownStaticProviders().filter(
+			provider => requested.has(provider.toLowerCase()) && isProviderAvailable(provider),
 		);
+		const availableProviders = new Set(available);
 		// Reuse the same provider snapshot as find()/getProviderModels(). The
 		// availability gate above stays live, while catalog invalidation remains
 		// owned by refresh, discovery and runtime provider registration. Whole-
@@ -6014,14 +6002,18 @@ export class ModelRegistry {
 			);
 		}
 		const models = this.#composeStaticModels(availableProviders);
-		if (kind === "all" && !availableProviders.has("codeagent")) return models;
+		if (kind === "all" && !available.some(provider => this.#needsModelAuthCheck(provider))) return models;
 		return models.filter(
 			model => this.#hasAvailableModelAuth(model) && (kind === "all" || modelKind(model) === kind),
 		);
 	}
 
+	#needsModelAuthCheck(provider: string): boolean {
+		return authPolicyFor(provider)?.endpointBoundLogin === true;
+	}
+
 	#hasAvailableModelAuth(model: Model<Api>): boolean {
-		return model.provider !== "codeagent" || this.hasConfiguredAuth(model);
+		return !this.#needsModelAuthCheck(model.provider) || this.hasConfiguredAuth(model);
 	}
 
 	/**
@@ -6064,7 +6056,9 @@ export class ModelRegistry {
 			this.#keylessProviders.has(model.provider) ||
 			this.authStorage.keys.source(model.provider, {
 				env: "aliases",
-				model: model.provider === "codeagent" ? { baseUrl: model.baseUrl, modelId: model.id } : undefined,
+				model: this.#needsModelAuthCheck(model.provider)
+					? { baseUrl: model.baseUrl, modelId: model.id }
+					: undefined,
 			}) !== undefined ||
 			this.authStorage.keys.keyless(model.provider)
 		);
@@ -6271,15 +6265,13 @@ export class ModelRegistry {
 		return model.headers ? { ...model.headers } : undefined;
 	}
 
-	#isKeylessProvider(provider: string, target: Pick<AuthApiKeyOptions, "baseUrl" | "modelId"> | undefined): boolean {
+	#isKeylessProvider(provider: string, baseUrl?: string, modelId?: string): boolean {
+		if (!this.#keylessProviders.has(provider) && !this.authStorage.keys.keyless(provider)) return false;
 		const model =
-			provider === "codeagent" && target?.baseUrl !== undefined && target.modelId !== undefined
-				? { baseUrl: target.baseUrl, modelId: target.modelId }
+			baseUrl !== undefined && (modelId !== undefined || authPolicyFor(provider)?.endpointBoundLogin)
+				? { baseUrl, modelId: modelId ?? "" }
 				: undefined;
-		return (
-			(this.#keylessProviders.has(provider) || this.authStorage.keys.keyless(provider)) &&
-			this.authStorage.keys.source(provider, { model }) === undefined
-		);
+		return this.authStorage.keys.source(provider, { model }) === undefined;
 	}
 
 	#discoveryCredentialId(
@@ -6287,7 +6279,7 @@ export class ModelRegistry {
 		modelId: string | undefined,
 		baseUrl: string | undefined,
 	): number | undefined {
-		if (provider !== ASCEND_PROVIDER_ID || modelId === undefined || baseUrl !== providerBaseUrl(provider)) return;
+		if (provider !== ASCEND_PROVIDER_ID || modelId === undefined || !allowsLoginAt(provider, baseUrl)) return;
 		const discovery = this.#providerDiscoveryStates.get(provider);
 		if (discovery?.models.includes(modelId)) return discovery.credentialId;
 	}
@@ -6312,12 +6304,12 @@ export class ModelRegistry {
 				return localCompany ? this.#localCompanyToken(model.baseUrl) : undefined;
 			}
 		}
-		const target = { baseUrl: model.baseUrl, modelId: model.id };
-		if (this.#isKeylessProvider(model.provider, target)) {
+		if (this.#isKeylessProvider(model.provider, model.baseUrl, model.id)) {
 			return kNoAuth;
 		}
 		return this.authStorage.keys.get(model.provider, sessionId, {
-			...target,
+			baseUrl: model.baseUrl,
+			modelId: model.id,
 			accountIds: model.accountAccess && Object.keys(model.accountAccess),
 			preferredApiKeyCredentialId: this.#discoveryCredentialId(model.provider, model.id, model.baseUrl),
 			signal: options?.signal,
@@ -6385,18 +6377,25 @@ export class ModelRegistry {
 			}
 		}
 		if (options?.forceRefresh) this.#invalidateProviderCommandConfigs(provider);
-		if (this.#isKeylessProvider(provider, options)) {
+		const model = options?.modelId ? this.find(provider, options.modelId) : undefined;
+		// Only Ascend resolves a provider-wide discovery endpoint without a concrete model.
+		const baseUrl =
+			options?.baseUrl ??
+			(authPolicyFor(provider)?.endpointBoundLogin ? model?.baseUrl : undefined) ??
+			(provider === ASCEND_PROVIDER_ID
+				? (this.#descriptorBaseUrl(provider) ?? providerBaseUrl(provider))
+				: undefined);
+		if (this.#isKeylessProvider(provider, baseUrl, options?.modelId)) {
 			return { apiKey: kNoAuth };
 		}
-		const model = options?.modelId ? this.find(provider, options.modelId) : undefined;
 		const accountAccess = model?.accountAccess;
 		return this.authStorage.keys.getWithCredential(provider, sessionId, {
-			baseUrl: options?.baseUrl,
+			baseUrl,
 			modelId: options?.modelId,
 			accountIds: accountAccess && Object.keys(accountAccess),
 			serviceTier: options?.serviceTier,
 			serviceTierAccounts: model && serviceTierOffersByAccount(model, options?.serviceTier),
-			preferredApiKeyCredentialId: this.#discoveryCredentialId(provider, options?.modelId, options?.baseUrl),
+			preferredApiKeyCredentialId: this.#discoveryCredentialId(provider, options?.modelId, baseUrl),
 			forceRefresh: options?.forceRefresh,
 			refreshReason: options?.refreshReason,
 			rejectedAccessToken: options?.rejectedAccessToken,

@@ -4,13 +4,14 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { IpcConnection, IpcServer, Process } from "@oh-my-pi/pi-natives";
+import { FileLock, IpcConnection, IpcServer, Process } from "@oh-my-pi/pi-natives";
 import * as offlineRoot from "@oh-my-pi/pi-natives/offline-root";
 import * as utils from "@oh-my-pi/pi-utils";
 import { procmgr, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { probeSessionLeases, tryAcquireSessionLease } from "../../src/session/lease-client";
 import { SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND } from "../../src/session/move-control";
+import { ProjectMoveBroker } from "../../src/session/project-move-broker";
 import { sessionDirForCwd } from "../../src/session/session-paths";
 import { daemonBuildId } from "../../src/daemon/build";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
@@ -18,6 +19,7 @@ import {
 	daemonDbPath,
 	daemonEndpoint,
 	daemonLaunchClaimPath,
+	daemonLockPath,
 	daemonStartFailurePath,
 	daemonTokenPath,
 	daemonTouchEndpoint,
@@ -28,12 +30,14 @@ import {
 	DAEMON_PROTOCOL_VERSION,
 	DAEMON_WORKER_ARG,
 	type DaemonCompletionEvent,
+	type DaemonRequest,
 	type DaemonResults,
 	GLOBAL_SCOPE,
 	type ProcSpec,
 } from "../../src/daemon/protocol";
 import type { PerfWindow } from "../../src/perf/protocol";
 import { walPath } from "../../src/perf/wal";
+import { closeTextPrediction, textPredictionBackend } from "../../src/predict/client";
 import { openDaemonTouch } from "../../src/daemon/touch-client";
 import { resolveWorkerSpawnCmd } from "../../src/subprocess/worker-client";
 import { daemonLockHeld, IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
@@ -186,6 +190,7 @@ async function scriptedDaemon(
 	const server = await IpcServer.listen(daemonEndpoint(), { framing: "lines" }, connection => {
 		connections.add(connection);
 		let welcomed = false;
+		let predictOpen = false;
 		connection.start(
 			line => {
 				if (!welcomed) {
@@ -205,7 +210,27 @@ async function scriptedDaemon(
 					}
 					return;
 				}
-				const request = JSON.parse(line) as { id: string; op: string };
+				const request = JSON.parse(line) as DaemonRequest;
+				if (caps.predict === 2 && request.op === "open" && request.kind === "predict") {
+					const params = request.params as { modelDir?: unknown } | undefined;
+					predictOpen = typeof params?.modelDir === "string";
+					const reply = predictOpen
+						? { ok: true, result: { unit: { id: "words" }, created: true } }
+						: { ok: false, error: "modelDir required" };
+					connection.send(JSON.stringify({ id: request.id, ...reply }));
+					return;
+				}
+				if (
+					predictOpen &&
+					request.op === "call" &&
+					request.module === "predict" &&
+					request.unit === "words" &&
+					request.method === "complete"
+				) {
+					const result = { result: { ok: true, value: { suffix: "bit", confidence: 1 } } };
+					connection.send(JSON.stringify({ id: request.id, ok: true, result }));
+					return;
+				}
 				if (request.op !== "upgrade") {
 					connection.send(JSON.stringify({ id: request.id, ok: true, result: { pid: process.pid, build } }));
 					return;
@@ -383,6 +408,18 @@ it("an older daemon that already supports leases is not replaced for a lease pro
 describe("daemon client upgrade deferral", () => {
 	afterEach(() => {
 		vi.useRealTimers();
+	});
+
+	it("keeps word completion working on a busy predict v2 daemon requiring modelDir", async () => {
+		const daemon = await scriptedDaemon([{ reexec: false, reason: "busy" }], { caps: { predict: 2 } });
+		try {
+			expect(await textPredictionBackend("ngram").complete("check the ", "or")).toBe("bit");
+			expect(daemon.upgrades).toBe(1);
+		} finally {
+			closeTextPrediction();
+			await closeDaemonClient();
+			await daemon.close();
+		}
 	});
 
 	it("asks a busy daemon again until it upgrades, then talks to the successor", async () => {
@@ -633,6 +670,93 @@ describe("daemon client", () => {
 			else process.env[DAEMON_DIR_ENV] = runtimeDir;
 		}
 	});
+
+	it.skipIf(process.platform !== "linux")("finds a running daemon after shared memory becomes available", async () => {
+		const offline = process.env.OMP_OFFLINE;
+		const dir = path.join(harness.dir, "long-".repeat(30));
+		await fs.mkdir(dir);
+		process.env[DAEMON_DIR_ENV] = dir;
+		process.env.OMP_OFFLINE = "0";
+		try {
+			const unavailable = vi.spyOn(offlineRoot, "resolveCacheRoot").mockReturnValue(undefined);
+			const old = await scriptedDaemon([]).finally(() => unavailable.mockRestore());
+			try {
+				const lock = FileLock.tryAcquire(daemonLockPath());
+				try {
+					expect(lock.acquired).toBe(true);
+					const peer = await probeDaemon({ strict: true });
+					expect(peer?.welcome.daemon.pid).toBe(process.pid);
+					peer?.close();
+				} finally {
+					lock.release();
+				}
+			} finally {
+				await old.close();
+			}
+		} finally {
+			process.env[DAEMON_DIR_ENV] = harness.dir;
+			if (offline === undefined) delete process.env.OMP_OFFLINE;
+			else process.env.OMP_OFFLINE = offline;
+		}
+	});
+
+	it.skipIf(process.platform !== "linux")(
+		"does not bypass a locked daemon at a missing long-path socket",
+		async () => {
+			const dir = path.join(harness.dir, "long-".repeat(30));
+			await fs.mkdir(dir);
+			process.env[DAEMON_DIR_ENV] = dir;
+			const id = Bun.randomUUIDv7();
+			const offline = process.env.OMP_OFFLINE;
+			process.env.OMP_OFFLINE = "0";
+			try {
+				const lock = FileLock.tryAcquire(daemonLockPath());
+				try {
+					expect(lock.acquired).toBe(true);
+					expect(() => tryAcquireSessionLease(id)).toThrow(/runtime lock/);
+					expect(probeSessionLeases([id])).toEqual({ held: [], unknown: [id] });
+					await expect(ProjectMoveBroker.begin(dir)).rejects.toThrow(/runtime lock/);
+				} finally {
+					lock.release();
+				}
+				const lease = tryAcquireSessionLease(id);
+				lease?.release();
+				expect(lease).not.toBeNull();
+				expect(await ProjectMoveBroker.begin(dir)).toBeUndefined();
+			} finally {
+				process.env[DAEMON_DIR_ENV] = harness.dir;
+				if (offline === undefined) delete process.env.OMP_OFFLINE;
+				else process.env.OMP_OFFLINE = offline;
+			}
+		},
+	);
+
+	it.skipIf(process.platform !== "linux")(
+		"rechecks a stale long-path socket when a daemon takes the lock",
+		async () => {
+			// Just long enough to use the compact socket name, entirely inside the harness.
+			const dir = path.join(harness.dir, "x".repeat(97 - Buffer.byteLength(harness.dir)));
+			await fs.mkdir(dir);
+			process.env[DAEMON_DIR_ENV] = dir;
+			try {
+				const socket = daemonEndpoint();
+				expect(path.dirname(socket)).toBe(dir);
+				await fs.writeFile(socket, "");
+				const id = Bun.randomUUIDv7();
+				expect(probeSessionLeases([id])).toEqual({ held: [], unknown: [] });
+				const lock = FileLock.tryAcquire(daemonLockPath());
+				try {
+					expect(lock.acquired).toBe(true);
+					expect(probeSessionLeases([id])).toEqual({ held: [], unknown: [id] });
+					expect(() => tryAcquireSessionLease(id)).toThrow(/runtime lock/);
+				} finally {
+					lock.release();
+				}
+			} finally {
+				process.env[DAEMON_DIR_ENV] = harness.dir;
+			}
+		},
+	);
 
 	it.skipIf(process.platform !== "linux")("keeps local session ownership when no private socket address fits", () => {
 		const offline = process.env.OMP_OFFLINE;

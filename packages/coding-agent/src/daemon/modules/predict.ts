@@ -15,7 +15,7 @@ import * as path from "node:path";
 import type { Database } from "bun:sqlite";
 import { type PredictedWord, TextPredictor } from "@oh-my-pi/pi-natives";
 import { isEnoent, isRecord, logger, openSqliteReader } from "@oh-my-pi/pi-utils";
-import { findReadyCachePath } from "@oh-my-pi/pi-utils/cache-fallback";
+import { isIntranetStorageError } from "@oh-my-pi/pi-utils/dirs";
 import { blendPredictions } from "../../predict/blend";
 import { readForeignPrompts } from "../../predict/foreign-history";
 import {
@@ -341,11 +341,11 @@ class PredictUnit implements ModuleUnit {
 				const engine = requireMethod(params);
 				const before = requireString(params, "before");
 				const prefix = requireString(params, "prefix");
-				if (engine === "smollm") return this.#blend(before, prefix);
+				if (engine === "smollm") return this.#blend(before, prefix, params.modelDirs);
 				return (await this.#engine(engine)).predictor.complete(before, prefix);
 			}
 			case "feedback": {
-				const engine = await this.#engine(requireMethod(params));
+				const engine = await this.#engine(requireMethod(params), params.modelDirs);
 				if (typeof params.accepted !== "boolean") throw new Error("predict: accepted must be a boolean");
 				await engine.predictor.feedback(
 					requireString(params, "before"),
@@ -376,9 +376,9 @@ class PredictUnit implements ModuleUnit {
 	 * ({@link blendPredictions}). While SmolLM is unavailable, ngram
 	 * answers alone through the blend.
 	 */
-	async #blend(before: string, prefix: string): Promise<PredictedWord | null> {
+	async #blend(before: string, prefix: string, modelDirs: unknown): Promise<PredictedWord | null> {
 		const ngramPrediction = this.#engine("ngram").then(engine => engine.predictor.complete(before, prefix));
-		const pending = this.#engine("smollm");
+		const pending = this.#engine("smollm", modelDirs);
 		const smollmPrediction = pending.then(
 			async engine => {
 				try {
@@ -399,7 +399,7 @@ class PredictUnit implements ModuleUnit {
 		return blendPredictions(ngram, smollm);
 	}
 
-	#engine(method: TextPredictMethod): Promise<Engine> {
+	#engine(method: TextPredictMethod, modelDirs?: unknown): Promise<Engine> {
 		const now = Date.now();
 		const failedAt = this.#failedAt.get(method);
 		if (failedAt !== undefined && now - failedAt >= ENGINE_RETRY_MS) {
@@ -411,7 +411,7 @@ class PredictUnit implements ModuleUnit {
 			this.#missingAt.delete(method);
 			this.#engines.delete(method);
 		}
-		return this.#engines.get(method) ?? this.#cacheEngine(method, this.#open(method));
+		return this.#engines.get(method) ?? this.#cacheEngine(method, this.#open(method, modelDirs));
 	}
 
 	#cacheEngine(method: TextPredictMethod, pending: Promise<Engine>): Promise<Engine> {
@@ -428,11 +428,22 @@ class PredictUnit implements ModuleUnit {
 		return pending;
 	}
 
-	async #open(method: TextPredictMethod): Promise<Engine> {
+	async #open(method: TextPredictMethod, modelDirs: unknown): Promise<Engine> {
 		let modelDir: string | undefined;
 		if (method === "smollm") {
-			// The composer can finish downloading to persistent storage after this unit opens.
-			modelDir = await findReadyCachePath(this.#params.modelDir, smolLmWeightsReady);
+			const dirs = modelDirs ?? [this.#params.modelDir];
+			if (!Array.isArray(dirs) || !dirs.length || dirs.length > 2 || !dirs.every(dir => typeof dir === "string")) {
+				throw new Error("predict: expected one or two SmolLM cache paths");
+			}
+			for (const dir of dirs) {
+				try {
+					if (!(await smolLmWeightsReady(dir))) continue;
+					modelDir = dir;
+					break;
+				} catch (error) {
+					if (dirs.length === 1 || !isIntranetStorageError(error)) throw error;
+				}
+			}
 			if (!modelDir) throw new SmolLmWeightsMissingError();
 		}
 		const stateDir = this.#params.stateDirs[method];

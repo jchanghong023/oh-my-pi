@@ -3,15 +3,7 @@ import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type {
-	AudioContent,
-	completeSimple,
-	Context,
-	ImageContent,
-	Model,
-	ModelSpec,
-	VideoReferenceContent,
-} from "@oh-my-pi/pi-ai";
+import type { AudioContent, Context, ImageContent, Model, ModelSpec, VideoReferenceContent } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
@@ -435,9 +427,10 @@ describeMedia("client-side video_read and native audio understanding", () => {
 			active = nonMediaModel,
 			stopReason = "stop",
 			fetch,
-		}: { active?: Model; stopReason?: "stop" | "length"; fetch?: ToolSession["fetch"] } = {},
+			maxContext,
+		}: { active?: Model; stopReason?: "stop" | "length"; fetch?: ToolSession["fetch"]; maxContext?: number } = {},
 	) {
-		const requests: { model: string; context: Context }[] = [];
+		const requests: { model: string; context: Context; maxTokens?: number }[] = [];
 		const session = toolSession(tmpDir, {
 			settings: Settings.isolated(settings),
 			fetch,
@@ -448,12 +441,24 @@ describeMedia("client-side video_read and native audio understanding", () => {
 				resolver: () => async () => "test-key",
 			} as unknown as ToolSession["modelRegistry"],
 		});
-		const tool = new ReadTool(session, (async (model: Model, context: Context) => {
-			requests.push({ model: model.id, context });
+		if (maxContext) session.settings.maxContext = maxContext;
+		const tool = new ReadTool(session, async (model, context, options) => {
+			requests.push({ model: model.id, context, maxTokens: options?.maxTokens });
 			return { ...assistantMessage([{ type: "text", text: reply }]), stopReason };
-		}) as unknown as typeof completeSimple);
+		});
 		return { requests, tool, read: (target: string) => tool.execute("t", { path: path.join(tmpDir, target) }) };
 	}
+
+	test("transcripts reserve reply space and refuse clips that leave none", async () => {
+		const fits = transcriptReader(astraVision, undefined, { maxContext: 5_000 });
+		expect(resultText(await fits.read("tone.wav:transcript"))).toContain("Hi.");
+		expect(fits.requests[0]?.maxTokens).toBeGreaterThan(0);
+		expect(fits.requests[0]?.maxTokens).toBeLessThan(5_000);
+
+		const full = transcriptReader(astraVision, undefined, { maxContext: 100 });
+		expect(String(await rejectionOf(full.read("tone.wav:transcript")))).toContain("100-token context window");
+		expect(full.requests).toHaveLength(0);
+	});
 
 	test("only :transcript asks another model, and a clip's times count from the start of the file", async () => {
 		const reply = "[0:00.5] First.\n**[00:00:01]** Second.\n[1.5s - 1.9s] Third.\nStill third.";

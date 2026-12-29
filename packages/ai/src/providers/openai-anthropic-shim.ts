@@ -12,6 +12,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ANTHROPIC_THINKING, mapAnthropicToolChoice, standardEffort } from "../stream";
 import type { Context, Model, ModelSpec, SimpleStreamOptions, ThinkingControlMode } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import { armPromptDispatch } from "../utils/transport-fetch";
 import { createProviderErrorMessage } from "./error-message";
 import { streamAnthropic, streamOpenAICompletions } from "./register-builtins";
 
@@ -60,6 +61,7 @@ export function streamOpenAIAnthropicShim(
 				...options?.headers,
 			};
 
+			armPromptDispatch(options);
 			if (format === "anthropic") {
 				const anthropicModel = buildModel({
 					id: model.id,

@@ -2,7 +2,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import {
 	getAgentDbPath,
+	getSessionsDir,
 	intranetFallbackPath,
+	isEnoent,
 	isIntranetStorageError,
 	isRecord,
 	logger,
@@ -19,6 +21,7 @@ import {
 	getRecentErrors as dbGetRecentErrors,
 	getRecentRequests as dbGetRecentRequests,
 	type FileOffset,
+	getFileOffset,
 	getFileOffsets,
 	getMessageById,
 	getMessageCount,
@@ -26,10 +29,13 @@ import {
 	markSessionBackfillsComplete,
 	type ParsedSession,
 	prepareSessionSync,
+	removeMissingSessions,
 	replayInheritedPrefixes,
 	setFileOffset,
+	StatsStorageError,
+	storedSessionFiles,
 } from "./db";
-import { preferredStatsDbPath } from "./db-paths";
+import { isStatsFallbackPath, preferredStatsDbPath, scopedFilename } from "./db-paths";
 import {
 	getSessionEntry,
 	listAllSessionFiles,
@@ -271,36 +277,42 @@ export function syncAllSessions(opts?: SyncOptions): Promise<{ processed: number
 }
 
 async function syncSessions(opts?: SyncOptions): Promise<{ processed: number; files: number }> {
-	const preferred = currentDb()?.filename ?? selectedCachePath(preferredStatsDbPath());
-	let locked = false;
-	const sync = async (filename: string, options?: SyncOptions) =>
-		withStatsSyncLock(filename, async () => {
-			locked = true;
-			// A concurrent opener or sync may already have switched while we waited for this lock.
-			if ((await initDb()).filename !== filename) return;
-			let processed = 0;
-			let files = 0;
-			while (true) {
-				const result = await syncAllSessionsLocked(options);
-				processed += result.processed;
-				files += result.files;
-				if (!result.reconcile) return { processed, files };
-			}
-		});
-	try {
-		const result = await sync(preferred, opts);
-		if (result) return result;
-	} catch (error) {
-		// After lock acquisition only SQLite errors qualify, never a failed transcript read.
-		if (locked && (!currentDb() || !(error instanceof Error) || error.name !== "SQLiteError")) throw error;
-		fallbackStatsDb(preferred, error);
+	const preferred = preferredStatsDbPath();
+	let filename = currentDb()?.filename ?? selectedCachePath(preferred);
+	let redirected = filename !== preferred && filename === intranetFallbackPath(preferred);
+	for (;;) {
+		let locked = false;
+		try {
+			const result = await withStatsSyncLock(filename, async () => {
+				locked = true;
+				// A concurrent opener or sync may already have switched while we waited for this lock.
+				if ((await initDb()).filename !== filename) return;
+				let processed = 0;
+				let files = 0;
+				while (true) {
+					const result = await syncAllSessionsLocked(opts);
+					processed += result.processed;
+					files += result.files;
+					if (!result.reconcile) return { processed, files };
+				}
+			});
+			if (result) return result;
+		} catch (error) {
+			// After lock acquisition only SQLite errors qualify, never a failed transcript read.
+			if (locked && (!currentDb() || !(error instanceof Error) || error.name !== "SQLiteError")) throw error;
+			if (!isIntranetStorageError(error)) throw error;
+			if (redirected || isStatsFallbackPath(filename)) throw new StatsStorageError();
+			fallbackStatsDb(filename, error);
+		}
+		// Rebuild from the destination's own committed cursors under its own lock.
+		const target = currentDb();
+		if (redirected || !target || target.filename === filename) {
+			throw new Error("Stats database changed during synchronization");
+		}
+		filename = target.filename;
+		redirected = true;
+		opts = { ...opts, files: undefined };
 	}
-	// Rebuild from the destination's own committed cursors under its own lock.
-	const target = currentDb();
-	if (!target || target.filename === preferred) throw new Error("Stats database changed during synchronization");
-	const result = await sync(target.filename, { ...opts, files: undefined });
-	if (!result) throw new Error("Stats database changed during fallback");
-	return result;
 }
 
 /** Rebuild rollups on the persistent cache if the active shared database becomes unwritable. */
@@ -373,15 +385,42 @@ async function orderForIngest(files: string[]): Promise<string[]> {
 	return ranked.map(entry => entry.file);
 }
 
+/** Ordinary-mode cleanup cannot open an unsafe shared cache. Reconcile it only once safely reopened. */
+async function reconcileScopedCache(
+	files: readonly string[],
+	skipped: string[],
+	onProgress?: SyncOptions["onProgress"],
+): Promise<number> {
+	const filename = path.basename(currentDb()!.filename);
+	if (filename === "stats.db" || filename !== scopedFilename()) return 0;
+	const present = new Set(files);
+	const root = getSessionsDir() + path.sep;
+	const candidates = storedSessionFiles().filter(file => file.startsWith(root) && !present.has(file));
+	const missing: string[] = [];
+	// Discovery alone isn't proof of deletion: a directory may be temporarily unreadable.
+	await statSessionFiles(candidates, (file, _, error) => {
+		if (isEnoent(error)) missing.push(file);
+		else skipped.push(file);
+	});
+	const total = missing.length;
+	if (!total) return 0;
+	const changes = removeMissingSessions(missing);
+	// With no remaining transcripts there will be no ingest callback to invalidate a live dashboard.
+	if (!files.length) {
+		onProgress?.({ current: total, total, processed: 0, changes, sessionFile: missing[total - 1] });
+	}
+	return changes;
+}
+
 async function syncAllSessionsLocked(
 	opts?: SyncOptions,
 ): Promise<{ processed: number; files: number; reconcile: boolean }> {
 	await replayInheritedPrefixes();
-	const replay = prepareSessionSync();
-
 	const files = opts?.files ?? (await orderForIngest(await listAllSessionFiles()));
+	const skipped: string[] = [];
+	let totalChanges = opts?.files ? 0 : await reconcileScopedCache(files, skipped, opts?.onProgress);
+	const replay = prepareSessionSync();
 	let totalProcessed = 0;
-	let totalChanges = 0;
 	let filesProcessed = 0;
 	let completed = 0;
 	let cursor = 0;
@@ -427,15 +466,17 @@ async function syncAllSessionsLocked(
 		markSessionBackfillsComplete();
 		return { processed: totalProcessed, files: filesProcessed, reconcile };
 	};
-	if (files.length === 0) return finish();
-
-	// Set the obligation before finish() clears the global replay marker. The next successful
-	// parse writes a fresh cursor, leaving other unchanged transcripts on the fast path.
-	const deferReplay = (file: string, stored: FileOffset | undefined) => {
+	// Preserve undiscovered forks too, even when finish() clears the last global replay marker.
+	const deferReplay = (file: string, stored: FileOffset | undefined | null) => {
 		if (replay && stored?.parserState && !stored.parserState.replayPending) {
 			setFileOffset(file, stored.offset, stored.lastModified, { ...stored.parserState, replayPending: true });
 		}
 	};
+
+	if (replay) {
+		for (const file of skipped) deferReplay(file, getFileOffset(file));
+	}
+	if (files.length === 0) return finish();
 
 	const prepareFile = async (
 		index: number,

@@ -12,11 +12,24 @@ export default [
 			"拒绝将 PI 启动选项传给更新命令",
 			rejected.stderr,
 		);
+		const missingPath = await fixture.run(["--extension", "--pi", "models", "--help"], env);
+		t.equal(missingPath.code, 1);
+		t.check(
+			missingPath.stderr.includes("--pi is a session launch option and cannot be used with 'models'"),
+			"扩展缺少路径时仍拒绝将 PI 启动选项传给管理命令",
+			missingPath.stderr,
+		);
+		const missing = await fixture.prompt("update", { args: ["--no-session", "--mode", "--"], env });
+		t.equal(missing.code, 2);
+		t.check(missing.stderr.includes("--mode requires a value."), "未注册扩展开关时拒绝缺值", missing.stderr);
 		t.equal(fixture.chats, []);
 
+		const extension = `${t.cwd}/mode.ts`;
+		await Bun.write(extension, 'export default pi => { pi.registerFlag("mode", { type: "boolean" }); };');
 		for (const args of [
 			["--tools", "--"],
 			["--tools", "read,bash", "--"],
+			["-e", extension, "--mode", "--"],
 		]) {
 			t.step(`${args.join(" ")} update`);
 			const result = await fixture.prompt("update", { args: ["--no-session", ...args], env });

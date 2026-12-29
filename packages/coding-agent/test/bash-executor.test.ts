@@ -1108,18 +1108,23 @@ describe("executeBash", () => {
 	);
 
 	it.skipIf(!unix || !fs.existsSync(snapshotBash))(
-		"keeps Bash startup state for agent and manual commands when neither Modules snapshot can be saved",
+		"captures Bash startup only once for agent and manual commands when the Modules cache fails",
 		async () => {
 			mockModulesInit();
 			const initFile = useFixtureModulesInit(tempDir);
 			// A regular file cannot contain the snapshot directory.
 			vi.spyOn(dirs, "getAgentCacheSubdir").mockReturnValue(path.join(initFile, "shell-snapshots"));
+			const capture = shellSnapshot.getOrCreateSnapshot;
+			vi.spyOn(shellSnapshot, "getOrCreateSnapshot").mockImplementation((shell, env, timeoutMs, init) =>
+				capture(shell, env, timeoutMs, init && initFile),
+			);
 			const bash = path.join(tempDir, "bash");
 			fs.symlinkSync(snapshotBash, bash);
 			pinShell(bash, { HOME: tempDir });
 			fs.writeFileSync(
 				path.join(tempDir, ".bashrc"),
 				[
+					'printf x >> "$HOME/startups"',
 					'export PATH="/omp-user-bin:$PATH" OMP_USER_VALUE=from-bashrc',
 					`omp_user_fn () { printf '%s:%s\\n' "$OMP_USER_VALUE" "\${PATH%%:*}"; }`,
 					`alias omp_user_alias='omp_user_fn'`,
@@ -1129,9 +1134,9 @@ describe("executeBash", () => {
 				const sessionKey = `${tempDir}-${useUserShell}`;
 				const options = { sessionKey, useUserShell };
 				try {
-					expect(await run("omp_user_alias", options)).toMatchObject({
+					expect(await run("omp_user_alias; module list", options)).toMatchObject({
 						exitCode: 0,
-						output: "from-bashrc:/omp-user-bin\n",
+						output: "from-bashrc:/omp-user-bin\nlist:1:none\n",
 					});
 					expect(await run("export OMP_USER_VALUE=live\nomp_user_alias", options)).toMatchObject({
 						exitCode: 0,
@@ -1141,43 +1146,53 @@ describe("executeBash", () => {
 					releaseShellSessions(sessionKey);
 				}
 			}
+			expect(fs.readFileSync(path.join(tempDir, "startups"), "utf8")).toBe("x");
 		},
 	);
 
-	it("recovers a failed manual Bash startup snapshot without replacing the live shell", async () => {
-		mockModulesInit();
-		useFixtureModulesInit(tempDir);
-		pinShell(snapshotBash, { HOME: tempDir });
-		const recovered = path.join(tempDir, "recovered.sh");
-		fs.writeFileSync(
-			recovered,
-			[
-				"unalias -a",
-				`export PATH=${shellQuote(`/rc/bin:${Bun.env.PATH ?? ""}`)}`,
-				"module () { printf 'wrong-module\\n'; }",
-				"shopt -s expand_aliases",
-				`alias startup='printf "startup:%s\\n" "$LIVE"'`,
-			].join("\n") + "\n",
-		);
-		vi.spyOn(shellSnapshot, "getOrCreateSnapshot").mockResolvedValueOnce(null).mockResolvedValue(recovered);
-		const options = { sessionKey: tempDir, useUserShell: true };
-		try {
-			expect(
-				await run(
-					`export LIVE=kept PATH="/module/bin:$PATH"; alias saved='echo live-alias'; module load demo`,
-					options,
-				),
-			).toMatchObject({ exitCode: 0, output: "load:1:demo\n" });
-			expect(
-				await run(
-					'[[ "$PATH" == /module/bin:* && ":$PATH:" == *:/rc/bin:* ]] && startup; saved; module list',
-					options,
-				),
-			).toMatchObject({ exitCode: 0, output: "startup:kept\nlive-alias\nlist:1:demo\n" });
-		} finally {
-			releaseShellSessions(tempDir);
-		}
-	});
+	it.each([
+		{ useUserShell: false, fork: false },
+		{ useUserShell: true, fork: false },
+		{ useUserShell: false, fork: true },
+	])(
+		"recovers Bash startup without replacing live Modules (manual: $useUserShell, fork: $fork)",
+		async ({ useUserShell, fork }) => {
+			mockModulesInit();
+			useFixtureModulesInit(tempDir);
+			pinShell(snapshotBash, { HOME: tempDir });
+			const recovered = path.join(tempDir, "recovered.sh");
+			fs.writeFileSync(
+				recovered,
+				[
+					"unalias -a",
+					`export PATH=${shellQuote(`/rc/bin:${Bun.env.PATH ?? ""}`)}`,
+					"module () { printf 'wrong-module\\n'; }",
+					"shopt -s expand_aliases",
+					`alias startup='printf "startup:%s\\n" "$LIVE"'`,
+				].join("\n") + "\n",
+			);
+			vi.spyOn(shellSnapshot, "getOrCreateSnapshot").mockResolvedValueOnce(null).mockResolvedValue(recovered);
+			const options = { sessionKey: tempDir, useUserShell };
+			const next = fork ? { sessionKey: `${tempDir}-fork`, seedSessionKey: tempDir } : options;
+			try {
+				expect(
+					await run(
+						`export LIVE=kept PATH="/module/bin:$PATH"; alias saved='echo live-alias'; module load demo`,
+						options,
+					),
+				).toMatchObject({ exitCode: 0, output: "load:1:demo\n" });
+				expect(
+					await run(
+						'[[ "$PATH" == /module/bin:* && ":$PATH:" == *:/rc/bin:* ]] && startup; saved; module list',
+						next,
+					),
+				).toMatchObject({ exitCode: 0, output: "startup:kept\nlive-alias\nlist:1:demo\n" });
+			} finally {
+				if (fork) releaseShellSessions(next.sessionKey);
+				releaseShellSessions(tempDir);
+			}
+		},
+	);
 
 	it("keeps the fallback shell's variables and functions after the Modules share recovers", async () => {
 		let readable = false;

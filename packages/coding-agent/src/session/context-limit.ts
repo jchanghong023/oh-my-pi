@@ -66,12 +66,11 @@ export class ContextLimit {
 
 	/** Commit only on a successful assistant turn, just like a token-budget reduction. */
 	stageRequest(source: Message[], sent: Message[]): void {
-		const notice = this.#pending?.notice ?? this.#accepted?.notice;
 		const normalized = withoutExpiredBoundedAnswerReminder(source);
 		this.#pending = {
 			source: normalized === source ? source.slice() : normalized,
 			sent,
-			notice: notice && sent.includes(notice) ? notice : undefined,
+			notice: sent.find(m => kRecoveryNotice in m),
 		};
 	}
 
@@ -128,10 +127,7 @@ export class ContextLimit {
 		const divisor = 2 ** Math.min(level, 16);
 		let budget = room - reserve;
 		if (level) {
-			let fixed = 0;
-			for (const message of messages) {
-				if (message.role === "developer") fixed += tokenizer.countMessage(message) + MESSAGE_FRAMING_TOKENS;
-			}
+			const fixed = fixedCost(messages, tokenizer);
 			const history = Math.min(size, budget) - fixed;
 			budget = Math.min(budget, fixed + Math.max(512, Math.floor(history / divisor)));
 		}
@@ -139,15 +135,10 @@ export class ContextLimit {
 		if (size > budget) {
 			// A summarizer with its own source slicing must re-plan rather than lose material here.
 			if (mode === "side" || budget <= 0) throw new Error(NO_CONTEXT_ROOM);
-			const notice =
-				(main ? this.#accepted?.notice : undefined) ??
-				({
-					role: "developer",
-					content: reminder.trim(),
-					attribution: "agent",
-					timestamp: Date.now(),
-				} satisfies Message);
-			messages = project(messages, tokenizer, budget, room - reserve, notice, mode === "handoff");
+			const notice = (main ? this.#accepted?.notice : undefined) ?? recoveryNotice();
+			const fitted = project(messages, tokenizer, budget, room - reserve, notice, mode === "handoff");
+			if (!fitted) throw new Error(NO_CONTEXT_ROOM);
+			messages = fitted;
 			input = tokenizer.countMessages(messages) + messages.length * MESSAGE_FRAMING_TOKENS;
 			if (main && (level || this.#accepted)) this.#pending = { source: source.slice(), sent: messages, notice };
 		}
@@ -195,6 +186,74 @@ function compactResult(call: ToolCall, result: ToolResultMessage): ToolResultMes
 	};
 }
 
+const kRecoveryNotice = Symbol("recovery-notice");
+const kActionReceipt = Symbol("action-receipt");
+
+function isQuestion(message: Message): boolean {
+	return message.role === "assistant" && message.content.some(p => p.type === "text" && /？|\?(?:\s|$)/u.test(p.text));
+}
+
+export function expendableReply(message: Message): boolean {
+	return (
+		message.role === "assistant" &&
+		!(kActionReceipt in message) &&
+		!isQuestion(message) &&
+		!message.content.some(part => part.type === "toolCall")
+	);
+}
+
+function recoveryNotice(): Message & { [kRecoveryNotice]: true } {
+	return {
+		role: "developer",
+		content: reminder.trim(),
+		attribution: "agent",
+		timestamp: Date.now(),
+		[kRecoveryNotice]: true,
+	};
+}
+
+/** Match parallel results by ID and name, never consuming a partial or orphaned batch. */
+export function completeExchange(messages: Message[], index: number) {
+	const assistant = messages[index];
+	if (assistant?.role !== "assistant") return;
+	const calls = assistant.content.filter(block => block.type === "toolCall");
+	if (!calls.length) return;
+	const pending = new Map(calls.map(call => [call.id, call]));
+	const ordered: ToolCall[] = [];
+	for (let j = index + 1; j < messages.length; j++) {
+		const result = messages[j]!;
+		if (result.role !== "toolResult") break;
+		const call = pending.get(result.toolCallId);
+		if (!call || call.name !== result.toolName) return;
+		pending.delete(call.id);
+		ordered.push(call);
+	}
+	if (!pending.size && ordered.length === calls.length) return { calls, ordered };
+}
+
+function fixedCost(messages: Message[], tokenizer: Tokenizer, preserveLast = false): number {
+	let fixed = 0;
+	for (const [i, message] of messages.entries()) {
+		if (message.role === "developer" || kActionReceipt in message || (preserveLast && i === messages.length - 1))
+			fixed += tokenizer.countMessage(message) + MESSAGE_FRAMING_TOKENS;
+	}
+	return fixed;
+}
+
+/** A byte refusal supplies a reduction target, not a new token window. */
+export function projectReplay(
+	messages: Message[],
+	tokenizer: Tokenizer,
+	fraction: number,
+	preserveLast: boolean,
+): Message[] | undefined {
+	const notice = messages.find(m => kRecoveryNotice in m) ?? recoveryNotice();
+	const size = tokenizer.countMessages(messages) + messages.length * MESSAGE_FRAMING_TOKENS;
+	const fixed = fixedCost(messages, tokenizer, preserveLast);
+	const budget = size - Math.ceil((size - fixed) * Math.max(0.1, Math.min(fraction, 0.5)));
+	return project(messages, tokenizer, budget, size, notice, preserveLast);
+}
+
 function project(
 	messages: Message[],
 	tokenizer: Tokenizer,
@@ -202,7 +261,7 @@ function project(
 	windowBudget: number,
 	notice: Message,
 	preserveLast: boolean,
-): Message[] {
+): Message[] | undefined {
 	const kept = new Map<number, Message>();
 	const cost = (message: Message) => tokenizer.countMessage(message) + MESSAGE_FRAMING_TOKENS;
 	const noticeCost = cost(notice);
@@ -210,18 +269,18 @@ function project(
 	const users: number[] = [];
 	for (const [i, message] of messages.entries()) {
 		if (message === notice) continue;
-		if (message.role === "developer" || (preserveLast && i === messages.length - 1)) {
+		if (message.role === "developer" || kActionReceipt in message || (preserveLast && i === messages.length - 1)) {
 			kept.set(i, message);
 			remaining -= cost(message);
 		} else if (message.role === "user") users.push(i);
 	}
-	if (remaining < MESSAGE_FRAMING_TOKENS) throw new Error(NO_CONTEXT_ROOM);
+	if (remaining < MESSAGE_FRAMING_TOKENS) return;
 
 	const first = users[0];
 	const latest = users.at(-1);
 	const goalCost = first === undefined ? 0 : cost(messages[first]!);
 	const endpoints = goalCost + (latest === undefined || latest === first ? 0 : cost(messages[latest]!));
-	const noticeHeadroom = Math.min(noticeCost, windowBudget - budget);
+	let headroom = windowBudget - budget;
 
 	// A later report and "continue" need not be the decision. Prefer the most
 	// recent explicit question and its answer, leaving ordinary replies for later.
@@ -229,14 +288,10 @@ function project(
 	for (let n = users.length - 1; n > 0; n--) {
 		const index = users[n]!;
 		const question = messages[index - 1];
-		if (
-			question?.role !== "assistant" ||
-			question.content.some(part => part.type === "toolCall") ||
-			!question.content.some(part => part.type === "text" && /？|\?(?:\s|$)/u.test(part.text))
-		)
+		if (question?.role !== "assistant" || !isQuestion(question) || question.content.some(p => p.type === "toolCall"))
 			continue;
 		const pairCost = cost(question) + (index === latest ? 0 : cost(messages[index]!));
-		if (endpoints + pairCost > remaining + noticeHeadroom) continue;
+		if (endpoints + pairCost > remaining + Math.min(noticeCost, headroom)) continue;
 		decision = { index, cost: pairCost };
 		break;
 	}
@@ -249,24 +304,45 @@ function project(
 	function keepExchange(i: number, reserve: number): void {
 		const message = messages[i]!;
 		if (message.role !== "assistant") return;
-		const calls = message.content.filter(part => part.type === "toolCall");
-		const pending = new Map(calls.map(call => [call.id, call]));
+		const exchange = completeExchange(messages, i);
+		if (!exchange) return;
+		const { calls, ordered } = exchange;
 		const compact: Message[] = [{ ...message, content: calls.map(collapsedToolCall), providerPayload: undefined }];
 		let originalCost = cost(message);
-		for (let j = i + 1; j < messages.length; j++) {
+		for (const [offset, call] of ordered.entries()) {
+			const j = i + 1 + offset;
 			const result = messages[j]!;
-			if (result.role !== "toolResult") break;
-			const call = pending.get(result.toolCallId);
-			if (!call || call.name !== result.toolName || kept.has(j)) break;
-			pending.delete(call.id);
+			if (result.role !== "toolResult" || kept.has(j)) return;
 			compact.push(compactResult(call, result));
 			originalCost += cost(result);
 		}
-		if (pending.size || compact.length !== calls.length + 1 || messages[i + compact.length]?.role === "toolResult")
-			return;
 		const compactCost = compact.reduce((sum, item) => sum + cost(item), 0);
 		const minimum = Math.min(originalCost, compactCost);
-		if (minimum > remaining - reserve) return;
+		if (minimum > remaining - reserve) {
+			// Parallel actions are atomic on the wire. If their envelopes alone don't fit,
+			// keep one factual receipt per result, never a bare instruction to run them again.
+			if (calls.length < 2 || calls.every(call => LOOKUP_TOOLS[call.name] === true)) return;
+			const receipts: string[] = [];
+			for (const [offset, call] of ordered.entries()) {
+				const result = compact[offset + 1]!;
+				if (result.role !== "toolResult") return;
+				receipts.push(`${call.id}: ${textContent(result.content, " ")}`);
+			}
+			const record = {
+				...message,
+				content: [{ type: "text" as const, text: receipts.join("\n") }],
+				providerPayload: undefined,
+				stopReason: "stop" as const,
+				[kActionReceipt]: true,
+			};
+			const receiptCost = cost(record);
+			// The retry target is soft; spend real window space only on indispensable evidence.
+			const spill = Math.max(0, receiptCost + reserve - remaining);
+			headroom -= spill;
+			kept.set(i, record);
+			remaining += spill - receiptCost;
+			return;
+		}
 		for (let j = 0; j < compact.length; j++)
 			kept.set(i + j, originalCost <= compactCost ? messages[i + j]! : compact[j]!);
 		remaining -= minimum;
@@ -280,8 +356,8 @@ function project(
 		else keepExchange(i, userReserve);
 	}
 
-	// Only the recovery notice may spill beyond the soft history target.
-	if (decision && endpoints + decision.cost <= remaining + noticeHeadroom) {
+	if (headroom < 0) return;
+	if (decision && endpoints + decision.cost <= remaining + Math.min(noticeCost, headroom)) {
 		const { index } = decision;
 		kept.set(index - 1, messages[index - 1]!);
 		if (index !== latest) kept.set(index, messages[index]!);
@@ -310,7 +386,7 @@ function project(
 				};
 				length = Math.floor(length / 2);
 			} while (length && cost(fitted) > room);
-			if (cost(fitted) > room) throw new Error(NO_CONTEXT_ROOM);
+			if (cost(fitted) > room) return;
 		}
 		kept.set(index, fitted);
 		remaining -= cost(fitted);
@@ -348,7 +424,7 @@ function project(
 		kept.set(i, message);
 		remaining -= total;
 	}
-	if (!kept.size) throw new Error(NO_CONTEXT_ROOM);
+	if (!kept.size) return;
 	return [...kept.keys()]
 		.sort((a, b) => a - b)
 		.map(index => kept.get(index)!)

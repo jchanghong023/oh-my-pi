@@ -49,7 +49,14 @@ it.skipIf(!supportsSdk)(
 				},
 			}),
 		);
+		const developmentFiles = {
+			"packages/snapcompact/research/bench_tool.py": "print('benchmark')\n",
+			"packages/metaharness/adapters/scope/tasks/targeted-test/task.json": "{}",
+			"packages/metaharness/adapters/scope/tasks/targeted-test/repo/src/slug.ts": "export {};\n",
+		};
 		const tracked = {
+			...developmentFiles,
+			"packages/coding-agent/src/prompts/bench/template.md": "runtime prompt\n",
 			"packages/coding-agent/package.json": '{"version":"18.2.0"}',
 			"packages/natives/package.json": '{"version":"3.4.5"}',
 			"packages/natives/native/version-sentinel.js": null,
@@ -118,6 +125,12 @@ it.skipIf(!supportsSdk)(
 		});
 		expect(await Bun.file(path.join(unpacked, "packages/natives/native", canonical)).exists()).toBe(true);
 		expect(await Bun.file(path.join(unpacked, "scripts/compile-sdk-host.ts")).exists()).toBe(false);
+		for (const file of Object.keys(developmentFiles)) {
+			expect(await Bun.file(path.join(unpacked, file)).exists()).toBe(false);
+		}
+		expect(await Bun.file(path.join(unpacked, "packages/coding-agent/src/prompts/bench/template.md")).text()).toBe(
+			"runtime prompt\n",
+		);
 		expect(await Bun.file(path.join(unpacked, "packages/typescript-edit-benchmark/fixtures.tar.gz")).exists()).toBe(
 			false,
 		);

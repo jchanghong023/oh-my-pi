@@ -19,6 +19,7 @@ interface Options {
 	digest?: (frame: RequestFrame, index: number) => Response;
 	autoCompact?: boolean;
 	officialHttp?: boolean;
+	bounded?: boolean;
 }
 
 interface Connection {
@@ -145,8 +146,7 @@ export async function codex(t: Context, options: Options = {}) {
 			`${providerId}/${model}`,
 			...startup.slice(2),
 			...lean,
-			"--max-context",
-			"200k",
+			...(options.bounded === false ? [] : ["--max-context", "200k"]),
 			"--session-dir",
 			`${t.dir}/sessions`,
 		],

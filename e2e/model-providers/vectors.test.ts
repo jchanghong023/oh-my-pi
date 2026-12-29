@@ -34,7 +34,7 @@ export default (
 	test(
 		{
 			company: "公司默认向量可分批重建，召回和补齐各自累计四次过载后停止",
-			settings: "显式向量配置优先，且只发送向量专用凭据",
+			settings: "显式向量配置只发送专用凭据，项目查询失败后共享库独立召回",
 			environment: "环境变量配置向量地址和凭据时不回退聊天密钥",
 			"no-key": "自定义向量地址无专用密钥时不泄漏公司或通用聊天凭据",
 			"chat-only": "只配置公司聊天地址时，离线召回从不向聊天接口发送向量请求",
@@ -44,6 +44,7 @@ export default (
 		async (t: Context) => {
 			const official = route === "official-settings" || route === "official-environment";
 			let chats = 0;
+			let customCalls = 0;
 			let phase: "recall" | "rebuild" | "backfill" = "recall";
 			let documentCalls = 0;
 			const server = service(t, wire => {
@@ -63,7 +64,10 @@ export default (
 						headers: { "retry-after": "0" },
 					});
 				}
-				if (wire.path === "/custom-vectors/v1/embeddings") return embeddingReply(wire);
+				if (wire.path === "/custom-vectors/v1/embeddings") {
+					if (route === "settings" && ++customCalls === 1) return new Response("denied", { status: 403 });
+					return embeddingReply(wire);
+				}
 				return new Response(null, { status: 404 });
 			});
 			const embeddingUrl = official ? openRouterUrl : `${server.origin}/custom-vectors/v1`;
@@ -106,7 +110,8 @@ export default (
 				memory: { backend: "mnemopi" },
 				mnemopi: {
 					llmMode: "none",
-					scoping: "global",
+					scoping: route === "settings" ? "per-project-tagged" : "global",
+					...(route === "settings" ? { bank: "orchard" } : {}),
 					autoRecall: false,
 					autoRetain: false,
 					recallRelevance: "off",
@@ -185,11 +190,18 @@ export default (
 			const expectedKey = route === "company" ? testVectorToken : official ? managedOpenRouterKey : explicitKey;
 			const expectedAuth = route === "no-key" ? null : `Bearer ${expectedKey}`;
 			const expectedModel = route === "company" ? "Qwen3-Embedding-8B" : "openai/text-embedding-3-small";
-			const attempts = route === "company" ? 4 : 1;
+			const attempts = route === "company" ? 4 : route === "settings" ? 3 : 1;
 			t.equal(
 				vectors.map(r => [r.method, r.path, r.auth, r.body.model]),
 				Array.from({ length: attempts }, () => ["POST", expectedPath, expectedAuth, expectedModel]),
 			);
+			if (route === "settings") {
+				t.equal(
+					vectors.map(r => r.body.input),
+					[[query], [query], [query.replace("orchard ", "")]],
+				);
+				return;
+			}
 			t.check(
 				vectors.every(r => JSON.stringify(r.body.input).includes(query)),
 				"向量服务收到当前召回的查询文本",

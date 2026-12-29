@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- 内网统计回退失败不再重复显示个人路径；共享缓存恢复后，全量同步清除已删除会话的用量，暂不可读的分支恢复后也会补算。
 - Spotlight 使用当前打开的统计库；旧共享缓存无法打开或缺表时，Frustration 仍显示当前库的结果。
 - Statistics can continue updating when the shared-memory cache becomes read-only during a session.
 - Linux intranet statistics stay separate across configuration roots, even for identically named profiles. If shared memory is unavailable, statistics rebuild from chats in the persistent profile directory.

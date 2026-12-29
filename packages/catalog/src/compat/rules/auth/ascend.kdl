@@ -1,5 +1,6 @@
 auth "ascend" {
 	name "Ascend"
+	endpoint-bound-login #true
 	login "api-key" {
 		prompt "请输入 Ascend API Key"
 	}

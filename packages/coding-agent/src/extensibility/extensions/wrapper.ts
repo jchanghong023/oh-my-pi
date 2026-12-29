@@ -466,13 +466,15 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			Bun.deepEquals(effectiveParams, context.acpApprovedArgs);
 		const resolvedArgs = approvalArgs(privateParams, context);
 		try {
-			if (this.tool.bindApprovalTargets) {
+			const bindTargets = this.tool.bindApprovalTargets;
+			if (bindTargets) {
 				// Earlier batch effects can create or move the targets that need approval.
 				const effect = resolveToolEffect(this.tool, privateParams as Record<string, unknown>);
 				const earlier = earlierCalls(context, signal, OBSERVED_BY[effect]);
 				if (earlier) await earlier;
 				signal?.throwIfAborted();
-				this.tool.bindApprovalTargets(resolvedArgs);
+				await bindTargets.call(this.tool, resolvedArgs);
+				signal?.throwIfAborted();
 			}
 		} catch (error) {
 			cancelPreflight();

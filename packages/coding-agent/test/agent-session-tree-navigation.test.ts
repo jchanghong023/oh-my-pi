@@ -10,30 +10,23 @@ import { createTestSession, e2eApiKey, type TestSessionContext } from "./utiliti
 describe("AgentSession tree navigation", () => {
 	const harness = useSessionHarness();
 
-	it("undo restores a persisted prompt without an assistant reply as the active leaf", async () => {
-		const sessionManager = SessionManager.create(harness.cwd, path.join(harness.cwd, "sessions"));
-		const { session } = harness.create({ sessionManager });
-		sessionManager.appendMessage(userMessage("First prompt"));
-		const reply = sessionManager.appendMessage(assistantMessage("First reply"));
-		const interrupted = userMessage("Interrupted prompt");
-		const savedLeaf = sessionManager.appendMessage(interrupted);
-		await sessionManager.ensureOnDisk();
-		await sessionManager.flush();
+	it("rewinds past an unanswered prompt and returns its text for editing", async () => {
+		const { session } = harness.create();
+		const manager = session.sessionManager;
+		manager.appendMessage(userMessage("First prompt"));
+		const reply = manager.appendMessage(assistantMessage("First reply"));
+		const prompt = manager.appendMessage(userMessage("Interrupted prompt"));
 
-		expect(await session.navigateTree(savedLeaf, { requireIdle: true })).toMatchObject({
+		expect(await session.navigateTree(prompt, { requireIdle: true })).toMatchObject({
 			cancelled: false,
 			editorText: "Interrupted prompt",
 		});
-		expect(sessionManager.getLeafId()).toBe(reply);
-
-		const restored = await session.navigateTree(savedLeaf, { exactLeaf: true, requireIdle: true });
-		expect(restored.editorText).toBeUndefined();
-		expect(sessionManager.getLeafId()).toBe(savedLeaf);
-		expect(session.messages.at(-1)).toMatchObject(interrupted);
+		expect(manager.getLeafId()).toBe(reply);
 	});
 
-	it("keeps the complete saved assistant reply when undoing a cut, reopening, or forking", async () => {
-		const sessionManager = SessionManager.create(harness.cwd, path.join(harness.cwd, "sessions"));
+	it("keeps the original reply available to continue after cutting a copy", async () => {
+		const dir = path.join(harness.cwd, "sessions");
+		const sessionManager = SessionManager.create(harness.cwd, dir);
 		const { session } = harness.create({ sessionManager });
 		sessionManager.appendMessage(userMessage("First prompt"));
 		const fullReply = assistantMessage([
@@ -43,24 +36,24 @@ describe("AgentSession tree navigation", () => {
 		const savedLeaf = sessionManager.appendMessage(fullReply);
 		await session.navigateTree(savedLeaf, { keepPart: 0 });
 		expect(session.messages.at(-1)).toMatchObject({ role: "assistant", content: fullReply.content.slice(0, 1) });
-		const file = sessionManager.getSessionFile()!;
 
-		await session.navigateTree(savedLeaf, { exactLeaf: true, keepPart: 0 });
-
+		await session.navigateTree(savedLeaf);
 		expect(sessionManager.getLeafId()).toBe(savedLeaf);
 		expect(session.messages.at(-1)).toEqual(fullReply);
+		const continuation = sessionManager.appendMessage(userMessage("Continue the full reply"));
+		const file = sessionManager.getSessionFile()!;
 		await sessionManager.close();
 
 		const reopened = await SessionManager.open(file);
 		try {
-			expect(reopened.getLeafId()).toBe(savedLeaf);
-			expect(reopened.buildSessionContext().messages.at(-1)).toEqual(fullReply);
+			expect(reopened.getLeafId()).toBe(continuation);
+			expect(reopened.buildSessionContext().messages.at(-2)).toEqual(fullReply);
 		} finally {
 			await reopened.close();
 		}
-		const forked = await SessionManager.forkFrom(file, harness.cwd, path.join(harness.cwd, "sessions"));
+		const forked = await SessionManager.forkFrom(file, harness.cwd, dir);
 		try {
-			expect(forked.buildSessionContext().messages.at(-1)).toEqual(fullReply);
+			expect(forked.buildSessionContext().messages.at(-2)).toEqual(fullReply);
 		} finally {
 			await forked.close();
 		}

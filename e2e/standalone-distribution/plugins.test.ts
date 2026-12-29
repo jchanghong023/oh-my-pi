@@ -1,5 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { tls } from "../fork-runtime/network-certificate";
 import { type Context, test } from "../helpers/suite";
 import { isolatedCli, mockRelease } from "./fixture";
 
@@ -61,22 +62,25 @@ async function pluginAt(registry: string) {
 	};
 }
 
-async function gitReleases(t: Context) {
+async function gitReleases(t: Context, https = false) {
 	const git = Bun.which("git", { PATH: t.env.PATH });
 	if (!git) t.block("没有 Git CLI 可为 loopback 市场准备可实际克隆的测试仓库");
 	const env = {
 		PATH: path.dirname(git),
 		OMP_E2E_GIT_PATH: path.dirname(git),
-		GIT_CONFIG_NOSYSTEM: "1",
+		GIT_CONFIG_NOSYSTEM: "0",
+		GIT_CONFIG_SYSTEM: path.join(t.dir, "system.gitconfig"),
 		GIT_CONFIG_GLOBAL: path.join(t.dir, "isolated.gitconfig"),
 		GIT_TERMINAL_PROMPT: "0",
-		GIT_ALLOW_PROTOCOL: "file:http",
+		GIT_ALLOW_PROTOCOL: https ? "file:https" : "file:http",
 	};
+	await Bun.write(env.GIT_CONFIG_SYSTEM, "");
 	const root = path.join(t.dir, "git-http");
 	await fs.mkdir(root);
 	const requests: string[] = [];
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
+		...(https && { tls }),
 		port: 0,
 		async fetch(request) {
 			const pathname = new URL(request.url).pathname;
@@ -219,6 +223,17 @@ export default [
 			t.equal(await pluginAt(fixture.registered), { name, version: "2.0.0", description: "local 2.0.0" });
 		}),
 	),
+	test("公司内网更新插件沿用托管 Git 的证书策略", async (t: Context) => {
+		const fixture = await localMarketplace(t);
+		const source = await gitReleases(t, true);
+		await fixture.entry(await source.create("next", "2.0.0"), "2.0.0");
+		const env = { ...fixture.env, ...source.env, OMP_OFFLINE: "1" };
+		await isolatedCli(t, ["update", "-l"], { ...env, GIT_SSL_NO_VERIFY: "false" });
+		t.equal((await pluginAt(fixture.registered)).version, "1.0.0");
+		const updated = await isolatedCli(t, ["update", "--plugins"], env);
+		t.check(updated.code === 0 && source.requests.includes("/next.git/info/refs"), "从自签名 Git 源更新", updated);
+		t.equal(await pluginAt(fixture.registered), { name, version: "2.0.0", description: "remote next" });
+	}),
 	test(
 		"公司内网允许从市场在线安装相同版本及强制替换为未声明版本的插件",
 		async (t: Context) => {

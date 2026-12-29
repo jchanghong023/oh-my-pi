@@ -49,6 +49,8 @@ function isSdkInput(name: string): boolean {
 		(name.startsWith(runtimeBenchPrompts) || !/(?:^|\/)(?:bench|test|examples)\//.test(name)) &&
 		!/\.(?:test|bench|examples)\.[^/]+$/.test(name) &&
 		!name.startsWith("packages/coding-agent/scripts/bench-") &&
+		!name.startsWith("packages/snapcompact/research/") &&
+		!name.startsWith("packages/metaharness/adapters/scope/tasks/") &&
 		!(name.startsWith(`${nativePath}/pi_natives.`) && name.endsWith(".node"))
 	);
 }

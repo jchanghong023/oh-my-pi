@@ -1,13 +1,16 @@
 import { describe, expect, test, vi } from "bun:test";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { Context } from "@oh-my-pi/pi-ai";
+import type { OpenAICodexResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { streamBoundedRequest } from "@oh-my-pi/pi-coding-agent/session/bounded-request";
 import * as compressor from "@oh-my-pi/pi-coding-agent/session/compress-role";
 import { ContextLimit, kBoundedAnswerReminder } from "@oh-my-pi/pi-coding-agent/session/context-limit";
+import { CostCapError, guardStreamFn } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import {
 	captureFetch,
+	type CapturingFetch,
 	CHATGPT_BACKEND,
 	createCodexTestModel,
 	installCodexTestHooks,
@@ -24,6 +27,41 @@ const model = createCodexTestModel(CHATGPT_BACKEND);
 const large = " evidence".repeat(12_000);
 function prompt(text: string): Context {
 	return { messages: [{ role: "user", content: text, timestamp: 1 }] };
+}
+
+async function boundedSession(kit: LeanSessionKit, maxContext = 200_000, settings = Settings.isolated()) {
+	settings.maxContext = maxContext;
+	const session = await kit.start({ settings });
+	const limit = new ContextLimit(maxContext);
+	const send = createSettingsAwareStreamFn(settings);
+	return { session, limit, send };
+}
+
+async function httpReplay(
+	kit: LeanSessionKit,
+	socket: OpenAICodexResponsesOptions,
+	host: string,
+	{ maxContext = 200_000, stateful = false, httpOnly = true } = {},
+) {
+	const { session, limit, send } = await boundedSession(kit, maxContext);
+	limit.httpOnly = httpOnly;
+	const gateway = { ...model, baseUrl: `https://${host}-gateway.invalid/v1` };
+	const fetch = captureFetch();
+	const { apiKey, sessionId, providerSessionState } = socket;
+	const options = stateful ? { apiKey, sessionId, providerSessionState, fetch } : { apiKey, fetch };
+	const turn = (context: Context, mode?: "main" | "handoff") => {
+		const fitted = mode ? limit.fit(gateway, context, {}, session.agent.tokenizer, mode) : context;
+		const source = mode === "handoff" ? undefined : context.messages;
+		return streamBoundedRequest(session, limit, gateway, source, fitted, options, send).result();
+	};
+	return { session, limit, gateway, fetch, turn };
+}
+
+function singleBoundedBody(fetch: CapturingFetch) {
+	expect(fetch.requests).toHaveLength(1);
+	const body = JSON.stringify(fetch.requests[0]!.body);
+	expect(Buffer.byteLength(body)).toBeLessThanOrEqual(100_000);
+	return body;
 }
 
 describe("bounded conversation transport", () => {
@@ -150,10 +188,7 @@ describe("bounded conversation transport", () => {
 
 	test("reduces only an oversized append, keeps its socket, and reuses that exact prefix", async () => {
 		await using kit = new LeanSessionKit();
-		const settings = Settings.isolated();
-		settings.maxContext = 200_000;
-		const session = await kit.start({ settings });
-		const send = createSettingsAwareStreamFn(settings);
+		const { session, limit, send } = await boundedSession(kit);
 		const ws = installScriptedWebSocket(undefined, {
 			onConnect(connection) {
 				connection.handshakeHeaders = { "sec-websocket-extensions": "" };
@@ -162,7 +197,6 @@ describe("bounded conversation transport", () => {
 		using socket = wsSession("bounded-append");
 		const { apiKey, sessionId, providerSessionState, fetch } = socket;
 		const options = { apiKey, sessionId, providerSessionState, fetch };
-		const limit = new ContextLimit(settings.maxContext);
 		const turn = async (context: Context) => {
 			const fitted = limit.fit(model, context, {}, session.agent.tokenizer, "main");
 			const result = await streamBoundedRequest(
@@ -197,11 +231,7 @@ describe("bounded conversation transport", () => {
 		async outcome => {
 			const refused = outcome !== "accepted";
 			await using kit = new LeanSessionKit();
-			const settings = Settings.isolated();
-			settings.maxContext = 200_000;
-			const session = await kit.start({ settings });
-			const send = createSettingsAwareStreamFn(settings);
-			const limit = new ContextLimit(settings.maxContext);
+			const { session, limit, send } = await boundedSession(kit);
 			const fetch = captureFetch();
 			using socket = wsSession("refused-compressed-append");
 			const { apiKey, sessionId, providerSessionState } = socket;
@@ -246,14 +276,8 @@ describe("bounded conversation transport", () => {
 
 	test("summarizes the oversized tool result without clipping the earlier small result", async () => {
 		await using kit = new LeanSessionKit();
-		const settings = Settings.isolated();
-		settings.maxContext = 200_000;
-		const session = await kit.start({ settings });
-		const limit = new ContextLimit(settings.maxContext);
-		const send = createSettingsAwareStreamFn(settings);
 		using socket = wsSession("two-results");
-		const { apiKey, sessionId, providerSessionState } = socket;
-		const fetch = captureFetch();
+		const { turn, fetch } = await httpReplay(kit, socket, "tool-log", { stateful: true, httpOnly: false });
 		const small = "service status healthy ".repeat(15);
 		const findings = "The job failed because its certificate expired.";
 		const log = `${large}${findings}${large}`;
@@ -266,15 +290,7 @@ describe("bounded conversation transport", () => {
 		const summarize = vi
 			.spyOn(compressor, "compressMessages")
 			.mockImplementation(async (_session, messages) => (messages[0] === bigResult ? findings : undefined));
-		const result = await streamBoundedRequest(
-			session,
-			limit,
-			{ ...model, baseUrl: "https://tool-log-gateway.invalid/v1" },
-			context.messages,
-			context,
-			{ apiKey, sessionId, providerSessionState, fetch },
-			send,
-		).result();
+		const result = await turn(context);
 
 		expect(result.stopReason).toBe("stop");
 		expect(summarize).toHaveBeenCalledTimes(1);
@@ -287,12 +303,8 @@ describe("bounded conversation transport", () => {
 
 	test.each([413, 403])("a second HTTP %i size rejection does not cycle the compressor", async status => {
 		await using kit = new LeanSessionKit();
-		const settings = Settings.isolated();
-		settings.maxContext = 200_000;
-		const session = await kit.start({ settings });
-		const limit = new ContextLimit(settings.maxContext);
+		const { session, limit, send } = await boundedSession(kit);
 		limit.httpOnly = true;
-		const send = createSettingsAwareStreamFn(settings);
 		using socket = wsSession("repeat-refusal");
 		const { apiKey, sessionId, providerSessionState } = socket;
 		const fetch = captureFetch(() => Response.json({ error: { code: "request_body_too_large" } }, { status }));
@@ -318,15 +330,8 @@ describe("bounded conversation transport", () => {
 		"retains a short decision's question after a byte refusal (%s)",
 		async mode => {
 			await using kit = new LeanSessionKit();
-			const settings = Settings.isolated();
-			settings.maxContext = 100_000;
-			const session = await kit.start({ settings });
-			const limit = new ContextLimit(settings.maxContext);
-			const send = createSettingsAwareStreamFn(settings);
 			using socket = wsSession("decision-budget");
-			const { apiKey, sessionId, providerSessionState } = socket;
-			const fetch = captureFetch();
-			limit.httpOnly = true;
+			const { turn, fetch } = await httpReplay(kit, socket, "handoff", { maxContext: 100_000, stateful: true });
 			const goal = "Inventory public routes.";
 			const question = "Keep route A or B?";
 			const focus = "Summarize this for handoff, focusing on health routes.";
@@ -340,22 +345,10 @@ describe("bounded conversation transport", () => {
 					...(mode === "handoff" ? prompt(focus).messages : []),
 				],
 			};
-			const gateway = { ...model, baseUrl: "https://handoff-gateway.invalid/v1" };
-			const fitted = limit.fit(gateway, context, {}, session.agent.tokenizer, mode);
-			const result = await streamBoundedRequest(
-				session,
-				limit,
-				gateway,
-				mode === "main" ? context.messages : undefined,
-				fitted,
-				{ apiKey, sessionId, providerSessionState, fetch },
-				send,
-			).result();
+			const result = await turn(context, mode);
 
 			expect(result.stopReason).toBe("stop");
-			expect(fetch.requests).toHaveLength(1);
-			const body = JSON.stringify(fetch.requests[0]!.body);
-			expect(Buffer.byteLength(body)).toBeLessThanOrEqual(100_000);
+			const body = singleBoundedBody(fetch);
 			for (const text of [goal, question, "选 A"]) expect(body).toContain(text);
 			if (mode === "handoff") expect(body).toContain(focus);
 			expect(body).not.toContain(log);
@@ -363,52 +356,138 @@ describe("bounded conversation transport", () => {
 		},
 	);
 
-	test("keeps the full latest instruction when a prior reply alone makes HTTP replay too large", async () => {
+	test("keeps completed work and a past decision when clipping an old instruction suffices", async () => {
 		await using kit = new LeanSessionKit();
-		const settings = Settings.isolated();
-		settings.maxContext = 200_000;
-		const session = await kit.start({ settings });
-		const limit = new ContextLimit(settings.maxContext);
+		using socket = wsSession("past-decision");
+		const { turn, fetch, limit, gateway, session } = await httpReplay(kit, socket, "decision");
+		const context = prompt(`Prepare release. ${large}`);
+		context.messages.push(
+			toolCall("saved", "write", { path: "release.txt", content: "report" }),
+			toolResult("saved", "write", "Report committed"),
+			createAssistantMessage("A: private, B: public?"),
+			...prompt("选 A").messages,
+			createAssistantMessage("Understood."),
+			...prompt("Continue.").messages,
+		);
+		const result = await turn(context);
+		expect(result.stopReason).toBe("stop");
+		limit.accept();
+		const next = limit.fit(gateway, context, {}, session.agent.tokenizer, "main");
+		for (const body of [JSON.stringify(fetch.requests[0]!.body), JSON.stringify(next.messages)]) {
+			for (const marker of ["release.txt", "Report committed", "A: private, B: public?", "选 A", "Continue."])
+				expect(body).toContain(marker);
+			expect(body).not.toContain(large);
+		}
+	});
+
+	test.each([false, true])(
+		"fits repeated short exchanges and keeps recent progress (summary: %s)",
+		async summarize => {
+			await using kit = new LeanSessionKit();
+			using socket = wsSession("many-short");
+			const { turn, fetch } = await httpReplay(kit, socket, "short");
+			const context = prompt("Prepare the reports.");
+			for (let i = 0; i < 180; i++) {
+				context.messages.push(
+					toolCall(`write_${i}`, "write", { path: `${i}.txt`, content: " data".repeat(120) }),
+					toolResult(`write_${i}`, "write", `Committed report ${i}`),
+				);
+			}
+			if (summarize) vi.spyOn(compressor, "compressMessages").mockResolvedValue("Reports through 178 saved.");
+			const result = await turn(context);
+			expect(result.stopReason).toBe("stop");
+			const body = singleBoundedBody(fetch);
+			expect(body).toContain("Prepare the reports.");
+			expect(body).toContain("Committed report 179");
+			expect(body).toContain(summarize ? "Reports through 178 saved." : "Committed report 0");
+		},
+	);
+
+	test.each([520, 2400])("never replays a bare task after %i parallel writes without a compressor", async count => {
+		await using kit = new LeanSessionKit();
+		using socket = wsSession("parallel-writes");
+		const { turn, fetch, limit, session } = await httpReplay(kit, socket, "parallel", { maxContext: 400_000 });
+		const context = prompt("Write all reports, then send a status update.");
+		const batch = toolCall("write_0", "write", { path: "0.txt" });
+		context.messages.push(batch);
+		for (let i = 1; i < count; i++)
+			batch.content.push(...toolCall(`write_${i}`, "write", { path: `${i}.txt` }).content);
+		for (let i = count - 1; i >= 0; i--)
+			context.messages.push(toolResult(`write_${i}`, "write", i === 1 ? "Denied" : "Saved", { isError: i === 1 }));
+		limit.failures = 8;
+		const retry = JSON.stringify(limit.fit(model, context, {}, session.agent.tokenizer, "main").messages);
+		for (const marker of ["Write all reports", "0.txt", `${count - 1}.txt`, "Denied", "Saved"])
+			expect(retry).toContain(marker);
+		const result = await turn(context);
+		if (count === 2400) {
+			expect(result.stopReason).toBe("error");
+			expect(fetch.requests).toHaveLength(0);
+			return;
+		}
+		expect(result.stopReason).toBe("stop");
+		const body = JSON.stringify(fetch.requests[0]!.body);
+		expect(Buffer.byteLength(body)).toBeLessThanOrEqual(100_000);
+		expect(body).toContain("Write all reports");
+		expect(body).toContain("0.txt");
+		expect(body).toContain("519.txt");
+		expect(body).toContain("Denied");
+		expect(body).toContain("Saved");
+	});
+
+	test("reports the cost stop when compression spends the remaining budget", async () => {
+		await using kit = new LeanSessionKit();
+		const settings = Settings.isolated({ "session.maxCost": 1 });
+		const { session, limit, send } = await boundedSession(kit, 200_000, settings);
 		limit.httpOnly = true;
-		using socket = wsSession("full-instruction");
-		const { apiKey, sessionId, providerSessionState } = socket;
+		using socket = wsSession("cost-after-compression");
 		const fetch = captureFetch();
+		const context = prompt(large);
+		vi.spyOn(compressor, "compressMessages").mockImplementation(async () => {
+			session.costGate.record(2);
+			return "Summarized.";
+		});
+		const stream = streamBoundedRequest(
+			session,
+			limit,
+			{ ...model, baseUrl: "https://cost-gateway.invalid/v1" },
+			context.messages,
+			context,
+			{ apiKey: socket.apiKey, fetch },
+			guardStreamFn(send, () => session.costGate),
+		);
+		await expect(stream.result()).rejects.toBeInstanceOf(CostCapError);
+		expect(session.costCapRefusal?.spent).toBe(2);
+		expect(fetch.requests).toHaveLength(0);
+	});
+
+	test.each([false, true])("keeps the latest instruction over 140 short replies (large reply: %s)", async extra => {
+		await using kit = new LeanSessionKit();
+		using socket = wsSession("full-instruction");
+		const { turn, fetch } = await httpReplay(kit, socket, "instruction", { stateful: true });
 		const latest = `${"new requirements ".repeat(65)}Do not change production.${" example ".repeat(120)}`;
 		const old = createAssistantMessage(large);
 		old.content.unshift({ type: "thinking", thinking: "Earlier analysis" });
 		const context = prompt("Review the deployment.");
-		context.messages.push(old, ...prompt(latest).messages);
-		const result = await streamBoundedRequest(
-			session,
-			limit,
-			{ ...model, baseUrl: "https://instruction-gateway.invalid/v1" },
-			context.messages,
-			context,
-			{ apiKey, sessionId, providerSessionState, fetch },
-			createSettingsAwareStreamFn(settings),
-		).result();
+		context.messages.push(
+			...(extra ? [old] : []),
+			...Array.from({ length: 140 }, () => createAssistantMessage(" old".repeat(200))),
+			...prompt(latest).messages,
+		);
+		const result = await turn(context);
 		expect(result.stopReason).toBe("stop");
-		expect(fetch.requests).toHaveLength(1);
-		const body = JSON.stringify(fetch.requests[0]!.body);
-		expect(Buffer.byteLength(body)).toBeLessThanOrEqual(100_000);
+		const body = singleBoundedBody(fetch);
 		expect(body).toContain(latest);
 		expect(body).toContain("Review the deployment.");
 		expect(body).not.toContain(large);
-		expect(old.content[1]).toEqual({ type: "text", text: large });
+		if (extra) expect(old.content[1]).toEqual({ type: "text", text: large });
 	});
 
 	test.each([false, true])(
 		"retains completed writes without resending large inputs (summary: %s)",
 		async summarize => {
 			await using kit = new LeanSessionKit();
-			const settings = Settings.isolated();
-			settings.maxContext = 200_000;
-			const session = await kit.start({ settings });
-			const limit = new ContextLimit(settings.maxContext);
-			limit.httpOnly = true;
 			using socket = wsSession("completed-writes");
-			const { apiKey, sessionId, providerSessionState } = socket;
-			const fetch = captureFetch();
+			const { turn, fetch, limit, gateway, session } = await httpReplay(kit, socket, "write", { stateful: true });
 			const context = prompt("Write both files, then report their status.");
 			const first = toolCall("call_a", "write", { path: "a.txt", content: large });
 			const second = toolCall("call_b", "write", { path: "b.txt", content: large });
@@ -420,20 +499,9 @@ describe("bounded conversation transport", () => {
 			const original = structuredClone(context.messages);
 			const digest = "Saved the release checklist.";
 			if (summarize) vi.spyOn(compressor, "compressMessages").mockResolvedValue(digest);
-			const gateway = { ...model, baseUrl: "https://write-gateway.invalid/v1" };
-			const result = await streamBoundedRequest(
-				session,
-				limit,
-				gateway,
-				context.messages,
-				context,
-				{ apiKey, sessionId, providerSessionState, fetch },
-				createSettingsAwareStreamFn(settings),
-			).result();
+			const result = await turn(context);
 			expect(result.stopReason).toBe("stop");
-			expect(fetch.requests).toHaveLength(1);
-			const body = JSON.stringify(fetch.requests[0]!.body);
-			expect(Buffer.byteLength(body)).toBeLessThanOrEqual(100_000);
+			const body = singleBoundedBody(fetch);
 			expect(body).not.toContain(large);
 			expect(body.includes(digest)).toBe(summarize);
 			for (const id of ["call_a", "call_b"]) {
@@ -463,17 +531,13 @@ describe("bounded conversation transport", () => {
 
 	test("oversized full stays on HTTP after a branch rewrite; compaction reallows WebSocket", async () => {
 		await using kit = new LeanSessionKit();
-		const settings = Settings.isolated();
-		settings.maxContext = 200_000;
-		const session = await kit.start({ settings });
-		const send = createSettingsAwareStreamFn(settings);
+		const { session, limit, send } = await boundedSession(kit);
 		const ws = installScriptedWebSocket();
 		const fetch = captureFetch();
 		using socket = wsSession("bounded-full");
 		const { apiKey, sessionId, providerSessionState } = socket;
 		const beforePromptDispatch = vi.fn();
 		const options = { apiKey, sessionId, providerSessionState, fetch, beforePromptDispatch };
-		const limit = new ContextLimit(settings.maxContext);
 		const turn = (context: Context) =>
 			streamBoundedRequest(session, limit, model, context.messages, context, options, send).result();
 		expect((await turn(prompt(large))).stopReason).toBe("stop");

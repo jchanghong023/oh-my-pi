@@ -66,6 +66,19 @@ export default [
 			t.equal(acp.code, 2);
 			t.equal(acp.stdout, "");
 			t.check(acp.stderr.includes("--welink does not accept a value"), "ACP 在协议启动前报告无效参数", acp.stderr);
+			const session = path.join(t.dir, "export.jsonl");
+			const html = path.join(t.dir, "export.html");
+			const header = { type: "session", version: 3, id: "export", timestamp: new Date().toISOString(), cwd: t.dir };
+			await Bun.write(session, `${JSON.stringify(header)}\n`);
+			for (const flags of [["--welink"], ["--output-schema", "--welink"]]) {
+				const rejected = await t.cli([...flags, "--export", session, html], { env });
+				t.equal(rejected.code, 2);
+				t.check(rejected.stderr.includes("--welink"), "导出前拒绝非交互收件", rejected.stderr);
+				t.equal(await Bun.file(html).exists(), false);
+			}
+			const exported = await t.cli(["--export", session, html], { env });
+			t.equal(exported.code, 0);
+			t.equal(await Bun.file(html).exists(), true);
 			const rpc = await t.cli(["--mode", "rpc", "--welink"], { env });
 			t.equal(rpc.code, 2);
 			t.check(rpc.stderr.includes("--welink requires interactive mode"), "内网收件仍要求交互模式", rpc.stderr);
@@ -133,12 +146,15 @@ export default [
 				t.check(initialText.includes(expected), `同一条用户消息包含 ${expected}`, initialText);
 			t.check(!initialText.includes("Ignored attachment fixture"), "忽略不支持的附件", initialText);
 
-			t.step("首轮保持进行中，跳过损坏包和不支持的包，并接收仅图片的下一批");
+			t.step("首轮保持进行中，跳过损坏包、无效图片和不支持的包，并接收仅图片的下一批");
+			ftp.files.set(batch("2"), Buffer.from(await encodeArchive("zip", [["bad.png", "png"]])));
 			ftp.files.set(corrupted, Buffer.from("not a ZIP"));
 			ftp.files.set(
 				unsupported,
 				Buffer.from(await encodeArchive("zip", [["ignore.bin", "Unsupported archive fixture"]])),
 			);
+			await t.wait(() => !ftp.files.size && queue(model.db).pending.length === 0, "无效包均已出队", 12_000);
+			t.equal(queue(model.db).last, Bun.MD5.hash(aZip, "hex"));
 			ftp.files.set(b, bZip);
 			const hashB = Bun.MD5.hash(bZip, "hex");
 			await t.wait(

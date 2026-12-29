@@ -51,6 +51,15 @@ export default [
 			t.equal(await configValue(t, "work", key), true);
 		}
 	}),
+	test("顾问默认冷却三步，显式十步和关闭冷却均可保留", async (t: Context) => {
+		const key = "advisor.immuneTurns";
+		t.equal(await configValue(t, "work", key), 3);
+		for (const value of [10, 0]) {
+			const write = await t.cli(["--profile", "work", "config", "set", key, String(value)]);
+			t.check(write.code === 0, "保存顾问冷却步数", write);
+			t.equal(await configValue(t, "work", key), value);
+		}
+	}),
 	test("启动显式选 work 只读取其配置覆盖，不继承 personal 覆盖", async t => {
 		const root = path.join(t.dir, "selection-config");
 		await Promise.all([

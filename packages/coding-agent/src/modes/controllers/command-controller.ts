@@ -76,7 +76,6 @@ import {
 import type { NewSessionOptions } from "../../session/session-entries";
 import {
 	createSessionWorktree,
-	defaultSessionWorktreeBranch,
 	formatSessionWorktreeSummary,
 	runSessionWorktreeHook,
 	sessionWorktreeForEntry,
@@ -1944,11 +1943,14 @@ export class CommandController {
 	async handleWorktreeCommand(branch: string | undefined): Promise<SessionWorktreeResult | undefined> {
 		let selected: SessionWorktreeResult | undefined;
 		await this.#withSessionMove(async () => {
-			const branchName = branch?.trim() || defaultSessionWorktreeBranch();
+			const branchName = branch?.trim() || undefined;
 			const cwd = this.ctx.sessionManager.getCwd();
 			const shown = this.ctx.working === undefined;
 			if (shown) {
-				this.ctx.showWorking("maintenance", { label: `Opening worktree on ${branchName}…`, startedAt: Date.now() });
+				this.ctx.showWorking("maintenance", {
+					label: branchName ? `Opening worktree on ${branchName}…` : "Creating a new worktree…",
+					startedAt: Date.now(),
+				});
 			}
 			let worktree: SessionWorktreeResult;
 			try {

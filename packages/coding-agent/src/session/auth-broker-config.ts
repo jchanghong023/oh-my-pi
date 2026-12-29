@@ -40,6 +40,7 @@ import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import { setUnpausedProviders } from "@oh-my-pi/pi-ai/oauth";
 import { providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
 import { getAgentDbPath, getAgentDir, isInteractiveHost, logger } from "@oh-my-pi/pi-utils";
+import { startupErrorSummary } from "@oh-my-pi/pi-utils/postmortem";
 import type { ModelRegistry } from "../config/model-registry";
 import { combine, effectsSettings, type ScopeLike } from "../config/registry";
 import { resolveConfigValue } from "../config/resolve-config-value";
@@ -417,7 +418,7 @@ function authBrokerWaitNotice(): (retry: AuthBrokerStartupRetry) => void {
 		if (shown) return;
 		shown = true;
 		process.stderr.write(
-			`Waiting for auth broker at ${url} (${error.message}); retrying for up to ${budgetMs / 1000}s...\n`,
+			`Waiting for auth broker at ${startupErrorSummary(url)} (${startupErrorSummary(error.message)}); retrying for up to ${budgetMs / 1000}s...\n`,
 		);
 	};
 }
@@ -444,7 +445,7 @@ export async function describeAuthBrokerStartupError(error: unknown): Promise<st
 	const target = error instanceof AuthBrokerStartupError ? ` at ${error.url}` : "";
 	return (
 		`Auth broker${target} is unreachable (${error.message}). ` +
-		"omp is configured to use this broker for credentials and will not fall back to local credentials automatically.\n" +
+		"omp is configured to use this broker for credentials and will not fall back to local credentials automatically. " +
 		"Start the broker with `omp auth-broker serve`, or disable it with " +
 		"`omp config reset auth.broker.url` and `omp config reset auth.broker.token` " +
 		"(or unset OMP_AUTH_BROKER_URL / OMP_AUTH_BROKER_TOKEN)."

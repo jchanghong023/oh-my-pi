@@ -122,6 +122,8 @@ export interface SessionHeader {
 	continuationOf?: string;
 	/** Prior absolute JSONL locations recorded by successful session moves. */
 	previousSessionFiles?: string[];
+	/** Fingerprint of the corresponding primary checkout folder, or null for an unrelated lookalike. */
+	worktreeOwner?: string | null;
 	/** Local-only provider prompt-cache identity inherited by exact-route full forks; omitted from shares and HTML. */
 	providerPromptCacheKey?: string;
 	/** Local-only Task candidate, gated by the actual request model's cache policy; omitted from shares and HTML. */

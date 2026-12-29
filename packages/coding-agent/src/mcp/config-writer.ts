@@ -279,9 +279,10 @@ export interface SetMcpServerEnabledOptions {
 	 * Absolute path to the loaded row's source mcp.json. Provide ONLY for
 	 * formats this codebase owns (native `.omp/mcp.json` and `mcp-json`
 	 * `mcp.json`/`.mcp.json`). Tool-owned configs (opencode.json, claude.json,
-	 * settings.json …) MUST be omitted; we never mutate another tool's file.
+	 * settings.json …) MUST NOT be passed. Use null for a known read-only
+	 * source, undefined to search the standard files when the source is unknown.
 	 */
-	sourcePath?: string;
+	sourcePath?: string | null;
 	name: string;
 	enabled: boolean;
 }
@@ -292,9 +293,8 @@ export interface SetMcpServerEnabledOptions {
  * Resolution order, mirroring `/mcp enable` / `/mcp disable` plus the dashboard
  * fix for non-writable source configs:
  *
- * - Server found in `sourcePath` (writable) → write `enabled` on that entry.
- * - Else server in project mcp.json → write `enabled` there.
- * - Else server in user mcp.json → write `enabled` there.
+ * - Known source → only write `enabled` on that entry if writable.
+ * - Unknown source → search project mcp.json, then user mcp.json.
  * - Else (server defined in a tool-owned source like opencode.json, OR a
  *   purely discovered server):
  *   - Disable → add to the user-level `disabledServers` denylist.
@@ -310,10 +310,11 @@ export interface SetMcpServerEnabledOptions {
  */
 export async function setMcpServerEnabled(options: SetMcpServerEnabledOptions): Promise<void> {
 	const { userPath, projectPath, sourcePath, name, enabled } = options;
-	const candidatePaths = [...new Set([sourcePath, projectPath, userPath].filter(path => path !== undefined))];
+	const candidatePaths = sourcePath === undefined ? [projectPath, userPath] : [sourcePath];
 	let updatedInConfig = false;
 
 	for (const filePath of candidatePaths) {
+		if (!filePath) continue;
 		const config = await readMCPConfigFile(filePath);
 		const server = config.mcpServers?.[name];
 		if (server === undefined) continue;

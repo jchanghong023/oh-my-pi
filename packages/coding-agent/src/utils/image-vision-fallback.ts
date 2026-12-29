@@ -48,7 +48,7 @@ import { type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls";
 import { cfgImagesBlockImages } from "../modes/settings";
 import type { CostGateApi } from "../session/cost-gate";
 import { journalCompletion, type ModelUsageLedger } from "../session/model-usage-journal";
-import { completeBoundedImageRequest } from "../session/provider-image-budget";
+import { completeBoundedMediaRequest } from "../session/provider-image-budget";
 import { cfgImagesDescribeForTextModels } from "../session/settings";
 import describeUserPrompt from "../prompts/tools/image-attachment-describe.md" with { type: "text" };
 import describeSystemPrompt from "../prompts/tools/image-attachment-describe-system.md" with { type: "text" };
@@ -216,7 +216,7 @@ async function describeImage(
 				{ telemetry, oneshotKind: ONESHOT_KIND, completeImpl: deps.completeImpl },
 			);
 		const response = await (deps.settings.maxContext
-			? completeBoundedImageRequest(visionModel, context, deps.settings.maxContext, send)
+			? completeBoundedMediaRequest(visionModel, context, deps.settings.maxContext, "image", send)
 			: send(context));
 		deps.costGate?.record(response.usage.cost.total);
 		journal?.(response);

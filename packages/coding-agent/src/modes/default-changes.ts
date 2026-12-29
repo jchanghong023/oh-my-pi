@@ -122,7 +122,12 @@ export const DEFAULT_CHANGES: readonly DefaultChange[] = [
 	changed(cfgStatusLineCompactThinkingLevel, true, existingForkDefault),
 	changed(cfgDisplayToolActivity, "detailed", existingForkDefault),
 	changed(cfgStartupSetupWizard, true, existingForkDefault),
-	changed(cfgAdvisorImmuneTurns, 3, existingForkDefault),
+	changed(cfgAdvisorImmuneTurns, 10, {
+		about: "How soon another advisor concern can interrupt your task.",
+		before: "For 10 steps after an interruption, further concerns appeared as notes.",
+		now: "Concerns can interrupt again after 3 steps. Blockers still interrupt at any time.",
+		why: "You can act on new concerns sooner, at the cost of more frequent interruptions.",
+	}),
 	changed(cfgCompactionThresholdPercent, -1, existingForkDefault),
 	changed(cfgMnemopiEmbeddingVariant, "en", existingForkDefault),
 	changed(cfgLspEnabled, true, existingForkDefault),

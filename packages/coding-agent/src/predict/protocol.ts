@@ -33,20 +33,24 @@ export interface TextPredictOpenParams {
 	agentDir: string;
 	/** `history.db` whose prompts the learning engines ingest. */
 	historyDbPath: string;
-	/** SmolLM weights directory. */
+	/** Older daemons require this string on open, even for ngram. */
 	modelDir: string;
 	/** Persisted learned state per engine. */
 	stateDirs: Record<TextPredictMethod, string>;
 }
 
+/** Preferred cache and, when configured, the persistent fallback. */
+export type SmolLmModelDirs = readonly [string] | readonly [string, string];
+
 /** `call` methods and their params/results. */
 export interface TextPredictCalls {
 	complete: {
-		params: { method: TextPredictMethod; before: string; prefix: string };
+		/** A shared unit can outlive its opener; use the caller's SmolLM caches. */
+		params: { method: TextPredictMethod; before: string; prefix: string; modelDirs?: SmolLmModelDirs };
 		result: PredictedWord | null;
 	};
 	feedback: {
-		params: { method: TextPredictMethod; before: string; prefix: string; suggestion: string; accepted: boolean };
+		params: TextPredictCalls["complete"]["params"] & { suggestion: string; accepted: boolean };
 		result: null;
 	};
 	/** Ingest history rows newer than each open engine's cursor. */

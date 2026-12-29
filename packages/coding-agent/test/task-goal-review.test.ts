@@ -6,6 +6,7 @@ import * as agentCore from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Context } from "@oh-my-pi/pi-ai";
 import { transformMessages, withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import * as companyProvider from "../src/config/company-provider";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import type { AuthStorage } from "../src/session/auth-storage";
@@ -101,6 +102,9 @@ describe("reviewTaskGoal", () => {
 	it.each([
 		["authorization", '{"kind":"authorization"}', { kind: "authorization" }],
 		["pending", '{"kind":"pending"}', undefined],
+		["duplicate decision", '{"kind":"pending","kind":"pass"}', undefined],
+		["escaped decision in prose", 'Result: {"kind":"pending","k\\u0069nd" : "authorization"}', undefined],
+		["conflicting continuation", '{"kind":"continue","message":"one","message":"two"}', undefined],
 		[
 			"a fenced continuation with a trimmed message",
 			'```json\n{"kind":"continue","message":"  Add the missing tests.  "}\n```',
@@ -161,8 +165,20 @@ describe("reviewTaskGoal", () => {
 		expect(complete).toHaveBeenCalledTimes(1);
 	});
 
+	it("does not send a company review to the fallback when the Claude snapshot failed", async () => {
+		spyOn(companyProvider, "getCompanyConfigError").mockReturnValue("Invalid Claude settings");
+		configure({
+			modelRoles: { smol: "company/Qwen3.8-27B" },
+			retry: { fallbackChains: { smol: ["anthropic/claude-haiku-4-5"] } },
+		});
+		const complete = capture(createAssistantMessage('{"kind":"pass"}'));
+		expect(await review(FINAL_REPLY)).toBeUndefined();
+		expect(complete).not.toHaveBeenCalled();
+	});
+
 	it.each([
 		"missing from the registry",
+		"removed from the catalog",
 		"unavailable for dispatch",
 		"incompatible",
 		"incompatible on a custom local-inference provider",
@@ -180,8 +196,11 @@ describe("reviewTaskGoal", () => {
 			retry: { fallbackChains: { smol: [`${remote.provider}/${remote.id}`] } },
 		});
 		spyOn(modelRegistry, "getAvailable").mockReturnValue(
-			reason === "missing from the registry" ? [remote] : [reviewer, remote],
+			reason === "missing from the registry" || reason === "removed from the catalog"
+				? [remote]
+				: [reviewer, remote],
 		);
+		if (reason === "removed from the catalog") spyOn(modelRegistry, "getAll").mockReturnValue([remote]);
 		const keys = spyOn(modelRegistry, "getApiKey").mockImplementation(async model =>
 			reason === "unavailable for dispatch" && model.provider === reviewer.provider ? undefined : "test-key",
 		);
@@ -191,6 +210,23 @@ describe("reviewTaskGoal", () => {
 		expect(keys.mock.calls.map(([model]) => model.provider)).toEqual(
 			reason === "unavailable for dispatch" ? [reviewer.provider] : [],
 		);
+		expect(complete).not.toHaveBeenCalled();
+	});
+
+	it("rejects an online custom model whose literal id matches the missing local selector", async () => {
+		const remote = {
+			...getBundledModel("anthropic", "claude-haiku-4-5")!,
+			provider: "custom-online",
+			id: "local/removed-reviewer",
+		};
+		configure({ modelRoles: { smol: remote.id } });
+		spyOn(modelRegistry, "getAvailable").mockReturnValue([remote]);
+		spyOn(modelRegistry, "getAll").mockReturnValue([remote]);
+		const keys = spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		const complete = capture(createAssistantMessage('{"kind":"pass"}'));
+
+		expect(await review(FINAL_REPLY)).toBeUndefined();
+		expect(keys).not.toHaveBeenCalled();
 		expect(complete).not.toHaveBeenCalled();
 	});
 

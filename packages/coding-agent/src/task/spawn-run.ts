@@ -13,6 +13,7 @@
  * decides whether the run may reach its executor at all.
  */
 import type { AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import type { AsyncJobRunContext } from "../async/job-manager";
 import type { TaskToolDetails } from "./task-details";
 import { TextTap } from "../job-widgets/text-tap";
 import { TOOLS_SOURCE_ID } from "../job-widgets/types";
@@ -27,6 +28,7 @@ export interface SpawnLaunchTiming {
 /** Permit source bounding concurrent subagents; the task tool's session semaphore. */
 export interface SpawnPermit {
 	acquire(signal: AbortSignal): Promise<void>;
+	admit(signal: AbortSignal, markRunning: AsyncJobRunContext["markRunning"]): void | Promise<void>;
 	release(): void;
 }
 
@@ -55,6 +57,7 @@ export interface SpawnRunOwner {
 
 export class SpawnRun {
 	readonly #controller = new AbortController();
+	readonly #permit: SpawnPermit;
 	#onUpdate: AgentToolUpdateCallback<TaskToolDetails> | undefined;
 	#lastUpdate: AgentToolResult<TaskToolDetails> | undefined;
 	#onArtifactsRetained: ((cleanup: () => Promise<void>) => void) | undefined;
@@ -92,6 +95,7 @@ export class SpawnRun {
 		retire?: () => Promise<void>,
 	) {
 		this.#retire = retire;
+		this.#permit = permit;
 		const invokedAt = Date.now();
 		this.started = permit.acquire(this.#controller.signal).then(() => ({ invokedAt, acquiredAt: Date.now() }));
 		if (this.identity.detached) {
@@ -173,10 +177,10 @@ export class SpawnRun {
 	 * rejected it, so the caller observes the abort instead of reporting a
 	 * start that never happens.
 	 */
-	async admit(confirm: () => void | Promise<void>, jobSettled: Promise<void> | undefined): Promise<void> {
+	async admit(confirm: AsyncJobRunContext["markRunning"], jobSettled: Promise<void> | undefined): Promise<void> {
 		if (!this.#admissionSettled) {
 			try {
-				await confirm();
+				await this.#permit.admit(this.#controller.signal, confirm);
 			} catch (error) {
 				this.#closeAdmissionGate();
 				this.#admission.reject(error);

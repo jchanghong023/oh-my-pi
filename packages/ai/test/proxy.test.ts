@@ -455,6 +455,16 @@ describe("installGlobalProxyFetch", () => {
 		expect(calls[0].proxy).toBeUndefined();
 	});
 
+	it("keeps local aliases direct without bypassing the system proxy for public mapped addresses", async () => {
+		__setWindowsSystemProxyReader(() => ({ http: PROXY }));
+		installGlobalProxyFetch();
+		await fetch("http://localhost.:11434/");
+		await fetch("http://[::ffff:127.0.0.1]:11434/");
+		await fetch("http://[::ffff:a9fe:a9fe]/");
+		await fetch("http://[::ffff:8.8.8.8]/");
+		expect(calls.map(call => call.proxy)).toEqual([undefined, undefined, undefined, PROXY]);
+	});
+
 	it("fork regression: company domains bypass only the system proxy, alongside WinInet bypass rules", async () => {
 		__setWindowsSystemProxyReader(() =>
 			parseInternetSettingsProxy(`

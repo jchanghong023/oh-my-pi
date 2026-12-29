@@ -1,6 +1,6 @@
 /**
  * A configured-but-unreachable auth broker stays fatal (it replaces the local credential store), but startup must
- * surface recovery guidance and a clean `process.exit(1)`, not a raw uncaught `AuthBrokerError`.
+ * pass recovery guidance and the original exception to the CLI fatal handler.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { AuthBrokerError, MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
@@ -9,13 +9,6 @@ import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/o
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { describeAuthBrokerStartupError } from "@oh-my-pi/pi-coding-agent/session/auth-broker-config";
 import { setInteractiveHost } from "@oh-my-pi/pi-utils";
-
-class ProcessExitSignal extends Error {
-	constructor(readonly code: number) {
-		super(`process.exit(${code})`);
-		this.name = "ProcessExitSignal";
-	}
-}
 
 // `runRootCommand` registers the CLI's extension roots (`--no-extensions` → explicit-only) process-wide.
 afterEach(() => clearOmpExtensionCliRoots());
@@ -38,7 +31,7 @@ describe("describeAuthBrokerStartupError", () => {
 });
 
 describe("runRootCommand — unreachable auth broker at startup", () => {
-	it("exits 1 with an actionable message instead of an uncaught AuthBrokerError", async () => {
+	it("propagates recovery guidance and the original cause without printing before terminal cleanup", async () => {
 		const previous = setInteractiveHost(false);
 		const parsed = parseArgs([]);
 		parsed.noExtensions = true;
@@ -46,12 +39,8 @@ describe("runRootCommand — unreachable auth broker at startup", () => {
 		const originalIsTTY = process.stdin.isTTY;
 		Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
 
-		const exitCodes: number[] = [];
+		const failure = new AuthBrokerError("Auth broker request failed after 2 attempt(s)");
 		let stderr = "";
-		vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
-			exitCodes.push(code ?? 0);
-			throw new ProcessExitSignal(code ?? 0);
-		}) as typeof process.exit);
 		vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown) => {
 			stderr += String(chunk);
 			return true;
@@ -61,7 +50,7 @@ describe("runRootCommand — unreachable auth broker at startup", () => {
 		try {
 			await runRootCommand(parsed, [], {
 				discoverAuthStorage: async () => {
-					throw new AuthBrokerError("Auth broker request failed after 2 attempt(s)");
+					throw failure;
 				},
 			});
 		} catch (err) {
@@ -72,9 +61,8 @@ describe("runRootCommand — unreachable auth broker at startup", () => {
 			setInteractiveHost(previous);
 		}
 
-		expect(thrown).toBeInstanceOf(ProcessExitSignal);
-		expect(exitCodes).toEqual([1]);
-		expect(stderr).toContain("Auth broker request failed after 2 attempt(s)");
-		expect(stderr).toContain("omp auth-broker serve");
+		expect((thrown as Error).cause).toBe(failure);
+		expect((thrown as Error).message).toContain("omp auth-broker serve");
+		expect(stderr).not.toContain(failure.message);
 	}, 15_000);
 });

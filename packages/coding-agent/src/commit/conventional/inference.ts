@@ -58,8 +58,8 @@ export class OmpCommitInference implements CommitInference {
 
 	constructor(options: {
 		primary: ResolvedCommitModel;
-		smol: ResolvedCommitModel;
-		forcePrimaryForEveryRole?: boolean;
+		message: ResolvedCommitModel;
+		map: ResolvedCommitModel;
 		config: ConventionalGenerationConfig;
 		cache: CommitInferenceCache | null;
 		/** Closed on dispose; broker-backed storage runs a background sync loop that pins the event loop. */
@@ -69,12 +69,11 @@ export class OmpCommitInference implements CommitInference {
 		/** Session that asked for the commit; each billed request is journaled there as `commit:<operation>`. */
 		usageLedger?: Partial<ModelUsageLedger>;
 	}) {
-		const secondary = options.forcePrimaryForEveryRole ? options.primary : options.smol;
 		this.#targets = {
 			analysis: options.primary,
-			summary: secondary,
-			map: secondary,
-			fast: secondary,
+			summary: options.message,
+			map: options.map,
+			fast: options.message,
 		};
 		this.#config = options.config;
 		this.#cache = options.cache;

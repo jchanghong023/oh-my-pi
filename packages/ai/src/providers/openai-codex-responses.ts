@@ -2160,7 +2160,12 @@ async function openCodexWebSocketTransport(
 		const notification = websocketConnection.notifyHandshake(options?.onResponse, model);
 		if (notification) await notification;
 		const eventStream = websocketConnection.streamRequest(
-			{ send: frame ?? withCodexRoutingFieldsFirst(websocketRequest), serialized, diagnostics },
+			{
+				send: frame ?? withCodexRoutingFieldsFirst(websocketRequest),
+				serialized,
+				diagnostics,
+				beforePromptDispatch: options?.beforePromptDispatch,
+			},
 			timeouts,
 			requestSetup.requestSignal,
 			onSseEvent,
@@ -4174,6 +4179,7 @@ type CodexWebSocketExchange =
 	| {
 			send: Record<string, unknown>;
 			serialized?: SerializedResponsesRequest;
+			beforePromptDispatch?: () => void;
 			diagnostics?: OpenAICodexTurnRequestDiagnostics;
 	  }
 	/** Read the successor the server creates from accepted steering; nothing is sent. */

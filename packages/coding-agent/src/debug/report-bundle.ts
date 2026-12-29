@@ -416,12 +416,15 @@ async function scanLogFile(
 
 function parseLogLine(line: string, legacy: boolean, file: string, offset: number): TimedLogLine | undefined {
 	try {
-		const record = JSON.parse(line) as { timestamp?: unknown; sessionId?: unknown } | null;
+		const record = JSON.parse(line) as { timestamp?: unknown; sessionId?: unknown; acpSessionId?: unknown } | null;
 		if (typeof record?.timestamp !== "string") return;
 		const time = Date.parse(record.timestamp);
 		if (!Number.isFinite(time)) return;
 		if (legacy) line = JSON.stringify(record, logger.redactRuntimeLogValue);
-		return { line, bytes: Buffer.byteLength(line) + 1, time, file, offset, sessionId: record.sessionId };
+		// A protocol handle alone does not identify the persistent transcript.
+		// Reserve undefined for genuinely untagged, profile-wide records.
+		const sessionId = "sessionId" in record ? record.sessionId : "acpSessionId" in record ? null : undefined;
+		return { line, bytes: Buffer.byteLength(line) + 1, time, file, offset, sessionId };
 	} catch {
 		// A failed write can leave a malformed JSONL record.
 	}
@@ -439,7 +442,11 @@ function logText(records: TimedLogLine[], warning?: string): string {
 
 /** Profile-wide records are shared; tagged records must belong to the viewed session or its subagents. */
 function includesLogRecord(record: TimedLogLine, sessionIds: ReadonlySet<string> | undefined): boolean {
-	return !sessionIds || typeof record.sessionId !== "string" || sessionIds.has(record.sessionId);
+	return (
+		!sessionIds ||
+		record.sessionId === undefined ||
+		(typeof record.sessionId === "string" && sessionIds.has(record.sessionId))
+	);
 }
 
 async function collectSameDayLogs(

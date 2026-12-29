@@ -247,20 +247,34 @@ describe("getOrCreateSnapshot", () => {
 		});
 	});
 
-	it.skipIf(posixBash)("still captures a plain Bash snapshot when Modules storage is unavailable", async () => {
+	it.skipIf(posixBash)("replays Bash and Modules together when the agent cache is unavailable", async () => {
 		const blocked = path.join(testRoot, "blocked");
 		await fs.writeFile(blocked, "unavailable cache");
 		using cache = spyOn(dirs, "getAgentCacheSubdir").mockReturnValue(path.join(blocked, "shell-snapshots"));
 		const shell = path.join(testRoot, "bash-omp");
 		await fs.symlink(REAL_BASH, shell);
-		await fs.writeFile(path.join(testRoot, ".bashrc"), "omp_user_fn () { printf 'from-bashrc\\n'; }\n");
+		await fs.writeFile(
+			path.join(testRoot, ".bashrc"),
+			`echo startup >> "$HOME/log"\nomp_user_fn () { echo from-bashrc; }\n`,
+		);
 		const initFile = path.join(testRoot, "modules.sh");
-		await fs.writeFile(initFile, "module () { :; }\n");
-		expect(await getOrCreateSnapshot(shell, env(), undefined, initFile)).toBeNull();
+		await fs.writeFile(initFile, "module () { echo from-modules; }\n");
+		using offline = spyOn(dirs, "isCompanyOffline").mockReturnValue(false);
+		const snapshot = await getOrCreateSnapshot(shell, env(), undefined, initFile);
+		if (!snapshot) throw new Error("Expected a temporary snapshot");
+		expect((await replay(snapshot, "omp_user_fn; module")).stdout).toBe("from-bashrc\nfrom-modules\n");
+		if (process.platform !== "linux") return;
+		offline.mockReturnValue(true);
+		using fallback = spyOn(dirs, "intranetFallbackPath").mockReturnValue(
+			path.join(blocked, "persistent", "snapshot"),
+		);
+		const intranetShell = `${shell}-intranet`;
+		await fs.symlink(REAL_BASH, intranetShell);
+		expect(await getOrCreateSnapshot(intranetShell, env(), undefined, initFile)).toBeNull();
 		expect(await getOrCreateInitializerSnapshot(initFile)).toBeNull();
-		const plain = await getOrCreateSnapshot(shell, env());
-		if (!plain) throw new Error("Expected a regular snapshot");
-		expect((await replay(plain, "omp_user_fn")).stdout).toBe("from-bashrc\n");
+		expect(await getOrCreateSnapshot(intranetShell, env())).toBeNull();
+		expect(await fs.readFile(path.join(testRoot, "log"), "utf8")).toBe("startup\nstartup\n");
+		expect(await fs.readdir(snapshotDirIn(testRoot))).toEqual([path.basename(snapshot)]);
 	});
 
 	it.skipIf(posixBash)("keeps the shell environment when the initializer fails part-way", async () => {

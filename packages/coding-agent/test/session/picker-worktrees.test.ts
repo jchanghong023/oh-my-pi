@@ -18,7 +18,7 @@ import { makeAssistantMessage } from "../session-manager/helpers";
  * (and the reverse), without widening a subfolder's scope to the repo root,
  * and a session whose worktree was removed must resume from the checkout.
  */
-describe.skipIf(process.platform === "win32")("resume picker across git worktrees", () => {
+describe("resume picker across git worktrees", () => {
 	const dirs = useTempAgentDir("omp-picker-wt-");
 	let state: SettingsTestState;
 	let root: string;
@@ -29,7 +29,7 @@ describe.skipIf(process.platform === "win32")("resume picker across git worktree
 		root = fs.realpathSync(dirs.dir);
 		// Host git config (signing, hooks) must not leak into the fixture repo; worktrees stay under the temp root.
 		Object.assign(process.env, {
-			GIT_CONFIG_GLOBAL: "/dev/null",
+			GIT_CONFIG_GLOBAL: path.join(root, "empty.gitconfig"),
 			GIT_CONFIG_NOSYSTEM: "1",
 			GIT_AUTHOR_NAME: "Test",
 			GIT_AUTHOR_EMAIL: "test@example.com",
@@ -135,9 +135,37 @@ describe.skipIf(process.platform === "win32")("resume picker across git worktree
 
 		expect(await pickerIds(repo)).toEqual([moved.id]);
 		expect(await pickerIds(repo, "directory")).toEqual([]);
+		const clone = path.join(root, "wt-base", `independent-${hashPath(repo)}`);
+		await $`git clone -q ${repo} ${clone}`.cwd(root).quiet();
+		const foreign = await answeredSession(clone);
+		fs.renameSync(clone, path.join(root, "moved-clone"));
+		expect(await pickerIds(repo)).toEqual([moved.id]);
+		const listed = (await SessionManager.listAll()).find(s => s.id === foreign.getSessionId())!;
+		expect(await SessionManager.isStrandedIn(listed, repo)).toBe(false);
+	});
+
+	it("keeps pre-ownership transcripts in the configured managed base after pruning", async () => {
+		const moved = await sessionMovedByWt("wt/legacy");
+		const fresh = await answeredSession(moved.worktree);
+		const file = fresh.getSessionFile()!;
+		const legacy = fs.readFileSync(file, "utf8").replace(/,"worktreeOwner":"[^"]+"/, "");
+		fs.writeFileSync(file, legacy);
+		await $`git worktree remove --force ${moved.worktree} && git worktree prune`.cwd(repo).quiet();
+		const listed = (await picker(repo)).find(s => s.id === fresh.getSessionId())!;
+		expect(await SessionManager.isStrandedIn(listed, repo)).toBe(true);
 	});
 
 	it.each([
+		{
+			name: "a fresh session started directly in a since-pruned worktree",
+			arrange: async () => {
+				const moved = await sessionMovedByWt("wt/new");
+				const fresh = await answeredSession(moved.worktree);
+				await $`git worktree remove --force ${moved.worktree} && git worktree prune`.cwd(repo).quiet();
+				delete process.env.OMP_WORKTREE_DIR;
+				return { id: fresh.getSessionId(), recorded: moved.worktree, target: repo, keepsPath: false };
+			},
+		},
 		{
 			name: "a removed worktree's session listed and relocates it into the checkout",
 			arrange: async () => {

@@ -85,6 +85,7 @@ export interface AgyStepOptions {
 	cwd?: string;
 	reasoning?: string;
 	signal?: AbortSignal;
+	beforePromptDispatch?: () => void;
 	/** Non-secret credential revision; a changed revision restarts agy's native token cache. */
 	credentialVersion?: string;
 }
@@ -450,6 +451,7 @@ export class AgyHost implements ProviderSessionState {
 			if (plan.kind === "resume") {
 				const pending = this.#pending;
 				if (pending?.drain) await this.#setup(pending.drain);
+				options.beforePromptDispatch?.();
 				if (plan.toolResult && (!pending || pending.state === "detached")) {
 					this.#releasePending();
 					this.#prompt(model.id, [...lateToolResultPrompt(plan.toolResult), ...plan.input.flatMap(inputBlocks)]);
@@ -475,6 +477,7 @@ export class AgyHost implements ProviderSessionState {
 				}
 			} else {
 				if (!replay?.length) throw new Error("Antigravity CLI has nothing new to send for this request");
+				options.beforePromptDispatch?.();
 				this.#prompt(model.id, replay);
 			}
 			await step.done.promise;

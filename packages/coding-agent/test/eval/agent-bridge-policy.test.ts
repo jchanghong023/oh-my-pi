@@ -95,6 +95,7 @@ function settings(overrides: Record<string, unknown> = {}): Settings {
 }
 
 interface SessionOptions {
+	maxRunningJobs?: number;
 	cwd?: string;
 	sessionFile?: string;
 	artifactsDir?: string;
@@ -108,7 +109,7 @@ interface SessionOptions {
 }
 
 function makeSession(options: SessionOptions = {}): ToolSession {
-	const asyncJobManager = new AsyncJobManager({});
+	const asyncJobManager = new AsyncJobManager({ maxRunningJobs: options.maxRunningJobs });
 	jobManagers.add(asyncJobManager);
 	const cwd = options.cwd ?? process.cwd();
 	return {
@@ -226,9 +227,10 @@ function evalEnv(sessionSettings?: Settings): EvalEnv {
 describe("runEvalAgent", () => {
 	it("queues a second agent() turn at the live subagent limit", async () => {
 		mockAgents();
-		const session = makeSession();
+		const session = makeSession({ maxRunningJobs: 2 });
 		const manager = session.asyncJobManager as AsyncJobManager;
-		manager.getTaskConcurrencyOverride = () => 1;
+		let limit = 1;
+		manager.getTaskConcurrencyOverride = () => limit;
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const executor = spyRun(async options => {
@@ -241,6 +243,19 @@ describe("runEvalAgent", () => {
 		try {
 			await started.promise;
 			second = (await runEvalAgent({ prompt: "second" }, { session })).id;
+			expect(manager.getJob(second)?.queued).toBe(true);
+			const shell = Promise.withResolvers<string>();
+			const bash = manager.register("bash", "busy", () => shell.promise);
+			limit = 2;
+			manager.notifyTaskConcurrencyChanged();
+			const granted = Promise.withResolvers<void>();
+			setImmediate(granted.resolve);
+			await granted.promise;
+			limit = 1;
+			manager.notifyTaskConcurrencyChanged();
+			shell.resolve("done");
+			await manager.getJob(bash)!.promise;
+			expect(manager.availableSlots).toBe(1);
 			expect(manager.getJob(second)?.queued).toBe(true);
 			expect(executor).toHaveBeenCalledTimes(1);
 		} finally {

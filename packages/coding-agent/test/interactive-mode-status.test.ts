@@ -76,19 +76,19 @@ describe("InteractiveMode.showStatus", () => {
 		expect(blockText(blocks(ctx)[0])).toContain("STATUS_TWO");
 	});
 
-	test("a native state change cannot displace Undo or hide a command result", () => {
+	test("a native state change cannot displace an action or hide a command result", () => {
 		const { ctx } = createHarness();
 		using _native = spyOn(ctx.shell, "native").mockReturnValue(true);
 		const env = staticEnvironment(currentTheme());
 		const tree = () => blocks(ctx).flatMap(block => block.native().map(node => describeTree(node, env)));
-		ctx.showStatus("Rewound", { action: { act: "undo", label: "Undo", run: () => {} } });
+		ctx.showStatus("Saved", { action: { act: "open", label: "Open", run: () => {} } });
 		ctx.showStatus("Fast mode enabled", { kind: "state" });
-		expect(tree()).toMatchObject([{ k: "toast", p: { action: "undo" } }]);
+		expect(tree()).toMatchObject([{ k: "toast", p: { action: "open" } }]);
 
 		ctx.showStatus("File: note.md\nLines: 5", { kind: "receipt" });
 		ctx.showStatus("Copied", { kind: "receipt" });
 		expect(tree()).toMatchObject([
-			{ k: "toast", p: { action: "undo" } },
+			{ k: "toast", p: { action: "open" } },
 			{ k: "row", p: { tone: "info" } },
 			{ k: "toast", p: { tone: "success" } },
 		]);

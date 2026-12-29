@@ -119,11 +119,12 @@ function manualClock(now = Date.now()) {
 	};
 	return {
 		clock,
-		async advance(ms: number): Promise<void> {
+		async advance(ms: number, session?: AgentSession): Promise<void> {
 			now += ms;
 			for (const timer of [...timers].sort((a, b) => a.at - b.at)) {
 				if (timer.at <= now && timers.delete(timer)) await timer.fire();
 			}
+			if (session) await session.waitForAdmittedSubmissions();
 		},
 	};
 }
@@ -237,7 +238,70 @@ async function queueDueSchedule(
 	}
 }
 
+type LoadedCommand = AgentSession["customCommands"][number];
+
+function commandFixture(name: string, execute: LoadedCommand["command"]["execute"]): LoadedCommand {
+	return { path: name, resolvedPath: name, source: "bundled", command: { name, description: name, execute } };
+}
+
 describe("AgentSession scheduled prompts", () => {
+	it("consumes local and failed commands once without forwarding their text to the model", async () => {
+		const time = manualClock();
+		const calls: string[] = [];
+		const record = async (kind: string, args?: string): Promise<undefined> => {
+			calls.push(`${kind} ${args}`);
+			if (args === "fail") throw new Error(`${kind} failure`);
+			return undefined;
+		};
+		const local = commandFixture("local-ts", (_args, _ctx, raw) => record("ts", raw));
+		const { session, mock } = await createExtensionSession(
+			pi => {
+				pi.registerCommand("local-ext", { handler: args => record("ext", args) });
+			},
+			{ config: { scheduledPromptClock: time.clock, customCommands: [local] } },
+		);
+		for (const action of ["ext ok", "ext fail", "ts ok", "ts fail"]) {
+			session.scheduledPrompts.add(`/local-${action}`, time.clock.now());
+		}
+		session.scheduledPrompts.start();
+		await time.advance(0, session);
+		await time.advance(BUSY_RETRY_MS, session);
+		expect(calls).toEqual(["ext ok", "ext fail", "ts ok", "ts fail"]);
+		expect(session.scheduledPrompts.prompts).toEqual([]);
+		expect(mock.calls).toEqual([]);
+	});
+
+	it("returns a schedule stopped during turn setup instead of resending on the busy timer", async () => {
+		const time = manualClock();
+		const preparing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { session, mock } = await createExtensionSession(
+			pi => {
+				pi.on("before_agent_start", async () => {
+					preparing.resolve();
+					await release.promise;
+				});
+			},
+			{ config: { scheduledPromptClock: time.clock }, responses: [{ content: ["unexpected retry"] }] },
+		);
+		const drafts: string[] = [];
+		session.setPromptDropped(prompt => {
+			drafts.push(prompt.text);
+			prompt.acceptScheduledHandback?.();
+		});
+		session.scheduledPrompts.add("stop before dispatch", time.clock.now());
+		session.scheduledPrompts.start();
+		const ticking = time.advance(0);
+		await preparing.promise;
+		const stopped = session.abort({ reason: USER_INTERRUPT_LABEL });
+		release.resolve();
+		await Promise.all([ticking, stopped]);
+		await time.advance(BUSY_RETRY_MS, session);
+		expect(drafts).toEqual(["stop before dispatch"]);
+		expect(mock.calls).toEqual([]);
+		expect(session.scheduledPrompts.prompts).toEqual([]);
+	});
+
 	it("keeps old and newly queued next-turn extension messages after cancelling a preparing schedule", async () => {
 		const time = manualClock();
 		const preparing = Promise.withResolvers<void>();
@@ -310,12 +374,9 @@ describe("AgentSession scheduled prompts", () => {
 		session.scheduledPrompts.add("editor accepted this", time.clock.now() + BUSY_RETRY_MS);
 		session.scheduledPrompts.start();
 		try {
-			await time.advance(0);
-			await session.waitForAdmittedSubmissions();
-			await time.advance(BUSY_RETRY_MS);
-			await session.waitForAdmittedSubmissions();
-			await time.advance(2 * BUSY_RETRY_MS);
-			await session.waitForAdmittedSubmissions();
+			await time.advance(0, session);
+			await time.advance(BUSY_RETRY_MS, session);
+			await time.advance(2 * BUSY_RETRY_MS, session);
 
 			expect(accepted).toEqual(["editor accepted this"]);
 			expect(session.scheduledPrompts.prompts).toEqual([pending]);
@@ -333,6 +394,7 @@ describe("AgentSession scheduled prompts", () => {
 	] as const)("hands a no-credential failure back once and never resends it (%s)", async (_, accept) => {
 		const time = manualClock();
 		const { session, mock } = createTestSession({
+			sessionManager: "persisted",
 			config: { scheduledPromptClock: time.clock },
 			settings: { "retry.modelFallback": false },
 			responses: [{ content: ["should never be sent"] }],
@@ -346,31 +408,57 @@ describe("AgentSession scheduled prompts", () => {
 		const scheduled = session.scheduledPrompts.add("needs a key", time.clock.now());
 		session.scheduledPrompts.start();
 		try {
-			await time.advance(0);
-			await session.waitForAdmittedSubmissions();
+			await time.advance(0, session);
 			expect(dropped).toHaveLength(1);
 			expect(dropped[0]).toMatchObject({ text: scheduled.text });
 			expect(dropped[0]?.reason).toContain("No API key");
-			expect(session.scheduledPrompts.prompts.map(prompt => prompt.id)).toEqual(accept ? [] : [scheduled.id]);
+			expect(session.scheduledPrompts.prompts).toEqual([]);
 			expect(mock.calls).toHaveLength(0);
 
 			// Credentials arrive later: a stale prompt must not fire on a busy retry.
 			session.modelRegistry.getApiKey = async () => "test-key";
-			await time.advance(BUSY_RETRY_MS);
-			await session.waitForAdmittedSubmissions();
+			await time.advance(BUSY_RETRY_MS, session);
 			expect(dropped).toHaveLength(1);
 			expect(mock.calls).toHaveLength(0);
 		} finally {
 			session.scheduledPrompts.stop();
 		}
+		const file = session.sessionManager.getSessionFile()!;
+		await session.dispose();
+		const reopened = createTestSession({
+			sessionManager: await SessionManager.open(file),
+			config: { scheduledPromptClock: time.clock },
+			responses: [{ content: ["unexpected send"] }],
+		});
+		const drafts: string[] = [];
+		reopened.session.setPromptDropped(prompt => {
+			drafts.push(prompt.text);
+			prompt.acceptScheduledHandback?.();
+		});
+		reopened.session.scheduledPrompts.start();
+		await time.advance(0, reopened.session);
+		expect(drafts).toEqual(accept ? [] : [scheduled.text]);
+		expect(reopened.mock.calls).toEqual([]);
 	});
 
-	it("keeps a transient setup failure on the busy path and delivers on the next retry", async () => {
+	it.each([false, true])("retries transformed input without rerunning the command (reopen: %s)", async reopen => {
 		const time = manualClock();
-		const { session, mock } = createTestSession({
-			config: { scheduledPromptClock: time.clock },
-			responses: [{ content: ["delivered eventually"] }],
-		});
+		let executions = 0;
+		const open = (sessionManager: SessionManager | "persisted") =>
+			createTestSession({
+				sessionManager,
+				config: {
+					scheduledPromptClock: time.clock,
+					customCommands: [
+						commandFixture("transform", async () => {
+							executions++;
+							return "transformed payload";
+						}),
+					],
+				},
+				responses: [{ content: ["delivered eventually"] }],
+			});
+		let { session, mock } = open("persisted");
 		const getApiKey = session.modelRegistry.getApiKey.bind(session.modelRegistry);
 		let lookups = 0;
 		session.modelRegistry.getApiKey = async (...args) => {
@@ -379,20 +467,25 @@ describe("AgentSession scheduled prompts", () => {
 		};
 		const dropped: string[] = [];
 		session.setPromptDropped(prompt => dropped.push(prompt.text));
-		const scheduled = session.scheduledPrompts.add("retry me", time.clock.now());
+		const scheduled = session.scheduledPrompts.add("/transform", time.clock.now());
 		session.scheduledPrompts.start();
 		try {
-			await time.advance(0);
-			await session.waitForAdmittedSubmissions();
+			await time.advance(0, session);
 			expect(dropped).toEqual([]);
 			expect(session.scheduledPrompts.prompts.map(prompt => prompt.id)).toEqual([scheduled.id]);
 			expect(mock.calls).toHaveLength(0);
-
-			await time.advance(BUSY_RETRY_MS);
-			await session.waitForAdmittedSubmissions();
+			if (reopen) {
+				const file = session.sessionManager.getSessionFile()!;
+				await session.dispose();
+				({ session, mock } = open(await SessionManager.open(file)));
+				expect(session.scheduledPrompts.prompts[0]?.text).toBe("/transform");
+				session.scheduledPrompts.start();
+			}
+			await time.advance(BUSY_RETRY_MS, session);
 			await session.waitForRunEnd();
 			expect(mock.calls).toHaveLength(1);
-			expect(JSON.stringify(mock.calls[0]?.context.messages)).toContain(scheduled.text);
+			expect(executions).toBe(1);
+			expect(JSON.stringify(mock.calls[0]?.context.messages)).toContain("transformed payload");
 			expect(session.scheduledPrompts.prompts).toEqual([]);
 		} finally {
 			session.scheduledPrompts.stop();
@@ -776,8 +869,7 @@ describe("AgentSession scheduled prompts", () => {
 		});
 		try {
 			reopened.session.scheduledPrompts.start();
-			await time.advance(0);
-			await reopened.session.waitForAdmittedSubmissions();
+			await time.advance(0, reopened.session);
 			await reopened.session.waitForRunEnd();
 			expect(reopened.mock.calls).toHaveLength(1);
 			expect(JSON.stringify(reopened.mock.calls[0]?.context.messages)).toContain("survive the exit");

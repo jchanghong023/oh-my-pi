@@ -1,16 +1,11 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { submit, terminal, type TerminalInput } from "../helpers/terminal";
+import { submit, type Terminal, terminal } from "../helpers/terminal";
 import { type Context, test } from "../helpers/suite";
 import { runtimeProvider, startDaemon, toolCall } from "./state-provider";
 
-interface SessionTerminal extends TerminalInput {
-	wait(text: string | RegExp, timeoutMs?: number): Promise<string>;
-	close(): Promise<void>;
-}
-
-async function quit(t: Context, ui: SessionTerminal) {
+async function quit(t: Context, ui: Terminal) {
 	await submit(ui, "/quit");
 	let exit: unknown;
 	try {
@@ -134,7 +129,7 @@ export default [
 				if (request.includes("E2E-FIRST-TERMINAL-RECORD")) return "First terminal wrote this answer";
 				return "Auxiliary runtime fixture";
 			},
-			{ task: { crossInstance: false } },
+			{ task: { crossInstance: false }, spelling: { autocomplete: "ngram" } },
 		);
 		await startDaemon(t, fixture.env);
 		const id = randomUUID();
@@ -176,11 +171,19 @@ $frontends = @($matching | Where-Object {
 			tree.frontendParents.sort((a, b) => a - b),
 			tree.hosts.sort((a, b) => a - b),
 		);
-		t.step("两个终端均可输入，/restart 不作为补全候选");
+		t.step("两个终端共用后台，普通词语仍能补全，/restart 不作为补全候选");
 		await first.type("/resta");
 		const typed = await first.wait("/resta");
 		t.check(!typed.includes("/restart"), "原重启命令不出现在交互补全中", typed);
 		await first.keys("ctrl+u");
+		await second.type("please check t");
+		await second.wait("please check t");
+		await second.type("h");
+		await second.wait(/please check th[a-z]+/i);
+		await second.keys("right");
+		await second.type("!");
+		await second.wait(/please check th[a-z]+!/i);
+		await second.keys("ctrl+u");
 		await second.type("E2E-OTHER-TERMINAL-DRAFT");
 		const other = await second.wait("E2E-OTHER-TERMINAL-DRAFT");
 		t.check(!other.includes("/resta"), "另一终端仅显示自身草稿", other);

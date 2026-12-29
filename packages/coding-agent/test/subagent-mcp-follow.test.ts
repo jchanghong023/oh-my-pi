@@ -141,6 +141,7 @@ describe("subagent session MCP tools follow the shared manager", () => {
 		expect(child.getEnabledToolNames().sort()).toEqual([revokedName, retainedName, "read"]);
 		expect(child.getToolByName(toolName(1))).toBeUndefined();
 		expect(child.getToolByName(toolName(2))).toBeUndefined();
+		const catalog = manager.getTools();
 		const revoked = child.getToolByName(revokedName);
 		if (!revoked) throw new Error(`${revokedName} missing from the child`);
 		expect((await revoked.execute("before-reload", {})).content).toEqual([
@@ -159,6 +160,13 @@ describe("subagent session MCP tools follow the shared manager", () => {
 		expect((await retained.execute("still-read-only", {})).content).toEqual([
 			{ type: "text", text: `Called ${manyToolName(3)}` },
 		]);
+
+		// A host can refresh directly, bypassing the follower's read-only projection.
+		await child.refreshMCPTools(catalog);
+		expect(child.getEnabledToolNames()).toContain(revokedName);
+		await child.refreshMCPTools(manager.getTools());
+		expect(child.getEnabledToolNames().sort()).toEqual([retainedName, "read"]);
+		for (const index of [0, 1, 2]) expect(child.getToolByName(toolName(index))).toBeUndefined();
 	}, 20_000);
 
 	it("forwards a host-installed mcpManager from an enableMCP:false session to subagents and mcp:// (#23390)", async () => {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
+import os from "node:os";
 import * as path from "node:path";
 import { dlopen, FFIType } from "bun:ffi";
 import {
@@ -357,11 +357,19 @@ async function main(): Promise<void> {
 	const gitDir = await safeGit(wsl, "Windows", ["rev-parse", "--absolute-git-dir"]);
 	const releasePublicationLock = acquirePublicationLock(path.join(gitDir, "omp-cnb-publish.lock"));
 	let releaseLegacyLock: (() => void) | undefined;
+	let releaseWslLock: (() => void) | undefined;
 	let temp: string | undefined;
 	try {
 		// Reserve the legacy mkdir path as a file. A running older publisher
 		// holds a directory there, and older scripts refuse the reserved path.
 		releaseLegacyLock = acquirePublicationLock(path.join(cache, "lock"));
+		if (wsl) {
+			// WSL distributions belong to the Windows user, not the checkout.
+			// Use the OS profile even when shells override LOCALAPPDATA or HOME.
+			const shared = path.join(os.userInfo().homedir, ".cache", "omp-cnb");
+			await fs.mkdir(shared, { recursive: true });
+			releaseWslLock = acquirePublicationLock(path.join(shared, `${distro}.lock`));
+		}
 		// Linux-only publication still runs this script from the Windows checkout.
 		// Check it without pulling or building Windows assets.
 		const coordinatorOnly = windowsAssets.length ? undefined : await prepareHost(wsl, "Windows", false);
@@ -429,10 +437,13 @@ async function main(): Promise<void> {
 			if (result.status === "rejected") throw result.reason;
 			return result.value;
 		});
-		await Promise.all([
+		const checks = await Promise.allSettled([
 			verifySource(wsl, "Windows", (windows.value ?? coordinatorOnly)!),
 			wsl ? verifySource(wsl, "Linux", commit) : undefined,
 		]);
+		for (const check of checks) {
+			if (check.status === "rejected") throw check.reason;
+		}
 		console.log(`Publishing ${repo} tag ${tag}, source commit ${commit}; overwriting selected attachments.`);
 		const uploads = await Promise.allSettled(
 			artifacts.map((artifact, index) => upload(repo, release, artifact, ready[index]!)),
@@ -448,6 +459,7 @@ async function main(): Promise<void> {
 		try {
 			if (temp) await fs.rm(temp, { recursive: true, force: true });
 		} finally {
+			releaseWslLock?.();
 			releaseLegacyLock?.();
 			releasePublicationLock();
 		}

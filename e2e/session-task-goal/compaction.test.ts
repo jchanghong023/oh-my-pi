@@ -1,12 +1,15 @@
 import { type Context, test } from "../helpers/suite";
 import { goalFixture, PRIMARY, REVIEWER, say, submit, verdict } from "./fixture";
 
-export default ([false, true] as const).map(automatic =>
+export default (["manual", "duringReview", "automatic"] as const).map(mode =>
 	test(
-		automatic
-			? "自动压缩不补回设定消息、不抢先验收，完成后仍监督原目标"
-			: "手动压缩后不补回设定消息，等待目标不进摘要，原目标继续监督",
+		{
+			automatic: "自动压缩不补回设定消息、不抢先验收，完成后仍监督原目标",
+			manual: "手动压缩后不补回设定消息，等待目标不进摘要，原目标继续监督",
+			duringReview: "手动压缩期间监督无法判定，压缩后不重复验收，下一轮仍监督原目标",
+		}[mode],
 		async (t: Context) => {
+			const automatic = mode === "automatic";
 			const model = await goalFixture(t, {
 				compaction: { enabled: automatic, thresholdTokens: 25_000, keepRecentTokens: 1, methodOrder: ["soft"] },
 			});
@@ -23,15 +26,24 @@ export default ([false, true] as const).map(automatic =>
 			await submit(ui, `/task-goal set ${objective}`);
 			const execution = await model.call(1, PRIMARY, "CPG-803");
 			let next = 2;
+			let heldReview;
 			if (automatic) {
 				execution.write({ content: "Goal reply before automatic context maintenance." }, "length", 30_000);
 			} else {
 				say(execution, "Goal reply before manual context maintenance.");
-				verdict(await model.call(next++, REVIEWER, "CPG-803"), "pending");
-				await ui.wait("待验收");
+				const review = await model.call(next++, REVIEWER, "CPG-803");
+				if (mode === "duringReview") heldReview = review;
+				else {
+					verdict(review, "pending");
+					await ui.wait("待验收");
+				}
 				await submit(ui, "/compact soft");
 			}
 			const summary = await model.call(next++, PRIMARY, "CPG-801");
+			if (heldReview) {
+				verdict(heldReview, "pending");
+				await ui.wait("待验收");
+			}
 			const waiting = "Never send this waiting objective to the summarizer CPG-805.";
 			await submit(ui, `/goal-queue ${waiting}`);
 			await ui.wait("Queued goal #1.");

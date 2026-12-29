@@ -87,10 +87,13 @@ pub trait EditWriter: Send + Sync {
 /// Apply-time knobs.
 #[derive(Debug, Clone, Default)]
 pub struct ApplyRequest {
-	pub lsp_batch_id:  Option<String>,
-	pub lsp_flush:     bool,
+	pub lsp_batch_id:     Option<String>,
+	pub lsp_flush:        bool,
 	/// Require the document mode's fixed layout for every staged edit target.
-	pub document_mode: Option<DocumentMode>,
+	pub document_mode:    Option<DocumentMode>,
+	/// Physical targets bound by the host's document approval gate, in stage
+	/// order.
+	pub approved_targets: Option<Vec<Location>>,
 }
 
 /// Per-file apply outcome.
@@ -254,19 +257,26 @@ impl Session {
 	/// [`Self::apply`] writes anything. Staging failures are left for
 	/// [`Self::apply`] to raise. Empty while the arguments are incomplete.
 	pub fn apply_recovery_misses(&mut self) -> Vec<String> {
+		self.probe_apply().1
+	}
+
+	/// Inspect staged targets and missing paths without publishing snapshot or
+	/// clipboard state.
+	pub fn probe_apply(&mut self) -> (Vec<StagedFile>, Vec<String>) {
 		self.begin_apply();
 		self.files.clear();
 		let snapshot = self.args.snapshot();
 		if !snapshot.complete {
-			return Vec::new();
+			return (Vec::new(), Vec::new());
 		}
 		// A probe: staging into the live store would record what a rejection
 		// reveals (unseen lines become seen, so the real apply passes the
 		// guard) and move clipboard registers.
-		let _ = self
+		let staged = self
 			.engine
-			.stage(&snapshot, &mut self.files, &self.store.fork());
-		self.files.take_recovery_misses()
+			.stage(&snapshot, &mut self.files, &self.store.fork())
+			.unwrap_or_default();
+		(staged, self.files.take_recovery_misses())
 	}
 
 	/// Enter the apply phase (idempotent) and list the internal URL targets
@@ -354,9 +364,23 @@ impl Session {
 			return Err(EditError::parse("Edit arguments were incomplete"));
 		}
 		let staged = self.engine.stage(&snapshot, &mut self.files, &self.store)?;
+		if let Some(approved) = &request.approved_targets
+			&& (staged.len() != approved.len()
+				|| staged
+					.iter()
+					.zip(approved)
+					.any(|(file, target)| file.location.canonical_key() != *target))
+		{
+			return Err(EditError::apply("Edit targets changed after approval. Retry the edit."));
+		}
 		for file in &staged {
+			let display = if request.document_mode.is_some() {
+				file.tag_origin.as_deref().unwrap_or(&file.display)
+			} else {
+				&file.display
+			};
 			self.files.enforce_write(
-				&file.display,
+				display,
 				file.op,
 				file.move_to.is_some(),
 				request.document_mode.map(|mode| (mode, &file.location)),

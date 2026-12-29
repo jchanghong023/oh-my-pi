@@ -5954,7 +5954,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	const parentDepth = options.taskDepth ?? 0;
 	const childDepth = parentDepth + 1;
 	const piDefaults = options.piMode === true && agent.tools === undefined;
-	const restrictToolNames = options.piMode === true || options.restrictToolNames === true;
+	const bundledScan = isBundledScan(agent);
+	const parentRestricted = options.piMode === true || options.restrictToolNames === true;
+	const restrictToolNames = parentRestricted || bundledScan;
 	const atMaxDepth = maxRecursionDepth >= 0 && childDepth >= maxRecursionDepth;
 
 	// Add tools if specified. Unstructured runs never get `yield`, even when
@@ -6449,7 +6451,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				}
 			}
 			const allowReadOnlyMCP =
-				mcpServers?.length !== 0 && (restrictToolNames ? options.allowReadOnlyMCP === true : isBundledScan(agent));
+				mcpServers?.length !== 0 && (parentRestricted ? options.allowReadOnlyMCP === true : bundledScan);
 			const enableMCP = !restrictToolNames && !allowReadOnlyMCP && mcpServers?.length !== 0;
 			const mcpManager = enableMCP || allowReadOnlyMCP ? parentMcp : undefined;
 
@@ -6515,7 +6517,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					outputSchemaMode: options.outputSchemaMode,
 					restrictToolNames,
 					piMode: options.piMode,
-					allowRestrictedExtensionTools: options.allowRestrictedExtensionTools,
+					allowRestrictedExtensionTools: !bundledScan && options.allowRestrictedExtensionTools,
 					requireYieldTool: structured,
 					contextFiles: options.contextFiles,
 					noContextFiles: options.noContextFiles,
@@ -6555,7 +6557,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					mcpManager,
 					mcpServers,
 					// MCP proxies are minted per build as `mcpTools` in buildSubagentSessionOptions.
-					customTools: options.customTools,
+					customTools: bundledScan ? undefined : options.customTools,
 					localProtocolOptions: options.localProtocolOptions,
 					telemetry: subagentTelemetry,
 				},

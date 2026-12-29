@@ -261,6 +261,7 @@ interface SessionToolsOptions {
 	presentationPinnedToolNames?: ReadonlySet<string>;
 	/** MCP tool names whose current registry entries came from the manager snapshot. */
 	mcpManagerToolNames?: Iterable<string>;
+	mcpProxyPolicy?: "none" | "readOnly";
 	/** Registers the hidden `goal` tool when goal mode is enabled at runtime. */
 	ensureGoalRegistered?: () => Promise<boolean>;
 	/**
@@ -690,6 +691,7 @@ export class SessionTools {
 	#hasNativeTool: SessionToolsOptions["hasNativeTool"];
 	#rpcHostToolNames = new Set<string>();
 	#mcpManagerToolNames = new Set<string>();
+	readonly #mcpProxyPolicy: SessionToolsOptions["mcpProxyPolicy"];
 	#extensionMcpTools = new Map<string, AgentTool>();
 	#toolCommands: ToolCommandState | undefined;
 	#pendingToolCommandMountDelta: { added: Set<string>; removed: Set<string> } | undefined;
@@ -841,6 +843,7 @@ export class SessionTools {
 		this.#onToolBuiltInChanged = options.onToolBuiltInChanged;
 		this.#hasNativeTool = options.hasNativeTool;
 		this.#mcpManagerToolNames = new Set(options.mcpManagerToolNames ?? []);
+		this.#mcpProxyPolicy = options.mcpProxyPolicy;
 		if (options.mcpManagerToolNames === undefined) {
 			for (const name of this.#toolRegistry.keys()) {
 				if (isMCPToolName(name)) this.#mcpManagerToolNames.add(name);
@@ -3737,7 +3740,13 @@ export class SessionTools {
 		};
 
 		const extensionRunner = this.#host.extensionRunner();
-		const managerTools = deduplicateMCPToolsByName(mcpTools).map(customTool => {
+		const admitted =
+			this.#mcpProxyPolicy === "none"
+				? []
+				: this.#mcpProxyPolicy === "readOnly"
+					? mcpTools.filter(tool => tool.mcpReadOnlyHint === true)
+					: mcpTools;
+		const managerTools = deduplicateMCPToolsByName(admitted).map(customTool => {
 			const wrapped = wrapToolWithMetaNotice(
 				CustomToolAdapter.wrap(customTool, this.#getCustomToolContext) as AgentTool,
 			);

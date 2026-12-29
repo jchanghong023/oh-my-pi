@@ -151,6 +151,19 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		]);
 	});
 
+	it("deletes an explicit .jsonl transcript without treating its parent as an artifact directory", async () => {
+		const { client, storage } = await createSqlite();
+		const dir = process.platform === "win32" ? "C:\\sessions\\" : "/sessions/";
+		const transcript = `${dir}.jsonl`;
+		const keep = [`${dir}other.jsonl`, `${dir}other/result.txt`];
+		for (const file of [transcript, ...keep]) await storage.writeText(file, "x");
+		await storage.deleteSessionWithArtifacts(transcript);
+		await expect(storage.deleteSessionWithArtifacts(transcript)).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await selectRows(client, "SELECT path FROM omp_session_files ORDER BY path")).toEqual(
+			keep.map(path => ({ path })),
+		);
+	});
+
 	it("treats backslashes in artifact paths as separators only on Windows", async () => {
 		const { client, storage } = await createSqlite();
 		const sessionPath = "/sessions/p/s1.jsonl";

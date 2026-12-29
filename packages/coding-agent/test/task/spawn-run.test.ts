@@ -7,15 +7,17 @@
 import { expect, it } from "bun:test";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { SpawnRun } from "@oh-my-pi/pi-coding-agent/task/spawn-run";
+import { Settings } from "../../src/config/settings";
+import { subagentPermit } from "../../src/task/concurrency";
 import type { TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { liveAfterGc } from "../helpers/gc";
 
-const permit = { acquire: async () => {}, release: () => {} };
+const session = { settings: Settings.isolated() };
 const done = { content: [{ type: "text", text: "done" }] } as AgentToolResult<TaskToolDetails>;
 
 /** Runs an adopted SpawnRun to completion; kept out of the test body so no strong local binding survives. */
 async function settledRunRef(signal: AbortSignal): Promise<WeakRef<SpawnRun>> {
-	const run = new SpawnRun(permit, async () => done, { detached: false });
+	const run = new SpawnRun(subagentPermit(session), async () => done, { detached: false });
 	run.attach({ signal, onUpdate: () => {} });
 	await run.result;
 	return new WeakRef(run);
@@ -34,7 +36,7 @@ it("does not stay reachable from a long-lived owner signal once it settles", asy
 it("still aborts an unsettled run when the owner signal aborts", async () => {
 	const owner = new AbortController();
 	const run = new SpawnRun(
-		permit,
+		subagentPermit(session),
 		({ signal }) => {
 			const { promise, resolve } = Promise.withResolvers<AgentToolResult<TaskToolDetails>>();
 			signal.addEventListener("abort", () => resolve(done), { once: true });

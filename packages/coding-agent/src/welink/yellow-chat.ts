@@ -98,6 +98,9 @@ async function prepare(account: string, messages: Message[]) {
 		if (parts.length) parts.push("\n\n");
 		parts.push(part);
 	};
+	// Like an inline paste, attachment text must bypass typed shortcut parsing before expansion.
+	let pastes = 0;
+	const appendAttachment = (content: string) => append({ type: "paste", n: ++pastes, content });
 	const appendImage = (image: ImageContent) => {
 		images.push(image);
 		append({ type: "image", n: images.length, inline: true });
@@ -121,7 +124,7 @@ async function prepare(account: string, messages: Message[]) {
 				total + found.size > 256 * 1024 * 1024 ||
 				(!mimeType && !transcode && ext !== ".pdf")
 			) {
-				append("[附件不可用 " + name + "]");
+				appendAttachment("[附件不可用 " + name + "]");
 				continue;
 			}
 			total += found.size;
@@ -131,7 +134,7 @@ async function prepare(account: string, messages: Message[]) {
 				const detectedMimeType =
 					ext === ".bmp" ? "image/bmp" : parseHeifImageMimeType(await file.slice(0, 512).bytes());
 				if (!detectedMimeType) {
-					append("[附件不可用 " + name + "]");
+					appendAttachment("[附件不可用 " + name + "]");
 					continue;
 				}
 				const image =
@@ -141,7 +144,7 @@ async function prepare(account: string, messages: Message[]) {
 				appendImage({ type: "image", mimeType: image.mimeType, data: image.data });
 			} else if (mimeType) appendImage({ type: "image", mimeType, data: (await file.bytes()).toBase64() });
 			else
-				append(
+				appendAttachment(
 					(await new PdfConverter().convert(Buffer.from(await file.arrayBuffer()), { filename: found.file }))
 						.markdown,
 				);
@@ -149,7 +152,7 @@ async function prepare(account: string, messages: Message[]) {
 			append("[附件读取失败]");
 		}
 	}
-	return { text: richTextToPlainCopy(parts), images, richText: images.length ? parts : undefined };
+	return { text: richTextToPlainCopy(parts), images, richText: images.length || pastes ? parts : undefined };
 }
 
 type ReplySession = Pick<AgentSession, "committedTranscriptGeneration" | "isSessionTransitioning"> & {
@@ -408,7 +411,8 @@ export async function startYellowChat(mode: InteractiveMode) {
 						mode.showWarning("WeLink 切换会话时无法确定收件位置，可能跳过了群消息，请重新发送");
 					}
 					const origin = session.sessionTransitionGeneration;
-					const ids = unreadIds ?? history.after(cursor);
+					// Retain failed IDs even if rows disappear, but catch up before testing the quiet window.
+					const ids = unreadIds ? unreadIds.concat(history.after(unreadIds.at(-1)!)) : history.after(cursor);
 					if (ids.length) {
 						unreadIds = ids;
 						const records = history.messages(ids);

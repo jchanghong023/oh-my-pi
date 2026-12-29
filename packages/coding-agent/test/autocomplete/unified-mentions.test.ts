@@ -716,6 +716,39 @@ describe("mention scope bar in Composer", () => {
 		});
 	});
 
+	it("reserves remapped thinking keys for the highlighted model's effort", () => {
+		const cycle = vi.fn(() => undefined);
+		const ctx = createInteractiveModeContext({
+			focusAsk: () => false,
+			keybindings: KeybindingsManager.inMemory({ "app.thinking.cycle": ["shift+left", "shift+right"] }),
+			session: {
+				prewarmModelConnection: () => {},
+				cycleThinkingLevel: cycle,
+				resolveModelMention: selector =>
+					selector.startsWith("anthropic/claude-opus-4-6") ? { name: "Claude Opus 4.6", selector } : undefined,
+			},
+		});
+		ctx.composer.setAutocomplete(mentionAutocomplete());
+		new InputController(ctx).setupKeyHandlers();
+		const term = attachTerminal(ctx);
+		try {
+			term.type("^opus");
+			term.press("shift+right");
+			term.press("shift+right");
+			term.press("shift+left");
+			term.press("tab");
+			expect(ctx.composer.richText()).toEqual([
+				expect.objectContaining({ type: "model", selector: "anthropic/claude-opus-4-6:low" }),
+				" ",
+			]);
+			expect(cycle).not.toHaveBeenCalled();
+			term.press("shift+right");
+			expect(cycle).toHaveBeenCalledTimes(1);
+		} finally {
+			term.dispose();
+		}
+	});
+
 	it("gives an empty mention scope first refusal on the global Plan shortcut", () => {
 		const togglePlan = vi.fn(async () => true);
 		const ctx = createInteractiveModeContext({

@@ -20,7 +20,7 @@ import { writeThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capabilit
 import { type Api, type ModelSpec, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { finalizeCustomModel } from "@oh-my-pi/pi-coding-agent/config/custom-models";
 import { applyModelPatch, mergeDiscoveredModel } from "@oh-my-pi/pi-coding-agent/config/model-patch";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { kNoAuth, ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import {
 	pickDefaultAvailableModel,
 	resolveRoleChain,
@@ -205,12 +205,13 @@ describe("ModelRegistry", () => {
 				const registry = create(undefined, options);
 				await registry.refreshProvider("ascend", "online");
 				expect(requests).toHaveLength(0);
-				await authStorage.oauth.login("ascend", { onAuth: () => {}, onPrompt: async () => "synthetic-credential" });
+				await authStorage.oauth.login("ascend", { onAuth: () => {}, onPrompt: async () => "ASCEND_API_KEY" });
 				await registry.refreshProvider("ascend", "online");
 				expect(requests[0]).toMatchObject({ proxy: "http://proxy.invalid:8080" });
-				expect(new Headers(requests[0]?.headers).get("authorization")).toBe("Bearer synthetic-credential");
+				expect(new Headers(requests[0]?.headers).get("authorization")).toBe("Bearer ASCEND_API_KEY");
 				const selected = resolveSessionModelSelector(registry, "ascend/qwen4-35b-a3b");
 				expect(selected?.model).toMatchObject({ api: "openai-completions", input: ["text", "image"] });
+				expect(await registry.getApiKey(selected!.model)).toBe("ASCEND_API_KEY");
 				Bun.env.NO_PROXY = ".huawei.com,.localhost,internal.example";
 				ids = ["next-model"];
 				await registry.refreshProvider("ascend", "online");
@@ -265,6 +266,25 @@ describe("ModelRegistry", () => {
 			}
 		},
 	);
+
+	test.skipIf(process.platform !== "win32")("Ascend gateway chat never borrows the official login", async () => {
+		const restore = clearEnv(["OMP_OFFLINE"]);
+		try {
+			const registry = create({
+				ascend: { api: "openai-completions", baseUrl: PROXY, auth: "none", models: [{ id: "gateway-model" }] },
+			});
+			await authStorage.oauth.login("ascend", { onAuth: () => {}, onPrompt: async () => "!echo fixture" });
+			const model = registry.find("ascend", "gateway-model")!;
+			expect(await authStorage.keys.peek("ascend")).toBe("!echo fixture");
+			expect(await registry.getApiKey(model)).toBe(kNoAuth);
+			expect(await registry.getApiKeyForProvider("ascend")).toBe(kNoAuth);
+			expect(await authStorage.keys.get("ascend", undefined, { baseUrl: PROXY })).toBeUndefined();
+			authStorage.keys.setRuntime("ascend", "gateway-key");
+			expect(await registry.getApiKey(model)).toBe("gateway-key");
+		} finally {
+			restore();
+		}
+	});
 
 	test.skipIf(process.platform !== "win32").each(["built-in", "configured", "pi-native"] as const)(
 		"Ascend %s gateway discovery does not use its saved official key",

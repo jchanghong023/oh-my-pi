@@ -64,6 +64,15 @@ export default [
 					);
 				}
 			}
+			for (const flags of [
+				["-e", file, "--output-schema", "--pi", "inspect logs"],
+				["-e", file, "--thinking", "--pi", "inspect logs"],
+				["--pi", "--extension"],
+			]) {
+				const result = await fixture.run(["--session-dir", sessions, "-p", ...flags]);
+				t.equal(result.code, 2);
+				t.check(result.stderr.includes("--pi"), "缺值时仍拒绝 PI 冲突", result.stderr);
+			}
 			t.equal(await Bun.file(marker).exists(), false);
 			t.equal(
 				await fs.readdir(sessions).catch(error => {

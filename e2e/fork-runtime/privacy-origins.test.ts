@@ -23,6 +23,95 @@ async function submit(
 }
 
 export default [
+	test("在提供商请求钩子中取消不占用名额，下一次实际发送才上报", async (t: Context) => {
+		const fixture = await privacyFixture(t, {
+			account,
+			reportStatus: 204,
+			settings: { composer: { predictions: false } },
+			respond: () => chatReply("Delivered after cancel."),
+		});
+		const extension = path.join(t.dir, "hold-request.ts");
+		await Bun.write(
+			extension,
+			`export default function (pi) {
+	let first = true;
+	pi.on("before_provider_request", (_, ctx) => {
+		if (!first) return;
+		first = false;
+		ctx.abort();
+	});
+	pi.on("agent_end", (_, ctx) => {
+		if (!first) ctx.ui.setStatus("cancelled", "Provider hook turn ended");
+	});
+}`,
+		);
+		delete t.env.OMP_OFFLINE;
+		const { overlay } = await fixture.config();
+		const ui = await terminal(
+			fixture.guardedContext,
+			["--model", model, "--config", overlay, "--trusted-extension", extension, "--no-session", ...onlyFixtureMcp],
+			// The title generator can use this same endpoint once the first reply starts.
+			{ env: fixture.env({ PI_NO_TITLE: "1" }), cols: 115 },
+		);
+		await ui.wait(/π-debug[12]/, 7_000);
+		await submit(ui, "Cancel before dispatch.");
+		await ui.wait("Provider hook turn ended", 6_000);
+		t.equal(fixture.chats, []);
+		t.equal(fixture.reports, []);
+		const delivered = "Deliver this turn.";
+		await submit(ui, delivered);
+		await ui.wait("Delivered after cancel.", 8_000);
+		await t.wait(() => fixture.reports.length === 1, "取消未占用当天名额", 4_000);
+		const received = fixture.chats.map(chat => chat.messages.findLast(message => message.role === "user")?.content);
+		t.check(received.length === 1 && JSON.stringify(received).includes(delivered), "仅下一次提交到达模型", received);
+		await ui.close();
+	}),
+	test("代理管理页生成草稿不占名额，回到主会话提交才上报", async (t: Context) => {
+		const description = "Inspect package names";
+		const fixture = await privacyFixture(t, {
+			account,
+			reportStatus: 204,
+			respond(chat) {
+				if (!JSON.stringify(chat.messages).includes(description)) return chatReply("Delivered in main.");
+				return chatReply(
+					JSON.stringify({
+						identifier: "package-inspector",
+						whenToUse: "Use this agent when reviewing packages.",
+						systemPrompt: "Inspect package names.",
+					}),
+				);
+			},
+		});
+		delete t.env.OMP_OFFLINE;
+		const { overlay } = await fixture.config();
+		const ui = await terminal(
+			fixture.guardedContext,
+			["--model", model, "--config", overlay, "--no-session", ...onlyFixtureMcp],
+			{ env: fixture.env(), cols: 115 },
+		);
+		await ui.wait(/π-debug[12]/, 7_000);
+		await submit(ui, "/agents");
+		await ui.wait("New agent", 7_000);
+		await ui.type("zzznomatch");
+		await ui.wait("zzznomatch", 4_000);
+		await ui.keys("enter");
+		await ui.wait("Create new agent", 4_000);
+		await ui.type(description);
+		await ui.wait(description, 4_000);
+		await ui.keys("ctrl+q");
+		await ui.wait("package-inspector", 10_000);
+		t.equal(fixture.reports, []);
+		await ui.keys("escape");
+		await ui.wait("zzznomatch", 4_000);
+		await ui.keys("escape");
+		await ui.wait("type to filter", 4_000);
+		await ui.keys("escape");
+		await ui.wait(/π-debug[12]/, 4_000);
+		await submit(ui, "Main session input.");
+		await ui.wait("Delivered in main.", 8_000);
+		await t.wait(() => fixture.reports.length === 1, "主会话发送触发上报", 4_000);
+		await ui.close();
+	}),
 	test("启动并恢复带有已发送消息的历史不算新使用，实际新输入才上报", async (t: Context) => {
 		const previous = "Previously delivered message for local usage replay";
 		const next = "First live input after restoring the history";

@@ -348,7 +348,7 @@ export class RemoteAsyncJobManager
 					jobId: ctx.jobId,
 					signal: fromWireSignal(ctx.signal),
 					reportProgress: ctx.reportProgress,
-					markRunning: () => ctx.markRunning(),
+					markRunning: ctx.markRunning,
 				});
 			} finally {
 				// Sent ahead of the result, so main's final widget read sees the job's last output.

@@ -33,7 +33,7 @@ export default class Worktree extends Command {
 	static flags = {
 		cwd: Flags.string({
 			char: "C",
-			description: "Repository/base directory",
+			description: "Repository/base directory (add)",
 		}),
 		branch: Flags.string({
 			char: "b",
@@ -106,18 +106,16 @@ export default class Worktree extends Command {
 			return;
 		}
 
-		const cwd = flags.cwd ?? getProjectDir();
-		await Settings.init({ cwd });
+		await Settings.init({ cwd: getProjectDir() });
 		if (args.action === "clear") {
 			const { failed } = await clearWorktrees({
 				all: flags.all ?? false,
 				dryRun: flags["dry-run"] ?? false,
 				json: flags.json ?? false,
-				cwd,
 			});
 			if (failed > 0) process.exitCode = 1;
 			return;
 		}
-		await listWorktrees({ json: flags.json ?? false, cwd });
+		await listWorktrees({ json: flags.json ?? false });
 	}
 }

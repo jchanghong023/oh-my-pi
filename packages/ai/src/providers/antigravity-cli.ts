@@ -91,6 +91,7 @@ async function runStep(
 		reasoning: options.reasoning,
 		signal: options.signal,
 		credentialVersion: agyCredentialVersion(options.apiKey),
+		beforePromptDispatch: options.beforePromptDispatch,
 	};
 	if (options.oneOff) {
 		const host = new AgyHost();

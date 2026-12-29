@@ -43,7 +43,7 @@ test("CodeAgent saves a trimmed employee ID without calling the service", async 
 	}
 });
 
-test("CodeAgent does not use the saved employee ID for a custom model or overridden gateway", async () => {
+test("CodeAgent scopes the saved employee ID to the gateway, not the model ID", async () => {
 	using dir = TempDir.createSync("codeagent-request-scope-");
 	const auth = await AuthStorage.create(":memory:");
 	try {
@@ -52,7 +52,7 @@ test("CodeAgent does not use the saved employee ID for a custom model or overrid
 			baseUrl: "https://not-the-company-gateway.invalid/v1",
 			api: bundled.api,
 			auth: "oauth",
-			models: [{ id: "custom", baseUrl: bundled.baseUrl }],
+			models: [{ id: "custom", baseUrl: `${bundled.baseUrl}/` }],
 		};
 		const file = dir.join("models.yml");
 		const save = (provider: typeof config & { apiKey?: string }) =>
@@ -64,12 +64,14 @@ test("CodeAgent does not use the saved employee ID for a custom model or overrid
 		const custom = registry.find(PROVIDER, "custom");
 		if (!overridden || !custom) throw new Error("Expected both CodeAgent model rows");
 		expect(overridden.baseUrl).toBe(config.baseUrl);
-		expect(custom.baseUrl).toBe(bundled.baseUrl);
-		expect(registry.getAvailableForProviders(new Set([PROVIDER]))).toEqual([]);
+		expect(registry.getAvailableForProviders(new Set([PROVIDER]))).toEqual([custom]);
 		expect(registry.hasConfiguredAuth(overridden)).toBe(false);
-		expect(registry.hasConfiguredAuth(custom)).toBe(false);
+		expect(registry.hasConfiguredAuth(custom)).toBe(true);
 		expect(await registry.getApiKey(overridden)).toBeUndefined();
-		expect(await registry.getApiKey(custom)).toBeUndefined();
+		expect(await registry.getApiKey(custom)).toBe(ACCOUNT);
+		expect(await auth.keys.peek(PROVIDER, { baseUrl: `${bundled.baseUrl}/` })).toBe(ACCOUNT);
+		expect(await auth.keys.peek(PROVIDER, { baseUrl: `${bundled.baseUrl}/other` })).toBeUndefined();
+		expect(await auth.keys.peek(PROVIDER)).toBeUndefined();
 		expect(await registry.getApiKeyForProvider(PROVIDER)).toBeUndefined();
 		expect(await registry.resolver(overridden)({ lastChance: false, error: undefined })).toBeUndefined();
 
@@ -87,11 +89,43 @@ test("CodeAgent does not use the saved employee ID for a custom model or overrid
 	}
 });
 
+test("configured CodeAgent discovery sends the employee ID only to the company gateway", async () => {
+	using dir = TempDir.createSync("codeagent-discovery-");
+	const auth = await AuthStorage.create(":memory:");
+	try {
+		await auth.credentials.set(PROVIDER, { type: "api_key", key: ACCOUNT, source: "login" });
+		const baseUrl = getBundledModel(PROVIDER, MODEL_ID).baseUrl;
+		const file = dir.join("models.yml");
+		const requests: [string, string | null][] = [];
+		for (const url of ["https://other.invalid/v1", `${baseUrl}/other`, `${baseUrl}/`]) {
+			const codeagent = {
+				baseUrl: url,
+				api: "openai-completions",
+				auth: "oauth",
+				discovery: { type: "openai-models-list" },
+			};
+			await Bun.write(file, JSON.stringify({ providers: { codeagent } }));
+			const registry = new ModelRegistry(auth, file, {
+				settings: Settings.isolated(),
+				fetch: async (input, init) => {
+					expect(init).toMatchObject({ redirect: "error", proxy: false });
+					requests.push([String(input), new Headers(init?.headers).get("authorization")]);
+					return Response.json({ data: [{ id: "extra" }] });
+				},
+			});
+			await registry.refreshProvider(PROVIDER, "online");
+		}
+		expect(requests).toEqual([[`${baseUrl}/models`, `Bearer ${ACCOUNT}`]]);
+	} finally {
+		auth.close();
+	}
+});
+
 test("CodeAgent refuses egress to another origin even with a previously wrapped fetch", async () => {
 	const model = getBundledModel(PROVIDER, MODEL_ID);
 	const fetch = mock(async () => new Response());
 	const reused = transportFetch({ ...model, provider: "custom" }, fetch);
-	const direct = transportFetch(model, reused);
+	const direct = transportFetch({ ...model, id: "custom", baseUrl: `${model.baseUrl}/` }, reused);
 	await expect(direct("https://not-the-company-gateway.invalid/v1/chat/completions")).rejects.toThrow(
 		/must stay on the configured origin/,
 	);

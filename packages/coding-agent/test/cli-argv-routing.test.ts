@@ -57,6 +57,10 @@ describe("resolveCliArgv", () => {
 		[["--max-context=30k", "update", "--check"], "--max-context", "update"],
 		[["--pi=false", "update", "--check"], "--pi", "update"],
 		[["--tools", "--pi=false", "update"], "--pi", "update"],
+		[["--extension", "--pi", "update"], "--pi", "update"],
+		[["--output-schema", "--pi", "update"], "--pi", "update"],
+		[["--thinking", "--pi", "update"], "--pi", "update"],
+		[["--mode", "--welink", "update"], "--welink", "update"],
 		[["--welink=false", "yellow-welink", "start"], "--welink", "yellow-welink"],
 		[["--yellow-welink", "yellow-welink", "start"], "--yellow-welink", "yellow-welink"],
 		[["--yellow-welink=false", "yellow-welink", "start"], "--yellow-welink", "yellow-welink"],
@@ -64,6 +68,25 @@ describe("resolveCliArgv", () => {
 		expect(resolveCliArgv([...argv])).toEqual({
 			error: `${flag} is a session launch option and cannot be used with '${command}'.`,
 		});
+	});
+
+	test.each(["--extension", "-e", "--hook", "--trusted-extension", "--output-schema"])(
+		"rejects a missing %s value in either PI flag order",
+		flag => {
+			expect(() => parseArgs(["--pi", flag])).toThrow("--pi");
+			expect(() => parseArgs([flag, "--pi"])).toThrow("--pi");
+			const parsed = parseArgs([flag, "--", "--pi"], new Map());
+			expect(parsed.messages).toEqual(["--pi"]);
+			if (flag !== "--output-schema") expect(parsed.invalidFlagValues).toEqual([`${flag} requires a value.`]);
+		},
+	);
+
+	test("keeps session switches after invalid typed values but permits literal prompt values", () => {
+		expect(() => parseArgs(["-p", "-e", "./extension.ts", "--thinking", "--pi", "task"])).toThrow("--pi");
+		expect(() => parseArgs(["--output-schema", "--welink", "--export", "session.jsonl"])).toThrow("--welink");
+		expect(parseArgs(["--thinking", "--pi"], new Map()).invalidFlagValues).toEqual(["--thinking requires a value."]);
+		expect(parseArgs(["--system-prompt", "--pi"]).systemPrompt).toBe("--pi");
+		expect(parseArgs(["--system-prompt", "--welink"]).systemPrompt).toBe("--welink");
 	});
 
 	test.each(["--untrusted-project", "--untrusted-project=true"])(

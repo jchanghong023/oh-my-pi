@@ -635,6 +635,7 @@ interface CursorHttp1RunTransportOptions {
 	requestId: string;
 	signal?: AbortSignal;
 	requestBudget?: RequestBudget;
+	beforePromptDispatch?: () => void;
 	canRefitPrompt(): boolean;
 	initialMessage: Uint8Array;
 }
@@ -702,7 +703,10 @@ function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): Curso
 		if (budget) {
 			signal.throwIfAborted();
 			if (body.byteLength > REQUEST_BODY_LIMIT) throw cursorRunUploadLimitError(body.byteLength);
-			if (append.seqno === 0n) dispatchBudgetedPrompt(budget);
+		}
+		if (append.seqno === 0n) {
+			if (budget) dispatchBudgetedPrompt(budget);
+			else options.beforePromptDispatch?.();
 		}
 		const timeoutMs =
 			CURSOR_HTTP1_APPEND_BASE_TIMEOUT_MS +
@@ -1259,6 +1263,7 @@ function streamCursorWithWireMode(
 					requestId,
 					signal: options?.signal,
 					requestBudget,
+					beforePromptDispatch: options?.beforePromptDispatch,
 					canRefitPrompt,
 					initialMessage: requestBytes,
 				});
@@ -1509,7 +1514,10 @@ function streamCursorWithWireMode(
 			onTransportAbort = abortTransport;
 			options?.signal?.addEventListener("abort", abortTransport, { once: true });
 
-			if (requestBudget && transportMode === "http2") dispatchBudgetedPrompt(requestBudget);
+			if (transportMode === "http2") {
+				if (requestBudget) dispatchBudgetedPrompt(requestBudget);
+				else options?.beforePromptDispatch?.();
+			}
 			conversationEntry.state = conversationState;
 			runTransport.write(frameConnectMessage(requestBytes));
 			heartbeatTimer = setInterval(sendHeartbeat, 5000);

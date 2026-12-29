@@ -1091,7 +1091,7 @@ export class VibeSessionRegistry {
 		if (record.turn || record.queuedTurn) {
 			const live = registered?.session;
 			// Steer only into the run this turn drives; never jump ahead of a queued follow-up.
-			if (record.turn && live?.isStreaming && !record.turn.settling) {
+			if (record.turn && record.queue.length === 0 && live?.isStreaming && !record.turn.settling) {
 				await live.steer(message, undefined, { attribution: "agent" });
 				record.lastActivityAt = Date.now();
 				return { id: record.id, mode: "steered" };

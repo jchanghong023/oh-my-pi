@@ -133,6 +133,7 @@ async function reviewFromSubdirectory(t: Context, expected: string[][], baseline
 	]);
 	await ui.wait("Plain Fixture");
 	await selectScope(ui, baseline === "HEAD" ? 2 : baseline ? 7 : 6);
+	await ui.wait("Standard code review excludes security and privacy checks.");
 	await ui.wait(reply);
 	t.capture("workspace inventory", request);
 	if (baseline) t.equal(inventory.sort(), expected.sort());
@@ -436,6 +437,28 @@ export default [
 			"不读取旧版本、已删除或过滤文件",
 			evidence,
 		);
+	}),
+	test("Fork 审查保留新增及更新的子模块提交指针", async (t: Context) => {
+		await initGitProject(t, "topic", { "src/steady.txt": "unchanged\n" });
+		const old = await git(t, t.cwd, "rev-parse", "HEAD");
+		await git(t, t.cwd, "update-index", "--add", "--cacheinfo", `160000,${old},existing`);
+		await git(t, t.cwd, "commit", "-m", "track module");
+		await git(t, t.cwd, "branch", "upstream");
+		const baseline = await git(t, t.cwd, "rev-parse", "upstream");
+		for (const file of ["existing", "added"]) {
+			await git(t, t.cwd, "update-index", "--add", "--cacheinfo", `160000,${baseline},${file}`);
+		}
+		await git(t, t.cwd, "checkout-index", "--all");
+		const evidence = await reviewFromSubdirectory(
+			t,
+			[
+				["modified", "existing"],
+				["added", "added"],
+			],
+			baseline,
+		);
+		t.check(evidence.includes(`-Subproject commit ${old}`), "审查员取得原指针", evidence);
+		t.check(evidence.includes(`+Subproject commit ${baseline}`), "审查员取得新指针", evidence);
 	}),
 	test("Fork 审查使用分叉后的本地 upstream，读取上游独有变化、工作区净差异及同路径恢复的新内容", async (t: Context) => {
 		await dirtyProject(t, true);

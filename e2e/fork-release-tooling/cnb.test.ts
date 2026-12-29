@@ -27,7 +27,7 @@ async function publisher(t: Context) {
 		CNB_TOKEN: "e2e-only-fixture-auth-token",
 	};
 	for (const secret of [env.CNB_TOKEN, "e2e-fixture-verify-token", "e2e-fixture-signed-url-marker"]) t.secret(secret);
-	await fs.mkdir(path.join(t.dir, "git"));
+	await fs.mkdir(path.join(t.cwd, ".git"), { recursive: true });
 	await Bun.write(
 		path.join(t.dir, "bin/node_modules/@cnbcool/cnb-cli/bin/cnb.js"),
 		"throw new Error('Fixture guard must not execute this file');\n",
@@ -38,12 +38,21 @@ async function publisher(t: Context) {
 	// boundary before transferring control. No real cnb, curl, WSL, or git is reachable.
 	const entry = [bun, "--no-install", "--preload", path.join(import.meta.dir, "cnb-guard.ts"), "scripts/cnb.ts"];
 	const target = ["--repo", "fixture-storage/isolated-omp", "--tag", "e2e-release"];
+	const checkout =
+		(cwd: string) =>
+		(scenario: string, ...assets: string[]) =>
+			t.run([...entry, ...target, ...assets.flatMap(asset => ["--asset", asset])], {
+				cwd,
+				env: { ...env, RELEASE_WORKSPACE: cwd, RELEASE_SCENARIO: scenario },
+			});
 	return {
 		help: () => t.run([...entry, "--help"], { env }),
-		run: (scenario: string, ...assets: string[]) =>
-			t.run([...entry, ...target, ...assets.flatMap(asset => ["--asset", asset])], {
-				env: { ...env, RELEASE_SCENARIO: scenario },
-			}),
+		run: checkout(t.cwd),
+		secondCheckout: async () => {
+			const cwd = path.join(t.dir, "other-checkout");
+			await fs.cp(t.cwd, cwd, { recursive: true });
+			return checkout(cwd);
+		},
 		events: async () =>
 			(await journal.text())
 				.trim()
@@ -170,6 +179,44 @@ export default [
 				result,
 			);
 		}
+	}),
+	test("CNB 不同 Windows 检出共用 WSL，上传确认结束前拒绝第二次 Linux 同步", async t => {
+		const p = await publisher(t);
+		const other = await p.secondCheckout();
+		const owner = p.run("hold-confirm", linux);
+		try {
+			await t.wait(async () => (await p.events()).some(([event]) => event === "confirm"), "等待上传确认");
+			const before = await p.events();
+			rejected(t, await other("ok", linux), /CNB publication is already running for this worktree/);
+			t.equal(await p.events(), before);
+			succeeded(t, await other("ok", win), "独立的 Windows 发布不受影响");
+		} finally {
+			await p.resume();
+			await owner;
+		}
+		succeeded(t, await owner, "首个 Linux 发布完成");
+		succeeded(t, await other("ok", linux), "另一检出可再次发布 Linux 附件");
+	}),
+	test("CNB Windows 复核失败时等 WSL 复核结束再释放共享锁", async t => {
+		const p = await publisher(t);
+		const other = await p.secondCheckout();
+		const owner = p.run("hold-verify", linux);
+		try {
+			await t.wait(
+				async () => (await p.events()).filter(([event]) => event?.startsWith("verify-")).length === 2,
+				"Windows 提交变更，WSL 仍在复核",
+			);
+			rejected(t, await other("ok", linux), /CNB publication is already running for this worktree/);
+		} finally {
+			await p.resume();
+			await owner;
+		}
+		rejected(t, await owner, /Windows worktree changed during the build/);
+		t.equal(
+			(await p.events()).filter(([event]) => event === "upload" || event === "pull-linux"),
+			[["pull-linux"]],
+		);
+		succeeded(t, await other("ok", linux), "复核失败并释放锁后可重新发布");
 	}),
 	test("CNB 同一工作树的第二次发布被拒；持锁进程结束后可再次发布", async (t: Context) => {
 		const p = await publisher(t);

@@ -1,8 +1,21 @@
-import { describe, expect, it, test } from "bun:test";
+import { describe, expect, it, spyOn, test } from "bun:test";
+import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import { nativeLibraryPathOverlay, workerEnvFromParent } from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgProvidersTinyModelDevice } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { tinyWorkerEnvOverlay } from "@oh-my-pi/pi-coding-agent/tiny/title-client";
+import { tinyModelEnvKey, tinyWorkerEnvOverlay } from "@oh-my-pi/pi-coding-agent/tiny/title-client";
+
+it("does not reuse a loaded tiny model for a different cache", () => {
+	const cache = spyOn(dirs, "getTinyModelsCacheDir").mockReturnValue("shared");
+	try {
+		const shared = tinyModelEnvKey();
+		expect(tinyModelEnvKey()).toBe(shared);
+		cache.mockReturnValue("persistent");
+		expect(tinyModelEnvKey()).not.toBe(shared);
+	} finally {
+		cache.mockRestore();
+	}
+});
 
 describe("workerEnvFromParent", () => {
 	it("drops inherited git repo-location overrides but keeps an explicit overlay", () => {

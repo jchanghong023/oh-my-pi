@@ -1,6 +1,7 @@
 import { parentPort } from "node:worker_threads";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 import { DaemonRejectedError, DaemonRestartingError, probeDaemon } from "../daemon/client";
+import { usesRelocatedDaemonSocket } from "../daemon/paths";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient, type DaemonTunnel } from "../daemon/protocol";
 import { JsonLineDecoder } from "../mcp/host/contract";
 import type { LeaseReply, LeaseRequest, LeaseWorkerEvent, LeaseWorkerInput } from "./lease-client";
@@ -17,6 +18,7 @@ let daemon: DaemonClient | undefined;
 let listener: DaemonTunnel | undefined;
 let lost = false;
 let nextProbeAt = 0;
+let relocated = false;
 
 // A dead control channel ends *all* claims from this connection; the daemon keeps
 // them for this process a while. The host tests the shared flag before each managed
@@ -36,7 +38,9 @@ function disconnect(error: unknown): void {
 async function call(request: LeaseRequest): Promise<boolean | boolean[] | null | undefined> {
 	if (lost) throw new Error("Session lease daemon connection was lost");
 	if (!daemon) {
-		if (performance.now() < nextProbeAt) return null;
+		// A cached miss cannot distinguish a relocated successor from a legacy
+		// daemon without leases. Only a fresh strict probe checks the runtime lock.
+		if (!relocated && performance.now() < nextProbeAt) return null;
 		daemon = await probeDaemon({
 			strict: true,
 			capability: SESSION_LEASES_CAPABILITY,
@@ -90,6 +94,11 @@ async function answer(message: LeaseRequest): Promise<LeaseReply> {
 		return { result: await call(message) };
 	} catch (error) {
 		if (error instanceof DaemonRestartingError) {
+			// Drop a relocated bridge so the host checks the lock before going offline.
+			if (relocated) {
+				disconnect(error);
+				return { error: error.message };
+			}
 			// The daemon refused this request on its way out (re-exec or shutdown) and granted nothing:
 			// answer as if no daemon ran. Claims need a listener; its transport closing reports them
 			// lost. A connection without one holds none: drop it and probe the successor later.
@@ -125,6 +134,7 @@ function receive(data: unknown): void {
 			replies = message.replies;
 			state = message.state;
 			process.env[DAEMON_DIR_ENV] = message.dir;
+			relocated = !message.tcp && usesRelocatedDaemonSocket(message.dir);
 			if (message.tcp) process.env[DAEMON_TCP_ENV] = message.tcp;
 			else delete process.env[DAEMON_TCP_ENV];
 			return;

@@ -1,5 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { startRelayServer } from "../../packages/coding-agent/src/tools/browser/relay/server";
+import { ChromeBackedExtension } from "../../packages/coding-agent/test/helpers/chrome-backed-extension";
 import { type Context, test } from "../helpers/suite";
 import { isolatedChromium } from "./network-browser";
 import { tls } from "./network-certificate";
@@ -344,6 +346,64 @@ export default [
 	),
 
 	test(
+		"Tern 优先时 auto 不导航同名中继借用页，显式 relay 仍可复用",
+		async (t: Context) => {
+			const cdpUrl = await isolatedChromium(
+				t,
+				serve(t, () => new Response(null, { status: 403 })),
+			);
+			const visits: string[] = [];
+			const site = serve(t, request => {
+				const route = new URL(request.url).pathname;
+				if (route !== "/favicon.ico") visits.push(route);
+				return new Response("<title>Borrowed fixture</title>", { headers: { "content-type": "text/html" } });
+			});
+			const url = `${site}/borrowed`;
+			const target = (await (await fetch(`${cdpUrl}/json/new?${url}`, { method: "PUT" })).json()) as { id: string };
+			const version = (await (await fetch(`${cdpUrl}/json/version`)).json()) as { webSocketDebuggerUrl: string };
+			const relay = startRelayServer({ port: 0, group: false });
+			t.defer(() => relay.stop());
+			const relayUrl = `http://127.0.0.1:${relay.port}`;
+			const extension = await ChromeBackedExtension.connect(
+				relay.port,
+				version.webSocketDebuggerUrl,
+				target.id,
+				url,
+			);
+			t.defer(() => extension.close());
+			const turn = await mockedTurn(t, {
+				name: "eval",
+				args: {
+					language: "js",
+					code: `const name = "borrowed";
+await browser.open({ name, app: "relay", target: "/borrowed" });
+try {
+	await browser.open({ name, app: "auto", url: "${site}/forbidden" });
+} catch (error) { console.log(String(error)); }
+const original = await browser.open({ name, app: "relay" });
+console.log("REUSED", await original.run(async ({page}) => page.url()));`,
+				},
+			});
+			await projectConfig(t, {
+				browser: { enabled: true, relay: true, relayUrl, cdpUrl, tern: true },
+				eval: { autoProvision: false },
+				mcp: { shared: false },
+			});
+			await cliResult(
+				t,
+				[...turn.args, "Check the isolated borrowed page."],
+				{ [turn.origin]: turn.origin, [cdpUrl]: cdpUrl, [relayUrl]: relayUrl, [site]: site },
+				{ TERN_PANE: "42", TERN_PANE_SOCKET: path.join(t.dir, "tern.sock"), PI_BROWSER_TERN: "1" },
+			);
+			const output = JSON.stringify(turn.received);
+			t.check(/bound to a different browser.*tern/i.test(output), "auto 拒绝复用其他浏览器的同名标签", output);
+			t.check(output.includes(`REUSED ${url}`), "显式中继仍能读取原借用页", output);
+			t.equal(visits, ["/borrowed"]);
+		},
+		{ timeoutMs: 45_000 },
+	),
+
+	test(
 		"内网浏览器与普通模式一样按配置导航本地页面并读取其 DOM",
 		async (t: Context) => {
 			const proxy = serve(t, () => new Response(null, { status: 403 }));
@@ -641,6 +701,29 @@ if (typeof browser !== "undefined") {
 						contentType: "text/plain",
 					},
 					{ via: "direct", path: "/final", method, payload, authorization: null, contentType: "text/plain" },
+				]);
+			}
+			for (const local of ["http://localhost.:11434", "http://[::ffff:127.0.0.1]:11434"]) {
+				seen.length = 0;
+				const output = await cliResult(
+					t,
+					args,
+					{ ...origins, [new URL(local).origin]: direct },
+					{
+						...env,
+						OMP_E2E_NETWORK_REQUEST_URL: `${local}/local`,
+					},
+				);
+				t.check(output.includes("network-fixture: 200 direct receiver"), `${local} 本机服务直连`, output);
+				t.equal(seen, [
+					{
+						via: "direct",
+						path: "/local",
+						method: "PATCH",
+						payload: "init-body",
+						authorization: "Bearer proxy-fixture",
+						contentType: "text/plain",
+					},
 				]);
 			}
 			seen.length = 0;

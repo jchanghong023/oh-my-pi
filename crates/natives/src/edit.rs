@@ -209,11 +209,13 @@ pub struct EditWriteResponse {
 /// Apply-time knobs.
 #[napi(object)]
 pub struct EditApplyRequest {
-	pub lsp_batch_id:  Option<String>,
-	pub lsp_flush:     bool,
+	pub lsp_batch_id:     Option<String>,
+	pub lsp_flush:        bool,
 	/// Enforce the document mode's fixed layout against staged paths.
 	#[napi(ts_type = "'requirements' | 'solution'")]
-	pub document_mode: Option<String>,
+	pub document_mode:    Option<String>,
+	/// Physical document targets checked before approval, in stage order.
+	pub approved_targets: Option<Vec<String>>,
 }
 
 /// One file's apply outcome.
@@ -704,6 +706,29 @@ impl EditSession {
 		self.shared.enqueue(ArgOp::Finish);
 	}
 
+	/// Resolve document targets for approval without writing or publishing
+	/// snapshots.
+	#[napi]
+	pub async fn document_targets(&self) -> Result<Vec<String>> {
+		let shared = &self.shared;
+		shared.begin_apply();
+		let mut session = shared.session.lock().await;
+		shared.drain_into(&mut session);
+		loop {
+			let (staged, missing) = session.probe_apply();
+			if missing.is_empty() {
+				return Ok(staged
+					.into_iter()
+					.map(|file| file.location.canonical_key().display().into_owned())
+					.collect());
+			}
+			drop(staged);
+			for (authored, answer) in recover_all(&shared.cwd, missing).await {
+				session.provide_recovery(authored, answer);
+			}
+		}
+	}
+
 	/// Stage and apply the finished edit through `writer`. Never rejects for
 	/// engine failures: those come back as `isError` outcomes carrying the
 	/// model-facing message.
@@ -730,6 +755,12 @@ impl EditSession {
 			lsp_batch_id: request.lsp_batch_id,
 			lsp_flush: request.lsp_flush,
 			document_mode,
+			approved_targets: request.approved_targets.map(|paths| {
+				paths
+					.into_iter()
+					.map(|path| Location::Disk(path.into()))
+					.collect()
+			}),
 		};
 		// Apply never reuses preview-time answers (resolved before approval,
 		// without this call's abort signal): every URL target the payload names

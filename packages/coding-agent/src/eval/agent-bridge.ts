@@ -304,7 +304,6 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 		pendingLaunch = launch;
 		const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
 		const permit = subagentPermit(options.session);
-		let permitHeld = false;
 		manager.register(
 			"task",
 			id,
@@ -312,9 +311,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 				let latestProgress: AgentProgress | undefined;
 				try {
 					await permit.acquire(signal);
-					permitHeld = true;
-					signal.throwIfAborted();
-					await markRunning();
+					await permit.admit(signal, markRunning);
 					signal.throwIfAborted();
 					pendingLaunch = undefined;
 					const execution = await runStructuredSubagent({
@@ -356,7 +353,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 		if (registeredJob) {
 			const { entries, entry } = createAgentHandleEntry(ownerId, id, manager, registeredJob);
 			void registeredJob.promise.finally(() => {
-				if (permitHeld) permit.release();
+				permit.release();
 				if (!captureAgentHandleSnapshot(entries, id, entry, manager.getJob(id) ?? registeredJob)) {
 					deleteAgentHandleEntry(entries, id, entry);
 				}

@@ -964,6 +964,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	todoPhases: TodoPhase[] = [];
 	/** Session owning {@link todoPhases}; HUD visibility persists here, since `viewSession` flips before `reloadTodos`. */
 	#todoPhasesOwner?: AgentViewSession;
+	#todoSessionId?: string;
 	#todoHudHidden = false;
 	#hideThinkingBlock = false;
 	/** Alt+P: thinking hidden (blocks read {@link effectiveHideThinkingBlock}). */
@@ -1562,6 +1563,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#vibeSkillInFlight = 0;
 	readonly #goalQueue: InteractiveGoalQueue;
 	#goalContinuationTimer: NodeJS.Timeout | undefined;
+	#goalWaitingForCompaction = false;
 	/** Submitted continuation turns awaiting their asynchronously delivered `agent_end`. */
 	#pendingGoalContinuationTurns = 0;
 	#previousGoalContinuationActivity: string | undefined;
@@ -2966,7 +2968,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.session.subscribeRunState(state => {
 				if (state === "running") this.#btwController.beginWorkingRun();
 			}),
+			this.session.subscribeSpeculationState(() => this.#goalCompactionChanged()),
 			this.session.subscribe(event => {
+				if (event.type === "manual_compaction_start") this.#goalCompactionChanged();
+				if (event.type === "manual_compaction_end" && this.#goalWaitingForCompaction) {
+					// The manual pass releases its busy flag after emitting the end event.
+					setImmediate(() => this.#goalCompactionChanged());
+				}
 				this.#followTrayMain(event);
 				if (event.type === "model_changed") this.session.prewarmModelConnection();
 				if (event.type === "config_warnings_changed") this.#syncHeaderExtras();
@@ -3366,7 +3374,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			!this.#isShuttingDown &&
 			!this.shutdownRequested &&
 			!this.collabGuest &&
-			this.viewSession === this.session &&
 			(mode === "task-goal" || !!this.onInputCallback) &&
 			!this.#pendingSubmittedInput &&
 			!this.#inputController.hasSubmissionDispatches &&
@@ -3406,15 +3413,25 @@ export class InteractiveMode implements InteractiveModeContext {
 		return state?.enabled === true && state.goal.status === "active";
 	}
 
+	#goalCompactionChanged(): void {
+		if (this.#goalWaitingForCompaction || (this.#goalContinuationTimer && this.#isAutopilotGoalActive())) {
+			this.#scheduleGoalContinuation();
+		}
+	}
+
 	#scheduleGoalContinuation(): void {
 		this.cancelGoalContinuation();
 		if (this.loopModeEnabled || this.#isShuttingDown) return;
 		if (!cfgGoalContinuationModes.get(this.session.settings).includes("interactive")) return;
 		if (this.planModeEnabled || (this.#goalSuppressNextContinuation && !this.#isAutopilotGoalActive())) return;
 		if (!this.#goalContinuationReady()) return;
+		const autopilot = this.#isAutopilotGoalActive();
+		if (autopilot && (this.session.isBackgroundCompacting || this.session.compactionSpeculation === "running")) {
+			this.#goalWaitingForCompaction = true;
+			return;
+		}
 		const prompt = this.session.goalRuntime.buildContinuationPrompt();
 		if (!prompt) return;
-		const autopilot = this.#isAutopilotGoalActive();
 		this.#goalContinuationTimer = setTimeout(
 			() => {
 				this.#goalContinuationTimer = undefined;
@@ -3449,6 +3466,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	cancelGoalContinuation(options?: { autopilotOnly?: boolean }): void {
 		if (options?.autopilotOnly && !this.#isAutopilotGoalActive()) return;
+		this.#goalWaitingForCompaction = false;
 		if (this.#goalContinuationTimer) {
 			clearTimeout(this.#goalContinuationTimer);
 			this.#goalContinuationTimer = undefined;
@@ -4254,44 +4272,26 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Hand a held deterministic /schedule refusal to the editor once the main session owns it. */
 	#flushScheduledHandbacks(): void {
 		if (this.#pendingScheduledHandbacks.length === 0) return;
-		// A pending handback belongs to the session it was refused in: never pour it into a
-		// replacement session's editor, whose scheduler never owned that schedule.
 		const sessionId = this.sessionManager.getSessionId();
-		const restorations: { text: string; accept: (() => void) | undefined }[] = [];
-		for (const pending of this.#pendingScheduledHandbacks.splice(0)) {
-			if (pending.sessionId !== sessionId) continue;
-			const prompt = pending.prompt;
-			if (this.collabGuest || this.focusedAgentId || this.viewSession !== this.session) {
-				this.#pendingScheduledHandbacks.push(pending);
-				continue;
-			}
-			if (this.composer.address()) {
-				this.#pendingScheduledHandbacks.push(pending);
-				continue;
-			}
-			if (prompt.reason) this.showError(prompt.reason);
-			restorations.push({ text: prompt.text, accept: prompt.acceptScheduledHandback });
+		const pending = this.#pendingScheduledHandbacks.filter(item => item.sessionId === sessionId);
+		if (this.collabGuest || this.focusedAgentId || this.viewSession !== this.session || this.composer.address()) {
+			this.#pendingScheduledHandbacks = pending;
+			return;
 		}
-		if (restorations.length === 0) return;
-		// Restore oldest→newest in one merge so consecutive refusals keep their arrival order.
-		this.#inputController.restoreScheduledPromptsToEditor(restorations.map(restoration => restoration.text));
-		for (const restoration of restorations) restoration.accept?.();
+		this.#pendingScheduledHandbacks = [];
+		if (!pending.length) return;
+		for (const { prompt } of pending) if (prompt.reason) this.showError(prompt.reason);
+		this.#inputController.restoreScheduledPromptsToEditor(pending.map(({ prompt }) => prompt.text));
+		for (const { prompt } of pending) prompt.acceptScheduledHandback?.();
 	}
 
 	/** Hand a prompt the session dropped before dispatch (never persisted) back to the editor. */
 	restoreDroppedPrompt(prompt: DroppedPrompt): void {
 		if (prompt.acceptScheduledHandback) {
-			// The schedule belongs to the main session: hold it while another agent's view or an
-			// addressed draft would take the text, and flush once the editor can take it.
-			if (this.focusedAgentId || this.composer.address()) {
-				this.#pendingScheduledHandbacks.push({ prompt, sessionId: this.sessionManager.getSessionId() });
-				return;
-			}
-			// Same reason line an ordinary dropped prompt shows: a deterministic
-			// refusal ended this schedule, it did not just go quiet.
-			if (prompt.reason) this.showError(prompt.reason);
-			this.#inputController.restoreScheduledPromptToEditor(prompt.text);
-			prompt.acceptScheduledHandback();
+			this.#pendingScheduledHandbacks.push({ prompt, sessionId: this.sessionManager.getSessionId() });
+			// Replay is synchronous. Merge the whole batch ahead of the draft, not one prepend per item.
+			if (!this.session.scheduledPrompts.restoringDrafts) this.#flushScheduledHandbacks();
+			else if (this.#pendingScheduledHandbacks.length === 1) queueMicrotask(() => this.#flushScheduledHandbacks());
 			return;
 		}
 		this.clearOptimisticUserMessage();
@@ -5007,6 +5007,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	#syncTodoHudState(owner: AgentViewSession): void {
 		this.#cancelTodoAutoClearTimer();
 		const phases = this.todoPhases;
+		const sessionId = owner.sessionManager.getSessionId();
+		if (this.#todoSessionId !== sessionId) {
+			this.#todoSessionId = sessionId;
+			this.todoExpanded = false;
+			this.hud.todo.page.set(0);
+		}
 		const persisted = getTodoHudVisibility(owner.sessionManager.getBranch(), phases);
 		this.#todoHudHidden = persisted === "dismissed";
 		if (persisted === "revealed" || persisted === "collapsed") this.todoExpanded = persisted === "revealed";
@@ -6326,6 +6332,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async handlePlanModeCommand(initialPrompt?: string, input?: ModePromptInput): Promise<boolean> {
+		if (this.isSessionChanging) {
+			this.showWarning("Wait for the session change to finish before changing work modes.");
+			return false;
+		}
 		if (this.goalModeEnabled || this.goalModePaused) {
 			this.showWarning("Exit goal mode first.");
 			return false;
@@ -7676,6 +7686,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		// No await between this check and shutdown(): nothing can be admitted in between.
 		if (
+			!this.shutdownRequested ||
 			this.isShuttingDown ||
 			this.hasPendingSubmission() ||
 			this.session.hasAdmittedSubmission ||
@@ -7685,6 +7696,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		) {
 			return;
 		}
+		// Consume this request once, even if saving a recording returns us to the editor.
+		this.shutdownRequested = false;
 		await this.shutdown({ cancellable: false });
 	}
 

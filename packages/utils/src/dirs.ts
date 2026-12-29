@@ -1455,6 +1455,20 @@ export function getNativeGrammarsDir(): string {
 	return override ? path.join(override, "grammars") : dirs.rootSubdir(path.join("natives", "grammars"), "cache");
 }
 
+/** Read-only source for grammars installed before switching to the Linux intranet cache. */
+export function getXdgGrammarSource(dir: string): string | undefined {
+	if (
+		process.platform !== "linux" ||
+		!isCompanyOffline() ||
+		dirs.rootDirs.cache === dirs.configRoot ||
+		resolveAbsoluteDir(process.env.PI_NATIVES_DIR) ||
+		dir !== getNativeGrammarsDir()
+	) {
+		return undefined;
+	}
+	return path.join(dirs.rootDirs.cache, "natives", "grammars");
+}
+
 /** Get the natives directory. PI_NATIVES_DIR overrides the usual cache root; relative values are ignored. */
 export function getNativesDir(): string {
 	return resolveAbsoluteDir(process.env.PI_NATIVES_DIR) ?? dirs.rootSubdir("natives", "cache");

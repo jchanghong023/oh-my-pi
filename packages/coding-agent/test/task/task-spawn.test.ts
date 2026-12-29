@@ -144,7 +144,7 @@ describe("task spawn routing", () => {
 	async function setup(
 		settings: Record<string, unknown> = {},
 		extra: Partial<ToolSession> = {},
-		managerOptions: { retentionMs?: number; retainedArtifactsCleanupGraceMs?: number } = {},
+		managerOptions: { retentionMs?: number; retainedArtifactsCleanupGraceMs?: number; maxRunningJobs?: number } = {},
 	) {
 		const manager = new AsyncJobManager({ onJobComplete: () => {}, ...managerOptions });
 		managers.push(manager);
@@ -560,6 +560,48 @@ describe("task spawn routing", () => {
 		} finally {
 			runs.release("First");
 			runs.release("Second");
+			await manager.waitForAll();
+		}
+	});
+
+	it("waits for shared capacity after a permit increase and cancels without entering the executor", async () => {
+		const runs = mockGatedRuns();
+		const waitsForPermit = trackPermits();
+		const { manager, spawn } = await setup({}, {}, { maxRunningJobs: 2 });
+		let limit = 1;
+		manager.getTaskConcurrencyOverride = () => limit;
+		const shell = Promise.withResolvers<string>();
+		try {
+			await spawn("First");
+			await pollUntil(() => runs.started.includes("First"));
+			const second = await spawn("Second");
+			const third = await spawn("Third");
+			expect(await waitsForPermit(2)).toBe(true);
+			const bash = manager.register("bash", "held", () => shell.promise);
+			limit = 2;
+			manager.notifyTaskConcurrencyChanged();
+			expect(await waitsForPermit(2)).toBe(false);
+			expect(second.status).toBe("running");
+			expect(second.queued).toBe(true);
+			manager.cancel(second.id);
+			await second.promise;
+			expect(await waitsForPermit(3)).toBe(false);
+			expect(runs.started).toEqual(["First"]);
+			limit = 1;
+			manager.notifyTaskConcurrencyChanged();
+			shell.resolve("done");
+			await manager.getJob(bash)!.promise;
+			expect(await waitsForPermit(4)).toBe(true);
+			expect(third.queued).toBe(true);
+			expect(manager.availableSlots).toBe(1);
+			limit = 2;
+			manager.notifyTaskConcurrencyChanged();
+			await pollUntil(() => runs.started.includes("Third"));
+			expect(runs.started).toEqual(["First", "Third"]);
+			expect(third.queued).toBe(false);
+		} finally {
+			shell.resolve("done");
+			for (const id of ["First", "Second", "Third"]) runs.release(id);
 			await manager.waitForAll();
 		}
 	});

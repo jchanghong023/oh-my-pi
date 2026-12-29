@@ -1,11 +1,13 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { getTerminalId } from "../utils/ttyid";
 import {
 	getCustomSessionFilesDir,
 	getSessionsDir,
 	getTerminalSessionsDir,
+	getWorktreesDir,
 	hashPath,
 	isCompanyOffline,
 	isTestOnRealAgentDir,
@@ -277,14 +279,36 @@ export function sessionDirNamesForCwd(cwd: string): Set<string> {
 	return legacy;
 }
 
-/** Sibling buckets backed by repository metadata or a recorded move from a known bucket. */
+function ownerKey(folder: string): string {
+	return Bun.hash(sessionFolderKey(folder)).toString(16);
+}
+
+/** Capture Git's evidence before pruning removes it. Only managed names need a lookup. */
+export function sessionWorktreeOwner(cwd: string): string | null | undefined {
+	if (!/-[\da-f]{7}(?:-\d+)?(?:[/\\]|$)/i.test(cwd)) return undefined;
+	const repo = vcs.git(cwd);
+	if (!repo) return null;
+	const linked = repo.linkedWorktree();
+	if (!linked) return null;
+	const prefix = repo.prefixOf(cwd);
+	return prefix === null ? null : ownerKey(path.resolve(resolveEquivalentPath(linked.primaryRoot), prefix));
+}
+
+export interface SessionLocation {
+	/** Working directory where the session was started. Empty string for old sessions. */
+	cwd: string;
+	previousSessionFiles?: readonly string[];
+	worktreeOwner?: string | null;
+}
+
+/** Sibling buckets backed by repository metadata or recorded ownership. */
 export async function worktreeSessionListing(
 	cwd: string,
 	sessionDir: string,
 	options: { settings?: Settings; stranded?: boolean } = {},
 ): Promise<{
 	dirs: string[];
-	accept: (file: string, sessionCwd: string | undefined, previousFiles?: readonly string[]) => boolean;
+	accept: (file: string, session?: SessionLocation) => boolean;
 }> {
 	const sessionsRoot = resolveManagedSessionRoot(sessionDir, cwd);
 	const acceptAll = () => true;
@@ -309,8 +333,7 @@ export async function worktreeSessionListing(
 		const ownerBuckets = new Set(siblings.keys());
 		const currentBucket = sessionFolderKey(sessionDir);
 		ownerBuckets.add(currentBucket);
-		// Names only shortlist files after Git has pruned the worktree. The
-		// transcript must also record that omp moved it from this family.
+		// Names only shortlist files after Git has pruned the worktree.
 		const hashes = new Set([hashPath(primary), hashPath(canonical(primary))]);
 		const nameEnd = `-(?:${[...hashes].join("|")})(?:-(?:[2-9]|[1-9]\\d|100))?`;
 		const flags = process.platform === "win32" ? "i" : "";
@@ -331,7 +354,9 @@ export async function worktreeSessionListing(
 			if (!siblings.has(key)) siblings.set(key, { dir, folders: new Set() });
 		}
 		siblings.delete(currentBucket);
-		const accept = (file: string, sessionCwd: string | undefined, previousFiles?: readonly string[]): boolean => {
+		const owner = ownerKey(path.resolve(canonical(primary), prefix));
+		const accept = (file: string, session?: SessionLocation): boolean => {
+			const sessionCwd = session?.cwd;
 			const bucket = sessionFolderKey(path.dirname(file));
 			const sibling = siblings.get(bucket);
 			if (!sibling) return true;
@@ -346,15 +371,20 @@ export async function worktreeSessionListing(
 			) {
 				return true;
 			}
+			const folder = canonical(sessionCwd);
+			const root = path.resolve(folder, up);
+			// Legacy transcripts have no owner. Keep their original managed-base
+			// lookup, but never infer ownership just from a neighboring clone's name.
 			if (
-				!previousFiles?.some(
+				session?.worktreeOwner !== owner &&
+				!session?.previousSessionFiles?.some(
 					previous => path.isAbsolute(previous) && ownerBuckets.has(sessionFolderKey(path.dirname(previous))),
-				)
+				) &&
+				(session?.worktreeOwner !== undefined ||
+					sessionFolderKey(path.dirname(root)) !== sessionFolderKey(canonical(getWorktreesDir())))
 			) {
 				return false;
 			}
-			const folder = canonical(sessionCwd);
-			const root = path.resolve(folder, up);
 			if (
 				!rootName.test(path.basename(root)) ||
 				sessionFolderKey(path.resolve(root, prefix)) !== sessionFolderKey(folder)
@@ -612,7 +642,9 @@ function recordCustomSessionFile(cwd: string, sessionFile: string, scope: Custom
 	const file = path.resolve(cwd, sessionFile);
 	// A client and daemon sharing a config root can still have different
 	// agent directories. Don't use the daemon's default disk for this session.
-	if (!isCompanyOffline() && isFoundByManagedScan(file)) return;
+	// Only GC needs a synchronous marker. Managed files are registered by
+	// the connected log sender on the first error, never during startup.
+	if (isFoundByManagedScan(file)) return isCompanyOffline() ? file : undefined;
 	try {
 		writeIfChangedSync(path.join(getCustomSessionFilesDir(), hashPath(file)), file);
 	} catch (err) {

@@ -166,6 +166,18 @@ export async function enforceDocumentWrite(
 						) {
 							throw new ToolError("Requirements mode: the path resolves to a different IR directory.");
 						}
+						if (mode === "solution") {
+							const depth = equalWin32(path.basename(target), "sr-dependencies.json") ? 2 : 3;
+							let requested = authored;
+							let actual = target;
+							for (let i = 0; i < depth; i++) {
+								if (!equalWin32(path.basename(requested), path.basename(actual))) {
+									throw new ToolError(documentWriteError(mode));
+								}
+								requested = path.dirname(requested);
+								actual = path.dirname(actual);
+							}
+						}
 						const existing = await fs.stat(target).catch(error => {
 							if (!isEnoent(error)) throw error;
 							return undefined;

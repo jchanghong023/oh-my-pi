@@ -138,12 +138,15 @@ function jpegStreamIsComplete(bytes: Uint8Array): boolean {
 export async function imageDecodeFailureReason(image: ImageContent): Promise<string | null> {
 	const decoded = decodeBase64ImageData(image.data);
 	if (decoded.reason !== undefined) return decoded.reason;
-	const { bytes } = decoded;
+	return imageBytesDecodeFailureReason(decoded.bytes, image.mimeType);
+}
+
+export async function imageBytesDecodeFailureReason(bytes: Uint8Array, mimeType: string): Promise<string | null> {
 	const detected = parseImageMetadata(bytes);
-	if (detected && detected.mimeType !== image.mimeType.toLowerCase()) {
-		return `declared ${image.mimeType} but contains ${detected.mimeType}`;
+	if (detected && detected.mimeType !== mimeType.toLowerCase()) {
+		return `declared ${mimeType} but contains ${detected.mimeType}`;
 	}
-	if (image.mimeType.toLowerCase() === "image/jpeg" && !jpegStreamIsComplete(bytes)) {
+	if (mimeType.toLowerCase() === "image/jpeg" && !jpegStreamIsComplete(bytes)) {
 		return "truncated JPEG data: no EOI marker";
 	}
 	try {

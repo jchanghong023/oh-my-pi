@@ -883,6 +883,9 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 			case "device-bound":
 				result.deviceBound = singleBool(child);
 				break;
+			case "endpoint-bound-login":
+				result.endpointBoundLogin = singleBool(child);
+				break;
 			case "sign-out": {
 				leaf(child, ["hook", "label"]);
 				const label = propString(child, "label");

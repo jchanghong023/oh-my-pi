@@ -933,14 +933,25 @@ export class CompactFileDiff {
 			const local = `${Math.max(0, this.#offset - start) + 1}–${Math.min(end, stop) - start}/${stop - start}`;
 			const fileWidth = visibleWidth(path.posix.basename(file));
 			const room = width - Math.min(fileWidth, Math.max(8, Math.floor(width / 2)));
-			const position = ` · ${index + 1}/${ends.length}`;
+			const ordinal = `${index + 1}/${ends.length}`;
+			const position = ` · ${ordinal}`;
 			const range = ` · ${local}`;
 			const batch = ` · 整批 ${this.#offset + 1}–${end}/${rows.length}`;
 			const hint = width >= 60 ? " · PgUp/PgDn · Esc" : " · Esc";
-			let tail = visibleWidth(position) <= room ? position : "";
-			if (tail && visibleWidth(tail + range) <= room) tail += range;
-			if (ends.length > 1 && fileWidth + visibleWidth(tail + batch + hint) <= width) tail += batch;
-			if (visibleWidth(tail + hint) <= room) tail += hint;
+			const omitted = this.#omitted ? ` · 文件记录省略 ${this.#omitted} 项` : "";
+			let tail = position + omitted + range;
+			if (this.#omitted && visibleWidth(tail + hint) > room) {
+				// Shorten the path and wording before dropping navigation or the exit key.
+				const budget = width - Math.min(fileWidth, 8);
+				tail = `${position} · 省略 ${this.#omitted}${range} · Esc`;
+				if (visibleWidth(tail) > budget) tail = ` ${ordinal} 省略${this.#omitted} ${local} Esc`;
+				if (visibleWidth(tail) > budget) tail = ` ${ordinal} 省略${this.#omitted} Esc`;
+				if (visibleWidth(tail) > budget) tail = budget >= 4 ? " Esc" : "";
+			} else {
+				if (visibleWidth(tail) > room) tail = visibleWidth(position) <= room ? position : "";
+				if (ends.length > 1 && fileWidth + visibleWidth(tail + batch + hint) <= width) tail += batch;
+				if (visibleWidth(tail + hint) <= room) tail += hint;
+			}
 			const label = truncateStart(file, width - visibleWidth(tail));
 			page.push(currentTheme().fg("muted", label + tail));
 		}

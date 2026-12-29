@@ -69,6 +69,7 @@ export type ResponsesWebSocketExchange =
 			send: Record<string, unknown>;
 			/** Pre-serialized and checked against the request budget. */
 			serialized?: SerializedResponsesRequest;
+			beforePromptDispatch?: () => void;
 			more?: readonly Record<string, unknown>[];
 			diagnostics?: { webSocketRequest?: WebSocketRequestInfo };
 	  }
@@ -576,7 +577,7 @@ export class ResponsesWebSocketConnection {
 				this.#debugResponseLog = debugSession
 					? await debugSession.openResponseLog("WebSocket 101 Switching Protocols", this.#handshakeHeaders)
 					: undefined;
-				const request = this.sendControl(exchange.send, exchange.serialized);
+				const request = this.sendControl(exchange.send, exchange.serialized, exchange.beforePromptDispatch);
 				if (exchange.diagnostics) exchange.diagnostics.webSocketRequest = request;
 				if (exchange.more) for (const frame of exchange.more) this.sendControl(frame);
 			}
@@ -689,6 +690,7 @@ export class ResponsesWebSocketConnection {
 	sendControl(
 		frame: Record<string, unknown>,
 		serialized?: SerializedResponsesRequest,
+		beforePromptDispatch?: () => void,
 	): WebSocketRequestInfo | undefined {
 		let payload: string | Uint8Array;
 		let request: WebSocketRequestInfo | undefined;
@@ -711,6 +713,7 @@ export class ResponsesWebSocketConnection {
 			});
 		}
 		if (serialized) dispatchBudgetedPrompt(serialized.budget);
+		else beforePromptDispatch?.();
 		try {
 			socket.send(payload);
 			return request;

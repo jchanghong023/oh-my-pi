@@ -23,12 +23,21 @@ import {
 	toError,
 	withTimeout,
 } from "@oh-my-pi/pi-utils";
-import { hashPath, type RegisteredLogSession, type RuntimeLogSource, runtimeLogSource } from "@oh-my-pi/pi-utils/dirs";
+import {
+	getCustomSessionFilesDir,
+	hashPath,
+	isTestOnRealAgentDir,
+	type RegisteredLogSession,
+	type RuntimeLogSource,
+	runtimeLogSource,
+} from "@oh-my-pi/pi-utils/dirs";
+import type { RuntimeLogRecord } from "@oh-my-pi/pi-utils/logger";
 import { getDotenvProjectDir } from "@oh-my-pi/pi-utils/dotenv-pin";
 import { canSpawnOmpWorkers, resolveCliEntryCmd, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
 import { claimDaemonLaunch, liveHandover, noteLaunchedDaemon, startingDaemon } from "./launch";
 import {
+	assertNoRelocatedDaemon,
 	canonicalProjectDir,
 	daemonDir,
 	daemonEndpoint,
@@ -129,6 +138,18 @@ export class DaemonTimeoutError extends Error {}
 
 /** The connection failed before the welcome in a way the next daemon instance may not repeat. */
 class DaemonTransientError extends Error {}
+
+async function registerLogSession(file: string, key: string): Promise<boolean> {
+	if (isTestOnRealAgentDir()) return false;
+	try {
+		const directory = getCustomSessionFilesDir();
+		await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+		// Only an existing marker can defer to the daemon's ownership and digest checks.
+		return fs.writeFile(path.join(directory, key), file, { flag: "wx", mode: 0o600 }).then(() => true, isEexist);
+	} catch {
+		return false;
+	}
+}
 
 interface PendingRequest {
 	op: DaemonOp["op"];
@@ -868,19 +889,8 @@ class DaemonConnection implements DaemonClient {
 				let congested: number | undefined;
 				const priority = { debug: 0, info: 0, warn: 1, error: 2 };
 				const registeredSessions = link.welcome.caps[DAEMON_REGISTERED_LOG_SESSIONS_CAP] === 1;
-				let lastSession: { file: string; token: RegisteredLogSession } | undefined;
-				logger.setRuntimeLogSender(records => {
-					if (conn.closed) return;
-					const file =
-						logSource?.offline && records.some(record => record.level === "error")
-							? logger.getRuntimeLogSessionFile()
-							: undefined;
-					if (file && !registeredSessions) {
-						// This daemon cannot prove the correct volume. Do not silently send to its default path.
-						logger.reportStorageFailure();
-						records = records.filter(record => record.level !== "error");
-						if (!records.length) return;
-					}
+				const send = (records: RuntimeLogRecord[], session?: RegisteredLogSession) => {
+					if (conn.closed || this.#link !== link) return;
 					let highest = 0;
 					for (const { level } of records) highest = Math.max(highest, priority[level]);
 					const previous = congested;
@@ -888,17 +898,7 @@ class DaemonConnection implements DaemonClient {
 						if (highest <= previous) return;
 						records = records.filter(({ level }) => priority[level] > previous);
 					}
-					let body: typeof records | { records: typeof records; session: RegisteredLogSession } = records;
-					if (file && registeredSessions) {
-						if (lastSession?.file !== file) {
-							lastSession = {
-								file,
-								token: { key: hashPath(file), digest: Bun.CryptoHasher.hash("sha256", file, "hex") },
-							};
-						}
-						body = { records, session: lastSession.token };
-					}
-					const frame = DAEMON_RUNTIME_LOGS_PREFIX + JSON.stringify(body);
+					const frame = DAEMON_RUNTIME_LOGS_PREFIX + JSON.stringify(session ? { records, session } : records);
 					if (Buffer.byteLength(frame) + 1 > DAEMON_RUNTIME_LOGS_MAX_FRAME_BYTES) return;
 					// `send` accepts the frame before reporting the native high-water mark.
 					// While blocked, reserve at most one frame per higher priority, no retries.
@@ -914,6 +914,41 @@ class DaemonConnection implements DaemonClient {
 							},
 						);
 					}
+				};
+				// Bound retained error batches even if the registry volume stalls.
+				let pending = 0;
+				let lastSession: { file: string; token: RegisteredLogSession; ready?: Promise<boolean> } | undefined;
+				logger.setRuntimeLogSender(records => {
+					if (conn.closed) return;
+					const file =
+						logSource?.offline && records.some(record => record.level === "error")
+							? logger.getRuntimeLogSessionFile()
+							: undefined;
+					if (!file) return send(records);
+					if (!registeredSessions) {
+						logger.reportStorageFailure();
+						const rest = records.filter(record => record.level !== "error");
+						if (rest.length) send(rest);
+						return;
+					}
+					if (pending >= 16) return;
+					if (lastSession?.file !== file) {
+						const token = { key: hashPath(file), digest: Bun.CryptoHasher.hash("sha256", file, "hex") };
+						lastSession = { file, token, ready: registerLogSession(file, token.key) };
+					}
+					const session = lastSession;
+					if (!session.ready) return send(records, session.token);
+					pending++;
+					void session.ready.then(registered => {
+						pending--;
+						if (registered) session.ready = undefined;
+						else if (lastSession === session) lastSession = undefined;
+						try {
+							send(records, session.token);
+						} catch {
+							// Like synchronous log sends, a failed IPC write is lossy.
+						}
+					});
 				});
 			}
 		}
@@ -1462,6 +1497,9 @@ export async function probeDaemon(options?: {
 			!(error instanceof DaemonTransientError)
 		)
 			throw error;
+		// A successful hello without the requested capability (above) is a
+		// known legacy daemon. A failed dial at a relocated socket is not.
+		if (options?.strict && !process.env[DAEMON_TCP_ENV]) assertNoRelocatedDaemon();
 		return undefined;
 	}
 }

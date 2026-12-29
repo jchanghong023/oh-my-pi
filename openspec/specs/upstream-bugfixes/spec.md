@@ -109,15 +109,15 @@ v19.8.16（`83588ff44170f7d425c20e3d09a708fb8ee18a76`）复核：逐条对照上
 - 上游状态：未提交。
 - 移除条件：上游在 Windows 正确匹配附件目录，且附件清理中断、日志已删除后重新打开存储并重试仍能清除残留，不影响相邻会话。
 
-##### Undo after rewinding can drop an unanswered prompt
+##### Undo after rewinding can drop an unanswered prompt（已退役）
 
 - 基线：`67e3ac158b31c811b126d7e0e201ce62c60001b7`（v19.4.9）。
 - 症状：会话以尚未得到回复的提示结束时，先回退再点击 Undo，界面提示已撤销，但会话落在该提示之前。
 - 根因：Undo 使用普通回退的定位规则；选择用户消息时，该规则定位到消息之前，而不是恢复保存的原位置。
 - 本地修复：Undo 在 `selector-controller.ts` 通过 `AgentSession.navigateTree` 恢复确切的旧末端条目；普通回退仍应用提示与工具批次边界。
 - 回归验证：会话历史导航用例断言回退再撤销能恢复持久化的未回复提示。
-- 上游状态：未提交。
-- 移除条件：上游 Undo 能恢复保存的确切条目，且普通回退边界行为不变。
+- 上游状态：未提交。现行上游没有此一键撤销入口。
+- 移除条件：随 Fork 一键撤销功能移除，该修复和专属用例已退役；普通回退仍保留分支，`/tree` 的草稿保护见 `terminal-interaction`。
 
 v19.4.3（`95ebe3e61d`）包含 `4ca10c01b2`，已在上游将 Shell 请求的 `Job` 装箱，并让 Windows 的进程输出查询和 `timeout` 空清扫不再触发对应 Clippy 错误。这些已解决的 Rust 门禁问题不再作为活动缺陷跟踪；fork 的 Unix 子进程身份追踪仍适用，见下文。
 

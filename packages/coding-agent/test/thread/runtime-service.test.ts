@@ -80,6 +80,20 @@ async function jobId(probe: Probe, manager: AsyncJobManager, ownerId: string, wi
 }
 
 describe("runtime thread services: async jobs", () => {
+	it("keeps a stale worker permit from claiming a slot across the thread link", async () => {
+		const manager = newManager(2);
+		let limit = 2;
+		manager.getTaskConcurrencyOverride = () => limit;
+		const probe = await startWorker();
+		const id = String(await probe("delayedAdmission", manager));
+		limit = 1;
+		manager.notifyTaskConcurrencyChanged();
+		await probe("finish", id, "ready");
+		const job = manager.getJob(id)!;
+		await job.promise;
+		expect(job.resultText).toBe("recheck permit");
+	});
+
 	it("fork regression: worker and main jobs share one running quota and worker results still reach their sink", async () => {
 		const manager = newManager(1);
 		const probe = await startWorker();

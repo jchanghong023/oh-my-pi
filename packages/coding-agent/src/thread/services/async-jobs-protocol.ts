@@ -24,6 +24,7 @@ import {
 	type AsyncJobDetails,
 	type AsyncJobFilter,
 	type AsyncJobReapResult,
+	type AsyncJobRunContext,
 	type AsyncJobRunResult,
 	type AsyncJobType,
 	type EvictedJob,
@@ -143,7 +144,7 @@ export interface WireRunContext {
 	/** Aborts with the wire form of the job's abort reason (see {@link fromWireReason}). */
 	readonly signal: AbortSignal;
 	readonly reportProgress: (text: string, details?: AsyncJobDetails) => Promise<void>;
-	readonly markRunning: WireCallback<[]>;
+	readonly markRunning: AsyncJobRunContext["markRunning"];
 	/** Present for jobs registered with a feed: applies the body's final delta before its result lands. */
 	readonly pushFeed?: WireCallback<[delta: JobFeedDelta]>;
 }

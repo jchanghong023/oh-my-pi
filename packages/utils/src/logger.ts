@@ -574,12 +574,16 @@ function enqueueRuntimeRecord(level: LogLevel, line: string, timestamp: string):
 	const overhead = 32;
 	let bytes = Buffer.byteLength(line) + overhead;
 	if (bytes > FILE_FLUSH_BYTES) {
-		const { sessionId, message: safeMessage } = JSON.parse(line) as { sessionId?: unknown; message: string };
+		const record = JSON.parse(line) as { sessionId?: unknown; acpSessionId?: unknown; message: string };
+		const { sessionId, message: safeMessage } = record;
+		// A lost or unusable owner is not a profile-wide record. Never
+		// truncate an identifier into a different session's valid ID.
+		const scoped = "sessionId" in record || "acpSessionId" in record;
 		line = JSON.stringify({
 			timestamp,
 			level,
 			pid: process.pid,
-			sessionId: typeof sessionId === "string" && sessionId.length <= 512 ? sessionId : undefined,
+			sessionId: typeof sessionId === "string" && sessionId.length <= 512 ? sessionId : scoped ? null : undefined,
 			message: safeMessage.slice(0, 4096).toWellFormed(),
 			truncated: true,
 		});

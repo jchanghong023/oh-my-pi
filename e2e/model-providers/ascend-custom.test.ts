@@ -10,6 +10,17 @@ export default [
 				: new Response(null, { status: 404 }),
 		);
 		const env = await fence(t, server.origin);
+		// Declare the fixture's lack of reasoning so dialect probes don't add chat requests.
+		const imported = await t.cli(["auth", "import", "-"], {
+			env,
+			stdin: JSON.stringify({
+				version: 1,
+				credentials: [
+					{ provider: "ascend", credential: { type: "api_key", key: "fixture-official", source: "login" } },
+				],
+			}),
+		});
+		t.check(imported.code === 0, "保存隔离的 Ascend 测试账号", imported);
 		await Bun.write(
 			path.join(t.env.OMP_CONFIG_ROOT, "profiles", t.profile, "agent", "models.yml"),
 			JSON.stringify({
@@ -18,7 +29,7 @@ export default [
 						baseUrl: `${server.origin}/v1`,
 						api: "openai-completions",
 						apiKey: "fixture-custom-ascend",
-						models: [{ id: "fixture-vision", input: ["text", "image"] }, { id: "Qwen99" }],
+						models: [{ id: "fixture-vision", input: ["text", "image"], reasoning: false }, { id: "Qwen99" }],
 					},
 				},
 			}),
@@ -45,6 +56,10 @@ export default [
 				wire =>
 					wire.method === "POST" && wire.path === "/v1/chat/completions" && wire.body.model === "fixture-vision",
 			);
+		t.equal(
+			turns.map(turn => turn.auth),
+			["Bearer fixture-custom-ascend"],
+		);
 		const user = turns
 			.flatMap(wire => wire.body.messages as Record<string, unknown>[])
 			.find(message => message.role === "user" && JSON.stringify(message.content).includes(prompt));
@@ -55,6 +70,28 @@ export default [
 				parts.some(part => part.type === "image_url" && /^data:image\/[^;]+;base64,.+/.test(part.image_url?.url)),
 			"非 Qwen 请求实际携带图片",
 			Array.isArray(parts) ? parts.map(part => part.type) : typeof parts,
+		);
+		t.step("同名网关改为免认证后不发送官方登录密钥");
+		await Bun.write(
+			path.join(t.env.OMP_CONFIG_ROOT, "profiles", t.profile, "agent", "models.yml"),
+			JSON.stringify({
+				providers: {
+					ascend: {
+						baseUrl: `${server.origin}/v1`,
+						api: "openai-completions",
+						auth: "none",
+						models: [{ id: "gateway", reasoning: false }],
+					},
+				},
+			}),
+		);
+		const before = server.requests.length;
+		const keyless = await t.cli([...modelArgs, "--model", "ascend/gateway", "-p", prompt], { env });
+		t.check(keyless.code === 0 && keyless.stdout.includes("Custom vision reply"), "免认证请求成功", keyless);
+		const posts = server.requests.slice(before).filter(wire => wire.method === "POST");
+		t.equal(
+			posts.map(wire => wire.auth),
+			[null],
 		);
 	}),
 ];

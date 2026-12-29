@@ -433,6 +433,23 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		expect(f.counts()).toEqual({ ws: 2, upgrades: 1, http: 1 });
 	});
 
+	it("commits only a prompt sent over the socket, not one cancelled by the payload hook", async () => {
+		const f = endpoint();
+		const beforePromptDispatch = mock(() => {});
+		const controller = new AbortController();
+		const cancelled = await f.simple({
+			beforePromptDispatch,
+			signal: controller.signal,
+			onPayload: () => controller.abort(),
+		});
+		expect(cancelled.stopReason).toBe("aborted");
+		expect(beforePromptDispatch).not.toHaveBeenCalled();
+		expect(f.requests).toHaveLength(0);
+		expect(f.httpRequests).toHaveLength(0);
+		expectText(await f.simple({ beforePromptDispatch }), "WS");
+		expect(beforePromptDispatch).toHaveBeenCalledTimes(1);
+	});
+
 	it.each(localRejections)("settles %s locally", async (_name, extra, stopReason, message, upgrades) => {
 		const f = endpoint();
 		let payloadCalls = 0;

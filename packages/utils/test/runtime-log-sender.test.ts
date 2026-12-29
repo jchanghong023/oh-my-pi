@@ -80,6 +80,24 @@ test("intranet filter and redaction run before sending; large records remain val
 	expect(Buffer.byteLength(JSON.stringify(batches[1]))).toBeLessThan(65536);
 });
 
+test("truncation keeps unresolved session records distinct from shared diagnostics", async () => {
+	const { batches } = await run(`
+		logger.startRuntimeLogging(); logger.setRuntimeLogSender(send);
+		const padding = 'x'.repeat(70000);
+		logger.error('ACP only', {padding, acpSessionId:'private-protocol-id'});
+		logger.error('invalid', {padding, sessionId:42});
+		logger.error('long', {padding, sessionId:'private-session-id'.repeat(100)});
+		logger.error('shared', {padding});`);
+	expect(batches).toMatchObject([
+		[{ message: "ACP only", sessionId: null, truncated: true }],
+		[{ message: "invalid", sessionId: null, truncated: true }],
+		[{ message: "long", sessionId: null, truncated: true }],
+		[{ message: "shared", truncated: true }],
+	]);
+	expect(batches[3][0]).not.toHaveProperty("sessionId");
+	expect(JSON.stringify(batches)).not.toContain("private-");
+});
+
 test("size flushes and timer flushes do not require a warning; a failed sender cannot stall the next batch", async () => {
 	const { batches } = await run(`
 		logger.startRuntimeLogging(); logger.setRuntimeLogSender(()=>{throw Error('closed')});logger.warn('lost');

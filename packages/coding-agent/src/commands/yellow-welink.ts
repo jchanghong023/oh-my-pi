@@ -13,7 +13,7 @@ import { resolveCliEntryCmd, workerEnvFromParent } from "../subprocess/worker-cl
 import { writeFileAtomically } from "../utils/atomic-file";
 import { parseBatchName } from "../welink/batch-name";
 import { clientPid, openHistory, TransferError, tryAcquireWeLinkLock, weLinkToolEnv } from "../welink/yellow-history";
-import { type Message, messageZip, upload } from "../welink/yellow-transfer";
+import { checkUploadTool, type Message, messageZip, upload } from "../welink/yellow-transfer";
 
 const usage = "omp yellow-welink start（启动）| stop（停止）| status（状态）";
 const busy = "本机已有黄区转发服务正在启动或运行";
@@ -26,6 +26,8 @@ interface Status {
 	token: string;
 	pid: number;
 	phase: string;
+	account?: string;
+	group?: string;
 	groupName?: string;
 	pending: number;
 	lastMessage?: string;
@@ -37,6 +39,7 @@ interface Pending {
 	group: string;
 	ids: number[];
 	filename?: string;
+	packing?: true;
 	nextIds?: number[];
 }
 
@@ -53,14 +56,24 @@ export async function prepareWeLinkZip(file: string, batch: Pending, pack: () =>
 
 	if (!batch.filename) {
 		const filename = batchFilename(ids);
-		await writeFileAtomically(file, JSON.stringify({ ...batch, filename }));
+		await writeFileAtomically(file, JSON.stringify({ ...batch, filename, packing: true }));
 		batch.filename = filename;
+		batch.packing = true;
 	}
 	const parsed = parseBatchName(batch.filename);
 	if (!parsed || parsed.first !== String(ids[0]) || parsed.last !== String(ids[ids.length - 1]))
 		throw new TransferError("待发文件名与记录号不匹配");
 	const zip = path.join(path.dirname(file), batch.filename);
-	if (!(await Bun.file(zip).exists())) await writeFileAtomically(zip, await pack());
+	// A named legacy batch may already have reached GreeneTrans. Only an explicit
+	// pre-upload reservation is safe to rebuild from mutable history.
+	if (!(await Bun.file(zip).exists())) {
+		if (!batch.packing) throw new TransferError(`待发原包丢失，请恢复原文件 ${batch.filename}`);
+		await writeFileAtomically(zip, await pack());
+	}
+	if (batch.packing) {
+		await writeFileAtomically(file, JSON.stringify({ ...batch, packing: undefined }));
+		delete batch.packing;
+	}
 	return zip;
 }
 
@@ -145,14 +158,17 @@ export async function runWeLinkForwarder({
 	// New records stay durable in nextIds, but must not delay or join the recovered prefix.
 	let recovered = batch.nextIds?.length ?? 0;
 	const prior = await load<Status>(status);
+	const activity = prior?.account === account && prior.group === group ? prior : undefined;
 	const state: Status = {
+		account,
+		group,
 		token,
 		pid: process.pid,
 		phase: "运行中",
 		groupName: initialHistory.groupName,
 		pending: pendingCount(batch),
-		lastMessage: prior?.lastMessage,
-		lastUpload: prior?.lastUpload,
+		lastMessage: activity?.lastMessage,
+		lastUpload: activity?.lastUpload,
 	};
 	let previous = "";
 	let localError: string | undefined;
@@ -214,7 +230,7 @@ export async function runWeLinkForwarder({
 						const split = recovered > 0 && recovered < batch.nextIds.length;
 						const ids = split ? batch.nextIds.slice(0, recovered) : batch.nextIds;
 						const nextIds = split ? batch.nextIds.slice(recovered) : undefined;
-						await save({ account, group, ids, nextIds, filename: batchFilename(ids) });
+						await save({ account, group, ids, nextIds, filename: batchFilename(ids), packing: true });
 						recovered = 0;
 					}
 					if (batch.ids.length) {
@@ -264,6 +280,7 @@ async function serve(token: string, ready: string) {
 		"GreeneTransClientTool.exe",
 	);
 	if (!(await Bun.file(tool).exists())) throw new TransferError("未找到 GreeneTrans 客户端");
+	checkUploadTool(tool);
 	let client = await clientPid(env);
 	if (!client) throw new TransferError("请先启动并登录 WeLink");
 	const log = path.join($env.APPDATA, "GreeneTrans", "log.txt");

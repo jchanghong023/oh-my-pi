@@ -122,7 +122,13 @@
 - The English intranet system prompt covers Linux NFS, `/dev/shm`, and csh/tcsh startup for EDA projects.
 - On Linux in company intranet mode, agent Bash defaults to `en_US.UTF-8` for csh script compatibility; explicit locale settings and manually entered `!` commands keep their existing behavior.
 - `/new` exits the active work mode before opening a fresh session. In a saved work-mode session, `/delete` asks first and waits for workers to stop before deleting the conversation and attachments. Declining leaves the mode and work running. With nothing saved, `/delete` keeps the conversation open.
-- Increased the default advisor interruption cooldown from 3 to 10 primary turns.
+- Advisor concerns can interrupt again after 3 primary steps by default, down from 10. Blockers can still interrupt immediately.
+- Scheduled prompts can invoke extension and TypeScript commands again.
+- Uninstall scripts also try to remove global Bun and npm installations when a standalone installation is present.
+- Worktree listing and cleanup use the managed worktree directory again. Cleanup can remove empty, unrecognized, and broken leftover directories there.
+- Use `/tree` to revisit a branch after rewinding. The separate Undo action and `Alt+U` shortcut have been removed.
+- Refreshing one provider with F5 updates its models and credentials without an extra endpoint type probe.
+- `omp auth-broker migrate --from-local` can share CodeAgent employee IDs across devices. Other CodeAgent models on the same company gateway can use that login; other gateways need separate credentials.
 - OMP now discovers Claude Code user skills by default; same-name project skills still take precedence within Claude Code.
 - The status line shows the thinking level as a separate ` · <level>` suffix beside the model name again; enable `statusLine.compactThinkingLevel` to fold it into the model icon.
 - Todo guidance now explains exact task titles, state-preserving plan revisions, initialization resets, and valid append arguments.
@@ -140,6 +146,38 @@
 
 ### Fixed
 
+- 重装独立版时保留来源不明的较新文件；Linux 并发安装不会用旧附件覆盖新版，卸载后遗留的空闲锁不阻止重装；Windows 不会结束大小写不同的另一安装目录中的会话。
+- 启动参数缺值时不再误执行更新或绕过 `--pi` 的扩展限制，扩展仍可覆盖同名开关；`--welink` 与导出不能同时使用。
+- `omp update --plugins` 与插件专用升级命令使用相同的托管 Git 证书设置。
+- 公司认证失效时，提交说明和目标验收不会把内容交给公网备用模型；显式选择的本地验收模型缺失时也不会改走线上。
+- 内网传统提交说明使用提交角色；离线补全使用当前环境的模型文件，后台推迟升级时仍能补全普通词语。
+- `--max-context` 也限制录音转写。连续重试保留已执行操作，优先舍弃旧回复而非最新指令，并能处理大量短工具结果；费用触顶时打印模式返回退出码 3。
+- `omp -p` 显式指定的 `/fasthandleoff` 会执行快速交接，不再发起普通对话。
+- 需求和方案编辑拒绝跨编号重定向，短路径恢复后也会按实际写入位置请求批准。
+- 自动创建工作树遇到同名分支时另选名称；清理时保留仍有共享标记但缺少 Git `HEAD` 的工作树。
+- 清理托管工作树后仍能从原项目恢复在其中新建的会话；Windows 删除单个会话不再扩大到同目录的其他记录。
+- 停止准备中的预约或因凭据缺失退回输入后，不会在稍后或重开时自动执行。定时命令切换会话或生成待发正文后不重复执行，退稿按原顺序恢复。
+- 同名工作者不会在排队恢复时串到另一个会话；降低并发后仍先恢复被等待的子任务；Team 途中改派按提交顺序送达。
+- 工作池如实报告部分失败，已排队的工作会等待共享名额，调高并发后空闲工作者可以立即接单。
+- 独立验收不因压缩结束而重复发起；冲突的判定保留在待验收，不能直接触发完成或授权提示。
+- RPC 切换同编号会话副本时保留暂停目标；无人值守续跑按自动用户消息交给模型。
+- 内置 `scan` 不再继承可写扩展；受限 SDK 会话刷新外部工具后仍只开放获准的只读工具。
+- 退出会话或取消编辑器重载后不再重新连接外部工具；编辑器禁用服务时尊重实际配置来源，恢复后保留禁用选择。
+- 切换项目时重新发现语言服务；通过 Bash 建立待办后也能在首次写入时交接模型。
+- 首次启动不再提示迁移会自动发现的 Claude 用户技能；自动选择浏览器不会误用同名的 Chrome 中继借用页。
+- Fork 审查能识别子模块提交指针，普通评审会说明未覆盖安全和隐私检查。
+- 紧凑模式保留真实文件变更，展开时显示遗漏数量；截断续写结束后才结算轮末信息，协作访客能看到主机运行状态。
+- 调整补全候选的思考等级时不再误改会话设置；切换会话后，待办列表从第一页恢复各自的展开选择。
+- 新会话等待工作者收尾时不再误入计划模式；录制保存失败后，下一次发送不会再次触发扩展退出。
+- 无人值守目标在压缩结束后重新等待十秒；浏览工作者时主会话照常接力，撤回循环首条会停止对应循环。
+- 从消息菜单另存分支后，黄区群聊不再遗漏下一次收件前的新消息。
+- Linux 长路径会话联系不到仍持锁的后台服务时停止写入；内网共享缓存中的不安全链接不再被当作可执行脚本。
+- 黄区群聊不会把 PDF 中的秘密引用当作本人授权，读取恢复后先补收再合批；手机停止也能暂停目标验收和中断前台压缩。
+- 黄区转发缺少原包时不再用变化后的附件重建重发，启动时检查传输程序，换群后不沿用旧上传结果；红区跳过损坏的图片。
+- 内网 Bash 保留显式导出的语言设置，保存快照失败不重复运行启动脚本或转存系统临时目录；Python 自动回退不再漏掉已激活的 Conda 环境。
+- 内网启动不再为了记录日志同步写入会话盘，存储恢复后可继续记录新错误；缺少认证代理令牌时不打印带凭据的地址，诊断归档不混入其他编辑器会话的记录。
+- 在模型发送前取消或仅使用代理管理页的生成助手，不再占用当天的使用统计名额。
+- 不同检出目录发布 Linux 附件时共用同一工作区锁；SDK 压缩包排除开发基准脚本和样例任务。
 - 使用 `--max-context` 发送大段日志时，缩短旧记录后即使压缩包暂时没变小，也会继续缩减请求，优先保留最新要求。
 - WeLink 切换目录不再跳过同批后续消息；附件和说明接近容量上限时优先保留正文。
 - 提交期间切换会话或分支，恢复草稿时保留录音和图片。
@@ -350,7 +388,7 @@
 - Compaction no longer injects the `/task-goal` objective into model requests; the supervisor still uses the in-memory goal. Escape can pause a review without discarding a command draft.
 - On Windows, a failed session append no longer truncates a replacement session file while rolling back partial bytes.
 - On Windows, deleting a session with SQL or Redis storage now removes its artifacts instead of leaving them orphaned after the transcript is gone.
-- Click Undo or press `Alt+U` after rewinding to return to the original point, including an unanswered prompt. Edits and attachments added to the draft after the rewind are preserved.
+- Switching branches with `/tree` preserves text and image drafts instead of replacing them with an earlier question.
 - Compact mode restores completed background Bash and Eval file diffs when reopening a session.
 - On Linux kernels where `process_vm_readv` is unavailable, shell filesystem change tracking now reports seccomp tracking as unsupported instead of silently losing child-process changes.
 - The Windows installer can now be run directly from a local file in Windows PowerShell 5.1, without UTF-8 parsing errors.
@@ -469,12 +507,8 @@
 - A `scan` agent woken by an interrupt still returns its evidence report when it stops at its request budget.
 - The bundled direnv standard library's `PATH_rm` now removes backslash-separated Windows PATH entries.
 - `omp --license` and the packaged notices now include `jsdom`, `marked`, and `mermaid`.
-- `omp auth-broker migrate --from-local` leaves device-bound logins, including CodeAgent, on this machine.
-- Explicit F5 model refresh can identify the selected provider’s endpoint without running background credential commands. It skips ambiguous endpoints and does not follow cross-origin probe redirects.
-- F5 detects custom model endpoints even when a bare discovery URL ends in a slash.
 - Saved CodeAgent logins show as valid for the built-in gateway and work when cycling through a `--models` selection.
 - A request blocked locally by the `--max-context` upload limit no longer counts as daily usage.
-- Undoing a rewind restores the previous draft even after links for pictures in the recalled message finish loading.
 - Sessions from removed worktrees remain discoverable after their original checkout or custom worktree base is gone.
 - SDK MCP commands list and test allowed servers discovered for their session and disconnect disabled servers without waiting for a restart. Resource and prompt listings keep healthy results and flag connection or authorization failures.
 - Linux intranet Chromium and FastEmbed runtimes stay on disk. Browser setup, bundled OpenSpec, and session import fall back to the profile’s persistent cache when private shared memory is unavailable.

@@ -1107,6 +1107,9 @@ fn stage_section(
 		Some(read.persist(&apply.text)?)
 	};
 	let mut item = StagedFile::new(section.path.clone(), read.resolved.location.clone(), engine_op);
+	if recovered.is_some() {
+		item.tag_origin = Some(original.path.clone());
+	}
 	item.move_to = move_to;
 	item.before_raw = Some(read.raw.clone());
 	item.before.clone_from(&read.text);

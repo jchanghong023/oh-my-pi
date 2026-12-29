@@ -102,7 +102,7 @@ import { withResolvedHeaders } from "./utils/model-headers";
 import { withResponseCredential } from "./utils/provider-response";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
 import { withDefusedToolMarkup } from "./utils/tool-markup-defuse";
-import { withTransportFetch } from "./utils/transport-fetch";
+import { armPromptDispatch, withTransportFetch } from "./utils/transport-fetch";
 
 function isGoogleVertexAuthenticatedModel(model: Model<Api>): boolean {
 	return (
@@ -353,30 +353,15 @@ export const __providerInFlightForTesting = {
 	},
 };
 
-function admitProviderRequest(
-	model: Model<Api>,
-	options: Pick<StreamOptions, "beforeDispatch" | "beforePromptDispatch" | "requestBudget"> | undefined,
-): void {
-	options?.beforeDispatch?.();
-	if (!options?.beforePromptDispatch) return;
-	// The built-in Duo workflow sends setup POSTs before dispatching the prompt itself.
-	if (
-		model.api === "gitlab-duo-agent" &&
-		model.transport !== "pi-native" &&
-		!getProviderHooks(model.provider)?.stream &&
-		!getCustomApi(model.api)
-	)
-		return;
-	// Probes can share the transport, so arm its checkpoint only for the admitted chat request.
-	if (options.requestBudget) options.requestBudget.beforePromptDispatch = options.beforePromptDispatch;
+/** An external adapter owns its transport. A bounded call still has a final wire guard. */
+function admitExternalPrompt(options: Pick<StreamOptions, "beforePromptDispatch" | "requestBudget" | "fetch">): void {
+	if (!options.beforePromptDispatch) return;
+	if (options.requestBudget) armPromptDispatch(options);
 	else options.beforePromptDispatch();
 }
 
 function withProviderInFlightLimit<
-	TOptions extends Pick<
-		StreamOptions,
-		"signal" | "maxInFlightRequests" | "beforeDispatch" | "beforePromptDispatch" | "requestBudget" | "headers"
-	> & {
+	TOptions extends Pick<StreamOptions, "signal" | "maxInFlightRequests" | "beforeDispatch" | "headers"> & {
 		apiKey?: ApiKey;
 		extraHeaders?: Record<string, string>;
 	},
@@ -400,7 +385,7 @@ function withProviderInFlightLimit<
 	const policy = planCapExempt ? undefined : authPolicyFor(model.provider);
 	const limit = resolveProviderInFlightLimit(model.provider, policy?.maxInFlight, options);
 	if (limit === undefined) {
-		admitProviderRequest(model, options);
+		options?.beforeDispatch?.();
 		return healLeakedThinking(model, context, dispatch(false));
 	}
 	const sharedScope =
@@ -420,7 +405,7 @@ function withProviderInFlightLimit<
 			if (options?.signal?.aborted) {
 				throw options.signal.reason ?? new AIError.AbortError("Provider request aborted before dispatch");
 			}
-			admitProviderRequest(model, options);
+			options?.beforeDispatch?.();
 			const inner = healLeakedThinking(model, context, dispatch(true));
 			let terminalEvent: AssistantMessageEvent | undefined;
 			for await (const event of inner) {
@@ -455,6 +440,7 @@ function createVertexAuthenticatedFetch(options: StreamOptions | undefined): Fet
 	const baseFetch = options?.fetch ?? fetch;
 	const vertexFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
 		const token = await getVertexAccessToken({ signal: options?.signal, fetch: baseFetch });
+		armPromptDispatch(options);
 		const headers = new Headers(init?.headers);
 		headers.set("Authorization", `Bearer ${token}`);
 		const rewritten = resolveVertexRequest(input);
@@ -639,6 +625,7 @@ function streamDispatch<TApi extends Api>(
 	const hooks = getProviderHooks(model.provider);
 	if (hooks?.stream) {
 		const prepared = prepareProviderRequest(model, requestOptions as StreamOptions);
+		admitExternalPrompt(prepared.options);
 		return hooks.stream(prepared.model, context, {
 			...prepared.options,
 			apiKey: prepared.options.apiKey || getEnvApiKey(prepared.model.provider),
@@ -649,6 +636,7 @@ function streamDispatch<TApi extends Api>(
 	// Check custom API registry first (extension-provided APIs like "vertex-claude-api")
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
+		admitExternalPrompt(requestOptions);
 		return customApiProvider.stream(model, context, { ...requestOptions, waitForTerminalDrain: limited });
 	}
 
@@ -700,6 +688,12 @@ function streamDispatch<TApi extends Api>(
 		: { ...preparedOptions, apiKey };
 
 	const api: Api = providerModel.api;
+	if (api === "devin-agent") {
+		return streamDevin(providerModel as Model<"devin-agent">, context, providerOptions as DevinOptions);
+	}
+
+	// Setup adapters above and authenticated fetch wrappers arm their own inference transport.
+	armPromptDispatch(providerOptions);
 	if (api === "openrouter" && $env.PI_OPENROUTER_RESPONSES !== "0") {
 		return streamOpenAIResponses(
 			providerModel as Model<"openai-responses">,
@@ -763,9 +757,6 @@ function streamDispatch<TApi extends Api>(
 
 		case "cursor-agent":
 			return streamCursor(providerModel as Model<"cursor-agent">, context, providerOptions as CursorOptions);
-
-		case "devin-agent":
-			return streamDevin(providerModel as Model<"devin-agent">, context, providerOptions as DevinOptions);
 
 		case "antigravity-acp":
 			return streamAntigravityCli(
@@ -1312,6 +1303,7 @@ function streamSimpleRoute<TApi extends Api>(
 								headers: forwardBedrockUserAgent(model.headers, requestOptions.headers),
 							}
 						: requestOptions;
+				armPromptDispatch(nativeOptions);
 				return streamPiNative(model, context, nativeOptions);
 			},
 			true,
@@ -1328,9 +1320,10 @@ function streamSimpleRoute<TApi extends Api>(
 	// Check custom API registry (extension-provided APIs)
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
-		return withProviderInFlightLimit(model, context, requestOptions, limited =>
-			customApiProvider.streamSimple(model, context, { ...requestOptions, waitForTerminalDrain: limited }),
-		);
+		return withProviderInFlightLimit(model, context, requestOptions, limited => {
+			admitExternalPrompt(requestOptions);
+			return customApiProvider.streamSimple(model, context, { ...requestOptions, waitForTerminalDrain: limited });
+		});
 	}
 
 	// Vertex AI uses Application Default Credentials, not API keys

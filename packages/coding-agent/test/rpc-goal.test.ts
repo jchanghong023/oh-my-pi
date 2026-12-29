@@ -12,6 +12,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-settle";
 import type { RpcSessionState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { isSessionSettled, type SessionSettleState } from "@oh-my-pi/pi-coding-agent/session/session-settle";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
@@ -150,6 +151,32 @@ describe("RPC goal command", () => {
 			const reply = (await rpc.getMessages()).findLast(message => message.role === "assistant");
 			expect(reply?.content).toContainEqual({ type: "text", text: origin ? "Ask is hidden." : "Ask is available." });
 		}
+	}, 30_000);
+
+	test("switching to a same-id copy restores a paused autopilot and resumes with a hidden marked continuation", async () => {
+		const rpc = await start({ continuation: true, script: "idle", persist: true });
+		const cwd = await fs.realpath(directory!);
+		const target = SessionManager.create(cwd, cwd);
+		const goal = { ...goalState("Publish the release", "paused").goal, origin: "goal-autopilot" as const };
+		target.appendModeChange("goal_paused", { goal });
+		target.appendMessage({ role: "user", content: "Saved work", timestamp: 1 });
+		await target.ensureOnDisk();
+		await target.flush();
+		await target.close();
+		const file = target.getSessionFile()!;
+		const copy = path.join(cwd, "paused-copy.jsonl");
+		await fs.copyFile(file, copy);
+		for (const sessionPath of [file, copy]) {
+			expect(await rpc.switchSession({ sessionPath })).toEqual({ cancelled: false });
+			expect((await rpc.goal("get")).goal).toMatchObject({ id: goal.id, status: "paused", origin: goal.origin });
+			expect(await continuationCount(rpc)).toBe(0);
+		}
+		await untilSettled(rpc, "Resume copied autopilot", () => rpc.goal("resume"));
+		const continuations = (await rpc.getMessages()).filter(
+			message => message.role === "custom" && message.customType === "goal-continuation",
+		);
+		expect(continuations[0]).toMatchObject({ display: false });
+		expect(convertToLlm(continuations).map(message => message.role)).toEqual(["user"]);
 	}, 30_000);
 
 	/** Resolves once an event matching `match` arrives; dispose to unsubscribe. */

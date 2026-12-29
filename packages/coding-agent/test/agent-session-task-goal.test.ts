@@ -216,10 +216,10 @@ describe("AgentSession task-goal lifecycle", () => {
 		await session.setTaskGoal("Goal on the later history.");
 		const later = session.sessionManager.getLeafId()!;
 
-		expect(await session.navigateTree(earlier, { exactLeaf: true })).toMatchObject({ cancelled: false });
+		expect(await session.navigateTree(earlier)).toMatchObject({ cancelled: false });
 		expect(session.sessionManager.getLeafId()).toBe(earlier);
 		expect(session.taskGoalState).toBeUndefined();
-		expect(await session.navigateTree(later, { exactLeaf: true })).toMatchObject({ cancelled: false });
+		expect(await session.navigateTree(later)).toMatchObject({ cancelled: false });
 		expect(session.sessionManager.getLeafId()).toBe(later);
 		expect(session.taskGoalState).toBeUndefined();
 	});
@@ -966,7 +966,7 @@ describe("AgentSession task-goal lifecycle", () => {
 			release.resolve();
 			const resume = await session.abortForRewind({ holdTaskGoalQueue: true });
 			const leaf = sessionManager.getLeafId();
-			expect(await session.navigateTree(target, { exactLeaf: true })).toMatchObject({ cancelled: true });
+			expect(await session.navigateTree(target)).toMatchObject({ cancelled: true });
 			expect(sessionManager.getLeafId()).toBe(leaf);
 			expect(review).not.toHaveBeenCalled();
 			expect(userTexts(session.messages)).not.toContain(objective);
@@ -1004,7 +1004,7 @@ describe("AgentSession task-goal lifecycle", () => {
 		const leafBefore = sessionManager.getLeafId();
 
 		await session.abortForRewind();
-		expect(await session.navigateTree(target, { exactLeaf: true })).toMatchObject({ cancelled: true });
+		expect(await session.navigateTree(target)).toMatchObject({ cancelled: true });
 		expect(sessionManager.getLeafId()).toBe(leafBefore);
 		expect(signal?.aborted).toBe(true);
 
@@ -1055,9 +1055,7 @@ describe("AgentSession task-goal lifecycle", () => {
 		vi.spyOn(session.agent, "replaceMessages").mockImplementationOnce(() => {
 			throw new Error("Failed to replace the live transcript.");
 		});
-		await expect(session.navigateTree(target, { exactLeaf: true })).rejects.toThrow(
-			"Failed to replace the live transcript.",
-		);
+		await expect(session.navigateTree(target)).rejects.toThrow("Failed to replace the live transcript.");
 		expect(session.sessionManager.getLeafId()).toBe(target);
 		expect(session.messages).toEqual(liveBefore);
 		expect(session.taskGoalState?.objective).toBe(objective);

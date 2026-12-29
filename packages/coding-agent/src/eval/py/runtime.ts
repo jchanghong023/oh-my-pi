@@ -307,12 +307,25 @@ export function enumeratePythonRuntimes(
 		runtimes.push(runtime);
 	};
 
-	const venvPath = baseEnv.VIRTUAL_ENV ?? resolveVenvPath(cwd);
+	const conda = fallbackEnv !== baseEnv ? baseEnv.CONDA_PREFIX : undefined;
+	const venvPath = baseEnv.VIRTUAL_ENV ?? conda ?? resolveVenvPath(cwd);
 	if (venvPath) {
 		const binDir = venvBinDir(venvPath);
 		const pythonCandidate = path.join(binDir, process.platform === "win32" ? "python.exe" : "python");
 		if (fs.existsSync(pythonCandidate)) {
 			push({ pythonPath: pythonCandidate, env: applyVenvEnv(baseEnv, venvPath, binDir), venvPath });
+		}
+	}
+
+	// Offline PATH discovery excludes both activation directories. Keep Conda
+	// independently probeable even when a stale VIRTUAL_ENV shadows it.
+	if (conda) {
+		const binDir = venvBinDir(conda);
+		for (const name of ["python", "python3"]) {
+			const pythonPath = path.join(binDir, name);
+			if (!seen.has(pythonPath) && fs.existsSync(pythonPath)) {
+				push({ pythonPath, env: applyVenvEnv(baseEnv, conda, binDir), venvPath: conda });
+			}
 		}
 	}
 

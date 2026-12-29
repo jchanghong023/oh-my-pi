@@ -41,6 +41,45 @@ function pdf(text: string) {
 const attached = { exclusive: true, timeoutMs: 65_000 };
 export default [
 	test(
+		"空闲和忙时 PDF 正文中的密钥引用都保持原文，群里主动引用仍可授权",
+		async (t: Context) => {
+			const c = await client(t);
+			const m = await model(t, c.env, { secrets: { enabled: "auto" } });
+			const value = "synthetic-yellow-secret-421";
+			t.secret(value);
+			const added = await t.cli(["secrets", "add", "prod", "--stdin"], { env: m.env, stdin: value });
+			t.equal(added.code, 0);
+			const document = path.join(c.account, "ReceiveFiles", "reference.pdf");
+			await Bun.write(document, pdf("DOCUMENT_REF @s:prod"));
+			const files = fileList("reference.pdf", document);
+			c.rows(c.yellow(100, "历史基线"));
+			const ui = await terminal(t, [...m.args, "--yellow-welink"], { env: m.env, cols: 118, rows: 35 });
+			await ui.wait(`WeLink 已连接 yellowomp 群 ${yellowGroup}`);
+			const active = Promise.withResolvers<void>();
+			m.plans.push(
+				{ beforeGate: "READING_DOCUMENT", gate: active.promise, text: " done" },
+				{ text: "SECOND_DOCUMENT_DONE" },
+				{ text: "TYPED_REFERENCE_DONE" },
+			);
+			c.rows(c.yellow(101, "总结附件", files));
+			await ui.wait("READING_DOCUMENT", 12_000);
+			c.rows(c.yellow(102, "再检查附件", files));
+			await ui.wait("再检查附件", 10_000);
+			active.resolve();
+			await ui.wait("SECOND_DOCUMENT_DONE");
+			for (const request of m.requests.slice(0, 2)) {
+				const text = textOf(request.messages.filter(msg => msg.role === "user").at(-1));
+				t.check(text.includes("DOCUMENT_REF") && text.includes("@s:prod"), "正文按原文交付", text);
+			}
+			c.rows(c.yellow(103, "主动引用 @s:prod"));
+			await ui.wait("TYPED_REFERENCE_DONE", 10_000);
+			const typed = textOf(m.requests[2].messages.filter(msg => msg.role === "user").at(-1));
+			t.check(typed.includes("主动引用") && !typed.includes("@s:prod"), "主动引用转换为占位符", typed);
+			t.equal(JSON.stringify(m.requests).includes(value), false);
+		},
+		attached,
+	),
+	test(
 		"双向开关拒绝带值、非交互、两种 WeLink 同开及不可用依赖",
 		async (t: Context) => {
 			const c = await client(t);
@@ -178,7 +217,7 @@ export default [
 				"手机记录先进入静默窗口",
 				5000,
 			);
-			c.rows(c.yellow(102, "FROM_DESKTOP_E2E", fileList("fixture.png", pic)), c.yellow(103, "【OMP】手动回显"), {
+			c.rows(c.yellow(102, "【OMP】手动回显"), {
 				id: 104,
 				group: "987654",
 				name: "已经更名",
@@ -189,6 +228,7 @@ export default [
 				"模拟数据库中途读取失败",
 				5000,
 			);
+			c.rows(c.yellow(103, "FROM_DESKTOP_E2E", fileList("fixture.png", pic)));
 			await ui.wait(/读取 WeLink 历史库失败|WeLink 读取失败/);
 			t.equal(m.requests.length, 0);
 			m.plans.push({ text: "一条输入合并完成" });

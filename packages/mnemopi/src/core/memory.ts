@@ -10,7 +10,7 @@ import { BeamMemory, buildBeamAnnotations, initBeam } from "./beam/index";
 import { reconcileEmbeddingModel } from "./beam/store";
 import type { RecallEnhancedOptions, RecallOptions, RecallResult, SleepResult } from "./beam/types";
 import { EpisodicGraph } from "./episodic-graph";
-import { embedQuery, type Vector } from "./embeddings";
+import { type EmbeddingAttemptBudget, embedQuery, type Vector } from "./embeddings";
 import {
 	isPiAiModel,
 	type MnemopiEmbeddingRuntimeOptions,
@@ -510,7 +510,6 @@ export class Mnemopi {
 				...toRecallOptions(options),
 				useCache: options.useCache,
 				includeFacts: options.includeFacts,
-				queryEmbeddingDerived: options.queryEmbeddingDerived,
 			}),
 		);
 	}
@@ -521,8 +520,8 @@ export class Mnemopi {
 	 * embeddings are off or the provider failed. Callers that bound the wait pass the
 	 * result (or `null` for keyword-only recall) as `queryEmbedding`.
 	 */
-	embedQuery(query: string): Promise<Vector | null> {
-		return this.#withRuntimeOptions("mnemopi.recall", () => embedQuery(query));
+	embedQuery(query: string, budget?: EmbeddingAttemptBudget): Promise<Vector | null> {
+		return this.#withRuntimeOptions("mnemopi.recall", () => embedQuery(query, budget));
 	}
 
 	getContext(limit = 10): unknown[] {

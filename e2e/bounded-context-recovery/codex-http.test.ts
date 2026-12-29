@@ -1,10 +1,18 @@
 import { type Context, test } from "../helpers/suite";
 import { codex } from "./codex-fixture";
-import { answer, command, content, messages, prompt, replies, result } from "./fixture";
+import { answer, command, content, messages, prompt, refusal, replies, result } from "./fixture";
 
 const latest = "KEEP-CODEX-LATEST-INSTRUCTION";
 
 export default [
+	test("Codex HTTP 普通请求使用 Zstd 等级 3", async (t: Context) => {
+		const { client, requests } = await codex(t, { officialHttp: true, bounded: false });
+		await prompt(t, client, "ordinary", " telemetry".repeat(5000));
+		await result(t, client, "ordinary");
+		const frame = requests[0]!;
+		t.equal(frame.encoding, "zstd");
+		t.equal(frame.wireBytes, (await Bun.zstdCompress(JSON.stringify(frame.body), { level: 3 })).length);
+	}),
 	test("Codex HTTP 按 zstd 上传字节放行完整原文，压缩仍超限时缩减并保留最新要求", async (t: Context) => {
 		const { client, requests, order } = await codex(t, {
 			officialHttp: true,
@@ -16,6 +24,7 @@ export default [
 		t.equal(order, ["http"]);
 		const first = requests[0]!;
 		t.equal(first.encoding, "zstd");
+		t.equal(first.wireBytes, (await Bun.zstdCompress(JSON.stringify(first.body), { level: 22 })).length);
 		t.check(
 			first.bodyBytes > 100_000 &&
 				first.wireBytes! <= 100_000 &&
@@ -46,7 +55,8 @@ export default [
 	}),
 	test("Codex HTTP 未压缩时恰好十万字节完整发送，多一个 UTF-8 字节只缩减发送副本", async (t: Context) => {
 		const { client, requests, order } = await codex(t, {
-			http: (_, index) => answer(`DELIVERED-${index}`, index),
+			http: (_, index) =>
+				index === 7 ? refusal(413, "Request body too large") : answer(`DELIVERED-${index}`, index),
 		});
 		async function firstTurn(id: string, text: string, index: number) {
 			if (index > 1) await command(t, client, { type: "new_session" });
@@ -76,5 +86,17 @@ export default [
 			above.bodyBytes,
 		);
 		t.equal((await messages(t, client)).filter(message => message.role === "user").map(content), [original]);
+		await command(t, client, { type: "new_session" });
+		const instruction = latest.repeat(20);
+		for (const text of ["Start", "Continue", "Next", instruction]) {
+			await prompt(t, client, text.slice(0, 8), text);
+			await result(t, client, text.slice(0, 8));
+		}
+		const replay = JSON.stringify(requests[7]!.body.input);
+		t.check(
+			replay.includes(instruction) && !replay.includes("DELIVERED-4"),
+			"先舍弃旧短回复，再裁剪最新要求",
+			replay,
+		);
 	}),
 ];

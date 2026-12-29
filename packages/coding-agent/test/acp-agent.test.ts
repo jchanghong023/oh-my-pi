@@ -4104,7 +4104,9 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 		const url = new URL("mcp", server.url).href;
 		await Bun.write(
 			path.join(path.dirname(getMCPConfigPath("project", harness.cwdA)), ".mcp.json"),
-			JSON.stringify({ mcpServers: { shadowed: { type: "http", url, enabled: false } } }),
+			JSON.stringify({
+				mcpServers: { shadowed: { type: "http", url: new URL("shadow", server.url).href, enabled: false } },
+			}),
 		);
 		await Bun.write(
 			getMCPConfigPath("user", harness.cwdA),
@@ -4136,6 +4138,14 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 		);
 		expect(await command("test knowledge-fixture")).toContain("lookup");
 		expect(await command("list")).toContain("shadowed | http | disabled [project]");
+		const userFile = Bun.file(getMCPConfigPath("user", harness.cwdA));
+		const originalUserConfig = await userFile.text();
+		await command("enable shadowed");
+		expect(await command("list")).toContain("shadowed | http | connected");
+		await command("disable shadowed");
+		await command("reload");
+		expect(await command("list")).toContain("shadowed | http | disabled [project]");
+		expect(await userFile.text()).toBe(originalUserConfig);
 		for (const [noun, item] of [
 			["resources", "fixture://guide"],
 			["prompts", "review"],
@@ -4203,6 +4213,55 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 			expect(hostManagerSpy.mock.calls.at(-1)?.[0]).toBeUndefined();
 		} finally {
 			hostManagerSpy.mockRestore();
+		}
+	}, 15_000);
+
+	it("keeps an editor disable over the disk server when resume supplies no editor servers", async () => {
+		const harness = await createHarness();
+		cfgMcpAcpServers.set(Settings.instance, ["delayed"]);
+		cfgMcpStartupTimeoutMs.set(Settings.instance, 5_000);
+		await Bun.write(
+			getMCPConfigPath("project", harness.cwdA),
+			JSON.stringify({ mcpServers: { delayed: { command: process.execPath, args: [FIXTURE_PATH] } } }),
+		);
+		const { sessionId } = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [delayedServer] });
+		await promptText(harness, sessionId, "/mcp disable delayed");
+		await harness.agent.resumeSession({ sessionId, cwd: harness.cwdA, mcpServers: [] });
+		await promptText(harness, sessionId, "/mcp test delayed");
+		expect(chunkTexts(harness, sessionId).join("\n")).toContain('Server "delayed" not found');
+		await promptText(harness, sessionId, "/mcp enable delayed");
+		await promptText(harness, sessionId, "/mcp test delayed");
+		expect(chunkTexts(harness, sessionId).join("\n")).toContain(`- ${DELAYED_MCP_TOOL_NAME}`);
+	}, 15_000);
+
+	it("cancels MCP reload while the old manager disconnects without installing a replacement", async () => {
+		const harness = await createHarness();
+		const host = spyOn(FakeAgentSession.prototype, "setHostMcpManager");
+		const release = Promise.withResolvers<void>();
+		try {
+			const { sessionId } = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [delayedServer] });
+			const manager = host.mock.calls.at(-1)?.[0] as MCPManager;
+			const started = Promise.withResolvers<void>();
+			const disconnect = manager.disconnectAll.bind(manager);
+			const blocked = spyOn(manager, "disconnectAll").mockImplementation(async () => {
+				started.resolve();
+				await release.promise;
+				await disconnect();
+			});
+			try {
+				const reload = promptText(harness, sessionId, "/mcp reload");
+				await started.promise;
+				await harness.agent.cancel({ sessionId });
+				release.resolve();
+				expect((await reload).stopReason).toBe("cancelled");
+				await harness.agent.resumeSession({ sessionId, cwd: harness.cwdA, mcpServers: [] });
+				expect(host.mock.calls.flatMap(([value]) => (value ? [value] : []))).toEqual([manager]);
+			} finally {
+				blocked.mockRestore();
+			}
+		} finally {
+			release.resolve();
+			host.mockRestore();
 		}
 	}, 15_000);
 

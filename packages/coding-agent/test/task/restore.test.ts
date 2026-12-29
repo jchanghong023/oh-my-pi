@@ -9,6 +9,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
+import { ensurePersistedRoster } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
@@ -104,22 +105,24 @@ describe("restoreSession (omp --restore)", () => {
 		return root;
 	}
 
+	function restoreFixture(
+		sessionManager: SessionManager,
+		asyncJobManager: AsyncJobManager,
+		restoreInterruptedTurn = async () => false,
+		settings = Settings.isolated(),
+	): AgentSession {
+		return { sessionManager, asyncJobManager, settings, restoreInterruptedTurn } as unknown as AgentSession;
+	}
+
+	function mockFresh() {
+		return vi
+			.spyOn(executorModule, "runSubagentFollowUpTurn")
+			.mockResolvedValue(taskResult("Fresh", "Fresh", { agentSource: "user", task: "Fresh task", output: "done" }));
+	}
+
 	async function recoverSubagents(): Promise<string[]> {
 		if (!root) throw new Error("Expected a root agent session");
-		vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockResolvedValue({
-			index: 0,
-			id: "Fresh",
-			agent: "Fresh",
-			agentSource: "user",
-			task: "Fresh task",
-			exitCode: 0,
-			output: "done",
-			stderr: "",
-			truncated: false,
-			durationMs: 1,
-			tokens: 0,
-			requests: 1,
-		});
+		mockFresh();
 		const outcome = await restoreSession(root);
 		const job = manager?.getJob("Fresh");
 		if (!job) throw new Error("Expected restored subagent job");
@@ -157,12 +160,7 @@ describe("restoreSession (omp --restore)", () => {
 		});
 		const followUp = vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockResolvedValue(result);
 		const restoreTurn = vi.fn(async () => true);
-		const session = {
-			sessionManager: active,
-			asyncJobManager: manager,
-			settings: Settings.isolated(),
-			restoreInterruptedTurn: restoreTurn,
-		} as unknown as AgentSession;
+		const session = restoreFixture(active, manager, restoreTurn);
 
 		const outcome = await restoreSession(session);
 
@@ -201,12 +199,7 @@ describe("restoreSession (omp --restore)", () => {
 		const followUp = vi
 			.spyOn(executorModule, "runSubagentFollowUpTurn")
 			.mockImplementation(async ({ id }) => taskResult(id, id, { agentSource: "user", task: `${id} task` }));
-		const session = {
-			sessionManager: active,
-			asyncJobManager: manager,
-			settings: Settings.isolated(),
-			restoreInterruptedTurn: async () => false,
-		} as unknown as AgentSession;
+		const session = restoreFixture(active, manager);
 
 		expect((await restoreSession(session)).subagents.sort()).toEqual(["CustomScan", "Scan"]);
 		// Both definitions report `source: "user"` after cold revival; only the bundled one carries the scan policy.
@@ -240,26 +233,8 @@ describe("restoreSession (omp --restore)", () => {
 		setSystemTime();
 
 		manager = new AsyncJobManager({});
-		const followUp = vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockResolvedValue({
-			index: 0,
-			id: "Fresh",
-			agent: "Fresh",
-			agentSource: "user",
-			task: "Fresh task",
-			exitCode: 0,
-			output: "done",
-			stderr: "",
-			truncated: false,
-			durationMs: 1,
-			tokens: 0,
-			requests: 1,
-		});
-		const session = {
-			sessionManager: active,
-			asyncJobManager: manager,
-			settings: Settings.isolated(),
-			restoreInterruptedTurn: async () => false,
-		} as unknown as AgentSession;
+		const followUp = mockFresh();
+		const session = restoreFixture(active, manager);
 
 		const outcome = await restoreSession(session);
 		expect(outcome.subagents).toEqual(["Fresh"]);
@@ -288,12 +263,7 @@ describe("restoreSession (omp --restore)", () => {
 			.spyOn(executorModule, "runSubagentFollowUpTurn")
 			.mockImplementation(async ({ id }) => taskResult(id, id, { agentSource: "user", task: `${id} task` }));
 		const restoreTurn = vi.fn(async () => true);
-		const session = {
-			sessionManager: active,
-			asyncJobManager: manager,
-			settings: Settings.isolated(),
-			restoreInterruptedTurn: restoreTurn,
-		} as unknown as AgentSession;
+		const session = restoreFixture(active, manager, restoreTurn);
 
 		expect((await restoreSession(session)).subagents).toEqual(["Cut", "Kid"]);
 		expect(restoreTurn).toHaveBeenCalledWith({ call_cut: ["Cut"] });
@@ -311,7 +281,8 @@ describe("restoreSession (omp --restore)", () => {
 		setSystemTime(new Date("2026-10-12T00:00:00Z"));
 		recordSessionActivation(main);
 		setSystemTime(new Date("2026-10-12T00:01:00Z"));
-		const cut = await writeSubagent(mainFile, cwd, "Cut", cutOff, undefined, "call_cut");
+		const outer = await writeSubagent(mainFile, cwd, "Later", cutOff, undefined, "call_outer");
+		const cut = await writeSubagent(outer, cwd, "Cut", cutOff, undefined, "call_cut");
 		await writeSubagent(cut, cwd, "Kid", cutOff, undefined, "call_kid");
 		await main.ensureOnDisk();
 		await main.close();
@@ -320,6 +291,8 @@ describe("restoreSession (omp --restore)", () => {
 
 		const jobs = new AsyncJobManager({ maxRunningJobs: 1 });
 		manager = jobs;
+		let limit: number | undefined;
+		jobs.getTaskConcurrencyOverride = () => limit;
 		const letChildFinish = Promise.withResolvers<void>();
 		const parentStarted = Promise.withResolvers<void>();
 		const letParentSubscribe = Promise.withResolvers<void>();
@@ -329,7 +302,7 @@ describe("restoreSession (omp --restore)", () => {
 			.mockImplementation(async ({ id, signal }) => {
 				if (id === "Kid") {
 					await letChildFinish.promise;
-				} else {
+				} else if (id === "Cut") {
 					parentStarted.resolve();
 					await letParentSubscribe.promise;
 					signal?.throwIfAborted();
@@ -342,20 +315,19 @@ describe("restoreSession (omp --restore)", () => {
 		const restoreTurn = vi.fn(async () => {
 			expect(jobs.getJob("Kid")?.queued).toBe(false);
 			expect(jobs.getJob("Cut")?.queued).toBe(true);
+			expect(jobs.getJob("Later")?.queued).toBe(true);
 			expect(jobs.availableSlots).toBe(0);
 			return true;
 		});
-		const session = {
-			sessionManager: active,
-			asyncJobManager: jobs,
-			settings: Settings.isolated(),
-			restoreInterruptedTurn: restoreTurn,
-		} as unknown as AgentSession;
+		const session = restoreFixture(active, jobs, restoreTurn, Settings.isolated({ "task.maxConcurrency": 2 }));
 
 		try {
-			expect(await restoreSession(session)).toEqual({ turn: true, subagents: ["Cut", "Kid"] });
-			expect(restoreTurn).toHaveBeenCalledWith({ call_cut: ["Cut"] });
+			expect(await restoreSession(session)).toEqual({ turn: true, subagents: ["Later", "Cut", "Kid"] });
+			expect(restoreTurn).toHaveBeenCalledWith({ call_outer: ["Later"] });
 			expect(followUp.mock.calls.map(([opts]) => opts.id)).toEqual(["Kid"]);
+			limit = 1;
+			jobs.notifyTaskConcurrencyChanged();
+			await Promise.resolve();
 			letChildFinish.resolve();
 			await parentStarted.promise;
 			expect(jobs.getJob("Kid")?.resultText).toContain("result from Kid");
@@ -371,6 +343,7 @@ describe("restoreSession (omp --restore)", () => {
 				expect(await jobs.drainDeliveries({ timeoutMs: 1000 })).toBe(true);
 			}
 			expect(jobs.getJob("Cut")?.status).toBe(cancelParent ? "cancelled" : "completed");
+			expect(followUp.mock.calls.map(([opts]) => opts.id)).toEqual(["Kid", "Cut", "Later"]);
 			expect(received).toEqual(cancelParent ? [] : ["Kid"]);
 		} finally {
 			letChildFinish.resolve();
@@ -387,7 +360,7 @@ describe("restoreSession (omp --restore)", () => {
 		setSystemTime(new Date("2026-10-12T00:00:00Z"));
 		recordSessionActivation(main);
 		setSystemTime(new Date("2026-10-12T00:01:00Z"));
-		const children = ["Cut", "Later", "Kid", "Fresh"];
+		const children = ["Cut", "Later", "Kid", "Fresh", "Done"];
 		for (const id of children) await writeSubagent(mainFile, cwd, id, cutOff, undefined, `call_${id}`);
 		await main.ensureOnDisk();
 		await main.close();
@@ -408,19 +381,23 @@ describe("restoreSession (omp --restore)", () => {
 			await (started.length === 1 ? letFirstFinish.promise : letRunningFinish.promise);
 			return taskResult(id, id);
 		});
-		const session = {
-			sessionManager: active,
-			asyncJobManager: jobs,
-			settings: Settings.isolated(),
-			restoreInterruptedTurn: async () => true,
-		} as unknown as AgentSession;
+		const session = restoreFixture(active, jobs, async () => true);
 
 		let killed: string;
 		try {
 			await restoreSession(session);
 			const parked = jobs.getRunningJobs().filter(job => job.queued);
-			expect(parked).toHaveLength(3);
-			const [discarded, waiting, postponed] = parked;
+			expect(parked).toHaveLength(4);
+			const [discarded, replaced, waiting, postponed] = parked;
+			const other = SessionManager.create(cwd, path.join(cwd, "sessions"));
+			const otherFile = other.getSessionFile()!;
+			recordSessionActivation(other);
+			const replacement = await writeSubagent(otherFile, cwd, replaced!.id, cutOff);
+			await other.ensureOnDisk();
+			await other.close();
+			const registry = AgentRegistry.global();
+			await ensurePersistedRoster(registry, otherFile);
+			expect(registry.get(replaced!.id)?.sessionFile).toBe(replacement);
 			killed = discarded!.id;
 			expect(jobs.cancel(killed)).toBe(true);
 			await discarded!.promise;
@@ -430,6 +407,11 @@ describe("restoreSession (omp --restore)", () => {
 			limit = 2;
 			jobs.notifyTaskConcurrencyChanged();
 			await firstTwo.promise;
+			expect(started[1]).not.toBe(replaced!.id);
+			await replaced!.promise;
+			expect(replaced!.status).toBe("failed");
+			expect(replaced!.errorText).toContain("session changed");
+			expect(registry.get(replaced!.id)?.sessionFile).toBe(replacement);
 			expect(started[1]).toBe(waiting!.id);
 			expect(jobs.getJob(started[0]!)?.status).toBe("running");
 			expect(postponed?.queued).toBe(true);
@@ -478,7 +460,7 @@ describe("restoreSession (omp --restore)", () => {
 
 		setSystemTime(new Date("2026-10-22T00:00:00Z"));
 		const first = await SessionManager.open(mainFile);
-		const result = taskResult("Cut", "Cut", { agentSource: "user", task: "Cut task", output: "done" });
+		const result = taskResult("Later", "Later", { agentSource: "user", task: "Later task", output: "done" });
 		const pending = Promise.withResolvers<typeof result>();
 		const followUp = vi
 			.spyOn(executorModule, "runSubagentFollowUpTurn")
@@ -487,19 +469,17 @@ describe("restoreSession (omp --restore)", () => {
 		manager = new AsyncJobManager({});
 		const register = manager.register.bind(manager);
 		vi.spyOn(manager, "register").mockImplementation((type, label, run, options) => {
-			if (label === "Later") throw new Error("Interrupted before second registration");
+			if (label === "Cut") {
+				expect(followUp).toHaveBeenCalledTimes(1);
+				throw new Error("Interrupted before second registration");
+			}
 			return register(type, label, run, options);
 		});
-		const firstRun = {
-			sessionManager: first,
-			asyncJobManager: manager,
-			settings: Settings.isolated(),
-			restoreInterruptedTurn: async () => false,
-		} as unknown as AgentSession;
+		const firstRun = restoreFixture(first, manager);
 		try {
 			await expect(restoreSession(firstRun)).rejects.toThrow("Interrupted before second registration");
 			expect(followUp).toHaveBeenCalledTimes(1);
-			expect(followUp.mock.calls[0]![0].id).toBe("Cut");
+			expect(followUp.mock.calls[0]![0].id).toBe("Later");
 			await manager.dispose({ timeoutMs: 0 });
 			await first.close();
 
@@ -507,12 +487,7 @@ describe("restoreSession (omp --restore)", () => {
 			const second = await SessionManager.open(mainFile);
 			try {
 				manager = new AsyncJobManager({});
-				const secondRun = {
-					sessionManager: second,
-					asyncJobManager: manager,
-					settings: Settings.isolated(),
-					restoreInterruptedTurn: async () => false,
-				} as unknown as AgentSession;
+				const secondRun = restoreFixture(second, manager);
 				expect((await restoreSession(secondRun)).subagents).toEqual(["Cut", "Later"]);
 				await Promise.all([manager.getJob("Cut")!.promise, manager.getJob("Later")!.promise]);
 				expect(followUp).toHaveBeenCalledTimes(3);

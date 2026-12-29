@@ -29,7 +29,6 @@ import { announceSessionMove, isEmptySession } from "../session/session-move-not
 import { toggleSessionPin, unpinSession } from "../session/session-pins";
 import {
 	createSessionWorktree,
-	defaultSessionWorktreeBranch,
 	formatSessionWorktreeSummary,
 	runSessionWorktreeHook,
 	type SessionWorktreeResult,
@@ -951,7 +950,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		inlineHint: "[<branch>]",
 		allowArgs: true,
 		handle: async (command, runtime) => {
-			const branch = command.args.trim() || defaultSessionWorktreeBranch();
+			const branch = command.args.trim() || undefined;
 			const sourceCwd = runtime.sessionManager.getCwd();
 			let worktree: SessionWorktreeResult;
 			try {

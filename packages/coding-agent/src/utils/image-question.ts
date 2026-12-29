@@ -24,7 +24,7 @@ import {
 } from "../config/model-resolver";
 import imageQuestionSystemPromptTemplate from "../prompts/tools/image-question-system.md" with { type: "text" };
 import { journalCompletion } from "../session/model-usage-journal";
-import { completeBoundedImageRequest } from "../session/provider-image-budget";
+import { completeBoundedMediaRequest } from "../session/provider-image-budget";
 import { concreteThinkingLevel, resolveThinkingLevelForModel, toReasoningEffort } from "../thinking/levels";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
@@ -298,8 +298,8 @@ export async function completeMediaRequest(
 				{ telemetry, oneshotKind: request.oneshotKind, completeImpl },
 			);
 		const maxContext = session.settings.maxContext;
-		response = await (request.media.type === "image" && maxContext
-			? completeBoundedImageRequest(model, context, maxContext, send)
+		response = await (maxContext
+			? completeBoundedMediaRequest(model, context, maxContext, request.media.type, send)
 			: send(context));
 		session.costGate?.record(response.usage.cost.total);
 		journal?.(response, request.journal.prompt);

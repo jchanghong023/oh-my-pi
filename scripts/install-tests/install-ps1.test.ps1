@@ -70,6 +70,9 @@ $requiredFunctions = @(
     'Get-ExplicitConfigRoot'
     'Get-InstallFileSha256'
     'Get-InstallTargetProcesses'
+    'Get-InstallDirectoryFinalPath'
+    'Test-InstallProcessDirectory'
+    'Stop-InstallTargetProcesses'
     'Install-Binary'
     'Move-InstallFile'
     'Move-InstallFileWithRetry'
@@ -77,6 +80,9 @@ $requiredFunctions = @(
     'Remove-OmpState'
     'Set-InstallStage'
     'Test-InstalledBinaryCurrent'
+    'Test-CnbReleaseIdentity'
+    'Test-CnbRepository'
+    'Test-CnbReleaseTag'
     'Uninstall-Binary'
     'Uninstall-Omp'
     'Write-InstallMoveBlockers'
@@ -100,6 +106,8 @@ if ($unexpected.Count) { throw "Refusing to load non-function statements from in
 . $loadBlock
 
 function Test-FindsOnlyOmpImagesInInstallDirectory {
+    # Model a case-sensitive parent without changing the volume configuration.
+    function Get-InstallDirectoryFinalPath { param($Directory) return $Directory }
     $BinaryName = 'omp-windows-x64.exe'
     function Get-CimInstance {
         param($ClassName, $Property, $ErrorAction)
@@ -111,11 +119,17 @@ function Test-FindsOnlyOmpImagesInInstallDirectory {
             [pscustomobject]@{ ProcessId = 5; ExecutablePath = 'C:\omp\.omp.tmp.123.0123456789abcdef0123456789abcdef.exe' }
             [pscustomobject]@{ ProcessId = 6; ExecutablePath = 'C:\omp\.omp.old.notes.exe' }
             [pscustomobject]@{ ProcessId = 7; ExecutablePath = "C:\other\$BinaryName" }
+            [pscustomobject]@{ ProcessId = 8; ExecutablePath = 'C:\OMP\omp.exe' }
         )
     }
 
     $targets = @(Get-InstallTargetProcesses -InstallDirectory 'C:\omp')
     Assert-Equal '1,2,3,4,5' ($targets.ProcessId -join ',') 'only target-directory OMP launchers and generated artifacts are eligible to be stopped'
+    $script:Stops = 0
+    function Get-Process { return [pscustomobject]@{ Path = 'C:\OMP\omp.exe'; Handle = 1 } }
+    function Stop-Process { $script:Stops++ }
+    Stop-InstallTargetProcesses -InstallDirectory 'C:\omp' -Targets @($targets[0])
+    Assert-Equal 0 $script:Stops 'a PID now belonging to a case-distinct sibling is not stopped'
 }
 
 function Test-WaitExitsWhenProcessesAreGone {
@@ -210,7 +224,7 @@ function Test-LateOccupancyRestoresOriginal {
     [IO.File]::SetLastWriteTimeUtc($old, $publishedAt.AddDays(1))
     $BinaryName = 'omp-test.exe'
     $CnbHost = 'example.invalid'
-    $Ref = $null
+    $Ref = 'stable'
     $script:InstallForceKillApprovedDirectory = $null
     $script:Checks = 0
     $script:Stops = 0
@@ -261,10 +275,20 @@ function Test-LateOccupancyRestoresOriginal {
     $identity = "https://$CnbHost/example/omp/-/releases/tags/stable"
     Assert-Equal $publishedAt ([IO.File]::GetLastWriteTimeUtc($candidate.FullName)) 'release marking preserves the publication timestamp'
     # The failed install above did not overwrite the newer unmarked file.
-    Assert-True (-not (Test-InstalledBinaryCurrent $old $identity $candidateHash $publishedAt)) 'newer file from an unknown source does not block the requested release'
+    Assert-True (Test-InstalledBinaryCurrent $old $identity $candidateHash $publishedAt) 'ordinary reinstall protects a newer file without a release stream'
+    Assert-True (-not (Test-InstalledBinaryCurrent $old $identity $candidateHash $publishedAt -Exact)) 'explicit ref can select older bytes'
     Assert-True (Test-InstalledBinaryCurrent $candidate.FullName $identity $candidateHash $publishedAt) 'the same attachment does not require redownloading'
     if (Get-Item -LiteralPath $candidate.FullName -Stream OmpCnbRelease -ErrorAction SilentlyContinue) {
         Assert-True (Test-InstalledBinaryCurrent $candidate.FullName $identity ('0' * 64) $publishedAt.AddDays(-1)) 'older metadata from the same recorded release does not revert the installed file'
+        $other = "https://$CnbHost/example/other/-/releases/tags/v1%2Bbuild%2Fstable"
+        foreach ($invalid in @('  ', 'truncated', "$identity/other", "$other`nextra", $other.Replace('example/other', 'bad.git'), $other.Replace('v1', '..'))) {
+            Set-Content -LiteralPath $old -Stream OmpCnbRelease -Value $invalid -Encoding Ascii
+            [IO.File]::SetLastWriteTimeUtc($old, $publishedAt.AddDays(1))
+            Assert-True (Test-InstalledBinaryCurrent $old $identity $candidateHash $publishedAt) 'malformed release record cannot authorize a downgrade'
+        }
+        Set-Content -LiteralPath $old -Stream OmpCnbRelease -Value $other -Encoding Ascii
+        [IO.File]::SetLastWriteTimeUtc($old, $publishedAt.AddDays(1))
+        Assert-True (-not (Test-InstalledBinaryCurrent $old $identity $candidateHash $publishedAt)) 'valid recorded source switch can select older bytes'
     }
     Assert-True (-not (Test-InstalledBinaryCurrent $candidate.FullName "$identity/other" ('0' * 64) $publishedAt)) 'an equal timestamp from another release cannot suppress installation'
 
@@ -314,8 +338,9 @@ function Test-RelativeUninstallUsesPowerShellLocation {
     function Remove-OmpPath { param($Path) Remove-Item -LiteralPath $Path }
     function Remove-UpdateLeftovers {}
     function Test-InstallPathOwnership { return $false }
-    function Uninstall-BunPackage { throw 'Standalone uninstall must not touch Bun packages' }
-    function Uninstall-NpmPackage { throw 'Standalone uninstall must not touch npm packages' }
+    $packages = @{ bun = $true; npm = $true }
+    function Uninstall-BunPackage { $packages.bun = $false; return $true }
+    function Uninstall-NpmPackage { $packages.npm = $false; return $true }
     function Get-Command { param($Name, $CommandType, $ErrorAction) }
     function Remove-OmpState {}
     $oldDotNetRoot = [Environment]::CurrentDirectory
@@ -325,6 +350,7 @@ function Test-RelativeUninstallUsesPowerShellLocation {
         $output = & { Uninstall-Omp } 6>&1 | Out-String
         Assert-True ($output.Contains('[OK] Uninstalled omp')) 'uninstall finds the executable relative to PowerShell location'
         Assert-True (-not [IO.Directory]::Exists($shellInstall)) 'uninstall removes the now-empty target directory'
+        Assert-True (-not $packages.bun -and -not $packages.npm) 'uninstall also removes both global packages'
         Assert-True ([IO.Directory]::Exists($dotNetInstall)) 'uninstall leaves the .NET current directory counterpart alone'
 
         $null = [IO.Directory]::CreateDirectory($shellInstall)
@@ -334,6 +360,7 @@ function Test-RelativeUninstallUsesPowerShellLocation {
         $output = (& { Uninstall-Omp } 6>&1) -join "`n"
         Assert-True ($output.Contains($recovery) -and -not $output.Contains('No omp install found')) 'uninstall identifies the surviving recovery executable even with no omp.exe'
         Assert-Equal 'old OMP' ([IO.File]::ReadAllText($recovery)) 'uninstall keeps the recovery executable intact'
+        Assert-True ([IO.File]::Exists("$recovery.rollback")) 'uninstall keeps the rollback marker'
     } finally {
         [Environment]::CurrentDirectory = $oldDotNetRoot
         Pop-Location
@@ -361,6 +388,8 @@ function Test-UninstallKeepsLinkedState {
     $Purge = $false
     # Load only the orchestration and state decision; no real uninstall, PATH or process calls.
     function Uninstall-Binary { return @{ Removed = $true; RecoveryImages = @() } }
+    function Uninstall-BunPackage { return $false }
+    function Uninstall-NpmPackage { return $false }
     function Get-Command { param($Name, $CommandType, $ErrorAction) }
     function Test-InstallPromptAvailable { return [bool]$LinkedProfile }
     function Read-Host { param($Prompt) return 'n' }
@@ -424,6 +453,7 @@ Test-RegisteredPathStillNeedsTerminalRestart
 $sandbox = Join-Path ([IO.Path]::GetTempPath()) ("omp-install-check-" + [Guid]::NewGuid().ToString("N"))
 try {
     $install = [IO.Directory]::CreateDirectory((Join-Path $sandbox 'install')).FullName
+    Assert-True (Test-InstallProcessDirectory $install (Join-Path $sandbox 'INSTALL\omp.exe')) 'case aliases of the same Windows directory still match'
     Test-LateOccupancyRestoresOriginal $install
     Test-RelativeUninstallUsesPowerShellLocation $sandbox
     Test-UninstallKeepsLinkedState (Join-Path $sandbox 'linked-state')

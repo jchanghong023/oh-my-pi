@@ -965,7 +965,8 @@ export class InputController {
 					km.matches(key, "tui.select.pageDown") ||
 					km.matches(key, "tui.select.confirm") ||
 					km.matches(key, "tui.select.cancel") ||
-					km.matches(key, "tui.editor.cursorRight"))
+					km.matches(key, "tui.editor.cursorRight") ||
+					this.ctx.composer.completionEffort(key) !== undefined)
 			) {
 				return false;
 			}
@@ -3080,7 +3081,7 @@ export class InputController {
 		// the session's follow-ups are older than it: the follow-ups it holds go next, then the request.
 		const queued = yieldCompaction ? this.ctx.viewSession.getQueuedMessages() : undefined;
 		if (!queued || queued.steering.length > queued.liveSteered) {
-			const fromQueue = this.ctx.viewSession.popLastQueuedMessage();
+			const fromQueue = this.uiHelpers.popLastQueuedMessage();
 			if (fromQueue) return fromQueue;
 			if (this.ctx.focusedAgentId) return undefined;
 		}

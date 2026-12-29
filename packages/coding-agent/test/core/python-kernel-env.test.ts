@@ -241,6 +241,7 @@ describe("enumerateEvalPythonRuntimes company-offline ordering", () => {
 			vi.spyOn(piUtils, "getPythonEnvDir").mockReturnValue(managedDir);
 			const condaDir = path.join(path.sep, "opt", "conda");
 			const condaBin = path.join(condaDir, "bin");
+			const condaPy = path.join(condaBin, "python3");
 			vi.spyOn(piUtils, "$whichAll").mockImplementation((bin, options) => {
 				const matches = pathInterpreters[bin] ? [pathInterpreters[bin]] : [];
 				if (bin === "python3" && options?.PATH?.split(path.delimiter).includes(condaBin)) {
@@ -249,7 +250,8 @@ describe("enumerateEvalPythonRuntimes company-offline ordering", () => {
 				return matches;
 			});
 			vi.spyOn(fs, "existsSync").mockImplementation(
-				candidate => candidate === venvPy || candidate === managedPy || candidate === companyPy,
+				candidate =>
+					candidate === venvPy || candidate === condaPy || candidate === managedPy || candidate === companyPy,
 			);
 
 			const systemBin = path.dirname(systemPy);
@@ -266,12 +268,16 @@ describe("enumerateEvalPythonRuntimes company-offline ordering", () => {
 			expect(runtimes.map(runtime => runtime.pythonPath)).toEqual([
 				companyPy,
 				venvPy,
+				condaPy,
 				managedPy,
 				systemPy,
 				python310,
 				python39,
 			]);
-			const [preset, venv, managed, ...system] = runtimes;
+			const [preset, venv, conda, managed, ...system] = runtimes;
+			expect(conda.env.VIRTUAL_ENV).toBe(condaDir);
+			expect(conda.env.CONDA_PREFIX).toBe(condaDir);
+			expect(conda.env.PATH).toBe(`${condaBin}${path.delimiter}${baseEnv.PATH}`);
 			expect(preset.reserveFallbackTime).toBe(true);
 			expect(runtimes.slice(1).every(runtime => runtime.reserveFallbackTime === undefined)).toBe(true);
 			// The preset and PATH fallbacks lose the unrelated venv's dirty env.

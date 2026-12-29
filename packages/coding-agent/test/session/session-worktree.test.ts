@@ -377,34 +377,30 @@ describe("session worktree helpers (real git)", () => {
 		expect(await Bun.file(path.join(rebuilt.path, "unsaved.txt")).text()).toBe("Keep my changes\n");
 	});
 
-	it("lists and clears valid worktrees despite an incomplete Git registration", async () => {
+	it("clears a damaged checkout in the managed base but not an adjacent session checkout", async () => {
 		const healthy = await create();
 		const broken = await createSessionWorktree(
 			repo,
 			Settings.isolated({ ...NO_OVNFS, "worktree.base": path.join(root, "wt") }),
 			"wt/broken",
 		);
-		await Bun.write(path.join(broken.path, "unsaved.txt"), "Keep\n");
 		await fs.rm(path.join(vcs.requireGit(broken.path).info().gitDir, "HEAD"));
 		const output = vi.spyOn(console, "log").mockImplementation(() => {});
-		const warnings = vi.spyOn(console, "error").mockImplementation(() => {});
 
-		await listWorktrees({ cwd: repo, json: true });
-		expect(JSON.parse(output.mock.calls.at(-1)![0])).toEqual([expect.objectContaining({ path: healthy.path })]);
-		expect(warnings).toHaveBeenCalledWith(expect.stringContaining(JSON.stringify(broken.path)));
-
-		await clearWorktrees({ cwd: repo, all: true, json: true, dryRun: true });
-		expect(JSON.parse(output.mock.calls.at(-1)![0])).toEqual({ wouldRemove: [healthy.path] });
+		await listWorktrees({ json: true });
+		expect(JSON.parse(output.mock.calls.at(-1)![0])).toEqual([
+			expect.objectContaining({ path: broken.path, orphanReason: expect.any(String) }),
+		]);
+		await clearWorktrees({ all: false, json: true, dryRun: true });
+		expect(JSON.parse(output.mock.calls.at(-1)![0])).toEqual({ wouldRemove: [broken.path] });
+		expect(await exists(broken.path)).toBe(true);
+		expect(await clearWorktrees({ all: false, json: true, dryRun: false })).toEqual({ removed: 1, failed: 0 });
+		expect(await exists(broken.path)).toBe(false);
 		expect(await exists(healthy.path)).toBe(true);
-		expect(await clearWorktrees({ cwd: repo, all: true, json: true, dryRun: false })).toEqual({
-			removed: 1,
-			failed: 0,
-		});
-		expect(await exists(healthy.path)).toBe(false);
-		expect(await Bun.file(path.join(broken.path, "unsaved.txt")).text()).toBe("Keep\n");
 	});
 
-	it("lists an adjacent owned checkout whose Git back-pointer is relative to its registration", async () => {
+	it("lists a managed checkout whose Git back-pointer is relative to its registration", async () => {
+		process.env.OMP_WORKTREE_DIR = path.join(root, "wt");
 		const wt = await create();
 		const dotgit = path.join(wt.path, ".git");
 		const { gitDir } = vcs.requireGit(wt.path).info();
@@ -412,10 +408,10 @@ describe("session worktree helpers (real git)", () => {
 		await Bun.write(dotgit, `gitdir: ${path.relative(wt.path, gitDir).replaceAll("\\", "/")}\n`);
 		const output = vi.spyOn(console, "log").mockImplementation(() => {});
 
-		await listWorktrees({ cwd: repo, json: true });
+		await listWorktrees({ json: true });
 		expect(JSON.parse(output.mock.calls.at(-1)![0])).toEqual([expect.objectContaining({ path: wt.path })]);
 
-		await clearWorktrees({ cwd: repo, all: true, json: true, dryRun: true });
+		await clearWorktrees({ all: true, json: true, dryRun: true });
 		expect(JSON.parse(output.mock.calls.at(-1)![0])).toEqual({ wouldRemove: [wt.path] });
 		expect(await exists(wt.path)).toBe(true);
 	});
@@ -436,7 +432,7 @@ describe("session worktree helpers (real git)", () => {
 			await Bun.write(path.join(wt.path, "tracked.txt"), "unstaged edit\n");
 			await Bun.write(path.join(wt.path, "scratch.txt"), "untracked work\n");
 
-			const listed = (await managedGitWorktrees(repo)).find(entry => entry.path === wt.path);
+			const listed = (await managedGitWorktrees()).find(entry => entry.path === wt.path);
 			if (!listed) throw new Error("owned checkout missing from managed worktrees");
 			const reused = await createSessionWorktree(repo, settings, branch, { session: "session-b" });
 			expect(reused).toMatchObject({ path: wt.path, created: false });
@@ -454,7 +450,7 @@ describe("session worktree helpers (real git)", () => {
 				ordinary,
 			);
 			vi.spyOn(console, "log").mockImplementation(() => {});
-			expect(await clearWorktrees({ all: true, json: true, dryRun: false, cwd: repo })).toEqual({
+			expect(await clearWorktrees({ all: true, json: true, dryRun: false })).toEqual({
 				removed: 1,
 				failed: 0,
 			});

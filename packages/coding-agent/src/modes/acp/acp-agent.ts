@@ -76,7 +76,7 @@ import { parseSkillInvocation } from "../../extensibility/skills";
 import { PYTHON_KERNEL_CANCEL_BUDGET_MS } from "../../eval/py/kernel";
 import { loadAllMCPConfigs } from "../../mcp/config";
 import { readDisabledServers } from "../../mcp/config-writer";
-import { MCPManager } from "../../mcp/manager";
+import { type MCPLoadResult, MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { MCPServerConfig } from "../../mcp/types";
 import { loadAllExtensions } from "../../modes/components/extensions/state-manager";
@@ -427,7 +427,7 @@ type ManagedSessionRecord = {
 	setToolUIContext: ((uiContext: ExtensionUIContext, hasUI: boolean) => void) | undefined;
 	mcpManager: MCPManager | undefined;
 	mcpServers: McpServer[];
-	disabledMcpServers: Set<string>;
+	disabledMcpServers: Map<string, string>;
 	mcpConfiguration: Promise<void> | undefined;
 	// Ordered queue of MCP tool refreshes for this record. Rebuilt per
 	// `#configureMcpServers` call; drained on reconfigure so a stale in-flight
@@ -1565,26 +1565,36 @@ export class AcpAgent implements Agent {
 			// ACP-declared servers (`session/new` `mcpServers`) live in this
 			// manager, in no writable config file; `/mcp` lookups must consult it.
 			mcpManager: record.mcpManager,
-			getAcpMcpServers: () =>
-				record.mcpServers.map(server => ({
-					name: server.name,
-					transport: "command" in server ? "stdio" : server.type,
-					disabled: record.disabledMcpServers.has(server.name),
-				})),
+			getAcpMcpServers: () => {
+				const servers = new Map(record.disabledMcpServers);
+				for (const server of record.mcpServers) {
+					servers.set(server.name, "command" in server ? "stdio" : server.type);
+				}
+				return Array.from(servers, ([name, transport]) => ({
+					name,
+					transport,
+					disabled: record.disabledMcpServers.has(name),
+				}));
+			},
 			reloadMcpServers: async change => {
 				this.#throwIfRecordClosed(record);
-				if (change && record.mcpServers.some(server => server.name === change.name)) {
-					if (change.enabled) record.disabledMcpServers.delete(change.name);
-					else record.disabledMcpServers.add(change.name);
+				const { signal } = promptTurn.abortController;
+				signal.throwIfAborted();
+				if (change?.enabled) record.disabledMcpServers.delete(change.name);
+				else if (change) {
+					const server = record.mcpServers.find(server => server.name === change.name);
+					if (server) record.disabledMcpServers.set(change.name, "command" in server ? "stdio" : server.type);
 				}
 				if (change && !change.enabled) {
 					await record.mcpManager?.disconnectServer(change.name);
 					await record.mcpRefreshChain;
 					this.#throwIfRecordClosed(record);
+					signal.throwIfAborted();
 					await this.#trackCommandDelivery(promptTurn, () => this.#emitAvailableCommandsUpdate(record));
 				} else {
 					clearFsCache();
-					await this.#configureMcpServers(record);
+					await this.#configureMcpServers(record, undefined, signal);
+					signal.throwIfAborted();
 					await this.#emitBootstrapUpdates(record.protocolSessionId, record);
 				}
 			},
@@ -2222,7 +2232,7 @@ export class AcpAgent implements Agent {
 			setToolUIContext,
 			mcpManager: undefined,
 			mcpServers: [],
-			disabledMcpServers: new Set(),
+			disabledMcpServers: new Map(),
 			mcpConfiguration: undefined,
 			mcpRefreshChain: undefined,
 			pendingMcpStartupChunks: [],
@@ -3735,23 +3745,28 @@ export class AcpAgent implements Agent {
 		record.extensionsConfigured = true;
 	}
 
-	#configureMcpServers(record: ManagedSessionRecord, servers?: McpServer[]): Promise<void> {
+	#configureMcpServers(record: ManagedSessionRecord, servers?: McpServer[], signal?: AbortSignal): Promise<void> {
 		const pending = (record.mcpConfiguration ?? Promise.resolve()).then(() =>
-			this.#replaceMcpServers(record, servers ?? record.mcpServers),
+			this.#replaceMcpServers(record, servers ?? record.mcpServers, signal),
 		);
 		record.mcpConfiguration = pending.catch(() => {});
 		return pending;
 	}
 
-	async #replaceMcpServers(record: ManagedSessionRecord, servers: McpServer[]): Promise<void> {
+	async #replaceMcpServers(record: ManagedSessionRecord, servers: McpServer[], signal?: AbortSignal): Promise<void> {
 		this.#throwIfRecordClosed(record);
+		signal?.throwIfAborted();
 		record.mcpServers = servers;
 		const exposeTools = !record.session.piMode && !record.session.restrictToolNames;
 		if (record.mcpManager) {
 			const previous = record.mcpManager;
 			record.mcpManager = undefined;
 			record.session.setHostMcpManager(undefined);
-			await previous.disconnectAll();
+			const clear =
+				exposeTools && signal
+					? (record.mcpRefreshChain ?? Promise.resolve()).then(() => record.session.refreshMCPTools([]))
+					: undefined;
+			await Promise.all([previous.disconnectAll(), clear]);
 		}
 		// Drain any in-flight refresh queued by a previous configuration: a refresh
 		// that already passed its manager guard could otherwise finish applying a
@@ -3759,6 +3774,7 @@ export class AcpAgent implements Agent {
 		await record.mcpRefreshChain;
 		this.#throwIfRecordClosed(record);
 		record.mcpRefreshChain = undefined;
+		signal?.throwIfAborted();
 		const configs: MCPConfigMap = {};
 		const sources: MCPSourceMap = {};
 		// `mcp.acpServers` opts named on-disk servers into ACP sessions for hosts that cannot pass
@@ -3776,6 +3792,7 @@ export class AcpAgent implements Agent {
 				// A server named here is wanted as MCP: never swap it for the native Exa integration.
 				filterExa: false,
 			});
+			signal?.throwIfAborted();
 			Object.assign(configs, discovered.configs);
 			Object.assign(sources, discovered.sources);
 		}
@@ -3786,8 +3803,9 @@ export class AcpAgent implements Agent {
 				})
 			: [];
 		this.#throwIfRecordClosed(record);
+		signal?.throwIfAborted();
 		for (const server of servers) {
-			if (disabled.includes(server.name) || record.disabledMcpServers.has(server.name)) {
+			if (disabled.includes(server.name)) {
 				delete configs[server.name];
 				delete sources[server.name];
 				continue;
@@ -3799,6 +3817,10 @@ export class AcpAgent implements Agent {
 				path: `acp://${server.name}`,
 				level: "project",
 			};
+		}
+		for (const name of record.disabledMcpServers.keys()) {
+			delete configs[name];
+			delete sources[name];
 		}
 		if (Object.keys(configs).length === 0) {
 			record.mcpManager = undefined;
@@ -3839,29 +3861,40 @@ export class AcpAgent implements Agent {
 		};
 		// Own handshakes before they start so session close can abort them.
 		record.mcpManager = manager;
-		// Honor the user's startup window like the interactive path does
-		// (`sdk.ts`); `OMP_MCP_STARTUP_TIMEOUT_MS` still takes precedence.
-		const result = await manager.connectServers(
-			configs,
-			sources,
-			undefined,
-			cfgMcpStartupTimeoutMs.get(record.session.settings),
-		);
-		// A client-declared server whose initial connect fails (e.g. an expired
-		// client-owned bearer answering 401 inside the startup window) must not
-		// abort session creation: the record keeps the manager with the failed
-		// definition, `/mcp reauth <name>` resolves it from the manager and the
-		// reconnect hook retries with the fresh credential. The client is told
-		// through a chunk instead of the session refusing to load.
-		this.#throwIfRecordClosed(record);
-		if (exposeTools) {
-			manager.setOnToolsChanged(() => {
-				// Failures are logged once via the stored chain's catch above.
-				enqueueMcpToolsRefresh().catch(() => {});
-			});
-			record.session.setHostMcpManager(manager);
-			await enqueueMcpToolsRefresh();
+		let teardown: Promise<void> | undefined;
+		const cancel = () => {
+			if (record.mcpManager !== manager) return;
+			record.mcpManager = undefined;
+			record.session.setHostMcpManager(undefined);
+			teardown = manager.disconnectAll();
+		};
+		signal?.addEventListener("abort", cancel, { once: true });
+		let result: MCPLoadResult;
+		try {
+			result = await manager.connectServers(
+				configs,
+				sources,
+				undefined,
+				cfgMcpStartupTimeoutMs.get(record.session.settings),
+			);
 			this.#throwIfRecordClosed(record);
+			signal?.throwIfAborted();
+			if (exposeTools) {
+				manager.setOnToolsChanged(() => {
+					enqueueMcpToolsRefresh().catch(() => {});
+				});
+				record.session.setHostMcpManager(manager);
+				await enqueueMcpToolsRefresh();
+				this.#throwIfRecordClosed(record);
+				signal?.throwIfAborted();
+			}
+		} finally {
+			signal?.removeEventListener("abort", cancel);
+			if (teardown) {
+				await teardown;
+				await record.mcpRefreshChain;
+				if (exposeTools && !record.closedError) await record.session.refreshMCPTools([]);
+			}
 		}
 		// The failure chunk is queued, not sent: `#configureMcpServers` runs
 		// inside `#registerPreparedSession`, before the newSession/loadSession

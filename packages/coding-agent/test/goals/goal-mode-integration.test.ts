@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { Agent, AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -1331,8 +1332,11 @@ describe("InteractiveMode goal mode integration", () => {
 		});
 
 		it.each(["manual", "speculative"] as const)(
-			"does not send an autopilot continuation until %s background compaction finishes",
+			"waits a full idle interval for autopilot continuation after %s background compaction finishes",
 			async kind => {
+				const events = vi.spyOn(session, "subscribe");
+				const changes = vi.spyOn(session, "subscribeSpeculationState");
+				await initMode();
 				await startAutopilotGoal();
 				using background = vi.spyOn(session, "isBackgroundCompacting", "get").mockReturnValue(kind === "manual");
 				using speculation = vi
@@ -1341,13 +1345,21 @@ describe("InteractiveMode goal mode integration", () => {
 				vi.useFakeTimers();
 				const waiter = await armInputWaiter();
 				try {
-					vi.advanceTimersByTime(AUTOPILOT_DELAY);
+					vi.advanceTimersByTime(AUTOPILOT_DELAY + 9_000);
 					await waitForMicrotasks();
 					expect(waiter.input()).toBeUndefined();
-
 					background.mockReturnValue(false);
 					speculation.mockReturnValue("idle");
-					vi.advanceTimersByTime(AUTOPILOT_DELAY);
+					if (kind === "manual") {
+						for (const [notify] of events.mock.calls) notify({ type: "manual_compaction_end", aborted: true });
+						await nextTurn();
+					} else {
+						for (const [notify] of changes.mock.calls) notify();
+					}
+					vi.advanceTimersByTime(AUTOPILOT_DELAY - 2);
+					await waitForMicrotasks();
+					expect(waiter.input()).toBeUndefined();
+					vi.advanceTimersByTime(2);
 					await waitForMicrotasks();
 					expect(waiter.input()).toMatchObject({ customType: "goal-continuation" });
 				} finally {

@@ -13,7 +13,6 @@
 import { MessagePort, parentPort } from "node:worker_threads";
 import { installGlobalProxyFetch } from "@oh-my-pi/pi-ai/utils/proxy";
 import type { Mnemopi } from "@oh-my-pi/pi-mnemopi";
-import { withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import { logger } from "@oh-my-pi/pi-utils";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 import { type RpcFrame, RpcLink, type RpcServe } from "../thread/rpc";
@@ -56,10 +55,14 @@ const serveBank: RpcServe<Mnemopi, MnemopiBankProtocol> = {
 	forget: (bank, id) => bank.forget(id),
 	invalidate: (bank, id, replacementId) => bank.beam.invalidate(id, replacementId),
 	recallEnhanced: (bank, query, limit, options) => bank.recallEnhanced(query, limit, options),
-	embedQueries: async (bank, queries) => {
-		const { embedQueries } = await loadMnemopi();
-		const vectors = await withMnemopiRuntimeOptions(bank.runtimeOptions, () => embedQueries(queries));
-		return vectors.map(vector => vector && Array.from(vector));
+	embedQueryWithBudget: async (bank, query, remaining) => {
+		const budget = { remaining };
+		const vector = await bank.embedQuery(query, budget);
+		return { vector: vector && Array.from(vector), remaining: budget.remaining };
+	},
+	embedQuery: async (bank, query) => {
+		const vector = await bank.embedQuery(query);
+		return vector && Array.from(vector);
 	},
 	formatContext: (bank, results, format) => bank.beam.formatContext(results, format),
 	getStats: bank => bank.getStats(),

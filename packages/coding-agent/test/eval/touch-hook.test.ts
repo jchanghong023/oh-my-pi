@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { touchHookEnv } from "@oh-my-pi/pi-coding-agent/eval/touch-hook/env";
 import { touchHookDir } from "@oh-my-pi/pi-coding-agent/eval/touch-hook/stage";
 import * as piUtils from "@oh-my-pi/pi-utils";
+import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import SITECUSTOMIZE from "../../src/eval/touch-hook/sitecustomize.py" with { type: "text" };
 
 // Probe a missing byte name: even Unix filesystems that forbid non-UTF-8 names can run this.
@@ -443,6 +444,39 @@ it.skipIf(process.platform !== "linux")(
 		}
 	},
 );
+
+describe.skipIf(process.platform !== "linux")("shared touch hook cache", () => {
+	for (const link of ["touch-hook", "sitecustomize.py"]) {
+		it(`falls back without following a ${link} link`, async () => {
+			using temp = piUtils.TempDir.createSync("omp-hook-link-");
+			const shared = temp.join("shared");
+			const persistent = temp.join("persistent");
+			const outside = temp.join("outside");
+			fs.mkdirSync(shared);
+			using cache = vi.spyOn(piUtils, "getAgentCacheDir").mockReturnValue(shared);
+			using fallback = vi
+				.spyOn(dirs, "intranetFallbackPath")
+				.mockImplementation(target =>
+					target.startsWith(shared + path.sep) ? path.join(persistent, path.relative(shared, target)) : undefined,
+				);
+			if (link === "touch-hook") {
+				fs.mkdirSync(outside);
+				fs.symlinkSync(outside, path.join(shared, link));
+			} else {
+				const dir = await touchHookDir();
+				expect(dir.startsWith(shared + path.sep)).toBe(true);
+				fs.unlinkSync(path.join(dir, link));
+				fs.writeFileSync(outside, "untrusted");
+				fs.symlinkSync(outside, path.join(dir, link));
+			}
+			const dir = await touchHookDir();
+			expect(dir.startsWith(persistent + path.sep)).toBe(true);
+			expect(fs.readFileSync(path.join(dir, "sitecustomize.py"), "utf8")).toBe(SITECUSTOMIZE);
+			if (link === "touch-hook") expect(fs.readdirSync(outside)).toEqual([]);
+			else expect(fs.readFileSync(outside, "utf8")).toBe("untrusted");
+		});
+	}
+});
 
 // Windows refuses to rename over a file another process holds open (#21819).
 describe("touch-hook staging after a refused rename", () => {

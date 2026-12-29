@@ -31,7 +31,7 @@ import {
 	resolveSessionLeafId,
 } from "./session-entries";
 import { visitEntriesFromFile } from "./session-loader";
-import { computeDefaultSessionDirAsync } from "./session-paths";
+import { computeDefaultSessionDirAsync, type SessionLocation } from "./session-paths";
 import {
 	FileSessionStorage,
 	isSessionLeaseHeld,
@@ -58,12 +58,9 @@ import { fillIndexedSessionCwds } from "./transcript-index";
  */
 export type SessionStatus = "complete" | "interrupted" | "aborted" | "error" | "pending" | "unknown";
 
-export interface SessionInfo {
+export interface SessionInfo extends SessionLocation {
 	path: string;
 	id: string;
-	/** Working directory where the session was started. Empty string for old sessions. */
-	cwd: string;
-	previousSessionFiles?: readonly string[];
 	title?: string;
 	/** Client other than the terminal that started the session (header `origin`); see {@link isForeignSession}. */
 	origin?: SessionOrigin;
@@ -538,6 +535,7 @@ interface SessionListHeader {
 	id: string;
 	cwd?: string;
 	previousSessionFiles?: readonly string[];
+	worktreeOwner?: string | null;
 	title?: string;
 	origin?: SessionOrigin;
 	parentSession?: string;
@@ -561,6 +559,8 @@ function sessionListHeaderFromRecord(
 		type: "session",
 		id: record.id,
 		cwd: typeof record.cwd === "string" ? record.cwd : undefined,
+		worktreeOwner:
+			typeof record.worktreeOwner === "string" || record.worktreeOwner === null ? record.worktreeOwner : undefined,
 		previousSessionFiles: Array.isArray(record.previousSessionFiles)
 			? record.previousSessionFiles.filter(file => typeof file === "string")
 			: undefined,
@@ -807,6 +807,7 @@ async function scanSessionFile(
 			id: header.id,
 			cwd: header.cwd ?? "",
 			previousSessionFiles: header.previousSessionFiles,
+			worktreeOwner: header.worktreeOwner,
 			origin: header.origin,
 			title: header.title ?? shortSummary,
 			parentSessionPath: header.parentSession,
@@ -1077,7 +1078,7 @@ export async function listSessionsForPicker(
 	storage: SessionStorage,
 	pinnedIds: ReadonlySet<string>,
 	siblingDirs: readonly string[] = [],
-	acceptFile?: (file: string, cwd: string | undefined, previousFiles?: readonly string[]) => boolean,
+	acceptFile?: (file: string, session?: SessionLocation) => boolean,
 ): Promise<PickerListing> {
 	let files: string[];
 	try {
@@ -1147,7 +1148,7 @@ async function pickerListing(
 	storage: SessionStorage,
 	pinnedIds: ReadonlySet<string>,
 	dedupeAliases = false,
-	acceptFile?: (file: string, cwd: string | undefined, previousFiles?: readonly string[]) => boolean,
+	acceptFile?: (file: string, session?: SessionLocation) => boolean,
 ): Promise<PickerListing> {
 	const useIndex = storage instanceof FileSessionStorage;
 	const titles = useIndex ? listSessionTitles() : new Map<string, string>();
@@ -1159,7 +1160,7 @@ async function pickerListing(
 		if (!cached) missing.push(entry);
 		else if (
 			cached.info &&
-			(!acceptFile || acceptFile(entry.file, cached.info.cwd, cached.info.previousSessionFiles)) &&
+			(!acceptFile || acceptFile(entry.file, cached.info)) &&
 			visibleInPicker(cached.info, pinnedIds)
 		) {
 			visible.push({ ...cached.info });
@@ -1179,11 +1180,7 @@ async function pickerListing(
 			end,
 		);
 		for (const row of rows) {
-			if (
-				row &&
-				(!acceptFile || acceptFile(row.path, row.cwd, row.previousSessionFiles)) &&
-				visibleInPicker(row, pinnedIds)
-			) {
+			if (row && (!acceptFile || acceptFile(row.path, row)) && visibleInPicker(row, pinnedIds)) {
 				visible.push(row);
 			}
 		}

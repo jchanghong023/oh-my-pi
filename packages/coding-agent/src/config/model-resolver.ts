@@ -1806,7 +1806,12 @@ export function resolveImplicitDefaultRole(
 export function resolveModelRoleValue(
 	roleValue: string | undefined,
 	availableModels: Model<Api>[],
-	options?: { settings?: Settings; roleLookup?: ModelRoleLookup; matchPreferences?: ModelMatchPreferences },
+	options?: {
+		settings?: Settings;
+		roleLookup?: ModelRoleLookup;
+		matchPreferences?: ModelMatchPreferences;
+		requireCompanyAuth?: ModelLookupRegistry;
+	},
 ): ResolvedModelRoleValue {
 	if (!roleValue) {
 		return { model: undefined, thinkingLevel: undefined, explicitThinkingLevel: false, warning: undefined };
@@ -1828,7 +1833,14 @@ export function resolveModelRoleValue(
 	// models) once and reuse it across every fallback pattern instead of
 	// rebuilding it per pattern inside parseModelPattern.
 	const preferenceContext = buildPreferenceContext(availableModels, matchPreferences);
+	const companyBlock = options?.requireCompanyAuth
+		? findUnavailableCompanySelector(effectivePatterns, {
+				settings: options.settings,
+				bareIdLookup: options.requireCompanyAuth,
+			})
+		: undefined;
 	for (const [patternIndex, effectivePattern] of effectivePatterns.entries()) {
+		if (patternIndex === companyBlock?.index) throw new Error(companyBlock.error);
 		const resolved = matchPatternWithContext(effectivePattern, availableModels, preferenceContext);
 		if (resolved.model) {
 			return toResolvedRoleValue(resolved.model, resolved, patternIndex);
@@ -1917,7 +1929,12 @@ export interface RoleChainCandidate {
 }
 
 /** Resolve a role's primary and retry candidates in effective attempt order. */
-export function resolveRoleChain(role: string, settings: Settings, pool: Model<Api>[]): RoleChainCandidate[] {
+export function resolveRoleChain(
+	role: string,
+	settings: Settings,
+	pool: Model<Api>[],
+	requireCompanyAuth?: ModelLookupRegistry,
+): RoleChainCandidate[] {
 	const configuredRoles = settings.getModelRoles();
 	const configured = settings.getModelRole(role)?.trim();
 	const primarySelector = configured || formatModelRoleAlias(role);
@@ -1934,7 +1951,10 @@ export function resolveRoleChain(role: string, settings: Settings, pool: Model<A
 	// nothing; the next candidate carries it so callers can say what replaced it.
 	let unresolvedExplicit: string | undefined;
 	for (const { selector, explicit } of selectors) {
-		const resolved = resolveModelRoleValue(selector, pool, { settings });
+		const resolved = resolveModelRoleValue(selector, pool, {
+			settings,
+			requireCompanyAuth: candidates.length === 0 ? requireCompanyAuth : undefined,
+		});
 		// An explicit value that resolved nothing, or a list that matched on a later
 		// entry, skipped expanded patterns (role aliases included): record the first
 		// provider-qualified one among them.
@@ -2245,12 +2265,14 @@ export function resolveRoleSelection(
 	roles: readonly string[],
 	settings: Settings,
 	availableModels: Model<Api>[],
+	requireCompanyAuth?: ModelLookupRegistry,
 ): { role: string; model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
 	const matchPreferences = getModelMatchPreferences(settings);
 	for (const role of roles) {
 		const resolved = resolveModelRoleValue(settings.getModelRole(role), availableModels, {
 			settings,
 			matchPreferences,
+			requireCompanyAuth,
 		});
 		if (resolved.model) {
 			return { role, model: resolved.model, thinkingLevel: resolved.thinkingLevel };

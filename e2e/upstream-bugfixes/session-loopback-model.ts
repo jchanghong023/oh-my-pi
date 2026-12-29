@@ -47,6 +47,7 @@ export async function loopbackModel(
 	t: Context,
 	profile = t.profile,
 	reply?: (body: WireRequest) => Choice[] | AsyncIterable<Choice> | Promise<Choice[] | AsyncIterable<Choice>>,
+	input: readonly ("text" | "image")[] = ["text"],
 ) {
 	const requests: WireRequest[] = [];
 	const server = Bun.serve({
@@ -93,7 +94,7 @@ export async function loopbackModel(
       - id: local-chat
         name: Loopback Chat
         reasoning: false
-        input: [text]
+        input: ${JSON.stringify(input)}
         cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}
         contextWindow: 32000
         maxTokens: 1024

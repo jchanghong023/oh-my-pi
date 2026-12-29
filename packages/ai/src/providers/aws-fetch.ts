@@ -6,6 +6,7 @@
  * requests itself (`amazon-bedrock.ts`).
  */
 import type { FetchImpl } from "../types";
+import { armPromptDispatch } from "../utils/transport-fetch";
 import { invalidateAwsCredentialCache, resolveAwsCredentials } from "./aws-credentials";
 import { signRequest } from "./aws-sigv4";
 
@@ -20,6 +21,7 @@ export interface AwsFetchOptions {
 	/** Bedrock API key; when set, requests carry it as a bearer token instead of a signature. */
 	bearerToken?: string;
 	fetch?: FetchImpl;
+	beforePromptDispatch?: () => void;
 	/** Bounds credential resolution when the request itself carries no signal. */
 	signal?: AbortSignal;
 }
@@ -73,6 +75,7 @@ function createSignedFetch(options: AwsFetchOptions, baseFetch: FetchImpl): Fetc
 		headers.set("x-amz-date", signed["x-amz-date"]);
 		headers.set("x-amz-content-sha256", signed["x-amz-content-sha256"]);
 		if (signed["x-amz-security-token"]) headers.set("x-amz-security-token", signed["x-amz-security-token"]);
+		armPromptDispatch(options);
 		const response = await baseFetch(
 			url,
 			method === "GET" || method === "HEAD" ? { ...init, method, headers } : { ...init, method, headers, body },

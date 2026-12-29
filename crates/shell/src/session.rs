@@ -136,7 +136,12 @@ type Overlay = Vec<(BString, Option<Record>)>;
 /// [`RunOptions::env`] as one run of a command left it, for the command's next
 /// run.
 #[derive(Clone, Default)]
-pub struct EnvCarry(Arc<Mutex<Option<Overlay>>>);
+pub struct EnvCarry(Arc<Mutex<Option<CarriedEnv>>>);
+
+struct CarriedEnv {
+	overlay:         Overlay,
+	locale_defaults: bool,
+}
 
 /// One command of a [`Session`].
 #[derive(Clone, Default)]
@@ -1149,10 +1154,25 @@ impl Driver {
 			.shell
 			.set_event_mask(events.as_ref().map_or(EventMask::NONE, |sink| sink.mask()));
 		self.host.set_reported_error(reported_error);
+		// A non-variable key from buildNonInteractiveEnv marks only the agent's
+		// own LANG/LC_ALL. Explicit caller and direnv values have no marker.
+		let defaults = env
+			.iter()
+			.position(|(name, _)| name.as_slice() == b".omp-locale-default");
+		if let Some(i) = defaults {
+			env.remove(i);
+		}
+		let carried = env_carry.as_ref().and_then(|carry| carry.0.lock().take());
+		self.shell.set_locale_defaults(
+			&mut self.store,
+			carried
+				.as_ref()
+				.map_or_else(|| defaults.is_some(), |c| c.locale_defaults),
+		);
 		// The values the overlay hides, restored after the run.
 		let saved = self.overlay(env.iter().map(|(name, _)| name));
-		if let Some(carried) = env_carry.as_ref().and_then(|carry| carry.0.lock().take()) {
-			self.restore_overlay(carried);
+		if let Some(carried) = carried {
+			self.restore_overlay(carried.overlay);
 			env.clear();
 		}
 		// Submission only queues the script. Bind its exact identity before
@@ -1264,7 +1284,10 @@ impl Driver {
 		self.host.set_reported_error(None);
 		self.host.close_touch_routes();
 		if let Some(carry) = env_carry {
-			*carry.0.lock() = Some(self.overlay(saved.iter().map(|(name, _)| name)));
+			*carry.0.lock() = Some(CarriedEnv {
+				overlay:         self.overlay(saved.iter().map(|(name, _)| name)),
+				locale_defaults: self.shell.has_locale_defaults(),
+			});
 		}
 		self.restore_overlay(saved);
 		let mut jobs = self.source_jobs.clone();
@@ -2646,6 +2669,45 @@ mod tests {
 		assert_eq!(c.stdout, "one new\nONLY=one\n");
 		let c = sh(&mut s, "echo \"${ONLY-unset} $KEEP\"").await;
 		assert_eq!(c.stdout, "unset old\n");
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn agent_locale_defaults_yield_only_in_the_assignment_scope() {
+		let mut s = session();
+		sh(&mut s, "unset LC_ALL LC_CTYPE; export LANG=C").await;
+		let options = RunOptions {
+			env: vec![
+				("LANG".into(), "en_US.UTF-8".into()),
+				("LC_ALL".into(), "en_US.UTF-8".into()),
+				(".omp-locale-default".into(), "1".into()),
+			],
+			..RunOptions::new(
+				r#"show() { echo "$LANG:${LC_ALL-unset}:${LC_CTYPE-unset}"; }
+LC_CTYPE=C show
+LANG=POSIX /bin/sh -c 'echo "$LANG:${LC_ALL-unset}"'
+LC_ALL=C LANG=POSIX show
+local_show() { local LANG=C; LANG=POSIX export LANG; show; }
+local_show
+show
+(export LC_NUMERIC=C; show)
+show
+LANG=POSIX export LANG
+export LC_NUMERIC=C
+show"#,
+			)
+		};
+		let c = capture(&mut s, options).await;
+		assert_eq!(
+			c.stdout,
+			concat!(
+				"C:unset:C\nPOSIX:unset\nPOSIX:C:unset\n",
+				"POSIX:unset:unset\nen_US.UTF-8:en_US.UTF-8:unset\n",
+				"C:unset:unset\nen_US.UTF-8:en_US.UTF-8:unset\n",
+				"POSIX:unset:unset\n",
+			),
+			"stderr: {}",
+			c.stderr
+		);
 	}
 
 	/// The agent's `PYTHONUNBUFFERED` (`host/python.rs`) reaches a Python

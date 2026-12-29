@@ -155,6 +155,8 @@ import {
 	hasPositiveMovedProjectEvidence,
 	readTerminalBreadcrumbEntry,
 	resolveManagedSessionRoot,
+	type SessionLocation,
+	sessionWorktreeOwner,
 	worktreeSessionListing,
 	writeTerminalBreadcrumb,
 } from "./session-paths";
@@ -2812,6 +2814,7 @@ export class SessionManager {
 			id: this.#sessionId,
 			timestamp,
 			cwd: this.#cwd,
+			worktreeOwner: this.#persist ? sessionWorktreeOwner(this.#cwd) : undefined,
 			origin: this.#origin,
 			parentSession: options?.parentSession,
 			forkTrigger: options?.parentSession === undefined ? undefined : (options.forkTrigger ?? "linked"),
@@ -3529,6 +3532,7 @@ export class SessionManager {
 			titleSource: this.#header.titleSource ?? this.#titleSource,
 			timestamp,
 			cwd: this.#cwd,
+			worktreeOwner: this.#persist ? sessionWorktreeOwner(this.#cwd) : undefined,
 			origin: this.#origin,
 			additionalDirectories: this.#additionalDirectories.length > 0 ? [...this.#additionalDirectories] : undefined,
 			parentSession: parentSessionId,
@@ -3781,6 +3785,7 @@ export class SessionManager {
 			this.#sessionDir = nextSessionDir;
 			this.#rememberSessionStorageDir(nextSessionDir);
 			this.#header.cwd = resolvedCwd;
+			this.#header.worktreeOwner = sessionWorktreeOwner(resolvedCwd);
 			// The stash is scoped to the conversation's pre-move state: a completed
 			// move must not let a later opted-in request promote it. Refusals and
 			// the internal rollback rethrow above, and the no-op early return never
@@ -5450,22 +5455,12 @@ export class SessionManager {
 
 	/**
 	 * Move the leaf to an earlier entry so the next append forms a new branch.
-	 * Existing entries are never modified or deleted. Persisting the selection
-	 * appends metadata off the active path, so the selected entry stays the leaf.
+	 * Existing entries are never modified or deleted.
 	 */
-	branch(branchFromId: string, persistSelection = false): void {
+	branch(branchFromId: string): void {
 		if (!this.#index.has(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
 		this.#branchNavigationRevision++;
 		this.#setLeaf(branchFromId);
-		if (!persistSelection || !this.#persist) return;
-		const last = this.#entries.at(-1);
-		if (last && sessionEntryLeafId(last) === branchFromId) return;
-		this.#recordEntry({
-			type: "custom",
-			customType: "branch_selection",
-			...this.#freshEntryFields(),
-			activeLeafId: branchFromId,
-		});
 	}
 
 	/** Reset the leaf to null so the next append creates a new root entry. */
@@ -5604,6 +5599,7 @@ export class SessionManager {
 			id: newSessionId,
 			timestamp,
 			cwd: this.#cwd,
+			worktreeOwner: this.#persist ? sessionWorktreeOwner(this.#cwd) : undefined,
 			origin: this.#origin,
 			title: this.#sessionName,
 			titleSource: this.#titleSource,
@@ -5733,6 +5729,7 @@ export class SessionManager {
 			id,
 			timestamp,
 			cwd: path.resolve(cwd),
+			worktreeOwner: sessionWorktreeOwner(path.resolve(cwd)),
 		};
 		const file = path.join(sessionDir, `${fileSafeTimestamp(timestamp)}_${id}.jsonl`);
 		storage.writeTextSync(file, `${serializeTitleSlot({ updatedAt: timestamp })}${JSON.stringify(header)}\n`);
@@ -5986,7 +5983,7 @@ export class SessionManager {
 	 * @param sessionDir `cwd`'s session directory; defaults to the cwd-derived one.
 	 */
 	static async isStrandedIn(
-		session: Pick<SessionInfo, "path" | "cwd" | "previousSessionFiles">,
+		session: SessionLocation & { path: string },
 		cwd: string,
 		sessionDir?: string,
 		settings?: Settings,
@@ -5996,10 +5993,7 @@ export class SessionManager {
 		const home = path.resolve(path.dirname(session.path));
 		if (home === dir) return resolveManagedSessionRoot(dir, cwd) !== undefined;
 		const listing = await worktreeSessionListing(cwd, dir, { settings, stranded: true });
-		return listing.dirs.some(
-			sibling =>
-				path.resolve(sibling) === home && listing.accept(session.path, session.cwd, session.previousSessionFiles),
-		);
+		return listing.dirs.some(sibling => path.resolve(sibling) === home && listing.accept(session.path, session));
 	}
 
 	/**

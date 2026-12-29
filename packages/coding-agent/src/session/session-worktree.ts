@@ -89,7 +89,7 @@ export async function canAutoCreateWorktree(cwd: string, settings?: Settings): P
 }
 
 /** Default `/wt` branch name: `wt/<yyyymmdd-hhmmss>`. */
-export function defaultSessionWorktreeBranch(now = new Date()): string {
+function defaultSessionWorktreeBranch(now = new Date()): string {
 	const pad = (n: number) => String(n).padStart(2, "0");
 	return `wt/${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
 }
@@ -383,6 +383,7 @@ async function createLinkedSessionWorktree(
 /** A new branch's ovnfs checkout, created after the session-worktree lock is released. */
 interface PendingOvnfsWorktree {
 	kind: "ovnfs";
+	branch: string;
 	backend: WorktreeBackend;
 	baseCommit: string;
 }
@@ -406,7 +407,7 @@ interface PendingOvnfsWorktree {
 export async function createSessionWorktree(
 	cwd: string,
 	settings: Settings,
-	branch: string,
+	requestedBranch?: string,
 	options: { session?: string } = {},
 ): Promise<SessionWorktreeResult> {
 	try {
@@ -418,30 +419,51 @@ export async function createSessionWorktree(
 	if (!repository) {
 		throw new Error(`Not inside a git repository: ${cwd}`);
 	}
-	if (!/^[^\s~^:?*[\\]+$/.test(branch) || branch.startsWith("-") || branch.endsWith("/") || branch.includes("..")) {
-		throw new Error(`Invalid branch name: ${branch}`);
+	if (
+		requestedBranch !== undefined &&
+		(!/^[^\s~^:?*[\\]+$/.test(requestedBranch) ||
+			requestedBranch.startsWith("-") ||
+			requestedBranch.endsWith("/") ||
+			requestedBranch.includes(".."))
+	) {
+		throw new Error(`Invalid branch name: ${requestedBranch}`);
 	}
 	const resolution = await withSessionWorktreeLock(
 		repository.info().commonDir,
 		async (): Promise<SessionWorktreeResult | PendingOvnfsWorktree> => {
-			const branchRef = `refs/heads/${branch}`;
-			const branchCommit = await repository.resolveRef(branchRef);
+			// Only an explicit request may reuse a branch. Git reserves the name under
+			// this lock; ovnfs creates its branch in a private repository after unlock.
+			const stem = requestedBranch ?? defaultSessionWorktreeBranch();
+			const autoBackend = requestedBranch === undefined ? creationBackend(settings) : undefined;
+			let branch = autoBackend && autoBackend !== gitWorktree ? `${stem}-${crypto.randomUUID().slice(0, 8)}` : stem;
+			let branchCommit = await repository.resolveRef(`refs/heads/${branch}`);
+			for (let suffix = 2; requestedBranch === undefined && branchCommit != null; suffix++) {
+				branch = `${stem}-${suffix}`;
+				branchCommit = await repository.resolveRef(`refs/heads/${branch}`);
+			}
 			const createdBranch = branchCommit === null || branchCommit === undefined;
 			const baseCommit = branchCommit ?? (await repository.headSha());
 			if (!baseCommit) {
 				throw new Error(`Cannot create a worktree: ${cwd} has no commits.`);
 			}
 			if (!createdBranch) {
-				const reused = await findBranchCheckout(repository, cwd, branch, branchRef, baseCommit, options.session);
+				const reused = await findBranchCheckout(
+					repository,
+					cwd,
+					branch,
+					`refs/heads/${branch}`,
+					baseCommit,
+					options.session,
+				);
 				if (reused) return reused;
 			}
 			// Use the same selection as every other creation path: the shared Git backend
 			// or an ovnfs checkout. Only Git needs `/wt`'s reuse, placement, and marker.
 			if (createdBranch) {
-				const backend = creationBackend(settings);
+				const backend = autoBackend ?? creationBackend(settings);
 				// Copying an ovnfs checkout is slow and changes nothing in this repository,
 				// so do it after releasing the lock other sessions contend for.
-				if (backend !== gitWorktree) return { kind: "ovnfs", backend, baseCommit };
+				if (backend !== gitWorktree) return { kind: "ovnfs", backend, branch, baseCommit };
 			}
 			return createLinkedSessionWorktree(
 				repository,
@@ -458,7 +480,7 @@ export async function createSessionWorktree(
 	const worktree = await resolution.backend.create({
 		repository,
 		settings,
-		branch,
+		branch: resolution.branch,
 		sourceCwd: cwd,
 		baseCommit: resolution.baseCommit,
 		keptChanges: false,

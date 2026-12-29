@@ -58,7 +58,7 @@ import {
 	subagentRetryFallbackRole,
 	usesYield,
 } from "./executor";
-import { getBundledSolutionReviewer, SOLUTION_REVIEW_TOOLS } from "./agents";
+import { getBundledAgent, getBundledSolutionReviewer, SOLUTION_REVIEW_TOOLS } from "./agents";
 import { isCompletionProbeEnabled } from "./completion-probe";
 import { discoverAgents, getAgent } from "./discovery";
 import {
@@ -497,8 +497,11 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	if (artifactManager) reopened.adoptArtifactManager(artifactManager);
 	// Current owner restrictions also apply to contracts that predate them.
 	const { solutionReview } = spec;
-	const restrictToolNames = solutionReview || spec.piMode === true || init.restrictToolNames === true;
-	const allowReadOnlyMCP = !solutionReview && (init.allowReadOnlyMCP === true || init.reportOnlyOnBudgetStop === true);
+	// Older bundled scans saved extension and kernel tools in their active list.
+	const bundledScan = init.reportOnlyOnBudgetStop === true;
+	const restrictToolNames = solutionReview || bundledScan || spec.piMode === true || init.restrictToolNames === true;
+	const allowReadOnlyMCP =
+		!solutionReview && (init.allowReadOnlyMCP === true || (bundledScan && !init.restrictToolNames));
 	// A subagent limited to no MCP server revives without one, as it spawned.
 	const mcpServers = intersectMCPServers(spec.researchMCP?.servers, init.mcpServers);
 	const mcpManager =
@@ -540,6 +543,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		if (spec.piMode && !init.perCallModel && init.agent) configuredAgent = await findConfiguredAgent(init.agent);
 		const piDefaultTools = ["read", "bash", "edit", "write"];
 		const crossingIntoPi = spec.piMode === true && init.restrictToolNames !== true;
+		if (bundledScan) {
+			const granted = getBundledAgent("scan")?.tools;
+			toolNames = toolNames.filter(name => name === "yield" || granted?.includes(name));
+		}
 		if (crossingIntoPi) {
 			const granted = expandSubagentExecTools(configuredAgent?.tools ?? piDefaultTools, spec.settings);
 			toolNames = toolNames.filter(
@@ -619,7 +626,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			restrictToolNames: restrictToolNames || undefined,
 			piMode: spec.piMode,
 			piShortPrompt: spec.piMode && configuredAgent?.tools === undefined,
-			allowRestrictedExtensionTools: !solutionReview && spec.allowRestrictedExtensionTools,
+			allowRestrictedExtensionTools: !solutionReview && !bundledScan && spec.allowRestrictedExtensionTools,
 			requireYieldTool: usesYield(init.outputSchema),
 			// The narrowed skill list is fixed; rules and context files are rediscovered here.
 			inheritContext: parent => ({

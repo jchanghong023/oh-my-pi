@@ -1962,8 +1962,8 @@ export async function runRootCommand(
 			);
 		} catch (error) {
 			const message = await describeAuthBrokerStartupError(error);
-			if (message === null) throw error;
-			exitWithError(`Error: ${message}`);
+			if (message === null || (error instanceof Error && error.message === message)) throw error;
+			throw new Error(message, { cause: error });
 		}
 
 		// Runtime overrides (not persisted). `--auto-approve`/`--yolo` without `--approval-mode` sets yolo so

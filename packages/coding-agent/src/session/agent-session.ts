@@ -1697,10 +1697,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queued?: readonly AgentMessage[];
 			persisted?: true;
 			costRefused?: true;
-			/** A deterministic setup refusal was handed back; keep the schedule but never resubmit it. */
-			preflightRefused?: true;
 		}
 	>();
+	#preparingSchedule: ScheduledPrompt | undefined;
 	#scheduledPromptRestorationWrite: Promise<void> | undefined;
 	/** Set while a collab guest mirrors this session ({@link setCollabReplica}). */
 	#collabReplica = false;
@@ -3180,13 +3179,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			persist: data => {
 				this.sessionManager.appendCustomEntry(SCHEDULED_PROMPTS_CUSTOM_TYPE, data);
 				// A fresh session is written lazily at its first answer: a prompt scheduled before one must survive a quit.
-				if (data.prompts.length > 0) {
+				if (data.prompts.length > 0 || data.handbacks?.length) {
 					this.sessionManager.ensureOnDisk().catch((error: unknown) => {
 						logger.warn("Failed to write the session for a scheduled prompt", { error: String(error) });
 					});
 				}
 			},
 			deliver: prompt => this.#deliverScheduledPrompt(prompt),
+			restoreDraft: (draft, accept) => {
+				if (this.#collabReplica) return false;
+				this.#promptDropped?.({ text: draft.text, reason: draft.reason, acceptScheduledHandback: accept });
+				return true;
+			},
 			cancelDelivery: prompt => {
 				const queued = this.#scheduledPromptAttempts.get(prompt)?.queued;
 				if (queued) this.#dropPendingInputGroup(queued);
@@ -3669,6 +3673,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			waitForUser: dialog => this.waitForUser(dialog),
 		};
 		this.#tools = new SessionTools(sessionToolsHost, {
+			mcpProxyPolicy: config.restrictToolNames ? (config.allowReadOnlyMCP ? "readOnly" : "none") : undefined,
 			autoApprove: config.autoApprove,
 			toolRegistry: config.toolRegistry,
 			createVibeTools: config.createVibeTools,
@@ -5699,7 +5704,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#collabReplica = replica;
 	}
 
-	/** Keep the schedule until the exact user message, not a volatile queue claim, reaches disk. */
+	/** A local command consumes its schedule; a model turn needs the exact user message on disk. */
 	async #deliverScheduledPrompt(scheduled: ScheduledPrompt): Promise<ScheduledPromptDelivery> {
 		if (this.#isDisposed || this.#collabReplica) return "busy";
 		if (this.isCompacting) return "busy";
@@ -5708,9 +5713,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (previous?.inFlight) return "busy";
 		// An unclaimed handback stays scheduled, but don't submit it again through the same hard cap.
 		if (previous?.costRefused && this.#costGate.check()) return "busy";
-		// A deterministic setup refusal (no model/key, disabled provider) is handed back like a
-		// cost-cap refusal: keep it until the editor takes it, but never resend it later.
-		if (previous?.preflightRefused) return "busy";
 		const queuedUser = previous?.queued?.at(-1);
 		if (
 			queuedUser &&
@@ -5721,17 +5723,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return "busy";
 		}
-		const attempt: { inFlight: boolean; preflightRefused?: true } = { inFlight: true };
+		// Retry the transformed prompt, not a command that may already have had side effects.
+		const commandText = this.#scheduledPrompts.commandText(scheduled);
+		const attempt = { inFlight: true };
 		this.#scheduledPromptAttempts.set(scheduled, attempt);
 		const admitted = Promise.withResolvers<void>();
 		let dispatched = false;
 		const run = this.#admitSubmission(() =>
 			this.#prompt(
-				scheduled.text,
+				commandText ?? scheduled.text,
 				{
 					streamingBehavior: "followUp",
 					userInitiated: true,
-					runCommands: false,
+					typedText: scheduled.text,
+					runCommands: commandText === undefined,
 					isStillCurrent: () => !this.#isDisposed && this.#scheduledPrompts.isPending(scheduled),
 					onPromptAdmitted: () => {
 						dispatched = true;
@@ -5749,8 +5754,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					!dispatched &&
 					(error instanceof PromptPreflightError || error instanceof AgentStartPolicyChangedError)
 				) {
-					attempt.preflightRefused = true;
-					this.#handBackCappedSchedule(scheduled, toError(error).message);
+					this.#scheduledPrompts.handBack(scheduled, toError(error).message);
 					return;
 				}
 				logger.debug("Scheduled prompt could not be sent", { id: scheduled.id, error: String(error) });
@@ -5762,16 +5766,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return "busy";
 	}
 
-	#handBackCappedSchedule(scheduled: ScheduledPrompt, reason: string): void {
-		this.#promptDropped?.({
-			text: scheduled.text,
-			reason,
-			acceptScheduledHandback: () => {
-				if (this.#scheduledPrompts.isPending(scheduled)) {
-					void this.#retireRestoredSchedules(new Set([scheduled]));
-				}
-			},
-		});
+	/** Local commands and editor restorations have no user message to acknowledge them. */
+	#retireSchedule(scheduled: ScheduledPrompt): Promise<void> | undefined {
+		if (!this.#scheduledPrompts.isPending(scheduled)) return;
+		this.#scheduledPrompts.complete(scheduled);
+		return this.#flushRetiredSchedules();
 	}
 
 	async #confirmScheduledAdmission(scheduled: ScheduledPrompt): Promise<ScheduledPromptDelivery> {
@@ -11933,7 +11932,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				loginCredentialId: credentialId,
 			});
 		} else if (provider !== "codeagent") {
-			// An employee ID is a local sign-in, not consent to query a configured gateway.
+			// Saving an employee ID is not consent to query a configured gateway.
 			await this.modelRegistry.refreshProvider(provider, "online");
 		}
 		await this.refreshScopedModels();
@@ -12949,6 +12948,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			options?.attribution !== "agent" &&
 			(await this.#tryExecuteSubagentBuiltinCommand(text))
 		) {
+			if (scheduled) await this.#retireSchedule(scheduled);
 			followUps?.release();
 			return false;
 		}
@@ -12956,7 +12956,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Handle extension commands first (execute immediately, even during streaming)
 		if (expandPromptTemplates && text.startsWith("/")) {
 			if (options?.runCommands !== false) {
-				const command = await this.#tryExecuteExtensionCommand(text, options?.onPromptAdmitted);
+				const command = await this.#tryExecuteExtensionCommand(text, options?.onPromptAdmitted, scheduled);
 				if (command) {
 					// Queued only now, so whatever the command sent runs before them. A failed
 					// command hands them back with itself instead of letting them run without it.
@@ -12966,11 +12966,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 
 				// Try custom commands (TypeScript slash commands)
+				if (scheduled && !this.#scheduledPrompts.isPending(scheduled)) return false;
 				const customResult = await this.#tryExecuteCustomCommand(text);
 				if (customResult !== null) {
 					if (customResult === "") {
+						if (scheduled) await this.#retireSchedule(scheduled);
 						followUps?.release();
 						return false;
+					}
+					if (scheduled) {
+						if (!this.#scheduledPrompts.isPending(scheduled)) return false;
+						this.#scheduledPrompts.rememberCommand(scheduled, customResult);
+						await this.sessionManager.flush();
 					}
 					text = customResult;
 				}
@@ -13204,13 +13211,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: undefined;
 		let turnError: unknown;
 		let dispatchResult: boolean | CostCapRefusal;
+		if (scheduled) this.#preparingSchedule = scheduled;
 		try {
 			dispatchResult = await this.#promptWithMessage(message, input.display, {
 				...options,
 				...(scheduled
 					? {
 							onPromptAdmitted: undefined,
-							onInputStarted: onPromptReachedAdmitted,
+							onInputStarted: () => {
+								this.#preparingSchedule = undefined;
+								onPromptReachedAdmitted?.();
+							},
 						}
 					: { onPromptAdmitted: onPromptReachedAdmitted }),
 				followUpBatch: followUps,
@@ -13228,6 +13239,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			throw error;
 		} finally {
+			if (scheduled && this.#preparingSchedule === scheduled) this.#preparingSchedule = undefined;
 			// Clean up residual eager-todo directive if the prompt never consumed it
 			// (e.g., compaction aborted, validation failed).
 			this.#toolChoiceQueue.removeByLabel("eager-todo");
@@ -13242,7 +13254,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (refusal && this.#scheduledPrompts.isPending(scheduled)) {
 				const attempt = this.#scheduledPromptAttempts.get(scheduled)!;
 				attempt.costRefused = true;
-				this.#handBackCappedSchedule(scheduled, refusal.message);
+				this.#promptDropped?.({
+					text: scheduled.text,
+					reason: refusal.message,
+					acceptScheduledHandback: () => void this.#retireSchedule(scheduled),
+				});
 			}
 		} else {
 			// An abort (Esc), preflight denial or the cost cap raced turn setup: the
@@ -14226,7 +14242,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Try to execute an extension command: undefined when no command matches, else whether its handler ran or threw.
 	 * `onRouted` fires once the command is found, before its handler runs.
 	 */
-	async #tryExecuteExtensionCommand(text: string, onRouted?: () => void): Promise<"ran" | "failed" | undefined> {
+	async #tryExecuteExtensionCommand(
+		text: string,
+		onRouted?: () => void,
+		scheduled?: ScheduledPrompt,
+	): Promise<"ran" | "failed" | undefined> {
 		if (!this.#extensionRunner) return undefined;
 
 		// Parse command name and args
@@ -14236,6 +14256,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const command = this.#extensionRunner.getCommand(commandName);
 		if (!command) return undefined;
+		// A handler can switch sessions. Retire in the source journal before releasing the next due prompt.
+		if (scheduled) await this.#retireSchedule(scheduled);
 		onRouted?.();
 
 		const ctx = this.#extensionRunner.createCommandContext(command.extensionPath);
@@ -15865,7 +15887,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const steering = restore(steeringAll);
 		const followUp = restore(followUpAll);
 		if (restoredSchedules) {
-			this.#scheduledPromptRestorationWrite = this.#retireRestoredSchedules(restoredSchedules);
+			this.#scheduledPrompts.retireRestored(restoredSchedules);
+			this.#scheduledPromptRestorationWrite = this.#flushRetiredSchedules();
 		}
 		const recordable = (m: AgentMessage): boolean =>
 			m.role !== "developer" && isDisplayableQueuedMessage(m) && !isUserAuthoredQueuedMessage(m);
@@ -15904,22 +15927,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return { steering, followUp };
 	}
 
-	/** The editor now owns these prompts; retire their schedules even though no user turn was recorded. */
-	#retireRestoredSchedules(schedules: ReadonlySet<ScheduledPrompt>): Promise<void> {
-		this.#scheduledPrompts.retireRestored(schedules);
+	#flushRetiredSchedules(): Promise<void> {
 		return this.sessionManager
 			.ensureOnDisk()
 			.then(() => this.sessionManager.flush())
 			.catch(error => {
-				logger.warn("Failed to persist schedules returned to the editor", { error: String(error) });
+				logger.warn("Failed to persist retired schedules", { error: String(error) });
 			});
 	}
 
 	#retireDequeuedSchedule(message: AgentMessage): void {
 		const scheduled = this.#scheduledPromptMessages.get(message);
-		if (scheduled && this.#scheduledPrompts.isPending(scheduled)) {
-			void this.#retireRestoredSchedules(new Set([scheduled]));
-		}
+		if (scheduled) void this.#retireSchedule(scheduled);
 	}
 
 	async withdrawQueuedInput(): Promise<RestoredQueuedMessage[]> {
@@ -17104,6 +17123,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Cancel any awaited pre-dispatch setup (e.g. Hindsight auto-recall) so the
 			// admitted submission unwinds now instead of at the recall timeout (#12668).
 			this.#promptSetupAbortController?.abort(options?.reason);
+			if (userInterrupt && this.#preparingSchedule) {
+				this.#scheduledPrompts.handBack(this.#preparingSchedule, USER_INTERRUPT_LABEL);
+			}
 			this.#scheduledHiddenNextTurnGeneration = undefined;
 			let manualCompactionCleanup: Promise<void> | undefined;
 			if (options?.preserveCompaction) {
@@ -20667,7 +20689,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * moves to its parent and its draft comes back as `editorText`/`editorImages`. Any other
 	 * entry is kept, extended through its tool-call batch's recorded results
 	 * ({@link #resolveCutLeaf}).
-	 * With `exactLeaf`, restore the selected entry as-is, as used by Undo.
 	 *
 	 * @param targetId The entry ID to navigate to
 	 * @param options.summarize Whether user wants to summarize abandoned branch
@@ -20679,8 +20700,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options: {
 			summarize?: boolean;
 			customInstructions?: string;
-			/** Restore a saved leaf without turning it into a draft, extending its tool batch, or rewriting it. */
-			exactLeaf?: boolean;
 			/**
 			 * Opts into the two-phase `ask` toolResult re-answer protocol
 			 * (issue #5642): set only by the interactive `/tree` selector, which
@@ -20704,7 +20723,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			/**
 			 * With an assistant message as `targetId`: keep it only up to and including its content part
 			 * `keepPart`. The leaf moves onto a new branch holding that cut copy of the message and the
-			 * recorded results of the tool calls it keeps; the original stays as a branch. Ignored with `exactLeaf`.
+			 * recorded results of the tool calls it keeps; the original stays as a branch.
 			 */
 			keepPart?: number;
 			/**
@@ -20727,31 +20746,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!targetEntry) {
 			throw new Error(`Entry ${targetId} not found`);
 		}
-		const summarize = !options.exactLeaf && options.summarize === true;
+		const summarize = options.summarize === true;
 		const askTarget =
-			!options.exactLeaf &&
 			targetEntry.type === "message" &&
 			targetEntry.message.role === "toolResult" &&
 			targetEntry.message.toolName === "ask"
 				? targetEntry.message
 				: undefined;
 		const allowAskReopen = options.allowAskReopen && askTarget !== undefined;
-		const editUserRequest = !options.exactLeaf && isTranscriptEntry(targetEntry) && isUserRequestEntry(targetEntry);
+		const editUserRequest = isTranscriptEntry(targetEntry) && isUserRequestEntry(targetEntry);
 		const cutMessage =
-			!options.exactLeaf &&
-			options.keepPart !== undefined &&
-			targetEntry.type === "message" &&
-			targetEntry.message.role === "assistant"
+			options.keepPart !== undefined && targetEntry.type === "message" && targetEntry.message.role === "assistant"
 				? targetEntry.message
 				: undefined;
 		// Where a non-user pick lands: through the recorded results of its tool-call batch; a cut copy of an
 		// assistant message branches off its parent.
-		const landingId =
-			options.exactLeaf || editUserRequest
-				? targetId
-				: cutMessage
-					? (targetEntry.parentId ?? targetId)
-					: this.#resolveCutLeaf(targetId);
+		const landingId = editUserRequest
+			? targetId
+			: cutMessage
+				? (targetEntry.parentId ?? targetId)
+				: this.#resolveCutLeaf(targetId);
 
 		// No-op if already at target — except for a user request, which always
 		// rewinds PAST itself (leaf → parent, text → editor), so a leaf user
@@ -20984,7 +20998,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} else if (newLeafId === null) {
 					this.sessionManager.resetLeaf();
 				} else {
-					this.sessionManager.branch(newLeafId, options.exactLeaf);
+					this.sessionManager.branch(newLeafId);
 				}
 				this.#committedTranscriptGeneration++;
 				this.#bash.markSessionTransition(bashTransition);
@@ -20994,8 +21008,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#bash.finishSessionTransition(bashTransition, branchTransitioned);
 			}
 
-			// Keep the live preset on the new branch, but Undo must land on the exact saved leaf.
-			if (!options.exactLeaf) this.#recordModelPreset();
+			this.#recordModelPreset();
 
 			// Update agent state — build display context to populate agent messages.
 			stateContext = this.sessionManager.buildSessionContext({
@@ -21007,9 +21020,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const displayContext = this.#withEvalStateContext(stateContext);
 			// Derive mount announcements from the retained branch; pending Eval guides still belong to their calls.
 			this.#tools.resetAnnouncedMounts();
-			// Undo still needs the live Eval context, but persisting it would advance the saved leaf.
-			if (options.exactLeaf) this.agent.replaceMessages(displayContext.messages);
-			else this.replaceMessagesFromSessionContext(displayContext.messages);
+			this.replaceMessagesFromSessionContext(displayContext.messages);
 			this.#restartHeads();
 			transcriptSynced = true;
 		} finally {
@@ -21030,7 +21041,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		this.#branchSummaryAbortController = undefined;
-		if (options.exactLeaf) await this.sessionManager.flush();
 
 		// Report a committed `ask` re-answer so the interactive caller can resume
 		// the agent via `resumeAfterAskReanswer()` *after* rebuilding its

@@ -2,6 +2,7 @@ import * as http2 from "node:http2";
 import * as path from "node:path";
 import * as proto from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
+import { installFormatServer } from "../helpers/format-server";
 import { test, type Context } from "../helpers/suite";
 import { terminal } from "../helpers/terminal";
 
@@ -122,57 +123,9 @@ export default [
 	test("Cursor 写入经实际语言服务还原后，紧凑预览保留上一批有效改动", async (t: Context) => {
 		const previous = path.join(t.cwd, "previous-change.txt");
 		const formatted = path.join(t.cwd, "no-fake-diff.curf");
-		const callLog = path.join(t.dir, "format-request.txt");
-		const bootLog = path.join(t.dir, "formatter-ready.txt");
 		const original = "const value = 1;\n";
 		await Bun.write(formatted, original);
-		const lsp = path.join(t.dir, "formatter.ts");
-		await Bun.write(
-			lsp,
-			`await Bun.write(${JSON.stringify(bootLog)}, "ready");
-let pending = Buffer.alloc(0);
-for await (const chunk of process.stdin) {
-	pending = Buffer.concat([pending, Buffer.from(chunk)]);
-	for (;;) {
-		const boundary = pending.indexOf("\\r\\n\\r\\n");
-		if (boundary < 0) break;
-		const length = Number(/Content-Length:\\s*(\\d+)/i.exec(pending.subarray(0, boundary).toString())?.[1]);
-		const end = boundary + 4 + length;
-		if (pending.length < end) break;
-		const message = JSON.parse(pending.subarray(boundary + 4, end).toString());
-		pending = pending.subarray(end);
-		if (message.method === "exit") process.exit(0);
-		if (message.id === undefined) continue;
-		let result = null;
-		if (message.method === "initialize") result = { capabilities: { documentFormattingProvider: true, textDocumentSync: 1 } };
-		if (message.method === "textDocument/formatting") {
-			await Bun.write(${JSON.stringify(callLog)}, message.params.textDocument.uri);
-			result = [{ range: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } }, newText: ${JSON.stringify(original)} }];
-		}
-		const body = JSON.stringify({ jsonrpc: "2.0", id: message.id, result });
-		process.stdout.write("Content-Length: " + Buffer.byteLength(body) + "\\r\\n\\r\\n" + body);
-	}
-}
-`,
-		);
-		const marker = "formatter-root";
-		await Bun.write(path.join(t.cwd, marker), "");
-		const agent = path.join(t.env.OMP_CONFIG_ROOT, "profiles", t.profile, "agent");
-		await Bun.write(
-			path.join(agent, "lsp.json"),
-			JSON.stringify({
-				servers: {
-					fixture: {
-						command: process.execPath,
-						args: [lsp],
-						fileTypes: [".curf"],
-						rootMarkers: [marker],
-						languageId: "curf",
-						isLinter: true,
-					},
-				},
-			}),
-		);
+		const { bootLog, callLog } = await installFormatServer(t, original);
 		const service = await serveCursor(t, previous, formatted);
 		const extension = path.join(t.dir, "cursor-provider.ts");
 		const model = "cursorfixture/fixture";

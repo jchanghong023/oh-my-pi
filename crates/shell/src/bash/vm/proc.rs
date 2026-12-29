@@ -74,6 +74,9 @@ pub struct Vproc {
 	/// A forked vproc's locale-variable count (`state::locale_token`): the
 	/// root's at the fork, `None` once it assigned a locale variable.
 	pub locale_gen:      Option<u64>,
+	/// Values hidden by this run's default `LANG` and `LC_ALL`, shared by its
+	/// forks.
+	pub locale_defaults: Option<Arc<super::locale::Defaults>>,
 	/// Diagnostics waiting to be written to their fds.
 	pub out:             VecDeque<PendingWrite>,
 	pub blocked:         Option<Blocked>,

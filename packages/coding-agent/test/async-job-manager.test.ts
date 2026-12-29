@@ -429,7 +429,7 @@ describe("AsyncJobManager", () => {
 			"queued",
 			async ({ markRunning }) => {
 				await gate.promise;
-				markRunning();
+				await markRunning();
 				started.resolve();
 				await release.promise;
 				return "queued done";
@@ -444,9 +444,11 @@ describe("AsyncJobManager", () => {
 		});
 		expect(() => manager.register("bash", "second", async () => "second")).toThrow(/Background job limit reached/);
 
-		// Free the slot, then let the queued job start: it now occupies the slot.
-		manager.cancel(runningJobId);
+		// The accepted job is ready before the shared slot is free.
 		gate.resolve();
+		await gate.promise;
+		expect(manager.getJob(queuedJobId)?.queued).toBe(true);
+		manager.cancel(runningJobId);
 		await started.promise;
 		expect(() => manager.register("bash", "third", async () => "third")).toThrow(/Background job limit reached/);
 

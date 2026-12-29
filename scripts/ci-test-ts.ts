@@ -114,15 +114,9 @@ const nativeAndIntegrationPackages = [
 ];
 
 const projectToolTestCommand: TestCommand = {
-	label: "project tooling (TUI debug tool and release routing)",
+	label: ".omp/tests (project-local TUI debug tool)",
 	cwd: ".",
-	command: [
-		"bun",
-		"test",
-		...onlyFailuresArgs,
-		"./.omp/tests/tui.test.ts",
-		"./scripts/ci-release-build-binaries.test.ts",
-	],
+	command: ["bun", "test", ...onlyFailuresArgs, "./.omp/tests/tui.test.ts"],
 	parallel: 1,
 };
 
@@ -594,6 +588,12 @@ async function commandsForMode(mode: Mode): Promise<TestCommand[]> {
 				...fastWorkspacePackages.map(pkg => workspaceTestCommand(pkg, 8, { extraArgs: onlyFailuresArgs })),
 				...nativeAndIntegrationPackages.map(pkg => workspaceTestCommand(pkg, 4, { extraArgs: onlyFailuresArgs })),
 				projectToolTestCommand,
+				{
+					label: "SDK release packaging",
+					cwd: ".",
+					command: ["bun", "test", ...onlyFailuresArgs, "./scripts/ci-release-build-binaries.test.ts"],
+					parallel: 1,
+				},
 				...(await commandsForMode("coding-agent-heavy")),
 			];
 		// `local` is what root `bun run test` drives: the full TS suite plus the

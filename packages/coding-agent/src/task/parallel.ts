@@ -147,8 +147,8 @@ export class Semaphore {
 		this.#max = normalizedMax > 0 ? normalizedMax : Number.POSITIVE_INFINITY;
 	}
 
-	get availableSlots(): number {
-		return Math.max(0, this.#max - this.#current);
+	get inUse(): number {
+		return this.#current;
 	}
 
 	get hasWaiters(): boolean {

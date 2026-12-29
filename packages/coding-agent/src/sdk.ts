@@ -6588,6 +6588,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				: undefined,
 			restrictToolNames,
+			allowReadOnlyMCP: options.allowReadOnlyMCP,
 			piMode: options.piMode,
 			allowRestrictedExtensionTools,
 			memoryEnabled: !restrictToolNames,
@@ -6986,6 +6987,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				);
 			});
 		};
+		let updateLspStartup: (() => void) | undefined;
 		if (agentKind === "main") {
 			// Live skills/commands discovery settings: rediscover skills and file slash
 			// commands, rebuild the prompt, and notify command pickers (TUI/RPC/ACP).
@@ -7290,7 +7292,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			session.setProjectScopeRefresher(async () => {
 				await refreshAgentDiscovery(sessionManager.getCwd(), buildSessionExtensionRoots());
 				await queueProjectScopeReconcile();
-				if (!reloadOwnedMcpServers || session.isDisposed) return;
+				if (session.isDisposed) return;
+				// A project switch need not change either LSP setting.
+				updateLspStartup?.();
+				if (!reloadOwnedMcpServers) return;
 				// Servers reconnect in the background; turns wait for them, bounded, like startup.
 				session.setPendingMCPDiscovery(
 					session.reloadMCPServers().then(
@@ -7491,7 +7496,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				startupLspServers.length = 0;
 			};
 			session.addDisposer(resetLspStartup);
-			const updateLspStartup = () => {
+			updateLspStartup = () => {
 				if (!cfgLspEnabled.get(settings)) return resetLspStartup();
 				const lspCwd = sessionManager.getCwd();
 				if (startupLspCwd !== lspCwd) {

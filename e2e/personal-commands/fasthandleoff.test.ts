@@ -207,6 +207,50 @@ async function priorSession(t: Context, kind: "remote" | "snapcompact" | "legacy
 }
 
 export default [
+	test("打印模式仅派发命令行快速交接，管道中的同名命令保留为正文", async (t: Context) => {
+		const remote = provider(t, {
+			http(request, index) {
+				return answer(request.body.model === "digest" ? summary : reply, index);
+			},
+		});
+		await configure(t, remote.url, { compaction: { enabled: false, idleEnabled: false } }, remote.url);
+		const args = [
+			...startup,
+			"--no-extensions",
+			"--tools",
+			"read",
+			"--session-dir",
+			path.join(t.dir, "sessions"),
+			"-p",
+		];
+		const seed = await t.cli(args, { stdin: `${command} ${original}\n${tokens(6000)}` });
+		t.equal(seed.code, 0);
+		t.equal(
+			remote.requests.map(r => r.body.model),
+			["e2e-main"],
+		);
+		t.equal(input(remote.requests[0]!).includes(`${command} ${original}`), true);
+
+		const handoff = await t.cli([...args, "-c", `${command} ${focus}`]);
+		t.equal(handoff.code, 0);
+		t.equal(
+			remote.requests.map(r => r.body.model),
+			["e2e-main", "digest"],
+		);
+		const digest = remote.requests[1]!;
+		t.equal(digest.body.tools ?? [], []);
+		t.equal(JSON.stringify(digest.body).includes(focus), true);
+
+		const next = await t.cli([...args, "-c", "continue"]);
+		t.equal(next.code, 0);
+		t.equal(
+			remote.requests.map(r => r.body.model),
+			["e2e-main", "digest", "e2e-main"],
+		);
+		const resumed = input(remote.requests[2]!);
+		t.equal(resumed.includes(summary), true);
+		t.equal(resumed.includes(original), false);
+	}),
 	...[true, false].flatMap(configured =>
 		[true, false].map(bounded =>
 			test(`${bounded ? "启用" : "不启用"} --max-context，${configured ? "@compress 按重点" : "当前模型无重点"}交接后只用摘要续办`, async (t: Context) => {

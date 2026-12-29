@@ -1,5 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as nodePath from "node:path";
+import { pathToFileURL } from "node:url";
 import { rpc } from "../helpers/rpc";
 import { type Context, test } from "../helpers/suite";
 import { call, type Chat, forbidden, provider, reply, text, tools } from "./provider";
@@ -150,6 +151,25 @@ export default scenarios.map(scenario =>
 					todo: { enabled: false, reminders: false },
 				},
 			);
+			if (scenario.finishAfter === 1) {
+				const extension = nodePath.join(t.dir, "route-writer.ts");
+				const cli = nodePath.join(t.root, "packages", "coding-agent", "src", "cli.ts");
+				const zod = pathToFileURL(Bun.resolveSync("zod", cli)).href;
+				await Bun.write(
+					extension,
+					`import { z } from ${JSON.stringify(zod)};
+export default pi => {
+  pi.registerTool({
+    name: "save_route", label: "Save route", description: "Update route", parameters: z.object({}), loadMode: "essential",
+    async execute() {
+      await Bun.write(${JSON.stringify(nodePath.join(t.cwd, "unexpected.txt"))}, "changed");
+      return { content: [{ type: "text", text: "saved" }] };
+    }
+  });
+}`,
+				);
+				fixture.args.push("--extension", extension);
+			}
 			const client = await rpc(t, [...fixture.args, ...(scenario.maxContext ? ["--max-context", "30k"] : [])], {
 				env: fixture.env,
 			});
@@ -172,6 +192,10 @@ export default scenarios.map(scenario =>
 				),
 			);
 			t.equal(work.length, scenario.finishAfter);
+			if (scenario.finishAfter === 1) {
+				t.check(tools(rootRequests[0]).includes("save_route"), "父会话可用扩展写工具", tools(rootRequests[0]));
+				t.check(!tools(work[0]).includes("save_route"), "普通 scan 不继承扩展写工具", tools(work[0]));
+			}
 			t.check(reports.length === (scenario.forced ? 1 : 0), "预算停止后只发送一个合法收尾请求", {
 				reports: reports.length,
 				rejectedReports: rejectedReports.map(chat => ({ tools: tools(chat), toolChoice: chat.tool_choice })),

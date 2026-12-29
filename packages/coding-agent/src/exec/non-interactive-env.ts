@@ -197,6 +197,9 @@ export function buildNonInteractiveEnv(
 		if (platform === "linux" && isCompanyOffline()) {
 			env.LANG = "en_US.UTF-8";
 			env.LC_ALL = "en_US.UTF-8";
+			// Consumed by the embedded shell before applying the run overlay. A
+			// non-identifier cannot collide with a Bash variable or be exported.
+			env[".omp-locale-default"] = "1";
 		} else if (platform === "linux" && process.platform === "linux") {
 			Object.assign(env, (linuxAgentLocale ??= resolveLinuxAgentLocale()));
 		} else {

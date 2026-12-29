@@ -7,7 +7,7 @@ export interface ShowStatusOptions {
 	kind?: "state" | "receipt" | "hint" | "result";
 	/** Dim the ANSI transcript line (default true). */
 	dim?: boolean;
-	/** Offer a follow-up such as Undo. */
+	/** Offer a follow-up action. */
 	action?: StatusNoticeAction;
 	/** Replace this progress line while it is still live and only notices follow it. */
 	key?: string;
@@ -50,9 +50,9 @@ export function statusDelivery(message: string, options?: ShowStatusOptions): St
 	return "inline";
 }
 
-/** A button on a notice's native toast (the Undo after a rewind). */
+/** A button on a notice's native toast. */
 export interface StatusNoticeAction {
-	/** The toast's action name (`undo`). */
+	/** The toast's action name. */
 	readonly act: string;
 	/** The button's text. */
 	readonly label: string;

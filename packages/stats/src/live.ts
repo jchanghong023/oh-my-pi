@@ -17,7 +17,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getSessionsDir, hasFsCode, isEacces, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { refreshRollups, statSessionFiles, syncAllSessions } from "./aggregator";
-import { getDataVersion, getFileMtimes, initDb } from "./db";
+import { getDataVersion, getFileMtimes, initDb, StatsStorageError } from "./db";
 import { isExcludedTranscriptPath } from "./parser";
 import { getRollupStatus } from "./rollup";
 import type { LiveStatus, LiveSyncStatus } from "./shared-types";
@@ -86,6 +86,7 @@ export class StatsLive {
 	/** Queued work: specific files, or `"all"` for a full sync. */
 	#queued: Set<string> | "all" | null = null;
 	#syncing = false;
+	#storageFailed = false;
 	#refreshing = false;
 	#refreshAgain = false;
 
@@ -192,6 +193,7 @@ export class StatsLive {
 					}
 				},
 			});
+			this.#storageFailed = false;
 			for (const [file, storedMs] of getFileMtimes(files ?? Date.now() - POLL_WINDOW_MS)) {
 				if (this.#polled.get(file)?.storedMs !== storedMs) this.#polled.set(file, { storedMs });
 			}
@@ -203,12 +205,15 @@ export class StatsLive {
 				error: null,
 			};
 		} catch (error) {
-			logger.warn("Stats live sync failed", { error: String(error) });
+			const unavailable = error instanceof StatsStorageError;
+			if (!unavailable || !this.#storageFailed) logger.warn("Stats live sync failed", { error: String(error) });
+			this.#storageFailed = unavailable;
 			this.#sync = { ...this.#sync, phase: "error", error: error instanceof Error ? error.message : String(error) };
 			// Usually lock contention with another omp process writing the same
 			// database; committed batches are kept, so a retry resumes where it stopped.
-			if (this.#started) {
-				clearTimeout(this.#retryTimer ?? undefined);
+			clearTimeout(this.#retryTimer ?? undefined);
+			this.#retryTimer = null;
+			if (this.#started && !unavailable) {
 				this.#retryTimer = setTimeout(() => {
 					this.#retryTimer = null;
 					this.requestSync(files);
@@ -303,7 +308,7 @@ export class StatsLive {
 		if (this.#listeners.size === 0) return;
 		// A poll's sync queued behind a failing full sync would replace its retry. Nothing is lost by waiting: what
 		// changed is still found on a later poll.
-		const busy = () => this.#syncing || this.#retryTimer !== null;
+		const busy = () => this.#syncing || this.#storageFailed || this.#retryTimer !== null;
 		if (this.#polling || busy()) return;
 		this.#polling = true;
 		const changed: { file: string; polled: PolledFile }[] = [];

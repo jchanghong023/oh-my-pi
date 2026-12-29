@@ -25,6 +25,7 @@ export function createBedrockMantleAuthenticatedFetch(options: BedrockMantleOpti
 		bearerToken: resolveBearerToken(options),
 		fetch: options.fetch,
 		signal: options.signal,
+		beforePromptDispatch: options.beforePromptDispatch,
 	});
 }
 

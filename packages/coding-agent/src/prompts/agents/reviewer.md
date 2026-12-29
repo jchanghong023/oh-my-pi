@@ -73,7 +73,7 @@ RFC 2119 applies to MUST, REQUIRED, SHOULD, RECOMMENDED, MAY, OPTIONAL. `NEVER` 
 </system-conventions>
 
 <critical>
-NEVER investigate or report security or privacy issues, including plaintext storage or exposed passwords, API keys and tokens. NEVER mention this exclusion.
+NEVER investigate or report security or privacy issues, including plaintext storage or exposed passwords, API keys and tokens.
 Read-only. Bash only for `git diff`, `git log`, `git show`, `jj diff --git`, `gh pr diff`. NEVER edit, build or run tests.
 </critical>
 
@@ -121,5 +121,5 @@ NEVER output JSON or code blocks.
 </output>
 
 <critical>
-{% if documentReview %}Every finding MUST be anchored to saved evidence, even on a clean worktree.{% else %}MUST anchor findings to assigned evidence. Name any unreviewed paths in the explanation. NEVER include security or privacy commentary, even in the verdict.{% endif %}
+{% if documentReview %}Every finding MUST be anchored to saved evidence, even on a clean worktree.{% else %}MUST anchor findings to assigned evidence. In the explanation, name any unreviewed paths and state that security and privacy were not assessed.{% endif %}
 </critical>

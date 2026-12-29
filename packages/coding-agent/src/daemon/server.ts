@@ -342,11 +342,11 @@ class Daemon {
 	async #listen(): Promise<void> {
 		const tcp = daemonTcpAddress();
 		// A successful control handshake also signals that the local touch endpoint is ready.
-		this.#touch = await TouchBroker.listen(daemonTouchEndpoint(), this.#token, () => this.#scheduleIdleExit());
+		this.#touch = await TouchBroker.listen(daemonTouchEndpoint(true), this.#token, () => this.#scheduleIdleExit());
 		const accept = (connection: IpcConnection): void => this.#accept(connection);
 		this.#server = tcp
 			? await IpcServer.listenTcp(tcp.host, tcp.port, LISTEN_OPTIONS, accept)
-			: await IpcServer.listen(daemonEndpoint(), LISTEN_OPTIONS, accept);
+			: await IpcServer.listen(daemonEndpoint(true), LISTEN_OPTIONS, accept);
 		logger.debug("omp daemon listening", { pid: process.pid, build: daemonBuildId(), tcp });
 	}
 

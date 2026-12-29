@@ -10,6 +10,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { getAgentCacheSubdir, getSafeProjectCwd, logger, postmortem } from "@oh-my-pi/pi-utils";
 import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
+import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import { assertOwnerPrivateDir } from "./owner-private-dir";
 import { quotePosixArgument } from "./shell-quote";
 import fnEnvHelper from "./shell-snapshot-fn-env.sh" with { type: "text" };
@@ -207,9 +208,13 @@ fi
 unset __omp_init_pre __omp_init_env`;
 }
 
+function temporarySnapshotDir(): string {
+	const uid = process.getuid?.();
+	return path.join(os.tmpdir(), uid === undefined ? "omp-shell-snapshots" : `omp-shell-snapshots-${uid}`);
+}
+
 async function createModulesSnapshotFile(name: string, contents: string | Uint8Array): Promise<string> {
-	const target = path.join(getAgentCacheSubdir("shell-snapshots"), name);
-	return withCacheFallback(target, async file => {
+	const write = async (file: string) => {
 		const dir = path.dirname(file);
 		await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
 		if (process.platform !== "win32") assertOwnerPrivateDir(dir, "Modules snapshot directory");
@@ -222,37 +227,44 @@ async function createModulesSnapshotFile(name: string, contents: string | Uint8A
 			await fs.promises.rm(file, { force: true }).catch(() => {});
 			throw error;
 		}
-	});
+	};
+	try {
+		return await withCacheFallback(path.join(getAgentCacheSubdir("shell-snapshots"), name), write);
+	} catch (error) {
+		if (typeof contents === "string" || (process.platform === "linux" && isCompanyOffline())) throw error;
+		return write(path.join(temporarySnapshotDir(), name));
+	}
+}
+
+function existingSnapshot(key: string) {
+	const cached = cachedSnapshots.get(key);
+	if (cached && fs.existsSync(cached)) return cached;
+	if (cached) cachedSnapshots.delete(key);
+	return inflightSnapshots.get(key);
+}
+
+function trackSnapshot(key: string, attempt: Promise<string | null>) {
+	const creation = attempt
+		.catch(() => null)
+		.then(file => {
+			inflightSnapshots.delete(key);
+			if (file) cachedSnapshots.set(key, file);
+			return file;
+		});
+	inflightSnapshots.set(key, creation);
+	return creation;
 }
 
 /** Replay Modules without depending on a successful user rc snapshot. */
 export async function getOrCreateInitializerSnapshot(initFile: string): Promise<string | null> {
-	const cacheKey = `\0${initFile}`;
-	const cached = cachedSnapshots.get(cacheKey);
-	if (cached) {
-		if (fs.existsSync(cached)) return cached;
-		cachedSnapshots.delete(cacheKey);
-	}
-	const inflight = inflightSnapshots.get(cacheKey);
-	if (inflight) return inflight;
-	const creation = (async () => {
-		try {
-			const snapshot = await createModulesSnapshotFile(
-				`init-${crypto.randomUUID()}.sh`,
-				`${initializerApplyBlock(initFile)}\n`,
-			);
-			cachedSnapshots.set(cacheKey, snapshot);
-			return snapshot;
-		} catch {
-			return null;
-		}
-	})();
-	inflightSnapshots.set(cacheKey, creation);
-	try {
-		return await creation;
-	} finally {
-		inflightSnapshots.delete(cacheKey);
-	}
+	const key = `\0${initFile}`;
+	return (
+		existingSnapshot(key) ??
+		trackSnapshot(
+			key,
+			createModulesSnapshotFile(`init-${crypto.randomUUID()}.sh`, `${initializerApplyBlock(initFile)}\n`),
+		)
+	);
 }
 
 function rcFileStamp(rcFile: string): string {
@@ -290,18 +302,12 @@ export async function getOrCreateSnapshot(
 	}
 
 	const cacheKey = initFile === undefined ? shell : `${shell}\0${initFile}`;
-	const cached = cachedSnapshots.get(cacheKey);
-	if (cached) {
-		// A cleaned-up snapshot must be recreated, never handed to the shell.
-		if (fs.existsSync(cached)) return cached;
-		cachedSnapshots.delete(cacheKey);
-	}
-
-	const inflight = inflightSnapshots.get(cacheKey);
-	if (inflight) return inflight;
+	const existing = existingSnapshot(cacheKey);
+	if (existing) return existing;
 
 	const rcFile = getShellConfigFile(shell, env);
-	const failure = failedSnapshots.get(cacheKey);
+	// A live Modules shell retries only the rc, without the initializer.
+	const failure = failedSnapshots.get(shell);
 	if (failure) {
 		if (
 			performance.now() < failure.retryAt &&
@@ -310,26 +316,19 @@ export async function getOrCreateSnapshot(
 		) {
 			return null;
 		}
-		failedSnapshots.delete(cacheKey);
+		failedSnapshots.delete(shell);
 	}
 
 	// Snapshot creation is best-effort: an unexpected throw counts as a failure.
-	const attempt = createSnapshot(shell, env, rcFile, timeoutMs, initFile).catch(() => null);
-	const creation = attempt.then(snapshotPath => {
-		inflightSnapshots.delete(cacheKey);
-		if (snapshotPath) {
-			cachedSnapshots.set(cacheKey, snapshotPath);
-		} else {
-			failedSnapshots.set(cacheKey, {
-				rcStamp: rcFileStamp(rcFile),
-				envStamp: Bun.hash(JSON.stringify(env)),
-				retryAt: performance.now() + SNAPSHOT_FAILURE_RETRY_MS,
-			});
-		}
-		return snapshotPath;
-	});
-	inflightSnapshots.set(cacheKey, creation);
-	return creation;
+	const snapshot = await trackSnapshot(cacheKey, createSnapshot(shell, env, rcFile, timeoutMs, initFile));
+	if (!snapshot) {
+		failedSnapshots.set(shell, {
+			rcStamp: rcFileStamp(rcFile),
+			envStamp: Bun.hash(JSON.stringify(env)),
+			retryAt: performance.now() + SNAPSHOT_FAILURE_RETRY_MS,
+		});
+	}
+	return snapshot;
 }
 
 async function createSnapshot(
@@ -346,11 +345,7 @@ async function createSnapshot(
 	if (initFile === undefined) {
 		// Keep ordinary snapshots per-uid in the temp directory: the file may
 		// contain captured environment values (#3470).
-		const uid = process.getuid?.();
-		const snapshotDir = path.join(
-			os.tmpdir(),
-			uid === undefined ? "omp-shell-snapshots" : `omp-shell-snapshots-${uid}`,
-		);
+		const snapshotDir = temporarySnapshotDir();
 		snapshotPath = path.join(snapshotDir, name);
 		try {
 			fs.mkdirSync(snapshotDir, { recursive: true, mode: 0o700 });

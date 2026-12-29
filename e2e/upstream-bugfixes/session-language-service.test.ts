@@ -61,6 +61,14 @@ export default [
 				await setLsp(true, true);
 				await settings.reloadFromDisk();
 				const enabled = await waitFor("available");
+				const other = path.join(agentDir, "other-project");
+				await mkdir(other, { recursive: true });
+				await session.moveSession(other, other);
+				await session.refreshProjectScope();
+				const moved = state();
+				await session.moveSession(cwd, cwd);
+				await session.refreshProjectScope();
+				const returned = state();
 				const eager = await Bun.file(marker).exists();
 				await setLsp(true, false);
 				await settings.reloadFromDisk();
@@ -80,7 +88,7 @@ export default [
 				const warmed = await waitFor("ready");
 				await setLsp(false, false);
 				await settings.reloadFromDisk();
-				console.log(JSON.stringify({ disabled, enabled, eager, pending, stopped, restarted, warmed, events, final: state() }));
+				console.log(JSON.stringify({ disabled, enabled, moved, returned, eager, pending, stopped, restarted, warmed, events, final: state() }));
 			} finally {
 				await session.dispose();
 			}
@@ -90,6 +98,8 @@ export default [
 		t.equal(JSON.parse(stdout.trim().split("\n").at(-1)!), {
 			disabled: null,
 			enabled: "available",
+			moved: null,
+			returned: "available",
 			eager: false,
 			pending: "connecting",
 			stopped: null,

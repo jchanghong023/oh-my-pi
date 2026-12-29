@@ -19,7 +19,7 @@ use crate::bash::{
 		Cx, Kernel,
 		exec::{self, Flow},
 		expand::{self, arith_value, attr_letters},
-		is_ident,
+		is_ident, locale,
 		proc::{AssignValue, Vproc},
 		quote,
 		state::{self, Level, Var, VarEdit},
@@ -531,6 +531,12 @@ fn set_value_plain(
 	level: Level,
 ) -> Result<(), Diag> {
 	let name = lhs.name;
+	if vp.locale_defaults.is_some()
+		&& let Err(err) = locale::explicit(&mut k.root, cx.store, vp, name, level)
+	{
+		k.fail(err);
+		return Err(Diag::StoreFailed);
+	}
 	// `BASH_CMDS[name]=path` adds to the command hash table.
 	if name == b"BASH_CMDS"
 		&& let (Some(cmd), AssignValue::Scalar(v)) = (lhs.index, &value)
@@ -1724,6 +1730,9 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 			_ => false,
 		};
 		let (name, index, append, value) = split_assignment(arg, flat);
+		if value.is_some() && ctx.vp.locale_defaults.is_some() {
+			locale::explicit(&mut ctx.k.root, ctx.cx.store, ctx.vp, name, level)?;
+		}
 		if on.contains(Attrs::NAMEREF)
 			&& (index.is_some() || (value.is_none() && arg.contains(&b'[')))
 		{
@@ -2182,7 +2191,7 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 				if binds_value {
 					super::emit_assignment(ctx.k, ctx.cx, ctx.vp, name, level);
 				}
-				propagate_temp(ctx, name, kind, on, level);
+				propagate_temp(ctx, name, kind, on, level)?;
 			},
 			Some(value) if on.contains(Attrs::NAMEREF) && index.is_none() => {
 				// `declare -n ref=target`: the reference itself, never its
@@ -2382,7 +2391,7 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 					v.attrs = v.attrs.with(Attrs::READONLY);
 					ctx.set_var(name, Some(v), level);
 				}
-				propagate_temp(ctx, name, kind, on, level);
+				propagate_temp(ctx, name, kind, on, level)?;
 			},
 		}
 	}
@@ -2513,27 +2522,26 @@ fn new_local_start(ctx: &mut Ctx<'_, '_>, name: &[u8], inherit: bool) -> Result<
 /// bash copies a variable out of the temporary environment when
 /// `export`/`readonly` (or `declare` with attributes) acts on it there:
 /// `x=5 export x` leaves `x=5` exported after the command.
-fn propagate_temp(ctx: &mut Ctx<'_, '_>, name: &[u8], kind: DeclareKind, on: Attrs, level: Level) {
+fn propagate_temp(
+	ctx: &mut Ctx<'_, '_>,
+	name: &[u8],
+	kind: DeclareKind,
+	on: Attrs,
+	level: Level,
+) -> Result<(), StoreError> {
 	let applies = match kind {
 		DeclareKind::Export => on.contains(Attrs::EXPORT),
 		DeclareKind::Readonly => true,
 		DeclareKind::Declare => on != Attrs::NONE && level != Level::Local,
 		DeclareKind::Local => false,
 	};
-	if !applies {
-		return;
+	if applies
+		&& let Some(top) = temp_scope(ctx)?
+		&& let Some(Some(var)) = state::scope_var(ctx.cx.store, ctx.vp, top, name)?
+	{
+		state::store_var_below(&mut ctx.k.root, ctx.cx.store, ctx.vp, name, Some(var), top)?;
 	}
-	let var = temp_scope(ctx).and_then(|top| match top {
-		Some(top) => Ok(Some((top, state::scope_var(ctx.cx.store, ctx.vp, top, name)?))),
-		None => Ok(None),
-	});
-	match var {
-		Ok(Some((top, Some(Some(var))))) => {
-			state::store_var_below(&mut ctx.k.root, ctx.cx.store, ctx.vp, name, Some(var), top);
-		},
-		Ok(_) => {},
-		Err(e) => ctx.k.fail(e),
-	}
+	Ok(())
 }
 
 /// Whether a variable with attribute `letters` has every attribute of
@@ -2905,6 +2913,9 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		match index {
 			None => {
 				let keep = ctx.option(OptId::LocalvarUnset)?;
+				if ctx.vp.locale_defaults.is_some() {
+					locale::explicit(&mut ctx.k.root, ctx.cx.store, ctx.vp, name, Level::Dynamic)?;
+				}
 				state::unset_var(&mut ctx.k.root, ctx.cx.store, ctx.vp, name, keep);
 				if super::names::resets_hash(ctx.k.engine.config().platform, name) {
 					super::names::flush_hash(&mut ctx.k.root, ctx.cx.store, ctx.vp)?;

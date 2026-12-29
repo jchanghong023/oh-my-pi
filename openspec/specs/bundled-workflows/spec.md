@@ -8,7 +8,12 @@
 
 ### Requirement: 内置 JCH 技能
 
-OMP MUST 随应用提供 `/skill:jch-grill-me`、`/skill:jch-codebase-design` 和 `/skill:jch-run-csh-serial`。
+OMP MUST 随应用提供 `/skill:jch-grill-me`、`/skill:jch-codebase-design`、`/skill:jch-run-csh-serial` 和 `/skill:jch-fushu`。
+
+#### Scenario: 逐轮核对需求
+- **WHEN** 用户手动调用 `/skill:jch-fushu`，或在允许自动发现技能的会话中以“需求复述”开头、要求复述需求或先核对理解
+- **THEN** 涉及项目时先只读查阅相关资料，再简短完整地复述需求，不追问、不列待确认项。
+- **AND** 用户补充或更正时每轮合并重述，以最新更正替换旧内容。明确认可后确认需求已对齐，不自动实施。
 
 #### Scenario: 手动使用与子代理发现
 - **WHEN** 用户在普通会话手动调用 `jch-grill-me`，或主会话与子代理发现 `jch-codebase-design`

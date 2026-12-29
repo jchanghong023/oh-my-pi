@@ -1,6 +1,6 @@
 auth "codeagent" {
 	name "CodeAgent"
-	device-bound #true
+	endpoint-bound-login #true
 	login "api-key" {
 		prompt "请输入工号"
 	}

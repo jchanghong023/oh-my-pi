@@ -3,8 +3,9 @@ import { promises as nodeFs } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { refreshRollups, smokeTestSyncWorker, syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
-import { closeDb, currentDb, initDb, readDailyActivity } from "@oh-my-pi/omp-stats/db";
+import { closeDb, currentDb, initDb, readDailyActivity, StatsStorageError } from "@oh-my-pi/omp-stats/db";
 import * as dbPaths from "@oh-my-pi/omp-stats/db-paths";
+import { StatsLive } from "@oh-my-pi/omp-stats/live";
 import { getOverallStats } from "@oh-my-pi/omp-stats/rollup";
 import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import * as parser from "../src/parser";
@@ -147,6 +148,94 @@ describe("stats storage fallback", () => {
 		return { primary, fallback };
 	}
 
+	it("reconciles a reopened scoped cache without dropping retained fork usage", async () => {
+		const primary = sandbox.current()!.join("shared", dbPaths.scopedFilename());
+		vi.spyOn(dbPaths, "preferredStatsDbPath").mockReturnValue(primary);
+		const folder = await writeSessionFile(false);
+		const original = path.join(folder, "session.jsonl");
+		const fork = path.join(folder, "fork.jsonl");
+		async function reopenedStats() {
+			await syncAllSessions({ workers: 1 });
+			await refreshRollups();
+			const stats = getOverallStats();
+			closeDb();
+			return stats;
+		}
+		await syncAllSessions({ workers: 1 });
+		await fs.copyFile(original, fork);
+		expect((await reopenedStats()).totalRequests).toBe(1);
+		await fs.unlink(original);
+		vi.spyOn(parser, "listAllSessionFiles").mockResolvedValueOnce([]);
+		expect((await reopenedStats()).totalRequests).toBe(0);
+		expect((await reopenedStats()).totalRequests).toBe(1);
+		await fs.unlink(fork);
+		expect(await reopenedStats()).toMatchObject({ totalRequests: 0, totalCost: 0 });
+	});
+
+	it("redacts destination lock failures both during fallback and on subsequent syncs", async () => {
+		const { primary, fallback } = mockFallback();
+		await fs.mkdir(primary, { recursive: true });
+		const mkdir = nodeFs.mkdir;
+		vi.spyOn(nodeFs, "mkdir").mockImplementation((async (dir, options) => {
+			if (dir === path.dirname(fallback)) {
+				throw new Error(`Failed to acquire native file lock for ${fallback}.sync.lock (os error 13)`);
+			}
+			return mkdir(dir, options);
+		}) as typeof nodeFs.mkdir);
+		for (let attempt = 0; attempt < 2; attempt++) {
+			await expect(syncAllSessions({ workers: 1 })).rejects.toThrow(
+				/^OMP 共享内存与个人缓存均不可用，统计同步失败$/,
+			);
+		}
+	});
+
+	it("redacts a persistent lock failure after rejecting an unsafe shared WAL", async () => {
+		const temp = sandbox.current()!;
+		const base = temp.join("shared", "stats.db");
+		const config = temp.join("config");
+		const fallback = path.join(config, "stats.db");
+		vi.spyOn(dirs, "getConfigRootDir").mockReturnValue(config);
+		vi.spyOn(dirs, "getStatsDbPath").mockReturnValue(base);
+		vi.spyOn(dirs, "intranetFallbackPath").mockImplementation(file => (file === base ? fallback : undefined));
+		await fs.mkdir(temp.join("shared", `${dbPaths.scopedFilename()}-wal`), { recursive: true });
+		expect((await initDb()).filename).toBe(fallback);
+		const mkdir = nodeFs.mkdir;
+		vi.spyOn(nodeFs, "mkdir").mockImplementation((async (dir, options) => {
+			if (dir === config) throw Object.assign(new Error(`cannot write ${config}`), { code: "EACCES" });
+			return mkdir(dir, options);
+		}) as typeof nodeFs.mkdir);
+		await expect(syncAllSessions({ workers: 1 })).rejects.toThrow(StatsStorageError);
+	});
+
+	it.each(["read-only", "unopenable"])("does not loop live sync on a %s fallback", async failure => {
+		const { primary, fallback } = mockFallback();
+		await fs.mkdir(primary, { recursive: true });
+		await writeSessionFile();
+		if (failure === "unopenable") await fs.mkdir(fallback, { recursive: true });
+		else {
+			const database = await initDb();
+			expect(database.filename).toBe(fallback);
+			database.run("PRAGMA query_only = ON");
+		}
+		vi.useFakeTimers();
+		const live = new StatsLive();
+		const requests = vi.spyOn(live, "requestSync");
+		const failed = Promise.withResolvers<void>();
+		live.subscribe(status => {
+			if (status.sync.phase === "error") failed.resolve();
+		});
+		try {
+			live.start();
+			await failed.promise;
+			expect(live.status().sync.error).toBe("OMP 共享内存与个人缓存均不可用，统计同步失败");
+			vi.advanceTimersByTime(30_000);
+			expect(requests).toHaveBeenCalledTimes(1);
+		} finally {
+			live.stop();
+			vi.useRealTimers();
+		}
+	});
+
 	it("reads rebuilt activity from the persistent DB even after closing the writer", async () => {
 		const { primary, fallback } = mockFallback();
 		await fs.mkdir(primary, { recursive: true });
@@ -231,7 +320,15 @@ describe("stats storage fallback", () => {
 		const { primary, fallback } = mockFallback();
 		await fs.mkdir(primary, { recursive: true });
 		await fs.mkdir(fallback, { recursive: true });
-		await expect(initDb()).rejects.toThrow();
+		await expect(initDb()).rejects.toThrow(StatsStorageError);
+		expect(currentDb()).toBeNull();
+	});
+
+	it("does not report a malformed fallback as unavailable storage", async () => {
+		const { primary, fallback } = mockFallback();
+		await fs.mkdir(primary, { recursive: true });
+		await Bun.write(fallback, "not a SQLite database");
+		await expect(initDb()).rejects.toMatchObject({ code: "SQLITE_NOTADB" });
 		expect(currentDb()).toBeNull();
 	});
 

@@ -61,12 +61,27 @@ export function isLocalOrMetadataHost(host: string): boolean {
 	return false;
 }
 
+// Normalize routing aliases without widening the AWS credential endpoint allowlist.
+function isLocalProxyTarget({ hostname }: URL): boolean {
+	if (hostname.endsWith(".")) return isLocalOrMetadataHost(hostname.slice(0, -1));
+	// URL serializes IPv4-mapped IPv6 literals as [::ffff:hhhh:llll].
+	if (hostname.startsWith("[::ffff:")) {
+		const mapped = /^\[::ffff:([\da-f]{1,4}):([\da-f]{1,4})\]$/.exec(hostname);
+		if (mapped) {
+			const high = Number.parseInt(mapped[1], 16);
+			const low = Number.parseInt(mapped[2], 16);
+			return isLocalOrMetadataHost(`${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`);
+		}
+	}
+	return isLocalOrMetadataHost(hostname);
+}
+
 /**
  * Check if the url should bypass the proxy due to hard-coded localhost/metadata checks
  * or custom NO_PROXY/no_proxy environment variables rules.
  */
 export function shouldBypassProxy(urlObj: URL): boolean {
-	if (isLocalOrMetadataHost(urlObj.hostname)) {
+	if (isLocalProxyTarget(urlObj)) {
 		return true;
 	}
 
@@ -207,7 +222,7 @@ export function withProxyInit(
 	if (shouldBypassProxy(urlObj)) {
 		// A NO_PROXY rule silencing a configured proxy is otherwise invisible
 		// until the unproxied egress is refused; local hosts are routine.
-		if (!isLocalOrMetadataHost(urlObj.hostname)) {
+		if (!isLocalProxyTarget(urlObj)) {
 			logger.debug("proxy bypassed by NO_PROXY", {
 				host: urlObj.host,
 				noProxy: Bun.env.NO_PROXY || Bun.env.no_proxy,

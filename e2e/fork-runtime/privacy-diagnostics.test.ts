@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type Context, test } from "../helpers/suite";
-import { terminal } from "../helpers/terminal";
+import { submit, terminal } from "../helpers/terminal";
 import { credential, model, onlyFixtureMcp, privacyFixture, reply } from "./privacy-fixture";
 
 const body = "Privacy example request body, never a real user's data.";
@@ -13,6 +13,24 @@ async function dumpNames(root: string): Promise<string[]> {
 }
 
 export default [
+	test("启动时凭据代理缺少令牌，只输出一次脱敏失败报告", async (t: Context) => {
+		const fixture = await privacyFixture(t);
+		const secret = "private-broker-query";
+		const result = await fixture.run(["--print", "never sent"], {
+			OMP_AUTH_BROKER_URL: `https://127.0.0.1/broker?access=${secret}`,
+			OMP_AUTH_BROKER_TOKEN: "",
+		});
+		t.equal(result.code, 1);
+		t.equal(result.stderr.match(/\[Fatal Error\]/g)?.length, 1);
+		for (const context of [
+			"Startup phase: settings and credentials",
+			"OMP_AUTH_BROKER_TOKEN",
+			"Working directory:",
+		]) {
+			t.check(result.stderr.includes(context), `启动诊断含 ${context}`, result.stderr);
+		}
+		t.check(!`${result.stdout}${result.stderr}`.includes(secret), "启动诊断不显示代理查询凭据", result.stderr);
+	}),
 	test("config list --json 读取配置失败时只在 stderr 输出一次脱敏诊断，不创建运行日志", async (t: Context) => {
 		const fixture = await privacyFixture(t);
 		const missing = path.join(t.dir, `${credential}.yml`);
@@ -78,10 +96,9 @@ export default [
 		const tail = line(suffix);
 		const limit = 20 * 1024 * 1024;
 		const middle = line("x".repeat(4000));
-		const remaining = limit - Buffer.byteLength(head + tail);
-		const full = Math.floor((remaining - line("").length) / middle.length);
-		const finalPad = remaining - full * middle.length - line("").length;
-		await Bun.write(logPath, head + middle.repeat(full) + line("x".repeat(finalPad)) + tail);
+		const remaining = limit - Buffer.byteLength(head + tail + line(""));
+		const full = Math.floor(remaining / middle.length);
+		await Bun.write(logPath, head + middle.repeat(full) + line("x".repeat(remaining % middle.length)) + tail);
 		t.equal((await fs.stat(logPath)).size, limit);
 		const extension = path.join(t.dir, "rotation-extension.ts");
 		await Bun.write(extension, "export default function () {}");
@@ -94,19 +111,20 @@ export default [
 			},
 		);
 		await ui.wait(/π-debug[12]/, 7_000);
-		await ui.paste("Establish the persisted session");
-		await ui.wait("Establish the persisted session", 6_000);
-		await ui.keys("enter");
+		const prompt = "Establish the persisted session";
+		await submit(ui, prompt);
 		await ui.wait(reply, 8_000);
 		t.equal((await fs.stat(logPath)).size, limit);
-		t.step("破坏测试扩展并通过实际 /reload 生成非启动错误");
-		await Bun.write(
-			extension,
-			`throw new Error(${JSON.stringify(error + ": " + credential)});\nexport default function () {}`,
-		);
-		await ui.paste("/reload");
-		await ui.wait("/reload", 6_000);
-		await ui.keys("enter");
+		const registry = path.join(agent, "custom-session-files");
+		await fs.writeFile(registry, "blocked", { flag: "wx" });
+		async function reload(message: string) {
+			await Bun.write(extension, `throw new Error(${JSON.stringify(message)});\nexport default function () {}`);
+			await submit(ui, "/reload");
+		}
+		await reload("registration blocked");
+		await ui.wait("部分日志未保存", 7_000);
+		await fs.unlink(registry);
+		await reload(`${error}: ${credential}`);
 		await ui.wait("Reloaded", 7_000);
 		await t.wait(async () => (await fs.stat(logPath)).size < limit, "后台收到新错误并真正轮转", 7_000);
 		const log = await Bun.file(logPath).text();
@@ -136,11 +154,7 @@ export default [
 		const transcript = (await fs.readdir(sessionsDir, { recursive: true })).find(name => name.endsWith(".jsonl"));
 		t.check(transcript, "同一命名档案确有持久聊天记录", transcript);
 		const session = path.join(sessionsDir, transcript);
-		t.check(
-			(await Bun.file(session).text()).includes("Establish the persisted session"),
-			"会话文件属于本例前台进程",
-			transcript,
-		);
+		t.check((await Bun.file(session).text()).includes(prompt), "会话文件属于本例前台进程", transcript);
 		t.equal((await fs.stat(logPath)).dev, (await fs.stat(session)).dev);
 		await ui.close();
 	}),
@@ -157,12 +171,17 @@ export default [
 		const later = "Privacy daemon operation timed out";
 		const archived = "Privacy archived warning";
 		const foreignSession = "Privacy foreign session only";
+		const unknownAcp = "Privacy unbound ACP session";
 		const foreignProfile = "Privacy foreign profile only";
 		function row(date: Date, level: string, pid: number, message: string, sessionId?: string) {
 			return `${JSON.stringify({ timestamp: date.toISOString(), level, pid, message, sessionId })}\n`;
 		}
 		await Promise.all([
 			Bun.write(path.join(active, "logs", "info_omp.log"), row(today, "info", 101, earlier)),
+			Bun.write(
+				path.join(active, "logs", "error_omp.log"),
+				`${JSON.stringify({ timestamp: today.toISOString(), message: unknownAcp, acpSessionId: "opaque" })}\n`,
+			),
 			Bun.write(
 				path.join(active, "logs", "error_daemon.log"),
 				row(new Date(today.getTime() + 1), "error", 102, later) +
@@ -197,7 +216,7 @@ export default [
 			recent,
 		);
 		t.check(
-			!recent.includes(foreignSession) && !recent.includes(foreignProfile) && !recent.includes(archived),
+			![foreignSession, foreignProfile, archived, unknownAcp].some(message => recent.includes(message)),
 			"只展示当日当前档案和会话范围记录",
 			recent,
 		);
@@ -226,7 +245,7 @@ export default [
 			logs,
 		);
 		t.check(
-			!logs.includes(archived) && !logs.includes(foreignProfile) && !logs.includes(foreignSession),
+			![archived, foreignProfile, foreignSession, unknownAcp].some(message => logs.includes(message)),
 			"诊断归档不含历史日、其他档案或其他会话的记录",
 			logs,
 		);

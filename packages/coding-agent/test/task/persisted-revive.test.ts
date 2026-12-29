@@ -640,7 +640,13 @@ export default () => ({ name: "revive-probe", description: "Revive fixture", exe
 					modelRole: "default",
 					...(bundledScan ? { reportOnlyOnBudgetStop: true } : { restrictToolNames: true, allowReadOnlyMCP }),
 					// Current annotations win over saved names, including a newly available lookup.
-					tools: ["read", "yield", ...denied.map(tool => tool.name), ...(allowReadOnlyMCP ? [] : [lookup.name])],
+					tools: [
+						"read",
+						"yield",
+						...(bundledScan ? ["edit", "bash"] : []),
+						...denied.map(tool => tool.name),
+						...(allowReadOnlyMCP ? [] : [lookup.name]),
+					],
 				},
 				{ piMode, researchMCP: piMode && !disabled ? async () => manager : undefined },
 			);

@@ -176,9 +176,9 @@ describe("mnemopi embedding isolation", () => {
 		}
 	});
 
-	it.each([1, 64])(
-		"fork regression: one overloaded query embedding serves both recall banks (batch size %i)",
-		async batchSize => {
+	it.each([false, true])(
+		"company recall shares four overloads across banks and fallback queries (recovers: %s)",
+		async recovers => {
 			const dir = TempDir.createSync("mnemopi-recall-retry-");
 			const lane = vi.spyOn(companyProvider, "isCompanyLaneActive").mockReturnValue(true);
 			const chat = { baseUrl: "http://company-chat.test", token: "chat-key" };
@@ -205,9 +205,8 @@ describe("mnemopi embedding isolation", () => {
 					const input = body.input ?? [];
 					inputs.push(input.length);
 					served += 1;
-					// With a batch size of one the first part succeeds before the overload hits
-					// the second part; its retries must share the operation's remaining budget.
-					if (batchSize === 1 && served === 1) {
+					// One overload before the main query succeeds, then three on the fallback.
+					if (recovers && served === 2) {
 						return Response.json({ data: input.map(() => ({ embedding: [0, 1, 0] })) });
 					}
 					return new Response("temporarily overloaded", { status: 503, headers: { "retry-after": "0" } });
@@ -227,7 +226,6 @@ describe("mnemopi embedding isolation", () => {
 					// them `rpcSync` when it resolves the provider options.
 					const policy = config.providerOptions.embeddings;
 					if (policy !== undefined && policy !== false) {
-						policy.batchSize = batchSize;
 						if (policy.allowRemote) policy.allowRemote = rpcSync(policy.allowRemote);
 						if (policy.requestRedirect) policy.requestRedirect = rpcSync(policy.requestRedirect);
 					}
@@ -253,11 +251,8 @@ describe("mnemopi embedding isolation", () => {
 					// fallback query.
 					await opened.recallResultsScoped("project alpha espresso launch checklist");
 				});
-				// One recall spends at most four attempts: a single request for both texts
-				// (batch size 64), or one successful part plus the remaining budget for the
-				// second part (batch size 1) — never two full retry chains.
-				expect(requests).toHaveLength(4);
-				expect(inputs.every(count => count === (batchSize === 1 ? 1 : 2))).toBe(true);
+				expect(requests).toHaveLength(recovers ? 5 : 4);
+				expect(inputs.every(count => count === 1)).toBe(true);
 				expect(requests.every(url => url === `${vectorBase}/embeddings`)).toBe(true);
 			} finally {
 				await state?.dispose({ consolidate: false });

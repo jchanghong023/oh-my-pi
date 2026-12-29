@@ -360,7 +360,7 @@ export const inferModule: DaemonModule = {
 
 /** What a client opens: the unit identity plus its launch parameters. */
 export interface InferOpenSpec {
-	/** `tiny:<modelKey>:<backend>:<device>:<dtype>` or `embed:<model>:<cacheDirHash>`. */
+	/** `tiny:<modelKey>:<backend>:<device>:<dtype>:<cacheDirHash>` or `embed:<model>:<cacheDirHash>`. */
 	key: string;
 	params: InferParams;
 	policy?: Partial<UnitPolicy>;

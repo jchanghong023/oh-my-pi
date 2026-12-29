@@ -410,7 +410,7 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 	});
 
 	test.each(["apiKey", "header"] as const)(
-		"explicit provider refresh fingerprints only the selected endpoint using its command credentials (%s)",
+		"only explicit global refresh fingerprints endpoints with command credentials (%s)",
 		async field => {
 			const token = file("probe-token.txt", "probe-key");
 			const counter = file("probe-counter.txt");
@@ -443,16 +443,23 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 			expect(runs(counter)).toBe("");
 
 			await registry.refreshProvider("gpu-box", "online", { refreshCommandCredentials: true });
-			expect(requests).toEqual([
-				["https://gpu.invalid/v1/models", field === "apiKey" ? "Bearer probe-key" : "probe-key"],
+			expect(requests).toEqual([]);
+			expect(runs(counter)).toBe("");
+			expect(runs(otherCounter)).toBe("");
+
+			await registry.refresh("online", { refreshCommandCredentials: true });
+			const credential = field === "apiKey" ? "Bearer probe-key" : "probe-key";
+			expect(requests.sort()).toEqual([
+				["https://gpu.invalid/v1/models", credential],
+				["https://other.invalid/v1/models", credential],
 			]);
 			expect(registry.find("gpu-box", "custom-model")?.providerType).toBe("vllm");
 			expect(runs(counter)).toBe("1");
-			expect(runs(otherCounter)).toBe("");
+			expect(runs(otherCounter)).toBe("1");
 		},
 	);
 
-	test("explicit provider refresh fingerprints a bare discovery route with a trailing slash and reuses its detection", async () => {
+	test("only global refresh fingerprints a bare discovery route and reuses its detection across trailing slashes", async () => {
 		const baseUrl = "https://gpu.invalid/tenant/compat";
 		const provider = {
 			baseUrl: `${baseUrl}/`,
@@ -474,15 +481,18 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 
 		const explicit = { refreshCommandCredentials: true };
 		await registry.refreshProvider("gpu-box", "online", explicit);
+		expect(probes).toEqual([]);
+		expect(registry.find("gpu-box", "custom-model")?.providerType).toBeUndefined();
+		await registry.refresh("online", explicit);
 		expect(registry.find("gpu-box", "custom-model")?.providerType).toBe("vllm");
 
 		const reopened = registryWith({ "gpu-box": { ...provider, baseUrl } }, fetch);
 		expect(reopened.find("gpu-box", "custom-model")?.providerType).toBe("vllm");
-		await reopened.refreshProvider("gpu-box", "online", explicit);
+		await reopened.refresh("online", explicit);
 		expect(probes).toEqual([[`${baseUrl}/models`, "Bearer probe-key"]]);
 	});
 
-	test("explicit provider refresh keeps command credentials on one unambiguous origin", async () => {
+	test("explicit global refresh keeps command credentials on one unambiguous origin", async () => {
 		const received: string[] = [];
 		const token = file("routing-token.txt", "tenant-key");
 		const counter = file("routing-counter.txt");
@@ -531,25 +541,17 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 				},
 				transport,
 			);
-			const force = { refreshCommandCredentials: true };
-			await registry.refreshProvider("cross-box", "online", force);
-			expect(registry.find("cross-box", "custom-model")?.providerType).toBeUndefined();
-			await registry.refreshProvider("same-box", "online", force);
-			expect(registry.find("same-box", "custom-model")?.providerType).toBe("vllm");
-
 			registry.registerProvider("shared-box", {
 				api: "openai-completions",
 				baseUrl: secondary.url.href,
 				apiKey: "extension-credential",
 			});
-			await registry.refreshProvider("shared-box", "online", force);
 
 			registry.registerProvider("path-box", {
 				api: "openai-completions",
 				baseUrl: new URL("/other/v1", primary.url).href,
 				apiKey: "extension-credential",
 			});
-			await registry.refreshProvider("path-box", "online", force);
 
 			const replacement = { api: "openai-completions" as const, baseUrl: new URL("/moved/v1", primary.url).href };
 			registry.registerProvider(
@@ -558,17 +560,21 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 				"ext",
 			);
 			registry.registerProvider("moved-box", replacement, "ext");
-			await registry.refreshProvider("moved-box", "online", force);
-			expect(received).toEqual([
+			const force = { refreshCommandCredentials: true };
+			await registry.refresh("online", force);
+			expect(registry.find("cross-box", "custom-model")?.providerType).toBeUndefined();
+			expect(registry.find("same-box", "custom-model")?.providerType).toBe("vllm");
+			expect(received.sort()).toEqual([
 				"/cross/v1/models:tenant-key",
-				"/same/v1/models:tenant-key",
 				"/local-models:tenant-key",
+				"/same/v1/models:tenant-key",
 			]);
-			expect(runs(counter)).toBe("11");
+			expect(runs(counter)).toBe("1");
 
 			registry.registerProvider("moved-box", { ...replacement, apiKey: "new-gateway-key" }, "ext");
-			await registry.refreshProvider("moved-box", "online", force);
-			expect(received.at(-1)).toBe("/moved/v1/models:Bearer new-gateway-key");
+			await registry.refresh("online", force);
+			expect(received).toContain("/moved/v1/models:Bearer new-gateway-key");
+			expect(received.some(request => request.startsWith("secondary:"))).toBe(false);
 		} finally {
 			await Promise.all([primary.stop(true), secondary.stop(true)]);
 		}

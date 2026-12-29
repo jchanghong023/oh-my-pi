@@ -41,7 +41,15 @@ async function git(host: string, command: string[]): Promise<void> {
 		"unsafe Git operation",
 	);
 	if (action === "rev-parse") {
-		if (flag === "--absolute-git-dir" && host === "windows") console.log(path.join(dir, "git"));
+		if (mode === "hold-verify" && flag === "HEAD" && (await Bun.file(path.join(dir, "prepared")).exists())) {
+			await observed(`verify-${host}`);
+			if (host === "windows") {
+				console.log("changed-after-build");
+				return;
+			}
+			await waitForResume();
+		}
+		if (flag === "--absolute-git-dir" && host === "windows") console.log(path.join(process.cwd(), ".git"));
 		else if (flag === "HEAD")
 			console.log(host === "linux" && mode === "git-mismatch" ? "unmatched-wsl-commit" : commit);
 		else throw new Error("unexpected Git revision request");
@@ -57,6 +65,12 @@ async function git(host: string, command: string[]): Promise<void> {
 			console.log(" M nested/submodule");
 	} else if (action === "pull" && flag === "--ff-only") await observed(`pull-${host}`);
 	else throw new Error("unexpected Git operation");
+}
+
+async function waitForResume() {
+	const marker = Bun.file(path.join(dir, "resume"));
+	for (let remaining = 800; !(await marker.exists()) && remaining > 0; remaining--) await Bun.sleep(10);
+	requireFixture(await marker.exists(), "CNB fixture was not released");
 }
 
 switch (role) {
@@ -175,11 +189,7 @@ switch (role) {
 				console.log(JSON.stringify({ status: mode === "status-199" ? 199 : 300, data: url(assets[0]!) }));
 				break;
 			}
-			if (mode === "hold") {
-				const marker = Bun.file(path.join(dir, "resume"));
-				for (let remaining = 800; !(await marker.exists()) && remaining > 0; remaining--) await Bun.sleep(10);
-				requireFixture(await marker.exists(), "CNB fixture was not released");
-			}
+			if (mode === "hold") await waitForResume();
 			console.log(
 				JSON.stringify({
 					id: ids.release,
@@ -199,6 +209,7 @@ switch (role) {
 			);
 			requireFixture(argument("--size") === String(`fixture artifact ${asset}\n`.length), "incorrect upload size");
 			await observed("prepare", asset);
+			if (mode === "hold-verify") await Bun.write(path.join(dir, "prepared"), asset);
 			console.log(
 				JSON.stringify({
 					status: asset === "omp-linux-x64" ? 299 : 200,
@@ -218,6 +229,7 @@ switch (role) {
 				"wrong attachment confirmation",
 			);
 			await observed("confirm", asset);
+			if (mode === "hold-confirm") await waitForResume();
 			if (mode === "partial" && asset === assets[2]) {
 				console.error(`simulated CNB error: ${token} ${url(asset)}`);
 				console.log(JSON.stringify({ status: 403, data: { private: token } }));

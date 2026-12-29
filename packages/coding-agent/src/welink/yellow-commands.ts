@@ -62,21 +62,25 @@ export class YellowCommands {
 				const withdrewSteer = session.withdrawUndeliveredSteering("yellow-welink");
 				const loopPaused = mode.pauseLoop();
 				if (loopPaused) mode.cancelPendingSubmission();
-				const loopStatus = loopPaused ? "\n已暂停循环" : "";
+				const goalPaused = session.pauseTaskGoal();
+				const paused = (loopPaused ? "\n已暂停循环" : "") + (goalPaused ? "\n目标已暂停" : "");
 				if (mode.eventController.isAwaitingAsyncWork()) {
 					const stopped = await mode.eventController.stopAwaitingAsyncWork();
-					return (stopped ? "已停止等待，后台任务继续运行" : "未能停止等待，请重试或查看本机状态") + loopStatus;
+					return (stopped ? "已停止等待，后台任务继续运行" : "未能停止等待，请重试或查看本机状态") + paused;
 				}
 				if (session.isRunActive || session.isStreaming) {
-					await session.abort({ reason: USER_INTERRUPT_LABEL });
+					await session.abort({ reason: USER_INTERRUPT_LABEL, pauseTaskGoal: false });
+				} else if (session.isCompacting) {
+					session.abortCompaction();
+					return "已请求停止前台压缩" + paused;
 				} else if (foregroundRunning()) {
 					session.abortBash();
 					session.abortEval();
 				} else {
-					if (pending || withdrewSteer) return "已取消待提交的群消息" + loopStatus;
-					return loopPaused ? "已暂停循环" : "当前没有运行中的主任务";
+					if (pending || withdrewSteer) return "已取消待提交的群消息" + paused;
+					return paused.trimStart() || "当前没有运行中的主任务";
 				}
-				return "已中断当前任务" + loopStatus;
+				return "已中断当前任务" + paused;
 			}
 			case "/new": {
 				if (busy()) return "当前忙碌，请先停止任务或等待完成";

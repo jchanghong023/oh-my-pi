@@ -8,7 +8,74 @@ use encoding_rs::{DecoderResult, Encoding};
 use xutf::{Utf8Decoder, Utf8Step};
 
 use super::{Kernel, proc::Vproc, state};
-use crate::bash::store::{StateStore, StoreError};
+use crate::bash::store::{Key, Record, StateStore, StoreError, Table};
+
+/// The original bindings underneath a default locale overlay. Restoring them
+/// (rather than just unsetting `LC_ALL`) preserves the launcher's precedence.
+pub struct Defaults {
+	lang: Option<Record>,
+	all:  Option<Record>,
+}
+
+impl Defaults {
+	pub fn capture(store: &mut dyn StateStore) -> Result<Self, StoreError> {
+		Ok(Self {
+			lang: state::global(store, b"LANG")?.cloned().map(Record::Var),
+			all:  state::global(store, b"LC_ALL")?.cloned().map(Record::Var),
+		})
+	}
+
+	pub fn original(&self, name: &[u8]) -> Option<&Record> {
+		match name {
+			b"LANG" => self.lang.as_ref(),
+			b"LC_ALL" => self.all.as_ref(),
+			_ => None,
+		}
+	}
+}
+
+/// A prefix or local locale variable hides the defaults only while its scope
+/// exists. Never create other local variables: `LC_CTYPE=C f` must leave an
+/// assignment to LANG inside f free to update the caller's global binding.
+pub fn scoped(store: &mut dyn StateStore, vp: &Vproc) -> Result<bool, StoreError> {
+	if vp.image.is_some() {
+		return Ok(vp
+			.scopes
+			.iter()
+			.any(|s| s.vars.keys().any(|n| state::is_locale_name(n))));
+	}
+	let mut found = false;
+	store.scan(Table::Local, &mut |key, _| {
+		found |= matches!(key, Key::Local { name, .. } if state::is_locale_name(name));
+	})?;
+	Ok(found)
+}
+
+/// A global assignment opts out for the remainder of this run.
+pub fn explicit(
+	root: &mut state::Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	name: &[u8],
+	level: state::Level,
+) -> Result<(), StoreError> {
+	if !state::is_locale_name(name)
+		|| level == state::Level::Local
+		|| (level == state::Level::Dynamic && state::binding_scope(root, store, vp, name)?.is_some())
+	{
+		return Ok(());
+	}
+	if let Some(defaults) = vp.locale_defaults.take() {
+		for key in [b"LANG".as_slice(), b"LC_ALL"] {
+			let var = match defaults.original(key) {
+				Some(Record::Var(v)) => Some(v.clone()),
+				_ => None,
+			};
+			state::store_var(root, store, vp, key, var, state::Level::Global);
+		}
+	}
+	Ok(())
+}
 
 /// The character set of a locale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -22,8 +22,6 @@ export interface AddWorktreeOptions {
 
 export interface ListWorktreesOptions {
 	json: boolean;
-	/** Repository whose own session worktrees are listed; absent lists only the managed base. */
-	cwd?: string;
 }
 
 export interface ClearWorktreesOptions {
@@ -32,8 +30,6 @@ export interface ClearWorktreesOptions {
 	/** Print what would be removed without touching the filesystem. */
 	dryRun: boolean;
 	json: boolean;
-	/** Repository whose own session worktrees are candidates; absent lists only the managed base. */
-	cwd?: string;
 }
 export async function addWorktree(options: AddWorktreeOptions): Promise<void> {
 	if (options.branch && options.forceBranch) {
@@ -110,12 +106,8 @@ export async function addWorktree(options: AddWorktreeOptions): Promise<void> {
 	if (hook.exitCode !== 0) process.exitCode = hook.exitCode;
 }
 
-function warnWorktreeRegistration(message: string): void {
-	console.error(`warning: ${message}`);
-}
-
 export async function listWorktrees(options: ListWorktreesOptions): Promise<void> {
-	const entries = await managedWorktrees(options.cwd, warnWorktreeRegistration);
+	const entries = await managedWorktrees();
 	if (options.json) {
 		console.log(JSON.stringify(entries, null, 2));
 		return;
@@ -138,7 +130,7 @@ export async function listWorktrees(options: ListWorktreesOptions): Promise<void
 }
 
 export async function clearWorktrees(options: ClearWorktreesOptions): Promise<{ removed: number; failed: number }> {
-	const entries = await managedWorktrees(options.cwd, warnWorktreeRegistration);
+	const entries = await managedWorktrees();
 	const targets = options.all ? entries : entries.filter(entry => entry.orphanReason !== undefined);
 
 	if (targets.length === 0) {

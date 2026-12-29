@@ -56,7 +56,6 @@ interface AppKeybindings {
 	"app.agents.hub": true;
 	"app.session.new": true;
 	"app.session.tree": true;
-	"app.session.undoRewind": true;
 	"app.session.fork": true;
 	"app.session.resume": true;
 	"app.session.observe": true;
@@ -303,10 +302,6 @@ export const KEYBINDINGS = {
 	"app.session.tree": {
 		defaultKeys: [],
 		description: "Show session tree",
-	},
-	"app.session.undoRewind": {
-		defaultKeys: "alt+u",
-		description: "Undo the last session rewind",
 	},
 	"app.session.fork": {
 		defaultKeys: [],

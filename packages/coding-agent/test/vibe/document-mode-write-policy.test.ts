@@ -386,6 +386,31 @@ it("checks where native shortened paths recover before applying a requirements p
 	expect(await fs.readFile(draft, "utf8")).toBe(after);
 });
 
+it("requires approval for a recovered restricted target before writing any patch section", async () => {
+	await using kit = new LeanSessionKit("@omp-restricted-recovery-");
+	const first = "docs/areq/open/requirements.md";
+	for (const file of [first, relativeTarget]) {
+		await fs.mkdir(path.dirname(kit.dir.join(file)), { recursive: true });
+		await fs.writeFile(kit.dir.join(file), before);
+	}
+	const session = await kit.start({
+		hasUI: false,
+		settings: Settings.isolated({
+			"tools.approvalMode": "yolo",
+			"tools.restrictedFolders": [path.dirname(relativeTarget)],
+			"edit.mode": "apply_patch",
+		}),
+	});
+	session.setVibeModeState({ enabled: true, workModeId: "requirements" });
+	await session.activateVibeTools(["read"], "requirements");
+	const edit = session.getToolByName("edit")!;
+	const input = patch([first, before.trim(), after.trim()], ["draft_A/requirements.md", before.trim(), after.trim()]);
+	await expect(edit.execute("deny-recovered", { input })).rejects.toThrow("Restricted folder:");
+	for (const file of [first, relativeTarget]) expect(await fs.readFile(kit.dir.join(file), "utf8")).toBe(before);
+	await edit.execute("allow-unrestricted", { input: patch(["open/requirements.md", before.trim(), after.trim()]) });
+	expect(await fs.readFile(kit.dir.join(first), "utf8")).toBe(after);
+});
+
 it("keeps native restricted-folder protection for relative and absolute requirements paths", async () => {
 	await using kit = new LeanSessionKit("@omp-restricted-requirements-");
 	const cwd = kit.dir.path();
@@ -409,6 +434,42 @@ it("keeps native restricted-folder protection for relative and absolute requirem
 	] as const) {
 		await expect(write.execute(id, { path: requested, content: after })).rejects.toThrow("Restricted folder:");
 		expect(await fs.readFile(target, "utf8")).toBe(before);
+	}
+});
+
+it("rejects linked solution IR, SR and document substitutions within the allowed layout", async () => {
+	await using kit = new LeanSessionKit("@omp-linked-solution-identity-");
+	const ir = "docs/areq/IR-A";
+	const sr = `${ir}/SR-001`;
+	const first = `${sr}/tasks.md`;
+	const dependencies = `${ir}/sr-dependencies.json`;
+	const proposal = `${sr}/proposal.md`;
+	await fs.mkdir(kit.dir.join(sr), { recursive: true });
+	for (const file of [first, dependencies, proposal]) await fs.writeFile(kit.dir.join(file), before);
+	const linkType = process.platform === "win32" ? "junction" : "dir";
+	await fs.symlink(kit.dir.join(ir), kit.dir.join("docs/areq/IR-B"), linkType);
+	await fs.symlink(kit.dir.join(sr), kit.dir.join(`${ir}/SR-002`), linkType);
+	const redirects = ["docs/areq/IR-B/sr-dependencies.json", `${ir}/SR-002/proposal.md`];
+	if (process.platform !== "win32") {
+		await fs.symlink(kit.dir.join(proposal), kit.dir.join(`${sr}/design.md`));
+		redirects.push(`${sr}/design.md`);
+	}
+	const session = await kit.start({
+		hasUI: false,
+		settings: Settings.isolated({ "tools.approvalMode": "yolo", "edit.mode": "apply_patch" }),
+	});
+	session.setVibeModeState({ enabled: true, workModeId: "solution" });
+	await session.activateVibeTools(["read"], "solution");
+	const write = session.getToolByName("write")!;
+	const edit = session.getToolByName("edit")!;
+	for (const requested of redirects) {
+		await expect(write.execute(`write-${requested}`, { path: requested, content: after })).rejects.toThrow(
+			solutionRefusal,
+		);
+		const input = patch([first, before.trim(), after.trim()], [requested, before.trim(), after.trim()]);
+		await expect(edit.execute(`edit-${requested}`, { input })).rejects.toThrow(solutionRefusal);
+		for (const file of [first, dependencies, proposal])
+			expect(await fs.readFile(kit.dir.join(file), "utf8")).toBe(before);
 	}
 });
 

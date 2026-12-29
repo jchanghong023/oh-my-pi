@@ -59,6 +59,26 @@ describe("MCP incremental connectServers", () => {
 	let manager: MCPManager;
 	const statuses = () => [SERVER_A, SERVER_B].map(server => manager.getConnectionStatus(server));
 
+	it("does not restart a user server after disconnect during project config reconciliation", async () => {
+		const reading = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		manager = new MCPManager(workDir, async (_cwd, options) => {
+			if (options?.enableProjectConfig === false) {
+				reading.resolve();
+				await release.promise;
+			}
+			return { configs: { alpha: fixtureConfig() }, sources: {}, exaApiKeys: [] };
+		});
+		await manager.discoverAndConnect({ enableProjectConfig: true, startupTimeoutMs: 0 });
+		expect(manager.getConnectedServers()).toContain(SERVER_A);
+		const pending = manager.reconcileProjectConfig(false);
+		await reading.promise;
+		await manager.disconnectAll();
+		release.resolve();
+		await pending;
+		expect(manager.getAllServerNames()).toEqual([]);
+	});
+
 	beforeEach(() => {
 		for (const key of ENV) delete Bun.env[key];
 		tmp = TempDir.createSync("omp-mcp-incremental-");

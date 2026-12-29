@@ -30,7 +30,13 @@ import { activityClock, activitySummary } from "../../ui/overlays/pickers/agent-
 import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { truncateToWidth } from "../../utils/text-width";
 import { compactDisplayPath, CompactFileDiff } from "../compact-file-diff";
-import { cleanLine, compactBashWork, type CompactToolSummary, summarizeCompactTool } from "../compact-tool-summary";
+import {
+	cleanLine,
+	compactBashWork,
+	compactFileSummary,
+	type CompactToolSummary,
+	summarizeCompactTool,
+} from "../compact-tool-summary";
 import type { CompactDockEvent } from "../controllers/event-controller";
 import { decodeStreamedToolArgs } from "../controllers/tool-args-reveal";
 import type { InteractiveModeContext } from "../types";
@@ -140,7 +146,7 @@ function toolRow(
 	const autoSubmitted = status === "done" && name === "ask" && meta?.timedOut === true;
 	const summary = toolCallSummary(name, args);
 	const gist = activitySummary(summary);
-	const file = summarizeCompactTool(name, args).file;
+	const file = compactFileSummary(name, args);
 	let target = file?.path;
 	let destination: string | undefined;
 	let operation: "tool.delete" | "tool.move" | undefined;
@@ -230,6 +236,7 @@ export interface CompactDockContext {
 	readonly displayMode: string;
 	readonly focusedAgentId?: string;
 	readonly collabGuest: InteractiveModeContext["collabGuest"];
+	readonly eventController: Pick<InteractiveModeContext["eventController"], "mainRunActive">;
 	transcriptContext(): CompactTranscript;
 	readonly viewSession: InteractiveModeContext["viewSession"];
 	readonly shell: InteractiveModeContext["shell"];
@@ -658,7 +665,8 @@ export class CompactDock {
 		this.#reading.set(!this.#outcome && readingAnswer(state.streamMessage ?? last));
 		this.#completed =
 			!state.streamMessage && !runActive && !this.#outcome ? completedTurn(messages, start) : undefined;
-		if (last) this.#started = true;
+		// A guest can join after the host started but before its first message was persisted.
+		if (last || runActive) this.#started = true;
 		if (replay || !this.#summary) {
 			const summary = this.#latestThinking(messages, start, state.streamMessage);
 			if (summary || liveTranscriptStart !== undefined) this.#summary = summary;
@@ -1322,9 +1330,8 @@ export class CompactDock {
 
 	#viewRunActive(): boolean {
 		const { session, viewSession } = this.ctx;
-		return viewSession === session
-			? session.isRunActive
-			: viewSession.isStreaming || viewSession.runStartedAt !== undefined;
+		if (viewSession !== session) return viewSession.isStreaming || viewSession.runStartedAt !== undefined;
+		return this.ctx.collabGuest ? this.ctx.eventController.mainRunActive : session.isRunActive;
 	}
 
 	#upsertJob(

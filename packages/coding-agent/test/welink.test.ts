@@ -354,13 +354,16 @@ it("discards broken and unsupported ZIPs and sends nested supported files in one
 	inbox.enqueue(Buffer.alloc(0));
 	inbox.enqueue(Buffer.from("broken"));
 	inbox.enqueue(Buffer.from(await encodeArchive("zip", [["no.bin", "ignore"]])));
+	inbox.enqueue(Buffer.from(await encodeArchive("zip", [["bad.png", "png"]])));
+	const png = await new Bun.Image(bmp(8, 8)).png().bytes();
 	inbox.enqueue(
 		Buffer.from(
 			await encodeArchive("zip", [
 				["x.md", "question"],
 				["sub/y.TXT", "context"],
 				["x.pdf", attachmentPdf(false)],
-				["sub/image.PNG", "png"],
+				["sub/image.PNG", png],
+				["sub/truncated.png", png.subarray(0, 33)],
 				["other.bin", "ignore"],
 			]),
 		),
@@ -372,9 +375,7 @@ it("discards broken and unsupported ZIPs and sends nested supported files in one
 	expect(sent[0].text).toContain("question");
 	expect(sent[0].text).toContain("context");
 	expect(sent[0].text).toContain("PDF text");
-	expect(sent[0]).toMatchObject({
-		images: [{ type: "image", mimeType: "image/png", data: "cG5n" }],
-	});
+	expect(sent[0].images).toEqual([{ type: "image", mimeType: "image/png", data: png.toBase64() }]);
 });
 
 it("delivers BMP attachments over 20 MiB and reports an unrecognizable HEIF without dropping the batch", async () => {
@@ -486,14 +487,15 @@ it("keeps an image-only prompt until dispatch and never retries a dispatched tur
 			throw new Error("model failed after dispatch");
 		}),
 	);
-	const picture = Buffer.from(await encodeArchive("zip", [["only.jpg", "abc"]]));
+	const jpeg = await new Bun.Image(bmp(8, 8)).jpeg().bytes();
+	const picture = Buffer.from(await encodeArchive("zip", [["only.jpg", jpeg]]));
 	inbox.enqueue(picture);
 	await inbox.deliver();
 	await inbox.deliver();
 	inbox.enqueue(picture);
 	await inbox.deliver();
 	inbox.stop();
-	expect(attempts).toEqual(["YWJj", "YWJj"]);
+	expect(attempts).toEqual([jpeg.toBase64(), jpeg.toBase64()]);
 });
 
 it("does not overlap downloads and cancels polling on stop", async () => {

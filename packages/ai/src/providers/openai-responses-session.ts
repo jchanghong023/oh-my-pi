@@ -39,6 +39,7 @@ interface ResponsesWebSocketSessionRequest {
 	signal: AbortSignal;
 	chain: boolean;
 	requestBudget?: RequestBudget;
+	beforePromptDispatch?: () => void;
 	supportsImageDetailOriginal?: boolean;
 	onSseEvent?: (event: RawSseEvent) => void;
 	/** Reports whether a continuation anchor was accepted or definitely rejected as stale. */
@@ -135,7 +136,7 @@ export class StandardResponsesWebSocketSession {
 				if (closedError) throw closedError;
 				options.onSend?.(wireRequest.input);
 				for await (const raw of this.connection.streamRequest(
-					{ send: wireRequest, serialized },
+					{ send: wireRequest, serialized, beforePromptDispatch: options.beforePromptDispatch },
 					{},
 					options.signal,
 					options.onSseEvent,

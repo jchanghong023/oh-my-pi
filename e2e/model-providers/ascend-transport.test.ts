@@ -6,7 +6,7 @@ import { connectProxy, fixtureTls } from "./tls-proxy";
 const officialHost = "models.ascend.huawei.com";
 const redirectedHost = "redirect.ascend.fixture.invalid";
 const model = "qwen4-35b-a3b";
-const key = "fixture-tls-ascend-key";
+const key = "ASCEND_API_KEY";
 
 export default [
 	test(
@@ -36,6 +36,7 @@ export default [
 					{ tunnelOrigins: [`https://${officialHost}`, `https://${redirectedHost}`] },
 				)),
 				NODE_TLS_REJECT_UNAUTHORIZED: "1",
+				ASCEND_API_KEY: "fixture-config-key",
 			};
 			const imported = await t.cli(["auth", "import", "-"], {
 				env,
@@ -142,7 +143,7 @@ export default [
 				[
 					["/v1/chat/completions", `Bearer ${key}`],
 					["/redirected", null],
-					["/v1/chat/completions", `Bearer ${key}`],
+					["/v1/chat/completions", `Bearer ${env.ASCEND_API_KEY}`],
 					["/redirected", null],
 				],
 			);

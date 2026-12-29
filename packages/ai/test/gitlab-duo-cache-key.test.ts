@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
-import { type Api, Effort, type Context, type SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import { type Api, Effort, type Context, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
 import {
 	clearGitLabDuoDirectAccessCache,
 	getGitLabDuoModels,
@@ -58,6 +58,35 @@ async function dispatch([alias, transport, api]: Route, options: SimpleStreamOpt
 	expect(model).toMatchObject({ id: resolveGitLabDuoModelIdentity(alias)?.upstreamModelId, api });
 	return streamOptions;
 }
+
+it.each([false, true])("counts only the Duo inference POST after direct access (bounded: %p)", async bounded => {
+	const model = duoModel(COMPLETIONS[0]);
+	const events: string[] = [];
+	let denied = true;
+	const send = () =>
+		streamSimple(model, context, {
+			apiKey: "dispatch-test-token",
+			requestBudget: bounded ? { httpOnly: false } : undefined,
+			beforePromptDispatch: () => events.push("commit"),
+			fetch: async input => {
+				if (String(input).endsWith("/direct_access")) {
+					events.push("setup");
+					if (denied) return new Response("Forbidden", { status: 403 });
+					return Response.json({ token: "direct-access-token", headers: {} });
+				}
+				events.push("inference");
+				return new Response(
+					'data: {"id":"chat","choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+					{ headers: { "content-type": "text/event-stream" } },
+				);
+			},
+		}).result();
+	expect((await send()).errorMessage).toContain("GitLab Duo access denied");
+	expect(events).toEqual(["setup"]);
+	denied = false;
+	expect((await send()).stopReason).toBe("stop");
+	expect(events).toEqual(["setup", "setup", "commit", "inference"]);
+});
 
 describe("GitLab Duo catalog mapping", () => {
 	it("builds the complete alias roster from canonical metadata and KDL routes", () => {

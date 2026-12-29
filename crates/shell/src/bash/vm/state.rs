@@ -18,7 +18,10 @@ use bstr::{BStr, BString};
 use hashbrown::DefaultHashBuilder;
 use serde::{Deserialize, Serialize};
 
-use super::proc::{GetoptsState, JobTable, LastBg, Vproc};
+use super::{
+	locale,
+	proc::{GetoptsState, JobTable, LastBg, Vproc},
+};
 pub use crate::bash::store::Var;
 use crate::bash::{
 	Image,
@@ -997,6 +1000,15 @@ pub fn global_in<'a>(
 	vp: &'a Vproc,
 	name: &[u8],
 ) -> Result<Option<&'a Var>, StoreError> {
+	if let Some(defaults) = &vp.locale_defaults
+		&& matches!(name, b"LANG" | b"LC_ALL")
+		&& locale::scoped(store, vp)?
+	{
+		return Ok(match defaults.original(name) {
+			Some(Record::Var(v)) => Some(v),
+			_ => None,
+		});
+	}
 	match &vp.image {
 		Some(image) => Ok(image.var(name)),
 		None => global(store, name),
@@ -1221,6 +1233,16 @@ pub fn locale_token(
 	names: &[&[u8]],
 ) -> Option<u64> {
 	debug_assert!(names.iter().all(|n| is_locale_name(n)), "not a locale variable");
+	if vp.locale_defaults.is_some()
+		&& (if vp.image.is_some() {
+			!vp.scopes.is_empty()
+		} else {
+			root.depth != 0
+		})
+		&& locale::scoped(store, vp).unwrap_or(true)
+	{
+		return None;
+	}
 	let bound = |vars: &VarMap| names.iter().any(|n| vars.contains_key(*n));
 	if vp.image.is_some() {
 		return if vp.scopes.iter().any(|s| bound(&s.vars)) {
@@ -1687,26 +1709,25 @@ pub fn store_var_below(
 	name: &[u8],
 	var: Option<Var>,
 	top: usize,
-) {
+) -> Result<(), StoreError> {
 	let found = if vp.image.is_none() {
 		let top = u32::try_from(top).unwrap_or(u32::MAX);
-		match root_binding_below(root, store, name, top, true) {
-			Ok(depth) => depth.map(In::Store),
-			Err(err) => {
-				root.fail(err);
-				return;
-			},
-		}
+		root_binding_below(root, store, name, top, true)?.map(In::Store)
 	} else {
 		vp.scopes[..top.min(vp.scopes.len())]
 			.iter()
 			.rposition(|s| s.vars.contains_key(name))
 			.map(In::Vec)
 	};
-	match found {
-		Some(at) => put_scope(root, store, vp, at, name, var),
-		None => put_outer(root, store, vp, name, var),
+	if let Some(at) = found {
+		put_scope(root, store, vp, at, name, var);
+	} else {
+		if vp.locale_defaults.is_some() {
+			locale::explicit(root, store, vp, name, Level::Global)?;
+		}
+		put_outer(root, store, vp, name, var);
 	}
+	Ok(())
 }
 
 /// `unset name` with bash's dynamic scoping: a variable local to the
@@ -2271,6 +2292,32 @@ pub fn exported(
 /// # Errors
 /// [`StoreError`] when the store cannot be scanned.
 fn scan_globals(
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	table: Table,
+	f: &mut dyn FnMut(Key<'_>, &Record),
+) -> Result<(), StoreError> {
+	if table == Table::Var
+		&& let Some(defaults) = &vp.locale_defaults
+		&& locale::scoped(store, vp)?
+	{
+		return scan_stored(store, vp, table, &mut |key, rec| {
+			if let Key::Var(name) = key {
+				let bytes: &[u8] = name;
+				if matches!(bytes, b"LANG" | b"LC_ALL") {
+					if let Some(original) = defaults.original(bytes) {
+						f(key, original);
+					}
+					return;
+				}
+			}
+			f(key, rec);
+		});
+	}
+	scan_stored(store, vp, table, f)
+}
+
+fn scan_stored(
 	store: &mut dyn StateStore,
 	vp: &Vproc,
 	table: Table,

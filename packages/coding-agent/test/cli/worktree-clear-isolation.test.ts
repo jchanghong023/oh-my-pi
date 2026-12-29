@@ -62,7 +62,7 @@ describe("worktree clear task-isolation ownership", () => {
 		const live = await makeSandbox("tlive0001");
 		await writeIsolationOwner(live, "live0001"); // marker names this test process
 		const dead = await deadOwnedSandbox("tdead0002");
-		const orphan = await makeSandbox("tnone0003"); // no marker at all (crashed pre-marker run)
+		const orphan = await makeSandbox("t012345678"); // task digest + mount, crashed before writing the marker
 		const orphanCheckout = path.join(base, "pr-orphan");
 		await fs.mkdir(orphanCheckout);
 		await Bun.write(path.join(orphanCheckout, ".git"), "gitdir: ../missing-repo/.git/worktrees/pr-orphan\n");
@@ -133,37 +133,6 @@ describe("worktree clear task-isolation ownership", () => {
 		expect(await Bun.file(path.join(retained, "m", "work.txt")).exists()).toBe(kept);
 		expect(await exists(retained)).toBe(kept);
 	});
-
-	// A linked worktree whose admin HEAD is unreadable cannot have its ownership
-	// verified. `clear --all` must name the checkout left in place and give
-	// non-destructive repair guidance, never delete a checkout with user changes.
-	it("clear --all warns about a damaged registration and leaves it in place", async () => {
-		const repo = path.join(base, "repo");
-		await fs.mkdir(repo, { recursive: true });
-		await Bun.$`git init -q -b main`.cwd(repo).quiet();
-		await Bun.$`git config core.autocrlf false`.cwd(repo).quiet();
-		await Bun.$`git -c user.email=t@e -c user.name=T commit -q --allow-empty -m init`.cwd(repo).quiet();
-
-		const admin = path.join(repo, ".git", "worktrees", "broken");
-		const checkout = path.join(repo, "broken-checkout");
-		await fs.mkdir(admin, { recursive: true });
-		await fs.mkdir(checkout, { recursive: true });
-		await Bun.write(path.join(admin, "gitdir"), path.join(checkout, ".git") + "\n");
-		await Bun.write(path.join(checkout, ".git"), `gitdir: ${path.relative(checkout, admin)}\n`);
-		await Bun.write(path.join(checkout, "keep.txt"), "do not lose this\n");
-
-		const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-		const result = await clearWorktrees({ all: true, dryRun: false, json: true, cwd: repo });
-
-		expect(result).toEqual({ removed: 0, failed: 0 });
-		const warnings = errSpy.mock.calls.map(call => String(call[0])).join("\n");
-		expect(warnings).toContain("broken-checkout");
-		expect(warnings).toContain("left in place, not removed");
-		expect(warnings).toContain("worktree list");
-		expect(warnings).toContain("worktree prune");
-		expect(warnings).not.toContain("--force");
-		await expect(Bun.file(path.join(checkout, "keep.txt")).text()).resolves.toBe("do not lose this\n");
-	});
 });
 
 // Git links a checkout back with a relative gitdir under `worktree.useRelativePaths`. Resolved against the
@@ -197,9 +166,9 @@ describe("worktree clear PR checkouts", () => {
 		return dir;
 	}
 
-	it.each(["adjacent", "managed base"])("keeps a replacement checkout in the %s after scanning", async location => {
+	it("keeps a replacement checkout in the managed base after scanning", async () => {
 		const repo = path.join(root, "repo");
-		const checkout = path.join(location === "adjacent" ? root : path.join(root, "wt"), "linked");
+		const checkout = path.join(root, "wt", "linked");
 		await fs.mkdir(repo);
 		await fs.mkdir(path.dirname(checkout), { recursive: true });
 		await Bun.$`git init -q -b main`.cwd(repo).quiet();
@@ -209,7 +178,7 @@ describe("worktree clear PR checkouts", () => {
 			await Bun.write(sessionWorktreeMarker(path.join(repo, ".git", "worktrees", "linked")), "owned");
 		};
 		await createCheckout();
-		const [scanned] = await managedGitWorktrees(repo);
+		const [scanned] = await managedGitWorktrees();
 
 		// The old directory still exists, but Git has reused its administrative path.
 		await fs.rename(checkout, path.join(root, "previous-checkout"));
@@ -225,10 +194,15 @@ describe("worktree clear PR checkouts", () => {
 	it("keeps a tracked checkout with a relative gitdir and still clears an untracked one", async () => {
 		const live = await relativeCheckout("pr-live", true);
 		const stale = await relativeCheckout("pr-stale", false);
+		const shared = await relativeCheckout("pr-shared", false);
+		const scanned = (await managedGitWorktrees()).find(entry => entry.path === shared);
+		await Bun.write(sessionWorktreeMarker(path.join(root, "repo", ".git", "worktrees", "pr-shared")), "shared");
+		await expect(scanned!.remove()).rejects.toThrow("shared");
 
 		await clearWorktrees({ all: false, dryRun: false, json: true });
 
 		expect(await Bun.file(path.join(live, ".git")).exists()).toBe(true);
 		expect(await Bun.file(path.join(stale, ".git")).exists()).toBe(false);
+		expect(await Bun.file(path.join(shared, ".git")).exists()).toBe(true);
 	});
 });

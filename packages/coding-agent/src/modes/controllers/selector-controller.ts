@@ -1,10 +1,10 @@
 import { type AgentMessage, type AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { AudioContent, ImageContent, Model, UsageReport } from "@oh-my-pi/pi-ai";
+import type { Model, UsageReport } from "@oh-my-pi/pi-ai";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createRoot, effect, type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
-import type { RichTextPart, TspSpan } from "@oh-my-pi/pi-wire";
+import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, shiftImageAtoms } from "../../atoms";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import {
@@ -33,7 +33,6 @@ import {
 } from "../../config/model-presets";
 import { resolveAdvisorRoleSelection, resolveModelOverride, resolveModelRoleValue } from "../../config/model-resolver";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models";
 import { formatModelSelectorValue } from "../../config/model-selector";
 import type { ModelSpeed } from "../../config/service-tier";
 import { configuredProviderIconValue, saveProviderIcon } from "../../config/provider-icons";
@@ -315,19 +314,6 @@ interface AgentModelTarget {
 	readonly session: AgentViewSession;
 }
 
-interface RewindDraft {
-	richText: readonly RichTextPart[];
-	images: ImageContent[];
-	links: (string | undefined)[];
-	audios: AudioContent[];
-	audioLinks: (string | undefined)[];
-}
-
-interface RewindDraftChange {
-	before: RewindDraft;
-	restored: RewindDraft;
-}
-
 /** An open menu: registered when the request runs, given its overlay once the screen mounts. */
 interface OpenMenu {
 	handle?: OverlayHandle;
@@ -356,13 +342,8 @@ export class SelectorController {
 	#agentHub: AgentHubHandle | undefined;
 	/** A history picker waiting for its loading notice's frame. */
 	#historyPickerOpening: Promise<void> | undefined;
-	#undoRewindAction: (() => boolean) | undefined;
 
-	constructor(private ctx: InteractiveModeContext) {
-		ctx.composer?.addKeyHandler?.(
-			key => ctx.keybindings.matches(key, "app.session.undoRewind") && (this.#undoRewindAction?.() ?? false),
-		);
-	}
+	constructor(private ctx: InteractiveModeContext) {}
 
 	/**
 	 * Mount a fullscreen screen (a menu, picker or dashboard on the alternate screen). Its rows and
@@ -459,8 +440,7 @@ export class SelectorController {
 	async #hasUsableProviderAuth(session: AgentViewSession, provider: string): Promise<boolean> {
 		const { modelRegistry, sessionId } = session;
 		if (provider === "codeagent") {
-			// A saved employee ID is model-scoped, not a provider-wide discovery key.
-			const model = modelRegistry.find(provider, DEFAULT_MODEL_PER_PROVIDER.codeagent);
+			const model = modelRegistry.getAvailableForProviders(new Set([provider]))[0];
 			return model !== undefined && !!(await modelRegistry.getApiKey(model, sessionId));
 		}
 		return !!(await modelRegistry.getApiKeyForProvider(provider, sessionId));
@@ -1778,8 +1758,7 @@ export class SelectorController {
 	 * leaves (`summarize` pre-answers yes, as Shift+Enter in `/tree`); Escape there, or aborting the
 	 * summary, shows the picker again through `reopen`. `done` closes the picker once the transcript is
 	 * rebuilt (so a fullscreen picker never flashes a stale transcript), or before a prompt or summary
-	 * run needs the screen. Retry submits the prompt; otherwise the status toast offers Undo
-	 * ({@link #undoRewind}). `part`: an assistant message target is kept only up to and including that
+	 * run needs the screen. Retry submits the prompt. `part`: an assistant message target is kept through that
 	 * content part, on a new branch holding the cut copy and the results of the calls it keeps.
 	 */
 	async #rewindTo(
@@ -1805,7 +1784,13 @@ export class SelectorController {
 			options.done?.();
 		};
 		const composer = this.ctx.composer;
-		const before = this.#snapshotDraft();
+		const draft = options.mergeDraft
+			? {
+					richText: composer.richText(),
+					images: composer.pendingImages.slice(),
+					links: composer.pendingImageLinks.slice(),
+				}
+			: undefined;
 		let summarizing = false;
 		let removeEscape: (() => void) | undefined;
 		let restoreTaskGoal: (() => void) | undefined;
@@ -1848,7 +1833,6 @@ export class SelectorController {
 			const isUserTarget = isTranscriptEntry(entry) && isUserRequestEntry(entry);
 			const isAskResult =
 				entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "ask";
-			// Undo must return to the settled leaf, including any interrupted tool result or partial answer.
 			const realLeafId = this.ctx.sessionManager.getLeafId();
 			if (entryId === realLeafId && !isUserTarget && !isAskResult && options.part === undefined) {
 				done();
@@ -1961,16 +1945,14 @@ export class SelectorController {
 					result.editorRichText ??
 					(result.editorText !== undefined ? legacyTextToRichText(result.editorText) : undefined);
 				const restoredImages = result.editorImages ?? [];
-				const later =
-					options.mergeDraft && (before.richText.length > 0 || before.images.length > 0) ? before : undefined;
-				if (later && restoredRich) {
+				if (draft && (draft.richText.length > 0 || draft.images.length > 0) && restoredRich) {
 					// The prompt the turn took, then whatever was typed or attached since Enter.
 					composer.setRichText(
-						later.richText.length > 0
-							? [restoredRich, "\n", shiftImageAtoms(later.richText, restoredImages.length)]
+						draft.richText.length > 0
+							? [restoredRich, "\n", shiftImageAtoms(draft.richText, restoredImages.length)]
 							: restoredRich,
-						[...restoredImages, ...later.images],
-						[...restoredImages.map(() => undefined), ...later.links],
+						[...restoredImages, ...draft.images],
+						[...restoredImages.map(() => undefined), ...draft.links],
 					);
 				} else if (restoredRich) composer.setRichText(restoredRich, restoredImages);
 				else composer.setDraft(result.editorText ?? "", result.editorImages);
@@ -1990,25 +1972,8 @@ export class SelectorController {
 					: dropped > 0
 						? `Rewound ${dropped} turn${dropped === 1 ? "" : "s"}`
 						: "Rewound to selected point";
-			this.#undoRewindAction = undefined;
 			if (!options.silent) {
-				const message = fromTree && isUserTarget && !restorePrompt ? `${moved} · draft kept` : moved;
-				const undoKey = actionKey("app.session.undoRewind", this.ctx.keybindings);
-				this.ctx.showStatus(
-					message,
-					realLeafId
-						? {
-								action: {
-									act: "undo",
-									label: !this.ctx.shell.native() && undoKey ? `Undo (${undoKey})` : "Undo",
-									run: this.#offerUndoRewind(
-										realLeafId,
-										restorePrompt ? { before, restored: this.#snapshotDraft() } : undefined,
-									),
-								},
-							}
-						: undefined,
-				);
+				this.ctx.showStatus(fromTree && isUserTarget && !restorePrompt ? `${moved} · draft kept` : moved);
 				this.#warnUnsavedModelPreset();
 			}
 		} catch (error) {
@@ -2026,87 +1991,6 @@ export class SelectorController {
 		this.ctx.clearTransientSessionUi();
 		await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 		await this.ctx.reloadTodos();
-	}
-
-	#snapshotDraft(): RewindDraft {
-		const composer = this.ctx.composer;
-		return {
-			richText: composer.richText(),
-			images: composer.pendingImages.slice(),
-			links: composer.pendingImageLinks.slice(),
-			audios: composer.pendingAudios?.slice() ?? [],
-			audioLinks: composer.pendingAudioLinks?.slice() ?? [],
-		};
-	}
-
-	#offerUndoRewind(leafId: string, draft?: RewindDraftChange): () => boolean {
-		const manager = this.ctx.sessionManager;
-		const sessionId = manager.getSessionId();
-		const rewoundLeaf = manager.getLeafId();
-		const run = () => {
-			if (
-				this.#undoRewindAction !== run ||
-				this.ctx.viewSession !== this.ctx.session ||
-				this.ctx.sessionManager !== manager ||
-				manager.getSessionId() !== sessionId ||
-				manager.getLeafId() !== rewoundLeaf ||
-				this.ctx.session.isSessionTransitioning
-			) {
-				return false;
-			}
-			this.#undoRewindAction = undefined;
-			void this.#undoRewind(leafId, draft);
-			return true;
-		};
-		this.#undoRewindAction = run;
-		return run;
-	}
-
-	/** Restore the original branch, and replace the draft only if the user hasn't changed it. */
-	async #undoRewind(leafId: string, draft?: RewindDraftChange): Promise<void> {
-		try {
-			const result = await this.ctx.session.navigateTree(leafId, { requireIdle: true, exactLeaf: true });
-			if (result.cancelled) {
-				this.ctx.showStatus("Undo cancelled", feedback.state);
-				return;
-			}
-			await this.ctx.renderInitialMessages({ clearTerminalHistory: true, resetCompactActivity: "branch" });
-			await this.ctx.reloadTodos();
-			this.ctx.statusLine.refresh();
-			if (draft) {
-				const { before, restored } = draft;
-				const composer = this.ctx.composer;
-				// The composer fills missing image links asynchronously without editing the draft.
-				const pendingAudios = composer.pendingAudios ?? [];
-				const pendingAudioLinks = composer.pendingAudioLinks ?? [];
-				if (
-					composer.pendingImages.length === restored.images.length &&
-					composer.pendingImages.every((image, i) => image === restored.images[i]) &&
-					restored.links.every((link, i) => link === undefined || link === composer.pendingImageLinks[i]) &&
-					pendingAudios.length === restored.audios.length &&
-					pendingAudios.every(
-						(audio, i) => audio === restored.audios[i] && pendingAudioLinks[i] === restored.audioLinks[i],
-					) &&
-					Bun.deepEquals(composer.richText(), restored.richText)
-				) {
-					if (before.audios.length > 0) {
-						composer.clearDraft({ recall: false });
-						composer.insertRichText(
-							before.richText,
-							before.images,
-							before.links,
-							before.audios,
-							before.audioLinks,
-						);
-					} else {
-						composer.setRichText(before.richText, before.images, before.links);
-					}
-				}
-			}
-			this.ctx.showStatus("Rewind undone");
-		} catch (error) {
-			this.ctx.showError(error instanceof Error ? error.message : String(error));
-		}
 	}
 
 	/**
@@ -2166,6 +2050,7 @@ export class SelectorController {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 			return;
 		}
+		this.ctx.yellowChat?.onFork?.();
 		if (!this.ctx.keepTranscriptPrefix(shown)) {
 			await this.ctx.renderInitialMessages({ clearTerminalHistory: true, resetCompactActivity: "session" });
 		}

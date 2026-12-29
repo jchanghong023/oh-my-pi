@@ -246,7 +246,7 @@ describe("custom session-file registry", () => {
 		}
 	});
 
-	test("registers an intranet managed transcript for the daemon's same-volume check", () => {
+	test("returns the intranet transcript without creating a log-only marker at startup", () => {
 		const agentDir = useAgentDir();
 		const cwd = makeTempDir("omp-cwd-");
 		const file = path.join(getSessionsDir(agentDir), "project", "chat.jsonl");
@@ -255,7 +255,7 @@ describe("custom session-file registry", () => {
 		try {
 			process.env.OMP_OFFLINE = "1";
 			expect(writeTerminalBreadcrumb(cwd, file)).toBe(file);
-			expect(readText(markerFor(file))).toBe(file);
+			expect(fs.existsSync(markerFor(file))).toBe(false);
 		} finally {
 			if (originalOffline === undefined) delete process.env.OMP_OFFLINE;
 			else process.env.OMP_OFFLINE = originalOffline;
@@ -368,10 +368,10 @@ describe("worktree session directories", () => {
 		const listing = await worktreeSessionListing(repo, primaryDir);
 		expect(listing.dirs).toContain(worktreeDir);
 		expect(listing.dirs).toContain(numericDir);
-		expect(listing.accept(path.join(worktreeDir, "root.jsonl"), worktree)).toBe(true);
-		expect(listing.accept(numericFile, path.join(worktree, "2"))).toBe(false);
-		expect(listing.accept(allocatedFile, allocated)).toBe(false);
-		expect(listing.accept(legacyFile, "")).toBe(false);
+		expect(listing.accept(path.join(worktreeDir, "root.jsonl"), { cwd: worktree })).toBe(true);
+		expect(listing.accept(numericFile, { cwd: path.join(worktree, "2") })).toBe(false);
+		expect(listing.accept(allocatedFile, { cwd: allocated })).toBe(false);
+		expect(listing.accept(legacyFile, { cwd: "" })).toBe(false);
 		expect(listing.accept(legacyFile, undefined)).toBe(false);
 
 		const primarySubdir = path.join(repo, "2");
@@ -383,9 +383,9 @@ describe("worktree session directories", () => {
 		);
 		const fromSubdir = await worktreeSessionListing(primarySubdir, primarySubdirDir);
 		expect(fromSubdir.dirs).toContain(numericDir);
-		expect(fromSubdir.accept(numericFile, path.join(worktree, "2"))).toBe(true);
-		expect(fromSubdir.accept(allocatedFile, allocated)).toBe(false);
-		expect(fromSubdir.accept(legacyFile, "")).toBe(true);
+		expect(fromSubdir.accept(numericFile, { cwd: path.join(worktree, "2") })).toBe(true);
+		expect(fromSubdir.accept(allocatedFile, { cwd: allocated })).toBe(false);
+		expect(fromSubdir.accept(legacyFile, { cwd: "" })).toBe(true);
 	});
 
 	test("finds and relocates sessions previously moved from the checkout into a removed worktree", async () => {

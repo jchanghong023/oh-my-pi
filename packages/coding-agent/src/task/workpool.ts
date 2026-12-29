@@ -201,7 +201,15 @@ export class WorkPool {
 				};
 				if (signal.aborted) onAbort();
 				else signal.addEventListener("abort", onAbort, { once: true });
-				const unwatch = this.freshAgents ? manager.onJobsChanged(() => this.#dispatchFreshQueue()) : undefined;
+				let limit = this.limit();
+				const unwatch = manager.onJobsChanged(() => {
+					if (this.closed) return;
+					const previous = limit;
+					limit = this.limit();
+					if (limit <= previous) return;
+					if (this.freshAgents) this.#dispatchFreshQueue();
+					else this.#drainIdleWorkers();
+				});
 				try {
 					await this.#waitForDrain();
 					const batchIds = this.batches.flatMap(batch => (batch.jobId === undefined ? [] : [batch.jobId]));
@@ -214,11 +222,15 @@ export class WorkPool {
 					manager.consumeJobResults(batchIds);
 					manager.unwatchJobs(batchIds);
 					this.closed = true;
-					const summary = `Pool \`${this.name}\` drained: ${this.items.length} item(s), ${this.batches.length} batch(es).`;
-					this.#card(signal.aborted ? "cancelled" : "completed", this.ownerId, summary);
-					return this.#renderAggregateResult();
+					const failed = this.items.some(item => item.status === "failed");
+					const status = signal.aborted ? "cancelled" : failed ? "failed" : "completed";
+					const summary = `Pool \`${this.name}\` ${status} (${this.items.length} item(s), ${this.batches.length} batch(es)).`;
+					this.#card(status, this.ownerId, summary);
+					const result = this.#renderAggregateResult(summary);
+					if (status === "failed") throw new Error(result);
+					return result;
 				} finally {
-					unwatch?.();
+					unwatch();
 					signal.removeEventListener("abort", onAbort);
 				}
 			},
@@ -416,7 +428,6 @@ export class WorkPool {
 		}
 		let jobId: string;
 		const permit = subagentPermit(this.session);
-		let permitHeld = false;
 		try {
 			const workPoolYieldItems: WorkPoolYieldItem[] = batch.items.map((item, index) => ({
 				id: item.id,
@@ -429,14 +440,12 @@ export class WorkPool {
 				async ({ jobId, signal, reportProgress, markRunning }) => {
 					try {
 						await permit.acquire(signal);
-						permitHeld = true;
-						signal.throwIfAborted();
 					} catch (error) {
 						launch?.release();
 						throw this.#rejectBatch(agent, batch, error, "cancelled");
 					}
 					try {
-						await markRunning();
+						await permit.admit(signal, markRunning);
 					} catch (error) {
 						launch?.release();
 						const cancelled = manager.getJob(jobId)?.status === "cancelled";
@@ -520,7 +529,7 @@ export class WorkPool {
 		agent.jobId = jobId;
 		manager.watchJobs([jobId]);
 		void manager.getJob(jobId)?.promise.then(() => {
-			if (permitHeld) permit.release();
+			permit.release();
 			if (this.closed || this.freshAgents) return;
 			if (agent.state !== "dead") agent.state = "idle";
 			// Backfill only after the preceding job releases its shared slot.
@@ -646,10 +655,11 @@ export class WorkPool {
 		this.#notifyDrained();
 	}
 
-	#renderAggregateResult(): string {
-		const lines = [
-			`Pool \`${this.name}\` completed (${this.items.length} item(s), ${this.batches.length} batch(es)).`,
-		];
+	#renderAggregateResult(summary: string): string {
+		const lines = [summary];
+		for (const item of this.items) {
+			if (!item.batchId) lines.push(`- [${item.id}] ${item.status} — ${oneLineLabel(item.text)}`);
+		}
 		for (const batch of this.batches) {
 			lines.push("", `## ${batch.id} · agent \`${batch.agentId}\` · ${batch.status}`);
 			for (const item of batch.items) {
@@ -745,7 +755,7 @@ export class WorkPool {
 	}
 
 	#card(
-		mode: "spawned" | "dispatched" | "queued" | "batch" | "completed" | "cancelled",
+		mode: "spawned" | "dispatched" | "queued" | "batch" | "completed" | "failed" | "cancelled",
 		agentId: string,
 		body: string,
 	): void {

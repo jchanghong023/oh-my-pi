@@ -41,7 +41,8 @@ class RemoteMnemopiBank extends remoteClass<MnemopiBankProtocol>()({
 	forget: "call",
 	invalidate: "call",
 	recallEnhanced: "call",
-	embedQueries: "call",
+	embedQuery: "call",
+	embedQueryWithBudget: "call",
 	formatContext: "call",
 	getStats: "call",
 	retentionCursorRows: "call",
@@ -196,13 +197,17 @@ export class MnemopiBank {
 		return this.#run(bank => bank.recallEnhanced(query, limit, options));
 	}
 
-	/** The query vectors recall would derive for `queries` from one request; null rows when embeddings are off or failed. */
-	embedQueries(queries: readonly string[]): Promise<Array<number[] | null>> {
-		// Explicitly disabled embeddings have no worker-side work to wait for.
-		if (!this.#closed && (this.#options.noEmbeddings === true || this.#options.embeddings === false)) {
-			return Promise.resolve(queries.map(() => null));
+	/** The query vector recall would derive; null when embeddings are off or failed. */
+	embedQuery(query: string, budget?: { remaining: number }): Promise<number[] | null> {
+		if (budget) {
+			if (budget.remaining === 0) return Promise.resolve(null);
+			return this.#run(async bank => {
+				const result = await bank.embedQueryWithBudget(query, budget.remaining);
+				budget.remaining = result.remaining;
+				return result.vector;
+			});
 		}
-		return this.#run(bank => bank.embedQueries([...queries]));
+		return this.#run(bank => bank.embedQuery(query));
 	}
 
 	formatContext(results: readonly RecallResult[], format: "bullet" | "json"): Promise<string> {

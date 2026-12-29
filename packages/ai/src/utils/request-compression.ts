@@ -23,8 +23,7 @@ function gzip(buf: Zlib.InputType, options?: Zlib.ZlibOptions): Promise<Buffer> 
 /** Bodies below one TCP segment gain nothing from compression; skip them. */
 export const MIN_COMPRESSED_BODY_BYTES = 1024;
 
-// Favor smaller uploads over compression speed for long transcripts.
-const COMPRESSION_LEVEL = { gzip: 6, zstd: 22 } as const;
+const COMPRESSION_LEVEL = { gzip: 6, zstd: 3 } as const;
 const BOUNDED_COMPRESSION_LEVEL = { gzip: 9, zstd: 22 } as const;
 
 export interface RequestCompressionDiagnostics {

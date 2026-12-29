@@ -25,6 +25,7 @@ import * as transfer from "../src/welink/green-trans";
 import { mainChatSender, startWeLink } from "../src/welink";
 import { ChatBatch, installReplyFormat, startYellowChat } from "../src/welink/yellow-chat";
 import { stubTool } from "./helpers/agent-session-setup";
+import { nativeShell } from "./helpers/native-shell";
 import { useModeHarness } from "./helpers/tcodingagen19";
 import { withEnv } from "./helpers/Ucodingagen4";
 
@@ -127,6 +128,29 @@ describe("WeLink session boundaries", () => {
 		await h.term.waitFor(() => send.mock.calls.some(call => call[3] === h.dir), 3000);
 		expect(send.mock.calls.map(call => call[3])).toEqual([h.dir]);
 	}, 15000);
+
+	it("receives the first message immediately after Fork from here in the native turn menu", async () => {
+		const texts: string[] = [];
+		const model = createMockModel({ responses: [{ content: ["ready"] }, { content: ["received"] }] });
+		h.session.agent.streamFn = model.stream;
+		vi.spyOn(history, "clientPid").mockResolvedValue("123");
+		mockChatHistory(h.dir, texts);
+		await h.session.prompt("persist this session");
+		await h.session.waitForRunEnd();
+		await using ui = await nativeShell(h.mode.shell);
+		await h.mode.renderInitialMessages();
+		const prompt = ui.get(ui.node("row", "tools").parent!);
+		expect(prompt.p.actions).toMatchObject({
+			hold: expect.arrayContaining([expect.objectContaining({ id: "fork-turn" })]),
+		});
+		await withEnv({ WELINK_DB_KEY: "test" }, () => startYellowChat(h.mode));
+		const status = vi.spyOn(h.mode, "showStatus");
+		ui.send({ ev: "action", sf: ui.sf, id: prompt.id, act: "fork-turn" });
+		await h.term.waitFor(() => status.mock.calls.some(([text]) => text.startsWith("Forked into a new session")));
+		texts.push("first arrival after turn fork");
+		await h.term.waitFor(() => model.calls.length === 2, 6000);
+		expect(JSON.stringify(model.calls[1].context.messages)).toContain(texts[0]);
+	}, 12000);
 
 	it("receives a post-fork message before the next poll in receive-only mode", async () => {
 		const texts: string[] = [];

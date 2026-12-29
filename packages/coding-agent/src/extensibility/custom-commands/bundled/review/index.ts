@@ -630,6 +630,12 @@ export async function selectReviewChoice(
 		: undefined;
 }
 
+function dispatchReview(ctx: HookCommandContext, request: string): string {
+	const coverage = "Standard code review excludes security and privacy checks.";
+	if (ctx.hasUI) ctx.ui.notify(coverage, "info");
+	return `${request}\n\n${coverage} MUST state this limitation in the final report, even when no defects are found.`;
+}
+
 function reviewTargetPrompt(
 	ctx: HookCommandContext,
 	target: ResolvedReviewTarget,
@@ -640,7 +646,7 @@ function reviewTargetPrompt(
 		if (ctx.hasUI) ctx.ui.notify(issue, "warning");
 		return undefined;
 	}
-	return buildReviewPrompt(target, instructions);
+	return dispatchReview(ctx, buildReviewPrompt(target, instructions));
 }
 
 function buildHeadlessReviewPrompt(focus: string | undefined, repository: string | undefined): string {
@@ -691,7 +697,8 @@ export class ReviewCommand implements CustomCommand {
 			}
 		}
 		if (!ctx.hasUI) {
-			return buildHeadlessReviewPrompt(extraInstructions, reviewRepository(request.cwd, sessionCwd));
+			const repository = reviewRepository(request.cwd, sessionCwd);
+			return dispatchReview(ctx, buildHeadlessReviewPrompt(extraInstructions, repository));
 		}
 		const selection = await selectReviewChoice(ctx, request.cwd, { includeCustom: !extraInstructions });
 		if (!selection) return undefined;
@@ -711,16 +718,20 @@ export class ReviewCommand implements CustomCommand {
 			if (!instructions?.trim()) return undefined;
 			const target = await readUncommittedReviewTarget(cwd).catch(() => undefined);
 			if (target?.rawDiff.trim()) {
-				return buildReviewPrompt(
-					{ ...target, mode: `Custom review: ${instructions.split("\n")[0].slice(0, 60)}…`, repository },
-					instructions,
+				return dispatchReview(
+					ctx,
+					buildReviewPrompt(
+						{ ...target, mode: `Custom review: ${instructions.split("\n")[0].slice(0, 60)}…`, repository },
+						instructions,
+					),
 				);
 			}
-			return buildCustomReviewPrompt(instructions, repository);
+			return dispatchReview(ctx, buildCustomReviewPrompt(instructions, repository));
 		}
 		if (choice.kind === "entire-repository" || choice.kind === "fork-net") {
 			try {
-				return await buildWorkspaceReviewPrompt(ctx.sessionManager, cwd, choice.kind, extraInstructions);
+				const prompt = await buildWorkspaceReviewPrompt(ctx.sessionManager, cwd, choice.kind, extraInstructions);
+				return dispatchReview(ctx, prompt);
 			} catch (error) {
 				ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
 				return undefined;

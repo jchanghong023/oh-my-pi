@@ -422,15 +422,14 @@ export class IndexedSessionStorage implements SessionStorage {
 		const rawDir = sessionPath.slice(0, -".jsonl".length);
 		const artifactsDir = windows ? rawDir.replaceAll("\\", "/") : rawDir;
 		// A reopened index may only contain artifacts after a partial delete.
-		// Only an absent transcript with a nonempty stem defines a cleanup scope.
-		if (!sessionEntry && (!sessionPath.endsWith(".jsonl") || !artifactsDir || artifactsDir.endsWith("/"))) {
-			throw enoent(sessionPath);
-		}
-		const prefix = artifactsDir.endsWith("/") ? artifactsDir : `${artifactsDir}/`;
+		// An explicit transcript named ".jsonl" owns no directory, even when it exists.
 		const paths = sessionEntry ? [sessionPath] : [];
-		for (const key of this.#index.keys()) {
-			const candidate = windows ? key.replaceAll("\\", "/") : key;
-			if (candidate.startsWith(prefix)) paths.push(key);
+		if (sessionPath.endsWith(".jsonl") && artifactsDir && !artifactsDir.endsWith("/")) {
+			const prefix = `${artifactsDir}/`;
+			for (const key of this.#index.keys()) {
+				const candidate = windows ? key.replaceAll("\\", "/") : key;
+				if (candidate.startsWith(prefix)) paths.push(key);
+			}
 		}
 		if (paths.length === 0) throw enoent(sessionPath);
 

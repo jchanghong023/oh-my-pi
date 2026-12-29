@@ -1115,6 +1115,26 @@ describe("CompactDock branch replay", () => {
 		expect(rows.length).toBeGreaterThan(0);
 	});
 
+	it.each([false, true])("shows a guest's mirrored run before the first delta (prompt saved: %s)", saved => {
+		const messages: AgentMessage[] = saved ? [{ role: "user", content: "Start work", timestamp: 1 }] : [];
+		const { dock, context } = makeDock({
+			messages,
+			prepare(ctx) {
+				Object.assign(ctx, { collabGuest: {}, eventController: new EventController(ctx) });
+			},
+		});
+		if (!saved) {
+			dock.restore({ messages });
+			expect(dock.render(120).some(row => row.tag === "omp")).toBe(false);
+		}
+		context.eventController.reconcileMainRun(true);
+		dock.restore({ messages });
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toBe("等待模型响应");
+		context.eventController.reconcileMainRun(false);
+		dock.restore({ messages });
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toBe("等待输入");
+	});
+
 	it("keeps the running row across an empty same-branch replay", () => {
 		const { dock } = makeDock({ messages: [], runActive: true });
 		dock.observe({ type: "agent_start" });

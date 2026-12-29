@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { buildNonInteractiveEnv, NON_INTERACTIVE_ENV } from "@oh-my-pi/pi-coding-agent/exec/non-interactive-env";
+import { Shell } from "@oh-my-pi/pi-natives";
 import * as piUtils from "@oh-my-pi/pi-utils";
 
 describe("buildNonInteractiveEnv", () => {
@@ -50,6 +51,40 @@ describe("buildNonInteractiveEnv", () => {
 		expect(env.LC_CTYPE).toBe("C");
 		expect(env).not.toHaveProperty("LANG");
 		expect(env).not.toHaveProperty("LC_ALL");
+	});
+
+	it("applies an intranet locale prefix to one command without overriding an explicit LC_ALL", async () => {
+		vi.spyOn(piUtils, "isCompanyOffline").mockReturnValue(true);
+		const shell = new Shell();
+		await shell.run({ command: "unset LC_ALL LC_CTYPE; export LANG=C" });
+		const env = buildNonInteractiveEnv(undefined, { platform: "linux" });
+		const command = [
+			// Unlike ${#x}, pattern matching consults the embedded shell's active charset.
+			'probe() { echo "$LANG:${LC_ALL-unset}:${LC_CTYPE-unset}"; if [[ é == ? ]]; then echo single; else echo multi; fi; }',
+			"LC_CTYPE=C probe",
+			"LANG=C probe",
+			"LC_ALL=en_US.UTF-8 LC_CTYPE=C probe",
+			"probe",
+			"save() { export LANG=POSIX; }",
+			"LC_CTYPE=C save",
+			'echo "$LANG"',
+		].join("\n");
+		let output = "";
+		const result = await shell.run({ env, command }, (_error, chunk) => {
+			output += chunk;
+		});
+		expect(result.exitCode).toBe(0);
+		expect(output.trim().split(/\s+/)).toEqual([
+			"C:unset:C",
+			"multi",
+			"C:unset:unset",
+			"multi",
+			"C:en_US.UTF-8:C",
+			"single",
+			"en_US.UTF-8:en_US.UTF-8:unset",
+			"single",
+			"POSIX",
+		]);
 	});
 
 	// macOS ships no `C.UTF-8`: `initdb` refused to start and `perl` warned on every run (#18540).

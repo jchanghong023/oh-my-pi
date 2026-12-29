@@ -1,5 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as nodePath from "node:path";
+import { hashlineFileHash } from "@oh-my-pi/pi-natives";
 import { localModel, tool, type LocalModel, type Reply } from "../bundled-workflows/model-fixture";
 import { test, type Context } from "../helpers/suite";
 import { submit, terminal, type TerminalInput } from "../helpers/terminal";
@@ -97,6 +98,43 @@ export default [
 		},
 		{ timeoutMs: 60_000 },
 	),
+	test("需求模式恢复短路径后先审批受限文件夹，再写入整批文档", async t => {
+		const model = await localModel(t, {
+			edit: { mode: "apply_patch" },
+			tools: { approvalMode: "yolo", restrictedFolders: ["docs/areq/private"] },
+		});
+		const first = "docs/areq/open/requirements.md";
+		const second = "docs/areq/private/requirements.md";
+		for (const file of [first, second]) await Bun.write(nodePath.join(t.cwd, file), "原始内容\n");
+		const ui = await terminal(t, model.args, { env: model.env, cols: 140 });
+		await ui.wait("Fixture Model", 10_000);
+		model.script(edit(...update(first), ...update("private/requirements.md")), "APPROVED-END");
+		await submit(ui, "/requirements 保存两份需求");
+		await ui.wait("Restricted folder:");
+		for (const file of [first, second]) t.equal(await fs.readFile(nodePath.join(t.cwd, file), "utf8"), "原始内容\n");
+		// The approval dialog ignores confirmation keys during its 500 ms arming period.
+		await Bun.sleep(550);
+		await ui.keys("enter");
+		await ui.wait("APPROVED-END");
+		model.settled();
+		for (const file of [first, second])
+			t.equal(await fs.readFile(nodePath.join(t.cwd, file), "utf8"), "修改后内容\n");
+	}),
+	test("需求模式拒绝按行标签把另一编号的编辑恢复到已读正式稿", async (t: Context) => {
+		const model = await localModel(t, { edit: { mode: "hashline" } });
+		const path = "docs/areq/IR-A/requirements.md";
+		const text = "原始内容\n";
+		await Bun.write(nodePath.join(t.cwd, path), text);
+		const ui = await terminal(t, model.args, { env: model.env, cols: 140 });
+		await ui.wait("Fixture Model", 10_000);
+		const results = await scriptedTurn(t, ui, model, "/requirements 读稿后尝试更新不同编号", [
+			tool("read", { path }),
+			tool("edit", { input: `[docs/areq/IR-B/requirements.md#${hashlineFileHash(text)}]\nPUT 1-1:\n+修改后内容` }),
+		]);
+		denied(t, results.slice(1), "Requirements");
+		t.equal(await fs.readFile(nodePath.join(t.cwd, path), "utf8"), text);
+		t.check(await absent(nodePath.join(t.cwd, "docs/areq/IR-B")), "未创建错误编号", results);
+	}),
 	test("需求模式拒绝把尚未创建的需求目录写入项目外的目录联接", async t => {
 		const model = await localModel(t);
 		const external = nodePath.join(t.dir, "outside");
@@ -138,7 +176,14 @@ export default [
 				edit(...documents.slice(1).flatMap(path => [`*** Add File: ${path}`, "+原始内容"])),
 			]);
 			assertModeTools(t, model, 0);
+			await fs.symlink(
+				nodePath.join(t.cwd, sr),
+				nodePath.join(t.cwd, ir, "other-sr"),
+				process.platform === "win32" ? "junction" : "dir",
+			);
 			const rejected = await scriptedTurn(t, ui, model, "尝试非法写入，以及删除或移走已有方案文档", [
+				write(`${ir}/other-sr/design.md`),
+				edit(...update(documents[0]!), ...update(`${ir}/other-sr/design.md`)),
 				write(source),
 				write("app.ts"),
 				write("openspec/spec.md"),

@@ -17,7 +17,8 @@ import {
 import { logger, stringifyJson } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "./agent-session";
 import { compressMessages } from "./compress-role";
-import { clipUserText, type ContextLimit } from "./context-limit";
+import { clipUserText, completeExchange, type ContextLimit, expendableReply, projectReplay } from "./context-limit";
+import { CostCapError } from "./cost-gate";
 import { boundedImageBytes, fitBoundedContextImages } from "./provider-image-budget";
 import { textContent } from "./transcript/transcript-entry";
 
@@ -33,28 +34,21 @@ async function reduceCompletedInputs(
 	let saved = 0;
 	for (const [index, message] of messages.entries()) {
 		if (message.role !== "assistant" || messages[index + 1]?.role !== "toolResult") continue;
-		const results = new Map<string, number>();
-		for (let i = index + 1; i < messages.length; i++) {
-			const result = messages[i]!;
-			if (result.role !== "toolResult") break;
-			results.set(result.toolCallId, i);
-		}
-		let content: typeof message.content | undefined;
-		for (const [blockIndex, call] of message.content.entries()) {
-			if (call.type !== "toolCall") continue;
-			const resultIndex = results.get(call.id);
-			if (resultIndex === undefined) continue;
-			const result = messages[resultIndex]!;
-			if (result.role !== "toolResult" || result.toolName !== call.name) continue;
+		const exchange = completeExchange(messages, index);
+		if (!exchange) continue;
+		const collapsed = new Set<string>();
+		for (const [offset, call] of exchange.ordered.entries()) {
 			const size = Buffer.byteLength(stringifyJson(call.arguments) ?? "");
 			if (size < 1024) continue;
+			const resultIndex = index + 1 + offset;
+			const result = messages[resultIndex]!;
+			if (result.role !== "toolResult") continue;
 			const digest = await summarize([{ ...message, content: [call], providerPayload: undefined }, result]);
 			const note = collapsedExchangeNote(call);
 			const summary = digest && renderCompactionSummaryContext(digest);
 			const text =
 				summary && Buffer.byteLength(summary) + Buffer.byteLength(note) < size ? `${note}\n${summary}` : note;
-			content ??= message.content.slice();
-			content[blockIndex] = collapsedToolCall(call);
+			collapsed.add(call.id);
 			reduced ??= messages.slice();
 			reduced[resultIndex] = {
 				...result,
@@ -64,12 +58,41 @@ async function reduceCompletedInputs(
 			saved += size - Buffer.byteLength(text);
 			if (saved >= excess) break;
 		}
-		if (content && reduced) {
-			reduced[index] = { ...message, content: stripThinking(content), providerPayload: undefined };
+		if (collapsed.size && reduced) {
+			const content = stripThinking(message.content).map(block =>
+				block.type === "toolCall" && collapsed.has(block.id) ? collapsedToolCall(block) : block,
+			);
+			reduced[index] = { ...message, content, providerPayload: undefined };
 			if (saved >= excess) break;
 		}
 	}
 	return reduced;
+}
+
+/** Summarize whole completed exchanges, leaving the newest turn and any unmatched calls on the wire. */
+async function summarizeExchanges(
+	messages: Message[],
+	start: number,
+	summarize: Summarize,
+): Promise<Message[] | undefined> {
+	while (start < messages.length && messages[start]?.role !== "assistant") start++;
+	let end = start;
+	let previous = start;
+	while (end < messages.length) {
+		const exchange = completeExchange(messages, end);
+		if (!exchange) break;
+		previous = end;
+		end += exchange.calls.length + 1;
+	}
+	// A single parallel batch can itself exceed the upload limit.
+	if (previous > start) end = previous;
+	else if (end - start <= 2) return;
+	const digest = await summarize(messages.slice(start, end));
+	if (digest) return messages.toSpliced(start, end - start, summaryMessage(messages[start]!, digest));
+}
+
+function summaryMessage({ timestamp }: Message, digest: string): Message {
+	return { role: "user", attribution: "agent", content: renderCompactionSummaryContext(digest), timestamp };
 }
 
 /** Only the suffix after the last assistant response is safe to edit on an append. */
@@ -97,21 +120,13 @@ async function reduceRequest(
 	// A full replay can replace whole exchanges. An append must still answer each outstanding call by ID.
 	const lastUser = messages.findLastIndex(m => m.role === "user");
 	if (!incremental && lastUser > 0) {
-		const history = messages.slice(0, lastUser).filter(m => m.role !== "developer");
-		if (history.some(message => message.role === "assistant" || message.role === "toolResult")) {
+		const prefix = messages.slice(0, lastUser);
+		const history = prefix.filter(m => m.role !== "developer");
+		if (history.some(m => m.role === "assistant" || m.role === "toolResult")) {
 			const summary = await summarize(history);
 			if (summary) {
-				const digest: Message = {
-					role: "user",
-					attribution: "agent",
-					content: renderCompactionSummaryContext(summary),
-					timestamp: history[0]!.timestamp,
-				};
-				const reduced = [
-					...messages.slice(0, lastUser).filter(m => m.role === "developer"),
-					digest,
-					...messages.slice(lastUser),
-				];
+				const reduced: Message[] = prefix.filter(m => m.role === "developer");
+				reduced.push(summaryMessage(history[0]!, summary), ...messages.slice(lastUser));
 				if (session.agent.tokenizer.countMessages(reduced) < session.agent.tokenizer.countMessages(messages))
 					return { ...context, messages: reduced };
 			}
@@ -126,51 +141,34 @@ async function reduceRequest(
 	const decision = preserveLastUser
 		? messages.findLastIndex((message, i) => i < lastUser && message.role === "user")
 		: lastUser;
-	const question = messages.findLastIndex((message, i) => i < decision && message.role !== "developer");
-	const reply = messages[question];
-	const keepQuestion =
-		reply?.role === "assistant" &&
-		reply.content.some(block => block.type === "text") &&
-		!reply.content.some(block => block.type === "toolCall" || block.type === "anthropicServerTool");
 
 	// Re-measure after reducing tool output and prior replies. A byte estimate (especially for
 	// compressed HTTP) is not evidence that any part of the latest instruction must be sacrificed.
-	const candidates: { index: number; message: Exclude<Message, { role: "developer" }>; text: string; size: number }[] =
-		[];
+	const candidates: {
+		index: number;
+		message: Extract<Message, { role: "user" | "toolResult" }>;
+		text: string;
+		size: number;
+	}[] = [];
 	let largestIndex = 0;
-	for (const role of ["toolResult", "assistant", "user"] as const) {
-		if (role === "user" && !incremental) {
-			if (candidates.length) break;
-			// Remove whole old exchanges (including small replies and signed turns) before
-			// cutting user text. Keep a question beside a short decision whenever possible.
-			if (lastUser > 0) {
-				const kept = messages.filter(
-					(message, i) =>
-						i >= lastUser ||
-						message.role === "developer" ||
-						message.role === "user" ||
-						(i === question && keepQuestion),
-				);
-				if (kept.length < messages.length) return { ...context, messages: kept };
-			}
-		}
+	for (const role of ["toolResult", "user"] as const) {
+		if (role === "user" && !incremental && candidates.length) break;
 		for (const [index, message] of messages.entries()) {
 			if (message.role !== role || (preserveLastUser && index === lastUser)) continue;
 			if (!incremental && index === decision) {
 				if (candidates.length) break;
-				if (keepQuestion) return { ...context, messages: messages.toSpliced(question, 1) };
+				const kept = messages.filter((m, i) => i >= decision || !expendableReply(m));
+				if (kept.length < messages.length) return { ...context, messages: kept };
+				const reduced = await summarizeExchanges(messages, lastUser + 1, summarize);
+				if (
+					reduced &&
+					session.agent.tokenizer.countMessages(reduced) < session.agent.tokenizer.countMessages(messages)
+				)
+					return { ...context, messages: reduced };
 			}
-			if (
-				message.role === "assistant" &&
-				(index >= lastUser ||
-					message.content.some(
-						block => block.type !== "text" && block.type !== "thinking" && block.type !== "redactedThinking",
-					))
-			)
-				continue;
 			const text = textContent(message.content, "\n");
 			const size = Buffer.byteLength(text);
-			if (size < (message.role === "assistant" ? 1024 : 256)) continue;
+			if (size < 256) continue;
 			const largest = candidates[largestIndex];
 			if (!largest || (largest.message.role === role && size > largest.size)) largestIndex = candidates.length;
 			candidates.push({ index, message, text, size });
@@ -201,28 +199,21 @@ async function reduceRequest(
 		summary = undefined;
 		const block = { type: "text" as const, text: replacement };
 		result ??= context.messages.slice();
-		if (message.role === "assistant") {
-			result[start + index] = { ...message, providerPayload: undefined, content: [block] };
-		} else {
-			const media = typeof message.content === "string" ? [] : message.content.filter(item => item.type !== "text");
-			const content = [block, ...media];
-			result[start + index] =
-				message.role === "user"
-					? { ...message, providerPayload: undefined, richText: undefined, content }
-					: { ...message, providerMetadata: undefined, content };
-		}
+		const media = typeof message.content === "string" ? [] : message.content.filter(item => item.type !== "text");
+		const content = [block, ...media];
+		result[start + index] =
+			message.role === "user"
+				? { ...message, providerPayload: undefined, richText: undefined, content }
+				: { ...message, providerMetadata: undefined, content };
 		saved += size - Buffer.byteLength(replacement);
 		if (saved >= excess) return { ...context, messages: result };
 	}
 	if (result && saved > 0) return { ...context, messages: result };
-	if (!incremental && lastUser > 0) {
-		const firstUser = messages.findIndex(item => item.role === "user");
-		const kept = messages.filter(
-			(m, i) => i >= lastUser || m.role === "developer" || i === firstUser || i === decision,
-		);
-		if (kept.length < messages.length) return { ...context, messages: kept };
-	}
-	return undefined;
+	if (incremental) return;
+	// Even short calls and results have wire overhead. Use the same action/decision priorities
+	// as token recovery, then let the transport remeasure the actual encoding.
+	const replay = projectReplay(messages, session.agent.tokenizer, excess / bytes, preserveLastUser);
+	return replay && { ...context, messages: replay };
 }
 
 /** Only retry a locally refused request or a size refusal before generation. Never replay visible output. */
@@ -336,6 +327,9 @@ export function streamBoundedRequest(
 		);
 		output.push({ type: "error", reason: "error", error });
 	}
-	void run().catch(error => output.fail(error));
+	void run().catch(error => {
+		if (source && error instanceof CostCapError) session.reportCostCapRefusal(error.refusal);
+		output.fail(error);
+	});
 	return output;
 }

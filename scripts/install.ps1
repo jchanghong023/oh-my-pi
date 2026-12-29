@@ -4,6 +4,7 @@
 #        .\scripts\install.ps1 -Source [-Ref <tag|commit|branch>]
 #
 # Uninstall: .\scripts\install.ps1 -Uninstall [-Purge]
+# Removes the standalone binary and any Bun and npm global installs of @oh-my-pi/pi-coding-agent.
 # Explicit OMP_CONFIG_ROOT directories are preserved when set in this shell.
 # -Purge deletes the entire selected state directory, including nested directories.
 #
@@ -521,15 +522,33 @@ function Get-CnbReleaseSource {
         $repo = $parts[0]
         if ($parts.Count -eq 2) { $tag = $parts[1] }
     }
-    if ($repo -cnotmatch '\A[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)+\z' -or
-        $repo.EndsWith(".git", [StringComparison]::Ordinal)) {
-        throw "Invalid CNB source; expected owner/repository[@tag]."
-    }
-    if ($tag -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._+/-]*\z' -or $tag.Contains("..") -or
-        $tag.Contains("//") -or $tag.EndsWith("/")) {
-        throw "Invalid release tag: $tag"
-    }
+    if (-not (Test-CnbRepository $repo)) { throw "Invalid CNB source; expected owner/repository[@tag]." }
+    if (-not (Test-CnbReleaseTag $tag)) { throw "Invalid release tag: $tag" }
     return @{ repo = $repo; tag = $tag }
+}
+
+function Test-CnbRepository {
+    param([string]$Repo)
+    return $Repo -cmatch '\A[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)+\z' -and
+        -not $Repo.EndsWith(".git", [StringComparison]::Ordinal)
+}
+
+function Test-CnbReleaseTag {
+    param([string]$Tag)
+    return $Tag -cmatch '\A[A-Za-z0-9][A-Za-z0-9._+/-]*\z' -and -not $Tag.Contains("..") -and
+        -not $Tag.Contains("//") -and -not $Tag.EndsWith("/")
+}
+
+function Test-CnbReleaseIdentity {
+    param([string]$Identity)
+    if ($Identity -cnotmatch ('\Ahttps://' + [regex]::Escape($CnbHost) + '/(.+)/-/releases/tags/([^/]+)\z')) {
+        return $false
+    }
+    $repo = $Matches[1]
+    $encoded = $Matches[2]
+    $tag = [Uri]::UnescapeDataString($encoded)
+    return (Test-CnbRepository $repo) -and (Test-CnbReleaseTag $tag) -and
+        [string]::Equals([Uri]::EscapeDataString($tag), $encoded, [StringComparison]::Ordinal)
 }
 
 function Get-InstallFileSha256 {
@@ -554,11 +573,16 @@ function Test-InstalledBinaryCurrent {
     Set-InstallStage "installed_time"
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
     if (-not $Exact) {
-        if ([IO.File]::GetLastWriteTimeUtc($Path) -lt $PublishedAt) { return $false }
-        # This stream follows the file on rename and disappears on replacement
-        # by another installer. Unknown provenance requires comparing bytes.
-        $installedRelease = Get-Content -LiteralPath $Path -Stream OmpCnbRelease -TotalCount 1 -ErrorAction SilentlyContinue
-        if ($installedRelease -ceq $ReleaseIdentity) { return $true }
+        $installedAt = [IO.File]::GetLastWriteTimeUtc($Path)
+        if ($installedAt -lt $PublishedAt) { return $false }
+        # A missing stream cannot establish a change of source. Only -Ref
+        # explicitly requests older bytes when provenance is unknown.
+        $record = @(Get-Content -LiteralPath $Path -Stream OmpCnbRelease -TotalCount 2 -ErrorAction SilentlyContinue)
+        if ($record.Count -eq 1 -and [string]::Equals($record[0], $ReleaseIdentity, [StringComparison]::Ordinal)) { return $true }
+        if ($installedAt -gt $PublishedAt -and ($record.Count -ne 1 -or -not (Test-CnbReleaseIdentity $record[0]))) {
+            Write-Host "Keeping newer $Path (unknown release source). To install the exact attachment, use -Binary -Ref <tag>."
+            return $true
+        }
     }
     Set-InstallStage "installed_sha256"
     try {
@@ -863,7 +887,7 @@ function Request-InstallForceKill {
         [object[]]$Targets = @()
     )
     $installDirectory = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Destination))
-    $reused = [string]::Equals($script:InstallForceKillApprovedDirectory, $installDirectory, [StringComparison]::OrdinalIgnoreCase)
+    $reused = [string]::Equals($script:InstallForceKillApprovedDirectory, $installDirectory, [StringComparison]::Ordinal)
     $approved = $reused
     $promptAvailable = Test-InstallPromptAvailable
     Write-Host ""
@@ -882,6 +906,46 @@ function Request-InstallForceKill {
     return $approved
 }
 
+# Only a case-only alias needs a filesystem check. GetFullPath and Resolve-Path
+# can preserve the caller's spelling even on a case-insensitive volume.
+function Get-InstallDirectoryFinalPath {
+    param([string]$Directory)
+    if (-not ("OmpInstallDirectory" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+public static class OmpInstallDirectory {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFile(string path, uint access, uint share, System.IntPtr security,
+        uint disposition, uint flags, System.IntPtr template);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandle(SafeFileHandle handle, StringBuilder path, uint size, uint flags);
+
+    public static string FinalPath(string directory) {
+        using (var handle = CreateFile(directory, 0, 7, System.IntPtr.Zero, 3, 0x02000000, System.IntPtr.Zero)) {
+            if (handle.IsInvalid) throw new Win32Exception();
+            var path = new StringBuilder(32768);
+            uint size = GetFinalPathNameByHandle(handle, path, (uint)path.Capacity, 0);
+            if (size == 0 || size >= path.Capacity) throw new Win32Exception();
+            return path.ToString();
+        }
+    }
+}
+"@
+    }
+    return [OmpInstallDirectory]::FinalPath($Directory)
+}
+
+function Test-InstallProcessDirectory {
+    param([string]$Directory, [string]$Image)
+    $parent = [IO.Path]::GetDirectoryName($Image)
+    if ([string]::Equals($parent, $Directory, [StringComparison]::Ordinal)) { return $true }
+    if (-not [string]::Equals($parent, $Directory, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    return [string]::Equals((Get-InstallDirectoryFinalPath $parent), (Get-InstallDirectoryFinalPath $Directory), [StringComparison]::Ordinal)
+}
+
 # Match launchers (including the published asset name), retained candidates,
 # and generated backup names in the target directory.
 function Get-InstallTargetProcesses {
@@ -893,10 +957,10 @@ function Get-InstallTargetProcesses {
         $image = [string]$info.ExecutablePath
         if (-not $image) { continue }
         try { $fullImage = [IO.Path]::GetFullPath($image) } catch { continue }
-        if (-not [string]::Equals([IO.Path]::GetDirectoryName($fullImage), $directory, [StringComparison]::OrdinalIgnoreCase)) { continue }
         $fileName = [IO.Path]::GetFileName($fullImage)
         if ($fileName -ine 'omp.exe' -and $fileName -ine $BinaryName -and
             $fileName -notmatch '^omp\.exe(?:\.\d+)*\.bak$|^\.omp\.(?:old|tmp\.\d+)\.[0-9a-f]{32}\.exe$') { continue }
+        if (-not (Test-InstallProcessDirectory $directory $fullImage)) { continue }
         try {
             $found += [pscustomobject]@{
                 ProcessId = [int]$info.ProcessId
@@ -926,7 +990,9 @@ function Stop-InstallTargetProcesses {
         try {
             $process = Get-Process -Id $processId -ErrorAction Stop
             $null = $process.Handle
-            if (-not [string]::Equals($process.Path, $image, [StringComparison]::OrdinalIgnoreCase)) {
+            $currentImage = $process.Path
+            if (-not [string]::Equals($currentImage, $image, [StringComparison]::OrdinalIgnoreCase) -or
+                -not (Test-InstallProcessDirectory $InstallDirectory $currentImage)) {
                 throw "进程已不再匹配安装目录内的映像。"
             }
             Stop-Process -InputObject $process -Force -ErrorAction Stop
@@ -1158,10 +1224,7 @@ function Install-Binary {
     $releaseSource = Get-CnbReleaseSource
     $ReleaseBase = "https://$CnbHost/$($releaseSource.repo)/-/releases"
     $ReleaseTag = if ($Ref) { $Ref } else { $releaseSource.tag }
-    if ($ReleaseTag -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._+/-]*\z' -or $ReleaseTag.Contains("..") -or
-        $ReleaseTag.Contains("//") -or $ReleaseTag.EndsWith("/")) {
-        throw "Invalid release tag: $ReleaseTag"
-    }
+    if (-not (Test-CnbReleaseTag $ReleaseTag)) { throw "Invalid release tag: $ReleaseTag" }
     $refPath = [Uri]::EscapeDataString($ReleaseTag)
     $releaseIdentity = "$ReleaseBase/tags/$refPath"
     Write-Host "The Windows standalone build requires x86-64-v3 (including AVX2). If your CPU or VM does not support it, cancel and use -Source instead."
@@ -1298,9 +1361,7 @@ function Install-Binary {
             Set-Content -LiteralPath $TmpPath -Stream OmpCnbRelease -Value $releaseIdentity -Encoding Ascii -ErrorAction Stop
         } catch {
             if ($_.Exception -is [System.Management.Automation.PipelineStoppedException]) { throw }
-            # Some volumes do not support alternate streams. The next
-            # install can still recognize the attachment by its SHA-256.
-            Write-Host "[WARN] Could not record the release on $TmpPath; later installs will verify its contents instead." -ForegroundColor Yellow
+            Write-Host "[WARN] Could not record the release on $TmpPath; use -Binary -Ref <tag> to request an older attachment." -ForegroundColor Yellow
         }
         if ([IO.File]::GetLastWriteTimeUtc($TmpPath) -ne $updatedAt) {
             Set-InstallStage "candidate_timestamp"
@@ -1708,18 +1769,14 @@ function Remove-OmpState {
 function Uninstall-Omp {
     $binary = Uninstall-Binary
     $removed = $binary.Removed
-    if ($removed -or $binary.RecoveryImages.Count) {
-        Write-Host "Bun and npm global packages were left untouched."
-        foreach ($image in $binary.RecoveryImages) {
-            Write-Host "[WARN] Kept a standalone OMP recovery executable and its rollback marker: $image" -ForegroundColor Yellow
-        }
-    } else {
-        if (Uninstall-BunPackage) {
-            $removed = $true
-        }
-        if (Uninstall-NpmPackage) {
-            $removed = $true
-        }
+    foreach ($image in $binary.RecoveryImages) {
+        Write-Host "[WARN] Kept a standalone OMP recovery executable and its rollback marker: $image" -ForegroundColor Yellow
+    }
+    if (Uninstall-BunPackage) {
+        $removed = $true
+    }
+    if (Uninstall-NpmPackage) {
+        $removed = $true
     }
 
     if ($removed) {

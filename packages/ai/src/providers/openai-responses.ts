@@ -1002,6 +1002,7 @@ const streamOpenAIResponsesOnce = (
 					signal: requestSignal,
 					chain: isOpenAIResponsesWebSocketChainEnabled(options, model) && !lease.chainDisabled,
 					requestBudget,
+					beforePromptDispatch: options?.beforePromptDispatch,
 					supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
 					onSseEvent: onSseEvent ? event => onSseEvent(event, model) : undefined,
 					// A successful full replay establishes a new anchor even after repeated stale IDs.

@@ -695,6 +695,8 @@ export interface CompiledAuthProvider {
 	 * they depend on a key held here (such as a DPoP key).
 	 */
 	deviceBound?: boolean;
+	/** Saved login keys are literal secrets valid only at the catalog base URL. */
+	endpointBoundLogin?: boolean;
 	/** Revokes the grant at the provider. A `label` opts into separate local sign-out and disconnect actions. */
 	signOut?: { hook: string; label?: string };
 	apiKeyFormat: "bearer" | "structured";

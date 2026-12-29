@@ -443,7 +443,7 @@ export async function applyDirenvPreflight(
 }
 
 const shellSessions = new Map<string, Shell>();
-/** Manual Bash shells still waiting for their user startup snapshot to become available. */
+/** Embedded Bash shells still waiting for their user startup snapshot to become available. */
 const shellSessionsMissingRc = new WeakSet<Shell>();
 /** Session keys with a command currently in flight on the persistent Shell. */
 const shellSessionsInUse = new Set<string>();
@@ -1005,11 +1005,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const prepareSnapshot = async (capture: boolean, modulesInit?: string) => {
 		if (capture) rcSnapshot = await getOrCreateSnapshot(shell, shellEnv, undefined, modulesInit);
 		if (rcSnapshot !== null || modulesInit === undefined) return rcSnapshot;
-		const initializer = await getOrCreateInitializerSnapshot(modulesInit);
-		if (initializer !== null || !capture) return initializer;
-		// Both Modules snapshots need the agent cache. Plain Bash uses a separate temporary directory.
-		rcSnapshot = await getOrCreateSnapshot(shell, shellEnv);
-		return rcSnapshot;
+		return getOrCreateInitializerSnapshot(modulesInit);
 	};
 	const prepare = (captureSnapshot: boolean, modulesInit?: string) =>
 		Promise.all([
@@ -1027,11 +1023,10 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	try {
 		// A cold shell gets one attempt. Its key is independent of the probe and
 		// snapshot so a recovered share never replaces live shell state.
-		const liveShell = modulesSessionKey === undefined ? undefined : shellSessions.get(modulesSessionKey);
-		const reuseModules = modulesSeed !== undefined || liveShell !== undefined;
-		const modulesInit = probeModules && !reuseModules ? await probeModulesInit(startupSignal) : undefined;
-		const captureSnapshot =
-			bashShell && (!reuseModules || (liveShell !== undefined && shellSessionsMissingRc.has(liveShell)));
+		const source =
+			modulesSessionKey === undefined ? undefined : (shellSessions.get(modulesSessionKey) ?? modulesSeed);
+		const modulesInit = probeModules && !source ? await probeModulesInit(startupSignal) : undefined;
+		const captureSnapshot = bashShell && (!source || shellSessionsMissingRc.has(source));
 		// A cold initializer load spends the command's budget; other startup does not.
 		if (modulesInit === undefined) startupDeadline = undefined;
 		prepared =
@@ -1162,7 +1157,11 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 						buildSessionKey(shell, prefix, snapshotPath, sessionEnv, options.seedSessionKey, minimizer),
 					);
 		shellSession = seed?.fork() ?? new Shell(shellOptions);
-		if (modulesSessionKey !== undefined && options?.useUserShell && bashShell && rcSnapshot === null) {
+		if (
+			modulesSessionKey !== undefined &&
+			bashShell &&
+			(seed ? shellSessionsMissingRc.has(seed) : rcSnapshot === null)
+		) {
 			shellSessionsMissingRc.add(shellSession);
 		}
 		shellSessions.set(sessionKey, shellSession);

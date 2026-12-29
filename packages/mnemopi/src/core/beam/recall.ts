@@ -1367,13 +1367,12 @@ function enhancedRecallCacheScope(
 	const record = options as Record<string, unknown>;
 	for (const key of Object.keys(record).sort()) {
 		const value = record[key];
-		if (value === undefined || key === "useCache" || key === "queryEmbedding" || key === "queryEmbeddingDerived")
-			continue;
+		if (key === "useCache" || key === "queryEmbedding" || value === undefined) continue;
 		scope[key] = value instanceof Date ? value.toISOString() : value;
 	}
 	// A caller-supplied embedding changes the ranking; a derived one is a function of the query.
 	if (options.queryEmbedding === null) scope.queryEmbedding = null;
-	else if (options.queryEmbedding !== undefined && !options.queryEmbeddingDerived) {
+	else if (options.queryEmbedding !== undefined) {
 		scope.queryEmbedding = Bun.hash(JSON.stringify(options.queryEmbedding)).toString(36);
 	}
 	return JSON.stringify(scope);
