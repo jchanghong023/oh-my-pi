@@ -90,6 +90,7 @@ import {
 	type CodexLiteShapedBody,
 	type CodexReasoningContext,
 	type CodexRequestOptions,
+	getSharedCodexCacheKey,
 	type InputItem,
 	type ReasoningConfig,
 	lowestCodexWireEffort,
@@ -531,9 +532,8 @@ interface CodexCompatibilityIdentity {
 	installationId: string;
 	sessionId: string;
 	/**
-	 * Session the backend derives prompt-cache affinity from, sent in every
-	 * session header: the inherited route for a fork or side request
-	 * (`resolveCacheAffinitySessionId`), else `sessionId`. Turn metadata keeps `sessionId`.
+	 * Cache route for the session header only. Turn metadata, socket ownership
+	 * and continuation state always use the actual `sessionId`.
 	 */
 	affinitySessionId?: string;
 	threadId: string;
@@ -726,6 +726,15 @@ function createCodexRequestMetadata(
 	};
 }
 
+function codexCacheRoute(
+	options: Pick<StreamOptions, "cacheAffinitySessionId" | "parentSessionId" | "cacheRetention"> | undefined,
+): string | undefined {
+	return (
+		getSharedCodexCacheKey(options?.cacheRetention) ??
+		normalizeOpenAIPromptCacheKey(resolveCacheAffinitySessionId(options))
+	);
+}
+
 function applyCodexCompatibilityHeaders(headers: Headers, metadata: CodexCompatibilityIdentity): void {
 	headers.set(OPENAI_HEADERS.SESSION_ID, metadata.affinitySessionId ?? metadata.sessionId);
 	headers.set(OPENAI_HEADERS.THREAD_ID, metadata.threadId);
@@ -760,7 +769,7 @@ export function createOpenAICodexCompatibilityMetadata(
 		clientMetadata: options.clientMetadata,
 		parentTurnId: options.parentTurnId,
 		compaction: options.compaction,
-		affinitySessionId: normalizeOpenAIPromptCacheKey(resolveCacheAffinitySessionId(options)),
+		affinitySessionId: codexCacheRoute(options),
 	});
 	const headers = new Headers();
 	applyCodexCompatibilityHeaders(headers, metadata);
@@ -1511,7 +1520,7 @@ function createCodexRequestContext(
 		clientMetadata: transformedBody.client_metadata,
 		parentTurnId: options?.parentTurnId,
 		compaction,
-		affinitySessionId: normalizeOpenAIPromptCacheKey(resolveCacheAffinitySessionId(options)),
+		affinitySessionId: codexCacheRoute(options),
 	});
 	transformedBody.client_metadata = requestMetadata.clientMetadata;
 	return {
@@ -1597,7 +1606,7 @@ async function buildCodexRequestBody(
 		model: model.requestModelId ?? model.id,
 		input: inputPrefix?.length ? [...inputPrefix, ...input] : input,
 		stream: true,
-		prompt_cache_key: promptCacheKey,
+		prompt_cache_key: getSharedCodexCacheKey(options?.cacheRetention) ?? promptCacheKey,
 	};
 
 	// `maxTokens` is intentionally not forwarded: transformRequestBody strips
@@ -3708,7 +3717,7 @@ export async function prewarmOpenAICodexResponses(
 	const turnState = getOrCreateCodexTurnState(metadataSession, sessionKey);
 	const codexClientVersion = getCodexClientVersion();
 	const requestIdentity = createCodexCompatibilityIdentity(metadataSession);
-	requestIdentity.affinitySessionId = normalizeOpenAIPromptCacheKey(resolveCacheAffinitySessionId(options));
+	requestIdentity.affinitySessionId = codexCacheRoute(options);
 	const attestation = await getCodexAttestationHeader(accountId);
 	const routedRequest: Pick<RequestBody, "model" | "service_tier"> = {
 		model: model.requestModelId ?? model.id,

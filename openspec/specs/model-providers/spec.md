@@ -6,6 +6,27 @@
 
 ## Requirements
 
+### Requirement: Codex 订阅跨会话缓存实验
+
+`OMP_CODEX_SHARED_CACHE` MUST 默认关闭。设置 `OMP_CODEX_SHARED_CACHE=1` 启动 OMP 时，使用 Codex 订阅通道且未禁用缓存的所有会话 MUST 使用当前安装标识作为请求体的缓存键 `prompt_cache_key` 和请求头的缓存路由 `session-id`。同一配置根下的项目和 Profile 共用安装标识；不要求不同配置根或不同系统用户共用。该开关只改变请求的缓存标识和路由，不保证服务端命中、提速或节省额度。
+
+#### Scenario: 未设置或关闭实验
+- **WHEN** 启动时未设置该变量，或将其设为 `0` 后重启，包括重新打开实验期间保存的会话
+- **THEN** 沿用原有会话、分支和子请求的缓存规则，不从历史会话恢复实验开关。
+
+#### Scenario: 删除或新建会话后再次提问
+- **WHEN** 启用实验，输入 `hello`，确认执行 `/delete` 或执行 `/new`，再输入 `hello`
+- **THEN** 两次请求的缓存键和缓存路由相同，但会话和对话线程编号不同。第二次请求不包含上次的对话历史，也不续接上次的回答。
+- **AND** `/delete` 仍删除原会话及附件，`/new` 仍保留原会话。
+
+#### Scenario: 重启或并发使用
+- **WHEN** 启用实验，在同一安装下重启 OMP，或在多个终端、项目或 Profile 中同时使用 Codex
+- **THEN** HTTP 请求、WebSocket 连接（含预连接）及 Codex 远端上下文压缩使用相同的缓存路由，模型请求使用相同的缓存键。各独立会话的连接状态、历史、回答续接和账号选择仍按原规则隔离。
+
+#### Scenario: 显式禁用缓存或使用其他通道
+- **WHEN** 开启实验但该请求已显式禁用缓存，或使用非 Codex 订阅通道
+- **THEN** 不应用共享标识，沿用该请求原有的缓存和路由行为。
+
 ### Requirement: CodeAgent 工号登录
 
 普通模式 MUST 支持通过 `/login` 选择 CodeAgent 并输入工号，使用内置 `codeagent/deepseek-v4.1-flash-1017`。不得读取 Windows 注册表凭据，包括未登录或认证被拒绝时。

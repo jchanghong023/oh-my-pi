@@ -1,8 +1,8 @@
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { minimumSupportedEffort, requireSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
-import { $env } from "@oh-my-pi/pi-utils";
-import type { Model, ReasoningSummary } from "../../types";
-import { stripOpenAIResponsesInternalMetadataForReplay } from "../../utils";
+import { $env, $flag, getInstallId } from "@oh-my-pi/pi-utils";
+import type { CacheRetention, Model, ReasoningSummary } from "../../types";
+import { resolveCacheRetention, stripOpenAIResponsesInternalMetadataForReplay } from "../../utils";
 import {
 	mapOpenAIReasoningEffort,
 	type ResponsesToolCallKind,
@@ -100,6 +100,11 @@ export interface RequestBody {
 	/** Explicit cyber access program for this request; see `openai-codex/access-programs.ts`. */
 	access_programs?: { cyber: string };
 	[key: string]: unknown;
+}
+
+/** Opt in to one Codex cache route per install, never a shared conversation or response chain. */
+export function getSharedCodexCacheKey(retention?: CacheRetention): string | undefined {
+	return $flag("OMP_CODEX_SHARED_CACHE") && resolveCacheRetention(retention) !== "none" ? getInstallId() : undefined;
 }
 
 /**

@@ -6,6 +6,10 @@
 
 - Each profile uses its own saved model logins again. Previously saved accounts in that profile may become active again; no credentials are moved or copied.
 
+### Added
+
+- 可用 `OMP_CODEX_SHARED_CACHE=1` 实验性地让同一安装下的 Codex 会话共用提示词缓存标识和路由；默认关闭，不合并对话历史，也不保证命中。
+
 ### Changed
 
 - 公司内网模式下，登录凭据按普通模式续期，查询共享账号用量时也能使用更新后的凭据；AWS 和 Google Vertex 云凭据也按普通模式刷新和换取。

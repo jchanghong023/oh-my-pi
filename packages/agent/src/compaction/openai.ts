@@ -21,6 +21,7 @@ import { getCodexAttestationHeader } from "@oh-my-pi/pi-ai/providers/openai-code
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import {
 	applyCodexResponsesLiteShape,
+	getSharedCodexCacheKey,
 	moveCodexInstructionsToInput,
 	withCodexRoutingFieldsFirst,
 } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
@@ -1138,12 +1139,12 @@ export async function requestOpenAiRemoteCompaction(
 		});
 	}
 	assertRemoteCompactionInputFits(trimmed, model);
-	// Same cache identity as the V2 request: the resolved id prefers the
-	// explicit prompt-cache key and falls back to the session id, all
-	// retention-gated by getOpenAIPromptCacheKey (PI_CACHE_RETENTION=none
-	// resolves to nothing here, which then also drops the affinity below).
+	// Match the normal turn and V2 compaction, including the optional install-wide Codex route.
+	const isCodexResponses =
+		model.provider === "openai-codex" || (model.remoteCompaction?.api ?? model.api) === "openai-codex-responses";
 	const cacheOptions = { sessionId: opts?.sessionId, promptCacheKey: opts?.promptCacheKey };
-	const promptCacheSessionId = getOpenAIPromptCacheKey(cacheOptions);
+	const promptCacheSessionId =
+		(isCodexResponses ? getSharedCodexCacheKey() : undefined) ?? getOpenAIPromptCacheKey(cacheOptions);
 	const request: OpenAiRemoteCompactionRequest = {
 		model: requestModel,
 		// Preserve the native transcript. Only oversized trailing tool outputs are
@@ -1154,8 +1155,6 @@ export async function requestOpenAiRemoteCompaction(
 		...(promptCacheSessionId ? { prompt_cache_key: promptCacheSessionId } : {}),
 	};
 	const isAzureOpenAiResponses = (model.remoteCompaction?.api ?? model.api) === "azure-openai-responses";
-	const isCodexResponses =
-		model.provider === "openai-codex" || (model.remoteCompaction?.api ?? model.api) === "openai-codex-responses";
 	const headers: Record<string, string> = isAzureOpenAiResponses
 		? {
 				"content-type": "application/json",
