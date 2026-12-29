@@ -259,6 +259,7 @@ const DETACHED_DRAFT_COMMANDS = new Set([
 	"btw",
 	"omfg",
 	"handoff",
+	"fasthandleoff",
 	"cleanse",
 ]);
 

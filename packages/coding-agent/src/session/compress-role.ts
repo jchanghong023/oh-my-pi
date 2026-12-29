@@ -1,4 +1,5 @@
 import { countContextOverrun, fitOutputTokensToContextWindow, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import {
 	type Context,
 	type ImageContent,
@@ -12,7 +13,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { clampThinkingLevelForModel, getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
-import { logger, stringifyJson } from "@oh-my-pi/pi-utils";
+import { logger, prompt, stringifyJson } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
 import { getRoleInfo } from "../config/model-roles";
@@ -25,8 +26,9 @@ import { journalCompletion } from "./model-usage-journal";
 import { cfgProvidersMaxInFlightRequests, validateProviderMaxInFlightRequests } from "./settings";
 
 const ROLE = "compress";
-const OUTPUT_TOKENS = 4096;
-const SYSTEM_PROMPT = [compressPrompt.trim()];
+export const COMPRESS_OUTPUT_TOKENS = 4096;
+const SYSTEM_PROMPT = [prompt.render(compressPrompt, { fastHandoff: false }).trim()];
+const FAST_HANDOFF_PROMPT = [prompt.render(compressPrompt, { fastHandoff: true }).trim()];
 const SPLIT_INPUT = Symbol("split compression input");
 
 interface TranscriptPart {
@@ -74,7 +76,12 @@ function transcriptParts(messages: Message[], vision: boolean): TranscriptPart[]
 	return parts;
 }
 
-function compressionContext(parts: TranscriptPart[], previous: string | undefined, focus: string | undefined): Context {
+function compressionContext(
+	parts: TranscriptPart[],
+	previous: string | undefined,
+	focus: string | undefined,
+	systemPrompt: string[],
+): Context {
 	const content: UserContentBlock[] = [];
 	function append(source: string, data: TranscriptPart["data"]): void {
 		content.push({
@@ -86,7 +93,7 @@ function compressionContext(parts: TranscriptPart[], previous: string | undefine
 	if (focus) append("summary focus", focus);
 	if (previous) append("prior summary", previous);
 	for (const { source, data } of parts) append(source, data);
-	return { systemPrompt: SYSTEM_PROMPT, messages: [{ role: "user", content, timestamp: Date.now() }] };
+	return { systemPrompt, messages: [{ role: "user", content, timestamp: Date.now() }] };
 }
 
 /** Split only what did not fit, preserving source labels and the order of the transcript. */
@@ -111,28 +118,35 @@ export async function compressMessages(
 	messages: Message[],
 	signal?: AbortSignal,
 	focus?: string,
+	fastHandoff = false,
 ): Promise<string | undefined> {
 	signal?.throwIfAborted();
 	const { settings, modelRegistry, model: activeModel } = session;
 	const selection = settings.getModelRole(ROLE);
-	if (!settings.maxContext || !selection || !activeModel || messages.length === 0) return undefined;
-	const activeLocal = activeModel.api === "local-inference";
-	const singleProvider = activeLocal || cfgOffline.get(settings);
+	if (!fastHandoff && (!settings.maxContext || !selection)) return undefined;
+	if (!activeModel || messages.length === 0) return undefined;
 	try {
-		const pool = singleProvider
-			? modelRegistry.getAvailableForProviders(new Set([activeModel.provider]), "all")
-			: modelRegistry.getAvailable("all");
-		const accepts = getRoleInfo(ROLE, settings).accepts;
-		const resolved = resolveModelRoleValue(selection, pool.filter(accepts), {
-			settings,
-			matchPreferences: getModelMatchPreferences(settings),
-		});
-		const model = resolved.model;
-		if (!model || (activeLocal && model.api !== "local-inference")) {
-			logger.debug("Context compressor unavailable", {
-				reason: "No role model within the session's provider policy",
+		let model = activeModel;
+		let selectedLevel: ThinkingLevel | undefined;
+		if (selection) {
+			const activeLocal = activeModel.api === "local-inference";
+			const pool =
+				activeLocal || cfgOffline.get(settings)
+					? modelRegistry.getAvailableForProviders(new Set([activeModel.provider]), "all")
+					: modelRegistry.getAvailable("all");
+			const accepts = getRoleInfo(ROLE, settings).accepts;
+			const resolved = resolveModelRoleValue(selection, pool.filter(accepts), {
+				settings,
+				matchPreferences: getModelMatchPreferences(settings),
 			});
-			return undefined;
+			if (!resolved.model || (activeLocal && resolved.model.api !== "local-inference")) {
+				logger.debug("Context compressor unavailable", {
+					reason: "No role model within the session's provider policy",
+				});
+				return undefined;
+			}
+			model = resolved.model;
+			if (resolved.explicitThinkingLevel) selectedLevel = concreteThinkingLevel(resolved.thinkingLevel);
 		}
 		const authSession = session.sessionId;
 		if (!(await modelRegistry.getApiKey(model, authSession, { signal }))) {
@@ -144,7 +158,8 @@ export async function compressMessages(
 		const source = obfuscator?.obfuscates() ? obfuscateMessages(obfuscator, messages) : messages;
 		const parts = transcriptParts(source, model.input.includes("image"));
 		if (!parts.length) return undefined;
-		const selectedLevel = resolved.explicitThinkingLevel ? concreteThinkingLevel(resolved.thinkingLevel) : undefined;
+		const systemPrompt = fastHandoff ? FAST_HANDOFF_PROMPT : SYSTEM_PROMPT;
+		if (fastHandoff && focus && obfuscator?.obfuscates()) focus = obfuscator.obfuscate(focus);
 		const options: SimpleStreamOptions = {
 			signal,
 			cacheRetention: "none",
@@ -156,7 +171,7 @@ export async function compressMessages(
 		const activeOrigin = URL.parse(activeModel.baseUrl)?.origin;
 		const sharedGateway =
 			activeOrigin !== undefined && activeOrigin !== "null" && activeOrigin === URL.parse(model.baseUrl)?.origin;
-		const limit = sharedGateway ? new ContextLimit(settings.maxContext) : undefined;
+		const limit = sharedGateway && settings.maxContext ? new ContextLimit(settings.maxContext) : undefined;
 		const tokenizer = new Tokenizer(model);
 		let summary: string | undefined;
 		let rejectedEncodings: RequestBudget["rejectedEncodings"];
@@ -165,7 +180,7 @@ export async function compressMessages(
 		while (pending.length > 0) {
 			signal?.throwIfAborted();
 			const current = pending.pop()!;
-			const result = await summarize(model, compressionContext(current, summary, focus));
+			const result = await summarize(model, compressionContext(current, summary, focus, systemPrompt));
 			if (result === SPLIT_INPUT) {
 				const split = splitParts(current);
 				if (split) {
@@ -184,11 +199,11 @@ export async function compressMessages(
 			summary = obfuscator?.obfuscates() ? obfuscator.obfuscate(result) : result;
 		}
 		logger.debug("Context compressor completed", { provider: model.provider, model: model.id, chunks });
-		return summary;
+		return fastHandoff && summary && obfuscator?.obfuscates() ? obfuscator.deobfuscate(summary) : summary;
 
 		async function summarize(model: Model, context: Context): Promise<string | typeof SPLIT_INPUT | undefined> {
 			signal?.throwIfAborted();
-			const output = Math.min(OUTPUT_TOKENS, model.maxTokens || OUTPUT_TOKENS);
+			const output = Math.min(COMPRESS_OUTPUT_TOKENS, model.maxTokens || COMPRESS_OUTPUT_TOKENS);
 			const requestBudget: RequestBudget | undefined = limit ? { httpOnly: true, rejectedEncodings } : undefined;
 			const fitted: SimpleStreamOptions = { ...options, maxTokens: output, requestBudget };
 			if (limit) {

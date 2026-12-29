@@ -51,7 +51,7 @@ import type {
 } from "./types";
 
 function parseCompactionCommand(command: ParsedSlashCommand): ParsedCompactArgs | { error: string } {
-	return command.name === "handoff"
+	return command.name === "handoff" || command.name === "fasthandleoff"
 		? { mode: "handoff", instructions: command.args || undefined }
 		: parseCompactArgs(command.args);
 }
@@ -82,13 +82,20 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 	if ("error" in parsed) return usage(parsed.error, runtime);
 	let failed = false;
 	const run = async (): Promise<void> => {
-		const before = runtime.session.getContextUsage?.()?.tokens;
+		const fast = command.name === "fasthandleoff";
+		let before = fast ? undefined : runtime.session.getContextUsage?.()?.tokens;
 		const { mode, instructions } = parsed;
 		let result;
 		try {
 			result = await runtime.session.compact(
-				instructions,
-				runtime.signal ? { mode, signal: runtime.signal } : mode ? { mode } : undefined,
+				fast ? undefined : instructions,
+				fast
+					? { mode, fastHandoff: { focus: instructions }, signal: runtime.signal }
+					: runtime.signal
+						? { mode, signal: runtime.signal }
+						: mode
+							? { mode }
+							: undefined,
 			);
 		} catch (err) {
 			// Don't append an out-of-turn notice after the host already reported its interrupt.
@@ -112,7 +119,10 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 			await runtime.output(`${label} failed: ${message}`);
 			return;
 		}
-		const after = runtime.session.getContextUsage?.()?.tokens;
+		if (fast) before = result.tokensBefore;
+		const after = fast
+			? runtime.sessionManager.getBranchView().findLast(entry => entry.type === "compaction")?.tokensAfter
+			: runtime.session.getContextUsage?.()?.tokens;
 		const label = compactionLabel(completedCompactionMethod(result, mode), "done");
 		await runtime.output(
 			before == null || after == null
@@ -155,7 +165,9 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 		ctx.showStatus(await localHandoffNotice(viewed.getBranch(), viewed.getCwd(), ctx.sessionManager));
 		return;
 	}
-	if (parsed.mode && findCompactMode(parsed.mode)?.background) {
+	if (command.name === "fasthandleoff") {
+		void ctx.executeCompaction({ mode: "handoff", fastHandoff: { focus: parsed.instructions } });
+	} else if (parsed.mode && findCompactMode(parsed.mode)?.background) {
 		// Background compaction doesn't hold the submission slot or its follow-ups.
 		void ctx.handleCompactCommand(parsed.instructions, parsed.mode);
 	} else if (origin && ctx.session.isStreaming) {
@@ -703,6 +715,15 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			if (typeof mode === "string") await ctx.handleShakeCommand(mode);
 			else ctx.showWarning(mode.error);
 		}),
+	},
+	{
+		name: "fasthandleoff",
+		icon: "handoff",
+		description: "Replace prior messages with a concise handoff only if it saves context",
+		inlineHint: "[focus instructions]",
+		allowArgs: true,
+		handle: handleCompact,
+		handleTui: handleCompactTui,
 	},
 	{
 		name: "handoff",

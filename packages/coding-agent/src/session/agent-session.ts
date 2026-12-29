@@ -4197,6 +4197,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			dropImages: () => this.dropImages(),
 			generateHandoffDocument: (customInstructions, options) => {
 				const history = this.#filterTaskGoalSets(options.messages ?? this.agent.state.messages);
+				if (options.fastHandoff) {
+					const messages = history ?? options.messages ?? this.agent.state.messages;
+					return compressMessages(
+						this,
+						convertToLlm(messages, options.model),
+						options.signal,
+						customInstructions,
+						true,
+					);
+				}
 				return this.#handoff.generateDocument(
 					customInstructions,
 					history ? { ...options, messages: history } : options,

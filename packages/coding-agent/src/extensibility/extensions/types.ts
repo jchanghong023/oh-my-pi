@@ -632,6 +632,8 @@ export interface CompactOptions {
 	 * configured `compaction.methodOrder`. Omitted = configured preference order.
 	 */
 	mode?: CompactMode;
+	/** Manual handoff only: replace the entire snapshot with a concise brief. */
+	fastHandoff?: { focus?: string };
 	/** Cancel the compaction without interrupting any live turn. */
 	signal?: AbortSignal;
 	/**

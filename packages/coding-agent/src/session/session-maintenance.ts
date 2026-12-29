@@ -24,6 +24,7 @@ import {
 	canReplayRemoteCompaction,
 	canReplayRemoteCompactionFrom,
 	collectAllShakeRegions,
+	collectToolResultsByCallId,
 	COMPACTION_RECOVERY_BAND,
 	compact,
 	compactionContextTokens,
@@ -32,6 +33,7 @@ import {
 	DEFAULT_SHAKE_CONFIG,
 	type CompactionSettings as EngineCompactionSettings,
 	effectiveReserveTokens,
+	extractFileOpsFromMessage,
 	isTranscriptUsageAnchor,
 	ManualCompactionNoOpError,
 	NativeCompactionError,
@@ -140,6 +142,7 @@ import {
 } from "./compaction";
 import type { IdleCompactionMarkerInfo, IdleCompactionTrigger } from "./compaction/labels";
 import { setCompactionPresentation } from "./compaction/presentation";
+import { COMPRESS_OUTPUT_TOKENS } from "./compress-role";
 import { createCompactionMarker } from "./transcript/idle-compaction-marker";
 import {
 	assistantTurnDelivered,
@@ -160,6 +163,7 @@ import {
 } from "./role-models";
 import type { BuildSessionContextOptions, SessionContext } from "./session-context";
 import {
+	buildBranchContext,
 	buildSessionContext,
 	getLatestCompactionEntry,
 	getOpenAiRemoteCompactionPayload,
@@ -724,7 +728,7 @@ export interface SessionMaintenanceHost {
 	dropImages(): Promise<{ removed: number; tokensFreed: number }>;
 	generateHandoffDocument(
 		customInstructions: string | undefined,
-		options: HandoffGenerationOptions,
+		options: HandoffGenerationOptions & { fastHandoff?: boolean; messages?: AgentMessage[] },
 	): Promise<string | undefined>;
 	removeAssistantMessageFromActiveContext(message: AssistantMessage): void;
 	dropPersistedAssistantTurn(message: AssistantMessage): Promise<string | undefined>;
@@ -990,7 +994,9 @@ export class SessionMaintenance {
 	 * newer native compaction reads the raw history behind it, so that history stays in reach.
 	 */
 	#readBoundaryId(entries: readonly SessionEntry[]): string | undefined {
-		return getReadableCompactionEntry(entries, this.#model)?.firstKeptEntryId;
+		const entry = getReadableCompactionEntry(entries, this.#model);
+		// A handoff with no kept tail starts at its own record, not the start of the session.
+		return entry?.method === "handoff" && !entry.firstKeptEntryId ? entry.id : entry?.firstKeptEntryId;
 	}
 
 	/** Frame budget, blob resolution and reading model that rebuild a branch's context as the live session sends it. */
@@ -1685,6 +1691,7 @@ export class SessionMaintenance {
 		const ownsCompactionController = retryController === undefined;
 		const compactMode = options?.mode ? findCompactMode(options.mode) : undefined;
 		const background = compactMode?.background === true;
+		const fastHandoff = compactMode?.name === "handoff" ? options?.fastHandoff : undefined;
 		if (
 			(this.#compactionAbortController && this.#compactionAbortController !== retryController) ||
 			(background && (this.isCompacting || this.#idleCompactionCleanup))
@@ -1714,6 +1721,16 @@ export class SessionMaintenance {
 					messages: this.#host.messages().slice(),
 				}
 			: undefined;
+		if (fastHandoff && snapshot) {
+			// Keep a pending tool exchange together, including results arriving during generation.
+			const pending = findPendingToolCall(snapshot.messages, message => message);
+			if (pending >= 0) {
+				const entry = findPendingToolCall(snapshot.entries, e => (e.type === "message" ? e.message : undefined));
+				if (entry >= 0) snapshot.entries.length = entry;
+				snapshot.messages.length = pending;
+			}
+			customInstructions = fastHandoff.focus;
+		}
 		let methods: CompactionMethod[] = [];
 		let selectedMethodIndex = -1;
 		// Next method in `methods` this pass can run if the selected one fails; -1 when none remains.
@@ -2010,7 +2027,11 @@ export class SessionMaintenance {
 				);
 			}
 			const pathEntries = snapshot?.entries ?? manager.getModelBranch();
-			const preparation = prepareCompaction(pathEntries, effectiveSettings, activeModel, this.#tokenizer);
+			if (fastHandoff && snapshot) snapshot.messages = this.#fastHandoffHistory(pathEntries, snapshot.messages);
+			const preparation =
+				fastHandoff && snapshot
+					? this.#prepareFastHandoff(snapshot.messages, effectiveSettings)
+					: prepareCompaction(pathEntries, effectiveSettings, activeModel, this.#tokenizer);
 			if (!preparation) {
 				// Check why we can't compact
 				const lastEntry = pathEntries[pathEntries.length - 1];
@@ -2039,6 +2060,7 @@ export class SessionMaintenance {
 				}
 
 				if (result?.compaction) {
+					if (fastHandoff) throw new ManualCompactionNoOpError("Fast handoff cannot use an extension summary");
 					hookCompaction = result.compaction;
 					fromExtension = true;
 				}
@@ -2174,9 +2196,18 @@ export class SessionMaintenance {
 					model: activeModel,
 					messages: snapshot?.messages,
 					signal: compactionSignal,
+					...(fastHandoff && { fastHandoff: true }),
 				});
-				if (document === undefined) throw new Error("Handoff generation returned no document");
-				({ summary, details } = handoffSummaryFromDocument(document, preparation));
+				if (fastHandoff) {
+					if (compactionSignal.aborted)
+						throw new CompactionCancelledError(undefined, { cause: compactionSignal.reason });
+					if (!document) throw new Error("Fast handoff failed to produce a complete summary");
+					summary = document;
+					details = snapcompact.computeFileLists(preparation.fileOps);
+				} else {
+					if (document === undefined) throw new Error("Handoff generation returned no document");
+					({ summary, details } = handoffSummaryFromDocument(document, preparation));
+				}
 				shortSummary = undefined;
 				firstKeptEntryId = preparation.firstKeptEntryId;
 				tokensBefore = preparation.tokensBefore;
@@ -2242,21 +2273,38 @@ export class SessionMaintenance {
 					const branch = manager.getBranchView();
 					const leaf = snapshot.entries.at(-1);
 					const last = leaf ? findCompactionSnapshot(branch, leaf.id) : -1;
-					const firstKept = branch.findIndex(entry => entry.id === firstKeptEntryId);
+					const firstKept = fastHandoff ? last + 1 : branch.findIndex(entry => entry.id === firstKeptEntryId);
 					if (
 						this.#host.isDisposed() ||
 						this.#host.isSessionTransitioning() ||
 						this.isCompacting ||
 						snapshot.sessionId !== manager.getSessionId() ||
 						snapshot.generation !== this.#host.promptGeneration() ||
-						firstKept < 0 ||
-						firstKept > last
+						last < 0 ||
+						(!fastHandoff && (firstKept < 0 || firstKept > last))
 					) {
 						throw new Error("Conversation changed while compacting; discarded the summary");
 					}
+					if (fastHandoff) {
+						const budget = this.#tokenizer.checkTokenBudget(summary, COMPRESS_OUTPUT_TOKENS);
+						if (!budget.fits) {
+							throw new ManualCompactionNoOpError(
+								budget.exact
+									? `Fast handoff summary exceeds ${COMPRESS_OUTPUT_TOKENS} tokens`
+									: `Cannot verify that the fast handoff summary fits ${COMPRESS_OUTPUT_TOKENS} tokens`,
+							);
+						}
+						firstKeptEntryId = branch[firstKept]?.id ?? "";
+						tokensBefore = this.#projectCurrentBranchContextTokens();
+					}
 				}
-				markCommitted();
 				await this.#commitCompactionEntry({
+					beforeCommit: tokensAfter => {
+						if (fastHandoff && tokensAfter >= tokensBefore) {
+							throw new ManualCompactionNoOpError("Fast handoff would not reduce context");
+						}
+						markCommitted();
+					},
 					summary,
 					shortSummary,
 					firstKeptEntryId,
@@ -2287,7 +2335,11 @@ export class SessionMaintenance {
 			setCompactionPresentation(compactionResult, { method: fromExtension ? undefined : selectedMethod });
 			options?.onComplete?.(compactionResult);
 			return finish(compactionResult);
-		} catch (error) {
+		} catch (cause) {
+			const error =
+				fastHandoff && compactionSignal.aborted && cause === compactionSignal.reason
+					? new CompactionCancelledError(undefined, { cause })
+					: cause;
 			manualCompactionError = error;
 			const err = toError(error);
 			if (error instanceof ManualCompactionNoOpError) rejectedAsNoOp = true;
@@ -2365,6 +2417,70 @@ export class SessionMaintenance {
 				}
 			}
 		}
+	}
+
+	/** The isolated summarizer reads text, not a provider's replay payload or a frame's pixels. */
+	#fastHandoffHistory(entries: SessionEntry[], messages: AgentMessage[]): AgentMessage[] {
+		const head = messages.find(message => message.role === "compactionSummary");
+		if (!head || (head.providerPayload?.type !== "openaiResponsesHistory" && !mayHoldArchive(head))) return messages;
+
+		// Rebuild only the summary input. Skip opaque boundaries back to the last usable
+		// summary; the branch builder still applies /clear and retains its ordered tail.
+		let firstOpaque = entries.length;
+		let textEntry: CompactionEntry | undefined;
+		let missingSource = false;
+		for (let i = entries.length - 1; i >= 0; i--) {
+			const entry = entries[i];
+			if (entry.type === "reset_boundary") break;
+			if (entry.type !== "compaction") {
+				if (isTranscriptEntry(entry) || entry.type === "branch_summary") missingSource = false;
+				continue;
+			}
+			const archive = snapcompact.getPreservedArchive(entry.preserveData);
+			if (getOpenAiRemoteCompactionPayload(entry) || (archive?.frames.length && !archive.text)) {
+				firstOpaque = i;
+				missingSource = true;
+				continue;
+			}
+			missingSource = false;
+			if (archive?.frames.length) {
+				const view = snapcompact.viewWithoutFrames(entry.summary, archive, { includeThinking: false });
+				textEntry = {
+					...entry,
+					summary: view.summary,
+					preserveData: { ...entry.preserveData, [snapcompact.PRESERVE_KEY]: view.archive },
+				};
+			}
+			break;
+		}
+		if (missingSource) throw new ManualCompactionNoOpError("Fast handoff needs the original local history");
+		if (!textEntry && firstOpaque === entries.length) return messages;
+		const branch = entries.filter((entry, i) => i < firstOpaque || entry.type !== "compaction");
+		if (textEntry) branch[branch.findLastIndex(entry => entry.type === "compaction")] = textEntry;
+		return buildBranchContext(branch, this.#contextBuildOptions).messages;
+	}
+
+	#prepareFastHandoff(messages: AgentMessage[], settings: EngineCompactionSettings): CompactionPreparation {
+		if (
+			!messages.some(
+				message => message.role === "user" || message.role === "assistant" || message.role === "compactionSummary",
+			)
+		) {
+			throw new ManualCompactionNoOpError("Nothing to hand off");
+		}
+		const fileOps = snapcompact.createFileOps();
+		const results = collectToolResultsByCallId(messages);
+		for (const message of messages) extractFileOpsFromMessage(message, fileOps, results);
+		return {
+			messagesToSummarize: messages,
+			firstKeptEntryId: "",
+			recentMessages: [],
+			turnPrefixMessages: [],
+			isSplitTurn: false,
+			tokensBefore: this.#host.getContextUsage()?.tokens ?? 0,
+			fileOps,
+			settings,
+		};
 	}
 
 	/** Close the `manual_compaction_start` a manual pass emitted, with its outcome. */
@@ -3551,11 +3667,17 @@ export class SessionMaintenance {
 		advisorResetReason: string;
 		detachExtensionEmit?: boolean;
 		retainRequest?: boolean;
+		beforeCommit?: (tokensAfter: number) => void;
 	}): Promise<CompactionEntry | undefined> {
 		// Built before the append so `tokensAfter` counts the snapshot appended after the entry: a later
 		// correction of the entry would rewrite the whole session file.
 		const evalStateContext = this.#host.evalStateContextMessage();
 		const projectionArgs = { ...args, followingMessage: evalStateContext };
+		const tokensAfter =
+			isRecord(args.details) && args.details.kind === "experimental-context-rollover"
+				? this.#projectExperimentalContextRolloverTokens(projectionArgs)
+				: this.#projectCompactedContextTokens(projectionArgs);
+		args.beforeCommit?.(tokensAfter);
 		const entryId = this.#host.sessionManager.appendCompaction(
 			args.summary,
 			args.shortSummary,
@@ -3568,10 +3690,7 @@ export class SessionMaintenance {
 				method: args.method,
 				idle: args.idle,
 				providerReplayThroughEntryId: args.providerReplayThroughEntryId,
-				tokensAfter:
-					isRecord(args.details) && args.details.kind === "experimental-context-rollover"
-						? this.#projectExperimentalContextRolloverTokens(projectionArgs)
-						: this.#projectCompactedContextTokens(projectionArgs),
+				tokensAfter,
 			},
 		);
 		if (evalStateContext) this.#host.sessionManager.appendMessage(evalStateContext);
