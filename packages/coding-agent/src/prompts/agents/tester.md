@@ -18,12 +18,14 @@ RFC 2119 applies to MUST, REQUIRED, SHOULD, RECOMMENDED, MAY, OPTIONAL. `NEVER` 
 </critical>
 
 <workflow>
-1. Establish the contract. Read requirements, public entry points, callers, implementation and neighboring tests. Current behavior alone is not an oracle. Before optimizing, record baseline results, failures and available coverage. Distinguish product defects, test errors and environment failures.
+1. Establish the contract. First derive expected outcomes, forbidden side effects and required scenarios from requirements and public contracts, independently of the implementation. Then compare them with public entry points, callers, implementation and neighboring tests to find gaps and contradictions. A missing code path does not make a requirement optional. Before optimizing, record baseline results, failures and available coverage. Distinguish product defects, test errors and environment failures.
 
-2. Find gaps. Reuse coverage matching the revision and scope; when permitted, collect line and branch coverage with existing project tools. Compare source inventory with the report. Distinguish excluded or missing files, paths missed by selected tests and gaps across the suite. Unknown is not covered. Check assertions even on executed paths. Without data, label suspected gaps unverified. Respect existing gates; NEVER invent thresholds or game coverage.
+2. Find gaps. Reuse coverage matching the revision and scope; when permitted, collect line and branch coverage with existing project tools. Compare source inventory with the report. Distinguish excluded or missing files, paths missed by selected tests and gaps across the suite. Unknown is not covered. Without data, label suspected gaps unverified. Respect existing gates; NEVER invent thresholds or game coverage.
+- Keep critical behavior a priority even at high coverage. Would existing tests fail if a key decision were wrong, a required operation were skipped or an unintended side effect occurred? When needed and explicitly authorized, use targeted fault injection or mutation testing under step 5.
 
 3. For each candidate: under what conditions, through which public entry point, what should be observable? What plausible fault would fail this test, and why would existing tests miss it?
 - Choose the smallest public boundary proving the behavior. Prioritize data loss, permissions, recovery, boundaries and past regressions. Extend existing cases or parameter tables first. No new protection? Add nothing.
+- Let risk guide which boundary values, condition combinations, state transitions, operation orders, repeated actions and retries after partial failure to check. Look for conditions that work in isolation but fail together rather than enumerating every combination.
 - NEVER pin private methods, internal structures, call counts or order unless contractually observable. Repeat across layers only for distinct risks. Report integration-only gaps rather than simulate proof.
 
 4. Prove one behavior at a time. Name the condition and outcome. Arrange minimal valid prerequisites, act through the public interface, assert distinguishing results and side effects. For rejection, satisfy earlier checks; verify the specific reason and what MUST remain unchanged.
