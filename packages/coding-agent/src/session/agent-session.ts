@@ -289,7 +289,7 @@ import { getMnemopiSessionState, type MnemopiSessionState, setMnemopiSessionStat
 import { MAGIC_KEYWORDS, type MagicKeywordContext, type MagicKeywordId } from "../modes/magic-keywords";
 import { containsMagicKeyword } from "./magic-keywords";
 import { parseTurnBudget } from "../modes/turn-budget";
-import { computeNonMessageTokens, type SystemPromptSources } from "./context-usage";
+import { type CompactionBoundaries, computeNonMessageTokens, type SystemPromptSources } from "./context-usage";
 import { type PlanApprovalDetails, resolveApprovedPlan } from "../plan-mode/approved-plan";
 import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../plan-mode/plan-files";
 import { loadOverallPlanReference } from "../plan-mode/plan-handoff";
@@ -3340,6 +3340,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return result;
 			},
 			preciseModeEnabled: () => this.#preciseModeState?.enabled === true,
+			canPromptYieldAsk: () =>
+				this.backgroundLifecycle === "interactive" &&
+				this.#evalToolSession?.tuiTranscript === true &&
+				this.#agentKind === "main" &&
+				this.#interactivePrompts &&
+				!this.#collabReplica &&
+				!this.activeVoiceCall &&
+				this.#extensionRunner?.hasUI() === true &&
+				typeof this.#extensionRunner.getUIContext().formDialog === "function" &&
+				this.getEnabledToolNames().includes("ask") &&
+				this.getToolByName("ask") !== undefined,
+			yieldAskUI: () =>
+				this.#interactivePrompts && this.#extensionRunner?.hasUI()
+					? this.#extensionRunner.getUIContext()
+					: undefined,
 			agentKind: () => this.#agentKind,
 			hasQueuedMessages: () => this.agent.hasQueuedMessages() || this.#pendingNextTurnMessages.length > 0,
 			runEphemeralTurn: args => this.runEphemeralTurn(args),
@@ -7524,6 +7539,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await finishRecovery({ continuing: true });
 				return;
 			}
+			if (msg.stopReason === "stop" && emptyOutputRecovery !== "terminal") {
+				const yieldAskOutcome = await this.#recovery.handleYieldToAskStop(msg);
+				if (yieldAskOutcome === "handled") {
+					maintenanceRoute("yield-to-ask-handled");
+					endLoop({ continuing: true });
+					return;
+				}
+				if (yieldAskOutcome === "superseded") {
+					maintenanceRoute("yield-to-ask-superseded");
+					endLoop(
+						this.#admittedSubmissionCount > 0 || this.agent.hasQueuedMessages()
+							? { continuing: true }
+							: undefined,
+					);
+					return;
+				}
+			}
 			const sessionStopWillContinue = await this.#emitSessionStopEvent(activeMessages, msg);
 			await finishRecovery({ continuing: sessionStopWillContinue });
 		}
@@ -7922,6 +7954,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Cancel scheduled continuations; `reason` labels a continuation already running, as `agent.abort(reason)` does. */
 	async #cancelPostPromptTasks(reason?: string): Promise<void> {
+		this.#recovery.cancelPendingYieldAsk();
 		this.#postPromptTasksAbortController.abort(reason);
 		this.#postPromptTasksAbortController = new AbortController();
 		this.#ttsr.resolveResume();
@@ -10836,6 +10869,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.agent.state.isStreaming || this.#promptInFlightCount > 0;
 	}
 
+	/** Whether a turn-end yield-to-ask classification or form dialog is active. */
+	get hasPendingYieldAsk(): boolean {
+		return this.#recovery.hasPendingYieldAsk;
+	}
+
 	/** Transcript epoch: advances on `/clear` and `/new`, never when resuming an existing session. */
 	get transcriptEpoch(): number {
 		return this.#transcriptEpoch;
@@ -11568,6 +11606,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Whether automatic compaction is enabled. */
 	get autoCompactionEnabled(): boolean {
 		return this.#maintenance.autoCompactionEnabled;
+	}
+
+	/** See {@link SessionMaintenance.compactionBoundaries}. */
+	get compactionBoundaries(): CompactionBoundaries | null {
+		return this.#maintenance.compactionBoundaries;
 	}
 
 	/**
@@ -12609,9 +12652,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<boolean> {
 		if (this.#collabReplica) throw new CollabReplicaTurnError();
-		return this.#admitSubmission(() => this.#prompt(text, options), {
-			taskGoalOwn: options?.taskGoalDelivery === true,
-		});
+		return this.#admitSubmission(
+			async () => {
+				const cancelledYieldAsk = this.#recovery.cancelPendingYieldAsk();
+				if (cancelledYieldAsk && !options?.streamingBehavior) {
+					await this.#drainAgentEndMaintenance();
+					while (this.#promptInFlightCount > 0 && !this.agent.state.isStreaming && !this.#isDisposed) {
+						const { promise, resolve } = Promise.withResolvers<void>();
+						this.#inFlightDrainWaiters.add(resolve);
+						await promise;
+					}
+				}
+				return this.#prompt(text, options);
+			},
+			{ taskGoalOwn: options?.taskGoalDelivery === true },
+		);
 	}
 
 	/**
@@ -12631,6 +12686,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @throws {Error} when there is no conversation to resume.
 	 */
 	async resume(options?: { onAdmitted?: () => void }): Promise<void> {
+		this.#recovery.cancelPendingYieldAsk();
 		while (this.#inputBlocked) await this.#inputBlocked;
 		const onAdmitted = options?.onAdmitted;
 		if (!this.isStreaming) return this.#resumeIdle(onAdmitted);
@@ -14448,6 +14504,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		images?: ImageContent[],
 		options?: SteerOptions & Partial<QueueAdmissionOptions>,
 	): Promise<boolean | void> {
+		this.#recovery.cancelPendingYieldAsk();
 		if (text.startsWith("/")) {
 			this.#throwIfExtensionCommand(text);
 		}
@@ -14537,6 +14594,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// from the operator's submission.
 		const submittedAt = Date.now();
 		if (!options?.synthetic) {
+			this.#recovery.cancelPendingYieldAsk();
 			const expanded = this.#expandKeepingAtoms(text, text, options?.richText, expand);
 			const admitted = await this.#queueUserMessage(expanded.text, images, "followUp", {
 				timestamp: submittedAt,

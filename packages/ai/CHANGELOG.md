@@ -27,6 +27,14 @@
 - 启用请求大小限制时，原文超过本地或网关上限后，缩减重发不会再使用本次已被拒绝的压缩编码。
 - 受限请求下，Cursor 的后续上传同样遵守大小上限；OpenAI 续链被网关判定过大时不再先重发完整历史，Codex 超限重连后保持 HTTP 直到正式压缩。
 
+## [19.9.0] - 2026-12-29
+
+### Added
+
+- Added support for serving-priority tiers on Stencil models that offer them.
+- `/usage` now shows the omp pass media budget as a separate 30-day limit. When that budget runs out, image and speech requests switch to another Stencil login if available or report when the budget resets. Chat remains available on the original login.
+- Speech results identify the actual audio container when it differs from the requested one.
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

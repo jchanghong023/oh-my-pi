@@ -5,13 +5,11 @@ import { BUILTIN_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/builtin-name
 
 const docsToolsDir = path.resolve(import.meta.dir, "../../../../docs/tools");
 
-// These SDK-injected tools are not registered in BUILTIN_TOOL_NAMES.
-const customTools = ["generate_image", "tts"];
 const forkToolDocs: Readonly<Record<string, string>> = {
 	openspec: path.resolve(docsToolsDir, "../../fork-docs/OMP新手使用指南.md"),
 };
 
-it.each([...BUILTIN_TOOL_NAMES, ...customTools])("documents tool %s", name => {
+it.each([...BUILTIN_TOOL_NAMES])("documents tool %s", name => {
 	const forkDoc = forkToolDocs[name];
 	const candidates = forkDoc
 		? [forkDoc]

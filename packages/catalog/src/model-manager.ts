@@ -8,6 +8,7 @@ import { applyCatalogMetrics, CatalogMetricsIndex } from "./identity/metrics";
 import {
 	type CacheEntry,
 	forEachInSlices,
+	newestModelCacheNamespace,
 	readCacheForHeaderRestore,
 	REJECTED_MODEL_CACHE_UPDATED_AT,
 	writeModelCacheAsync,
@@ -52,6 +53,14 @@ export interface ModelsDevFallback<TApi extends Api = Api, TPayload = unknown> {
 	additiveOnly?: boolean;
 }
 
+/** Where to look for another credential's list when a manager's own cache namespace is empty. */
+export interface ModelCacheFallback {
+	/** Prefix shared by the provider's namespaces, whichever credential they belong to. */
+	prefix: string;
+	/** The provider's endpoint. A list with a row for any other origin is never served. */
+	baseUrl: string;
+}
+
 /**
  * Configuration for provider model resolution.
  */
@@ -69,6 +78,11 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	cacheDbPath?: string;
 	/** Optional provider id override for cache namespacing. Defaults to providerId. */
 	cacheProviderId?: string;
+	/**
+	 * Serve the last list discovered with any credential, as stale, when
+	 * `cacheProviderId` has none: it is closer to the truth than the bundled list.
+	 */
+	cacheFallback?: ModelCacheFallback;
 	/** Maximum cache age in milliseconds before considered stale. Default: 2h (`DEFAULT_CACHE_TTL_MS`). */
 	cacheTtlMs?: number;
 	/** When true, a successful dynamic fetch is the complete provider catalog and prunes static-only models. */
@@ -267,7 +281,8 @@ function restoreCachedModelHeaders<TApi extends Api>(
  * static -> cached fallback -> stencil.so -> dynamic.
  *
  * Later sources override earlier ones by model id. Cached rows participate only
- * when at least one configured remote source did not refresh successfully.
+ * when at least one configured remote source did not refresh successfully; with
+ * `cacheFallback`, another credential's rows stand in for a missing cache.
  * After a network fetch, models are built, merged and persisted in
  * time-budgeted slices across event-loop turns; the returned promise settles
  * once the cache row is stored. An offline batch can supply shared snapshots from
@@ -289,13 +304,14 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const dbPath = options.cacheDbPath;
 	const restorableHeaderFallback = options.restorableHeaderFallback;
 	const staticOverride = options.staticModels ? materializeStaticModels<TApi>(options.staticModels) : undefined;
-	const cache = readCacheForHeaderRestore<TApi>(
-		cacheProviderId,
-		ttlMs,
-		now,
-		dbPath,
-		strategy === "offline" ? offlineSnapshots : undefined,
-	);
+	const cache =
+		readCacheForHeaderRestore<TApi>(
+			cacheProviderId,
+			ttlMs,
+			now,
+			dbPath,
+			strategy === "offline" ? offlineSnapshots : undefined,
+		) ?? readFallbackCache<TApi>(options.cacheFallback, ttlMs, now, dbPath);
 	// A matching cache needs bundled rows only to restore omitted headers. Use
 	// the generator's digest for the comparison; decode on the merge path instead.
 	const bundledHash =
@@ -607,6 +623,23 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		...(dynamicFetch?.error !== undefined ? { fetchError: dynamicFetch.error } : {}),
 		...(dynamicFetch?.authRejected ? { fetchAuthRejected: true } : {}),
 	};
+}
+
+/** The last list another credential discovered on the same origin, marked stale so an online pass refetches. */
+function readFallbackCache<TApi extends Api>(
+	fallback: ModelCacheFallback | undefined,
+	ttlMs: number,
+	now: () => number,
+	dbPath: string | undefined,
+): CacheEntry<TApi> | null {
+	const origin = fallback && URL.parse(fallback.baseUrl)?.origin;
+	if (!origin) return null;
+	const namespace = newestModelCacheNamespace(fallback.prefix, dbPath);
+	if (namespace === undefined) return null;
+	const entry = readCacheForHeaderRestore<TApi>(namespace, ttlMs, now, dbPath);
+	// Rows carry their endpoint: another deployment's would receive this credential.
+	if (!entry?.models.length || entry.models.some(model => URL.parse(model.baseUrl)?.origin !== origin)) return null;
+	return { ...entry, fresh: false, authoritative: false };
 }
 
 /** Materialized discovery rows plus kind provenance captured before policy can supply a KDL kind. */

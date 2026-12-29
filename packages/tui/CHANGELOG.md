@@ -6,6 +6,12 @@
 
 - Company intranet mode defaults to compatible Unicode symbols on older terminals, while honoring explicit symbol-set selections and theme overrides.
 
+## [19.9.0] - 2026-12-29
+
+### Fixed
+
+- Fixed an issue where opening a subagent transcript from a long Tern session hid the first messages and prevented scrolling back to them.
+
 ## [19.8.15] - 2026-12-27
 
 ### Fixed

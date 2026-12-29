@@ -13,6 +13,12 @@
 - Ascend 内置登录只用于官方服务地址，切换到其他地址时保留显式配置的认证方式。
 - OpenCode Go 已转收费的模型不再沿用旧的免费标识；同名自定义 Ascend 服务保留显式配置的识图能力。
 
+## [19.9.0] - 2026-12-29
+
+### Added
+
+- The omp pass now lists fal’s image, speech, and video models under the `stencil/fal/` prefix.
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

@@ -202,6 +202,8 @@ export interface AgentLifecycleApi {
 	ensureLive(id: string): Promise<AgentSessionHandle>;
 	/** Dispose if live and drop timers; `tombstone` keeps a terminal `aborted` row. */
 	release(id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions): Promise<boolean>;
+	/** Release the adopted agents under `rootId`, for a helper session that ends before its host. */
+	releaseDescendants(rootId: string): Promise<void>;
 	/** Tear down every adopted agent. */
 	dispose(deadlineAt?: number): Promise<void>;
 }
@@ -882,7 +884,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			}
 			const key = parent.session?.instanceKey;
 			const rootId = ref.history?.rootSessionId;
-			if (key !== undefined && rootId !== undefined && this.#roots.get(key)?.() === rootId) {
+			const currentId = key === undefined ? undefined : this.#roots.get(key);
+			if (key !== undefined && currentId && (rootId === undefined || currentId() === rootId)) {
 				this.#workerOwners.set(ref, key);
 				return;
 			}
@@ -904,6 +907,14 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			owner = key;
 		}
 		if (owner !== undefined) this.#workerOwners.set(ref, owner);
+	}
+
+	async releaseDescendants(rootId: string): Promise<void> {
+		await this.#releaseForShutdown(Date.now() + AGENT_RELEASE_GRACE_MS, ref => {
+			let parent = ref.parentId;
+			while (parent !== undefined && parent !== rootId) parent = this.#registry.get(parent)?.parentId;
+			return parent === rootId;
+		});
 	}
 
 	async releaseRootRuntime(instanceKey: string): Promise<void> {
