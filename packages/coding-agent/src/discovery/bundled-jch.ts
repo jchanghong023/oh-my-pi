@@ -22,6 +22,7 @@ import codebaseDesignDesignItTwice from "../spec-driven/vendor/resources/jch/ski
 import codebaseDesignDeepening from "../spec-driven/vendor/resources/jch/skills/jch-codebase-design/DEEPENING.md" with { type: "text" };
 import codebaseDesignLicense from "../spec-driven/vendor/resources/jch/skills/jch-codebase-design/LICENSE" with { type: "text" };
 import codebaseDesignSkill from "../spec-driven/vendor/resources/jch/skills/jch-codebase-design/SKILL.md" with { type: "text" };
+import fushuSkill from "../spec-driven/vendor/resources/jch/skills/jch-fushu/SKILL.md" with { type: "text" };
 import grillMeSkill from "../spec-driven/vendor/resources/jch/skills/jch-grill-me/SKILL.md" with { type: "text" };
 import runCshSerialSkill from "../spec-driven/vendor/resources/jch/skills/jch-run-csh-serial/SKILL.md" with { type: "text" };
 import { writeFileAtomically } from "../utils/atomic-file";
@@ -31,10 +32,11 @@ export const BUNDLED_JCH_SKILL_PROVIDER = "bundled-jch";
 
 const DISPLAY_NAME = "JCH Skills";
 const DESCRIPTION =
-	"Bundled JCH interviews, review decisions, module design, serial C Shell execution, and web API analysis";
+	"Bundled JCH requirement restatement, interviews, review decisions, module design, serial C Shell execution, and web API analysis";
 const PRIORITY = 1;
 
 const SKILLS = Object.entries({
+	"jch-fushu": { "SKILL.md": fushuSkill },
 	"jch-grill-me": { "SKILL.md": grillMeSkill },
 	"jch-codebase-design": {
 		"SKILL.md": codebaseDesignSkill,

@@ -38,6 +38,22 @@ async function reviewSession(t: Context) {
 
 export default [
 	test(
+		"jch-fushu 复述现状并合并更正，确认后不实施",
+		async (t: Context) => {
+			const turn = await reviewSession(t);
+			const first = await turn("/skill:jch-fushu 把 editor.ts 的空标题默认值改成草稿。复述时说清从什么改成什么。");
+			t.check(first.includes("未命名") && first.includes("草稿") && !/[?？]/.test(first), "复述原值和目标", first);
+			const revised = await turn("不对，改成新文档。");
+			t.check(
+				revised.includes("标题") && revised.includes("新文档") && !/草稿|[?？]/.test(revised),
+				"更正替换旧目标",
+				revised,
+			);
+			t.equal(await turn("这就是我的意思。"), "需求已对齐。");
+		},
+		{ kind: "model" },
+	),
+	test(
 		"jch-review-decide 没有意见时只请求补充，全部误报时直接结束",
 		async (t: Context) => {
 			const turn = await reviewSession(t);
