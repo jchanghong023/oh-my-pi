@@ -42,6 +42,10 @@ const EXCLUDED_PATTERNS: ReadonlyArray<{ pattern: RegExp; reason: string }> = [
 	{ pattern: /\.(pdf|zip|tar|gz|rar|7z)$/i, reason: "binary" },
 ];
 
+export function reviewExclusionReason(path: string): string | undefined {
+	return EXCLUDED_PATTERNS.find(entry => entry.pattern.test(path))?.reason;
+}
+
 const HUNK_HEADER_PATTERN = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(?:.*)$/;
 
 interface ParsedRows {
@@ -118,7 +122,7 @@ export function parseReviewDiffSnapshot(rawDiff: string): ReviewDiffSnapshot {
 		if (path === undefined) continue;
 		const lines = rawFileDiff.split(/\r?\n/);
 		const parsed = parseRows(lines);
-		const exclusionReason = EXCLUDED_PATTERNS.find(entry => entry.pattern.test(path))?.reason;
+		const exclusionReason = reviewExclusionReason(path);
 		if (exclusionReason !== undefined) {
 			excluded.push({
 				path,

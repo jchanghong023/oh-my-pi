@@ -1,5 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as nodePath from "node:path";
+import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth/sqlite-credential-store";
+import { Database } from "bun:sqlite";
 import { type Context, test } from "../helpers/suite";
 
 const support = String.raw`
@@ -602,6 +604,95 @@ export default [
 			"诊断额外保留清理异常",
 			evidence,
 		);
+	}),
+	test("模型用例每次只复制默认环境启用的 Go 登录，临时副本随用例清理", async (t: Context) => {
+		const root = await fixture(t);
+		await spec(root, "login");
+		await spec(root, "bundled-workflows");
+		const packages = nodePath.join(root, "packages");
+		await fs.symlink(nodePath.join(t.root, "packages"), packages, "junction");
+		t.defer(() => fs.unlink(packages));
+		const source = nodePath.join(root, "config", "agent", "agent.db");
+		await fs.mkdir(nodePath.dirname(source));
+		using db = new Database(source);
+		new SqliteAuthCredentialStore(db, { borrowConnection: true }).close();
+		db.run(`INSERT INTO auth_credentials (provider, credential_type, data, disabled_cause) VALUES
+			('opencode-go','api_key','first',NULL), ('opencode-go','api_key','disabled','revoked'),
+			('other','api_key','unrelated',NULL)`);
+		for (const profile of ["debug1", "debug2"]) await put(root, `config/profiles/${profile}/agent/agent.db`, "keep");
+		await suite(
+			root,
+			"login/cases",
+			String.raw`
+import { Database } from "bun:sqlite";
+export default [
+	...["model", "team"].map(kind => test(kind, async t => {
+		const file = join(t.env.OMP_CONFIG_ROOT, "profiles", t.profile, "agent", "agent.db");
+		t.equal(t.env.OMP_CONFIG_ROOT, join(t.dir, "config"));
+		using copy = new Database(file, { readonly: true });
+		t.equal(copy.query("SELECT provider, data FROM auth_credentials").all(),
+			[{ provider: "opencode-go", data: read("current") }]);
+		note(kind, file);
+	}, { kind })),
+	test("ordinary", async t => {
+		t.equal(existsSync(join(t.env.OMP_CONFIG_ROOT, "profiles", t.profile, "agent", "agent.db")), false);
+	}),
+];`,
+		);
+		await suite(
+			root,
+			"bundled-workflows/isolated",
+			String.raw`
+import { dirname } from "node:path";
+import { readdirSync } from "node:fs";
+export default [test("技能项目不会向上继承日常用户配置", async t => {
+	t.equal(dirname(t.cwd), t.env.USERPROFILE);
+	t.equal(readdirSync(t.cwd), []);
+}, { kind: "model" })];`,
+		);
+		for (const value of ["first", "second"]) {
+			db.run("UPDATE auth_credentials SET data = ? WHERE provider = 'opencode-go' AND disabled_cause IS NULL", [
+				value,
+			]);
+			await put(root, "fixture/current", JSON.stringify(value));
+			const result = await start(t, []).result;
+			t.check(result.code === 0, "主模型和团队读取当前登录，普通用例没有登录", result);
+			summary(t, result.stdout, "login", 3, 0, 0, 0);
+			summary(t, result.stdout, "bundled-workflows", 1, 0, 0, 0);
+			for (const kind of ["model", "team"])
+				t.equal(await Bun.file(await marker<string>(root, kind)).exists(), false);
+		}
+		db.run("UPDATE auth_credentials SET disabled_cause = 'revoked' WHERE provider = 'opencode-go'");
+		const blocked = await start(t, ["login", "-t", "^model$"]).result;
+		status(t, blocked.stdout, "BLOCKED", "login", "model");
+		t.equal(db.query("SELECT data FROM auth_credentials ORDER BY id").values(), [
+			["second"],
+			["disabled"],
+			["unrelated"],
+		]);
+		for (const profile of ["debug1", "debug2"])
+			t.equal(await Bun.file(nodePath.join(root, `config/profiles/${profile}/agent/agent.db`)).text(), "keep");
+	}),
+	test("默认登录库路径不可访问时阻断模型用例，普通用例仍能执行", async (t: Context) => {
+		const root = await fixture(t);
+		await spec(root, "unreadable");
+		// A file in place of the parent directory denies traversal without changing Windows ACLs.
+		await put(root, "config/agent", "not a directory");
+		await suite(
+			root,
+			"unreadable/cases",
+			`export default [
+				test("不可访问的登录库", pass("model"), { kind: "model" }),
+				test("不依赖登录", pass("ordinary")),
+			];`,
+		);
+		const result = await start(t, []).result;
+		t.check(result.code !== 0, "登录库异常不报告全绿", result);
+		status(t, result.stdout, "BLOCKED", "unreadable", "不可访问的登录库");
+		status(t, result.stdout, "PASS", "unreadable", "不依赖登录");
+		t.equal(await marked(root, "model.invoked"), false);
+		const [diagnostic] = await diagnostics(root);
+		t.check(/登录库/.test(String(diagnostic.data.actual)), "说明无法读取登录库", diagnostic.data.actual);
 	}),
 	test("一次执行、分规格汇总、三档期限与脱敏失败资料", async (t: Context) => {
 		const root = await fixture(t);

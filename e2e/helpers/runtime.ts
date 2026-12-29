@@ -2,7 +2,6 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { getBaseConfigRoot } from "@oh-my-pi/pi-utils/dirs";
 import { createDiagnosticRedactor } from "@oh-my-pi/pi-utils/logger/redact";
 import { exec, type ExecResult } from "@oh-my-pi/pi-utils/ptree";
 import { removeWithRetries, TempDir } from "@oh-my-pi/pi-utils/temp";
@@ -45,8 +44,7 @@ class Mismatch extends Error {
 	}
 }
 
-// Only real conversations inherit the user's config root.
-async function environment(dir: string, profile: string, real: boolean) {
+async function environment(dir: string, profile: string) {
 	// Defined but not "1": disable daily usage delivery without selecting intranet mode.
 	const env: Record<string, string> = {
 		OMP_PROFILE: profile,
@@ -79,20 +77,12 @@ async function environment(dir: string, profile: string, real: boolean) {
 		if (value) env[key] = value;
 	}
 	env.PATH = path.dirname(process.execPath) + path.delimiter + env.PATH;
-	if (real) {
-		for (const key of ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"]) {
-			const value = process.env[key];
-			if (value) env[key] = value;
-		}
-		env.OMP_CONFIG_ROOT = getBaseConfigRoot();
-	} else {
-		env.USERPROFILE = env.HOME = path.join(dir, "home");
-		env.APPDATA = path.join(env.HOME, "AppData", "Roaming");
-		env.LOCALAPPDATA = path.join(env.HOME, "AppData", "Local");
-		env.OMP_CONFIG_ROOT = path.join(dir, "config");
-		for (const folder of [env.APPDATA, env.LOCALAPPDATA, env.OMP_CONFIG_ROOT])
-			await fs.mkdir(folder, { recursive: true });
-	}
+	env.USERPROFILE = env.HOME = path.join(dir, "home");
+	env.APPDATA = path.join(env.HOME, "AppData", "Roaming");
+	env.LOCALAPPDATA = path.join(env.HOME, "AppData", "Local");
+	env.OMP_CONFIG_ROOT = path.join(dir, "config");
+	for (const folder of [env.APPDATA, env.LOCALAPPDATA, env.OMP_CONFIG_ROOT])
+		await fs.mkdir(folder, { recursive: true });
 	return env;
 }
 
@@ -157,7 +147,9 @@ export async function execute(root: string, item: Selected, profile: string, can
 	try {
 		project = await TempDir.create("omp-e2e-");
 		const dir = project.path();
-		let cwd = project.join("project");
+		const env = await environment(dir, profile);
+		// Project discovery stops at HOME. Keep trusted skill projects below that boundary.
+		let cwd = path.join(real && spec === "bundled-workflows" ? env.HOME : dir, "project");
 		if (item.trackFileChanges) {
 			const parent = path.join(root, ".tmp", "e2e");
 			await fs.mkdir(parent, { recursive: true });
@@ -167,7 +159,6 @@ export async function execute(root: string, item: Selected, profile: string, can
 		} else {
 			await fs.mkdir(cwd);
 		}
-		const env = await environment(dir, profile, real);
 		const daemonDir = env.OMP_DAEMON_DEFAULT_DIR;
 		const preload = project.join("record-cli.ts");
 		if (real) {
@@ -271,12 +262,13 @@ export async function execute(root: string, item: Selected, profile: string, can
 				}
 			},
 		};
-		const aborted = Promise.withResolvers<never>();
+		// Setup owns writes to the temp tree. Let them settle before teardown, even on cancellation.
 		signal.throwIfAborted();
+		if (real) modelArgs = await prepareModel(t, spec);
+		signal.throwIfAborted();
+		const aborted = Promise.withResolvers<never>();
 		signal.addEventListener("abort", () => aborted.reject(signal.reason), { once: true });
 		const run = async () => {
-			if (real) modelArgs = await prepareModel(t, spec === "bundled-workflows");
-			signal.throwIfAborted();
 			await item.body(t);
 			if (!checks) throw new Mismatch("至少一次可观察结果断言", "空测试：没有执行断言");
 		};

@@ -19,7 +19,8 @@ import { resolveToCwd } from "../../../../tools/path-utils";
 import { listDirectChildRepos } from "../../../../utils/active-repo-context";
 import { github } from "../../../../utils/github";
 import { gitlab } from "../../../../utils/gitlab";
-import { buildReviewPrompt } from "./prompt";
+import { buildReviewPrompt, buildWorkspaceReviewPrompt } from "./prompt";
+import type { WorkspaceReviewKind } from "./workspace";
 import {
 	createResolvedReviewTarget,
 	getReviewTargetIssue,
@@ -55,7 +56,7 @@ export type ReviewTargetChoice =
 	| { label: string; kind: "pr"; ref: ReviewPrRef }
 	| { label: string; kind: LocalReviewKind };
 
-export type ReviewChoice = ReviewTargetChoice | { label: string; kind: "custom" };
+export type ReviewChoice = ReviewTargetChoice | { label: string; kind: "custom" | WorkspaceReviewKind };
 
 const REVIEW_CONTEXT_PR_LIMIT = 3;
 const PICK_PR_CHOICE_LABEL = "4. Review a specific PR/MR";
@@ -574,7 +575,7 @@ export async function selectReviewChoice(
 export async function selectReviewChoice(
 	ctx: HookCommandContext,
 	cwd: string,
-	options: { includeCustom: boolean } = { includeCustom: false },
+	options?: { includeCustom: boolean },
 ): Promise<ReviewSelection | undefined> {
 	const choices: ReviewMenuChoice[] = [
 		...findRecentPrRefs(ctx, REVIEW_CONTEXT_PR_LIMIT).map(ref => ({
@@ -585,7 +586,14 @@ export async function selectReviewChoice(
 		...LOCAL_REVIEW_CHOICES.map(choice => ({ label: choice.label, kind: choice.kind })),
 		{ label: PICK_PR_CHOICE_LABEL, kind: "pick-pr" },
 	];
-	if (options.includeCustom) choices.push({ label: "5. Custom review instructions", kind: "custom" });
+	// Only /review supplies options; /annotate requires a patch it can display.
+	if (options) {
+		if (options.includeCustom) choices.push({ label: "5. Custom review instructions", kind: "custom" });
+		choices.push(
+			{ label: "6. Review entire repository", kind: "entire-repository" },
+			{ label: "7. Review fork net changes", kind: "fork-net" },
+		);
+	}
 	const selected = await ctx.ui.select(
 		"Review Mode",
 		choices.map(choice => choice.label),
@@ -689,6 +697,14 @@ export class ReviewCommand implements CustomCommand {
 				);
 			}
 			return buildCustomReviewPrompt(instructions, repository);
+		}
+		if (choice.kind === "entire-repository" || choice.kind === "fork-net") {
+			try {
+				return await buildWorkspaceReviewPrompt(ctx.sessionManager, cwd, choice.kind, extraInstructions);
+			} catch (error) {
+				ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+				return undefined;
+			}
 		}
 		const target = await resolveLocalReviewTarget(choice.kind, cwd, ctx.ui);
 		return target ? reviewTargetPrompt(ctx, { ...target, repository }, extraInstructions) : undefined;

@@ -1,7 +1,8 @@
 import * as fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import * as path from "node:path";
-import { YAML } from "bun";
+import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth/sqlite-credential-store";
+import { getBaseConfigRoot } from "@oh-my-pi/pi-utils/dirs";
 import { Database } from "bun:sqlite";
 import type { Context } from "./suite";
 
@@ -43,70 +44,36 @@ async function exists(file: string): Promise<boolean> {
 	}
 }
 
-async function checkLocalProfile(t: Context, profileRoot: string, agentDir: string, home: string) {
-	// Bare OMP startup reads dotenv before the settings overlay. Refuse it rather than
-	// evaluating credential commands, proxy/endpoint overrides, or extra Bun options.
-	const dotenvDirs = [home, profileRoot, agentDir, t.cwd];
-	for (const file of new Set(dotenvDirs.map(dir => path.join(dir, ".env")))) {
-		try {
-			const stat = await fs.lstat(file);
-			if (!stat.isFile() || stat.size !== 0) t.block(`无法在模型启动前隔离 dotenv：${file}`);
-		} catch (error) {
-			if (!absent(error)) throw error;
-		}
-	}
-	for (const name of [".env.local", ".env.development", ".env.development.local", "bunfig.toml"]) {
-		if (await exists(path.join(t.cwd, name))) t.block(`测试项目含有启动覆盖：${name}`);
-	}
-	if (await exists(path.join(home, ".bunfig.toml"))) t.block("本机 Bun 全局配置可能为本例注入 preload");
-	for (const name of ["models.yml", "models.yaml", "models.json", "settings.json"]) {
-		if (await exists(path.join(agentDir, name))) {
-			t.block(`长期 Profile 含有无法由启动参数隔离的模型覆盖或旧配置：${name}`);
-		}
-	}
-	// Native user agents can override the bundled agents even with --no-extensions.
-	const agents = await fs.readdir(path.join(agentDir, "agents")).catch(error => {
-		if (absent(error)) return [];
-		throw error;
-	});
-	if (agents.length) t.block("长期 Profile 含有自定义代理，无法仅使用本例限定的派工路由");
-
-	for (const name of ["config.yml", "config.yaml"]) {
-		let parsed: unknown;
-		try {
-			parsed = YAML.parse(await fs.readFile(path.join(agentDir, name), "utf8"));
-		} catch (error) {
-			if (absent(error)) continue;
-			t.block(`无法安全审核长期 Profile 的 ${name}`);
-		}
-		if (parsed != null && (typeof parsed !== "object" || Array.isArray(parsed))) {
-			t.block(`长期 Profile 的 ${name} 不是配置映射`);
-		}
-		const config = record(parsed);
-		// Broker discovery deliberately uses persisted config, not the --config overlay.
-		if (config["auth.broker.url"] || record(config.auth)["broker.url"] || record(record(config.auth).broker).url) {
-			t.block("长期 Profile 配置了认证代理；真实模型验收不连接或向其报告用量");
-		}
-		return config;
-	}
-	// Without YAML, OMP may migrate old settings out of the named profile DB
-	// before applying the overlay. Only inspect whether that settings table has
-	// rows; never read credential rows.
-	let hasLegacySettings: boolean;
+/** Read only active Go logins, retaining any OS-vault sealing. Never open the daily DB for migration. */
+async function copyModelLogin(t: Context, agentDir: string) {
+	const source = path.join(getBaseConfigRoot(), "agent", "agent.db");
+	type Login = { credential_type: string; data: string; salt: string | null; identity_key: string | null };
+	let logins: Login[];
 	try {
-		using db = new Database(path.join(agentDir, "agent.db"), { readonly: true });
-		hasLegacySettings =
-			db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='settings'").get() != null &&
-			db.query("SELECT 1 FROM settings LIMIT 1").get() != null;
+		using db = new Database(source, { readonly: true });
+		logins = db
+			.query<Login, [string]>(
+				`SELECT credential_type, data, salt, identity_key FROM auth_credentials
+				 WHERE provider = ? AND disabled_cause IS NULL ORDER BY id`,
+			)
+			.all(provider);
 	} catch {
-		t.block("无法以只读方式判断长期 Profile 是否含有旧设置");
+		t.block("无法读取默认环境的 OpenCode Go 登录库，请检查登录和文件权限");
 	}
-	if (hasLegacySettings) t.block("长期 Profile 含有待迁移的旧设置；验收不触发迁移");
-	return {};
+	if (!logins.length) t.block("默认环境没有启用的 OpenCode Go 登录");
+	await fs.mkdir(agentDir, { recursive: true, mode: 0o700 });
+	t.signal.throwIfAborted();
+	using db = new Database(path.join(agentDir, "agent.db"), { create: true });
+	// Initialize the product schema on the disposable database only.
+	new SqliteAuthCredentialStore(db, { borrowConnection: true }).close();
+	const insert = db.prepare(
+		"INSERT INTO auth_credentials (provider, credential_type, data, salt, identity_key) VALUES (?, ?, ?, ?, ?)",
+	);
+	for (const login of logins) insert.run(provider, login.credential_type, login.data, login.salt, login.identity_key);
 }
 
-/** Constrain the real CLI without editing the long-lived Profile or its login. */
-export async function prepareModel(t: Context, bundledSkills = false): Promise<string[]> {
+export async function prepareModel(t: Context, spec: string): Promise<string[]> {
+	const bundledSkills = spec === "bundled-workflows";
 	t.step("检查真实模型与统计隔离");
 	const base = t.env.OMP_CONFIG_ROOT;
 	const home = t.env.USERPROFILE || t.env.HOME;
@@ -114,13 +81,13 @@ export async function prepareModel(t: Context, bundledSkills = false): Promise<s
 		process.platform !== "win32" ||
 		!base ||
 		!home ||
-		!path.isAbsolute(base) ||
-		!path.isAbsolute(home) ||
+		base !== path.join(t.dir, "config") ||
+		home !== path.join(t.dir, "home") ||
 		!["debug1", "debug2"].includes(t.profile) ||
 		t.env.OMP_PROFILE !== t.profile ||
 		t.env.OMP_OFFLINE !== "0"
 	) {
-		t.block("真实模型启动需要 Windows、长期 debug Profile、本机配置根和 OMP_OFFLINE=0");
+		t.block("真实模型启动需要 Windows、debug Profile、独立临时配置和 OMP_OFFLINE=0");
 	}
 	if (
 		Object.keys(t.env).some(key =>
@@ -131,26 +98,18 @@ export async function prepareModel(t: Context, bundledSkills = false): Promise<s
 	) {
 		t.block("真实模型环境含有认证代理、网络代理或启动配置覆盖");
 	}
-	const profileRoot = path.join(base, "profiles", t.profile);
-	const agentDir = path.join(profileRoot, "agent");
-	if (!(await exists(path.join(agentDir, "agent.db")))) {
-		t.block(`未找到 ${t.profile} 的登录库；请在该 Profile 中登录 OpenCode Go`);
+	for (const name of [".env", ".env.local", ".env.development", ".env.development.local", "bunfig.toml"]) {
+		if (await exists(path.join(t.cwd, name))) t.block(`测试项目含有启动覆盖：${name}`);
 	}
-	const config = await checkLocalProfile(t, profileRoot, agentDir, home);
 	if (bundledSkills) {
-		// Bundled OpenSpec skills are tagged project-level. Do not lift the project
-		// trust guard if OMP could discover settings from this directory or an ancestor.
+		// Only trust an empty direct child of the isolated HOME: no project ancestors to inherit.
 		const project = await fs.realpath(t.cwd);
-		if (path.dirname(project) !== (await fs.realpath(t.dir)) || (await fs.readdir(project)).length !== 0) {
-			t.block("内置 OpenSpec 技能只能在本例新建的空项目中启用");
-		}
-		// Like OMP project discovery, exclude the user's own .omp from project ancestors.
-		const homeDir = await fs.realpath(home);
-		for (let dir = project; path.relative(homeDir, dir) !== ""; dir = path.dirname(dir)) {
-			if (await exists(path.join(dir, ".omp"))) t.block(`内置技能项目可能继承配置：${dir}`);
-			if (path.dirname(dir) === dir) break;
+		if (path.dirname(project) !== (await fs.realpath(home)) || (await fs.readdir(project)).length !== 0) {
+			t.block("内置 OpenSpec 技能只能在本例临时用户目录下新建的空项目中启用");
 		}
 	}
+	t.signal.throwIfAborted();
+	await copyModelLogin(t, path.join(base, "profiles", t.profile, "agent"));
 
 	// Resolve constants from the checkout under test, not the runner's host workspace.
 	const requireProduct = createRequire(path.join(t.root, "package.json"));
@@ -174,44 +133,14 @@ export async function prepareModel(t: Context, bundledSkills = false): Promise<s
 			"skillshare",
 		);
 	}
-	const modelRoles = Object.fromEntries(
-		[...MODEL_ROLE_IDS, ...Object.keys(record(config.modelRoles))].map((role: string) => [role, freeModel]),
-	);
-	const settingKeys = (group: string, name: string) =>
-		new Set([
-			...Object.keys(record(config[`${group}.${name}`])),
-			...Object.keys(record(record(config[group])[name])),
-		]);
-	const mapAgents = (name: string, value: string) =>
-		Object.fromEntries([...settingKeys("task", name)].map(agent => [agent, value]));
-	const fallbackChains = Object.fromEntries(
-		[...Object.keys(modelRoles), ...settingKeys("retry", "fallbackChains")].map(role => [role, []]),
-	);
-	const agentModelOverrides = mapAgents("agentModelOverrides", freeModel);
-	const agentMcp = mapAgents("agentMcp", "none");
-	for (const agent of ["task", "tester", "reviewer", "scout"]) {
-		agentModelOverrides[agent] = freeModel;
-		agentMcp[agent] = "none";
-	}
+	const modelRoles = Object.fromEntries(MODEL_ROLE_IDS.map(role => [role, freeModel]));
+	const fallbackChains = Object.fromEntries(MODEL_ROLE_IDS.map(role => [role, []]));
+	const agents = ["task", "tester", "reviewer", "scout"];
 	const preset = `e2e-${crypto.randomUUID()}`;
 	const overlayPath = path.join(t.dir, "model-policy.yml");
 	const sessions = modelSessionDirectory(t);
 	await fs.mkdir(sessions, { recursive: true });
-	// --session-dir leaves GC markers in the named profile, not in the session tree.
-	// Remove only regular markers whose exact destination belongs to this case.
-	t.defer(async () => {
-		const registry = path.join(agentDir, "custom-session-files");
-		const markers = await fs.readdir(registry, { withFileTypes: true }).catch(error => {
-			if (absent(error)) return [];
-			throw error;
-		});
-		for (const marker of markers) {
-			if (!marker.isFile() || !/^[a-f0-9]{7}$/.test(marker.name)) continue;
-			const file = path.join(registry, marker.name);
-			const target = await Bun.file(file).text();
-			if (path.resolve(target).startsWith(sessions + path.sep)) await fs.unlink(file);
-		}
-	});
+	t.signal.throwIfAborted();
 	await Bun.write(
 		overlayPath,
 		JSON.stringify({
@@ -229,13 +158,10 @@ export async function prepareModel(t: Context, bundledSkills = false): Promise<s
 			"task.perCallModel": "off",
 			"task.isolation.enabled": false,
 			"task.crossInstance": false,
-			"task.agentModelOverrides": agentModelOverrides,
-			"task.agentAdvisor": mapAgents("agentAdvisor", "off"),
-			"task.agentPrewalk": mapAgents("agentPrewalk", "off"),
-			"task.agentPrewalkAuto": mapAgents("agentPrewalkAuto", "off"),
+			"task.agentModelOverrides": Object.fromEntries(agents.map(agent => [agent, freeModel])),
 			"task.prewalk": false,
 			"task.disabledAgents": [],
-			"task.agentMcp": agentMcp,
+			"task.agentMcp": Object.fromEntries(agents.map(agent => [agent, "none"])),
 			"mcp.enableProjectConfig": false,
 			"autolearn.enabled": false,
 			"memory.backend": "off",
@@ -270,7 +196,8 @@ export async function prepareModel(t: Context, bundledSkills = false): Promise<s
 		"--models",
 		freeModel,
 		...(bundledSkills ? [] : ["--untrusted-project", "--no-skills"]),
-		"--no-extensions",
+		// --no-extensions also suppresses bundled /review. Its project stays untrusted.
+		...(spec === "personal-commands" ? [] : ["--no-extensions"]),
 		"--no-context-files",
 		"--no-rules",
 		"--no-judge",

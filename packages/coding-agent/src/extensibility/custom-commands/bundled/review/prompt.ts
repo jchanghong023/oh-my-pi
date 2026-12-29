@@ -1,4 +1,7 @@
-import { prompt } from "@oh-my-pi/pi-utils";
+import { prompt, spillUrl } from "@oh-my-pi/pi-utils";
+import type { ReadonlySessionManager } from "../../../../session/session-manager";
+import workspaceReviewTemplate from "../../../../prompts/review-workspace.md" with { type: "text" };
+import { readWorkspaceReview, type WorkspaceReviewKind } from "./workspace";
 import annotationsTemplate from "./prompts/annotations.md" with { type: "text" };
 import reviewRequestTemplate from "../../../../prompts/review-request.md" with { type: "text" };
 import type { CodeReviewAnnotation } from "../annotate/annotation-types";
@@ -105,6 +108,38 @@ export function buildCodeReviewFeedback(
 
 function exceedsInlineDiffLimit(target: ResolvedReviewTarget): boolean {
 	return target.rawDiff.length > LARGE_DIFF_CHARACTER_LIMIT || target.snapshot.files.length > LARGE_DIFF_FILE_LIMIT;
+}
+
+// Keep large inventories outside the conversation. Line numbers are stable batch IDs
+// shared by the main agent and reviewers, including after context compaction.
+const REVIEW_BATCH_FILES = 32;
+
+export async function buildWorkspaceReviewPrompt(
+	session: ReadonlySessionManager,
+	cwd: string,
+	kind: WorkspaceReviewKind,
+	additionalInstructions?: string,
+): Promise<string> {
+	const { root, baseline, files } = await readWorkspaceReview(cwd, kind);
+	files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+	const manifest = files
+		.map(({ status, path, oldPath }) => JSON.stringify(oldPath ? [status, path, oldPath] : [status, path]))
+		.join("\n");
+	let manifestUrl: string | undefined;
+	if (files.length > REVIEW_BATCH_FILES || manifest.length > LARGE_DIFF_CHARACTER_LIMIT) {
+		const id = await session.saveArtifact(manifest);
+		if (!id) throw new Error("Could not save the review file list");
+		manifestUrl = spillUrl(id);
+	}
+	return prompt.render(workspaceReviewTemplate, {
+		repository: root,
+		baseline,
+		fileCount: files.length,
+		batchSize: REVIEW_BATCH_FILES,
+		manifestUrl,
+		manifest: manifestUrl ? undefined : manifest,
+		additionalInstructions,
+	});
 }
 
 /** Throws when a supplied patch is too large to embed in a review request; other targets pass. */

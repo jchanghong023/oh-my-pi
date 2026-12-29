@@ -418,6 +418,8 @@ describe("ReviewCommand", () => {
 			"3. Review a specific commit",
 			PICK_PR,
 			"5. Custom review instructions",
+			"6. Review entire repository",
+			"7. Review fork net changes",
 		]);
 	});
 
