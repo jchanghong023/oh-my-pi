@@ -9,6 +9,7 @@ packages/*/dist-chrome/
 packages/*/dist-firefox/
 target/
 .xwin-cache/
+packages/coding-agent/.bun-cache/
 *.tsbuildinfo
 *.node
 packages/natives/native/*.wasm
