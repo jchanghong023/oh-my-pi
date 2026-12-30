@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { test } from "../helpers/suite";
-import { bun, succeeded, windows } from "./workspace";
+import { bun, loadableAddon, succeeded, windows } from "./workspace";
 
 const matrix = [
 	["darwin-arm64", "bun-darwin-arm64", "omp-darwin-arm64", "darwin-arm64:default"],
@@ -23,6 +23,20 @@ function plans(stdout: string): string[][] {
 }
 
 export default [
+	test(
+		"Windows AOT 独立版构建后可查询版本",
+		async t => {
+			windows(t);
+			await loadableAddon(t);
+			const outfile = path.join(t.cwd, "omp.exe");
+			const manifest = await Bun.file(path.join(t.root, "packages/coding-agent/package.json")).json();
+			t.step("使用本机原生模块将当前 CLI 编译到临时目录");
+			const build = await t.run([bun, path.join(import.meta.dir, "build-windows.ts"), outfile]);
+			succeeded(t, build, "生成 Windows AOT 独立版");
+			t.equal(succeeded(t, await t.run([outfile, "--version"]), "查询独立版版本"), `omp/${manifest.version}`);
+		},
+		{ timeoutMs: 120_000 },
+	),
 	test("Windows 上通用构建入口列出原发行矩阵，指定目标可覆盖环境选择且未执行跨平台构建", async t => {
 		windows(t);
 		const builder = path.join(t.root, "scripts/ci-release-build-binaries.ts");

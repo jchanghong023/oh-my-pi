@@ -31,7 +31,10 @@ async function writeInstall(temp: TempDir, nested: boolean, withCodingAgent: boo
 				name: `@oh-my-pi/${npmDir}`,
 				exports: {
 					".": "./src/index.ts",
-					"./oauth": "./src/oauth.ts",
+					"./oauth": { types: "./types/oauth.d.ts", import: "./src/oauth.ts" },
+					"./bun/global": "./types/bun-global.d.ts",
+					"./globals": "./types/globals.d.mts",
+					"./types/*": "./types/*.d.cts",
 					"./sub/*": "./src/sub/*.ts",
 					// Never written, like the natives `.wasm` in a checkout that did not build it.
 					"./addon.wasm": "./native/addon.wasm",
@@ -45,6 +48,11 @@ async function writeInstall(temp: TempDir, nested: boolean, withCodingAgent: boo
 			`globalThis.__ompLegacyPiMarker = ${JSON.stringify(marker)};\nexport const value = 1;\n`,
 		);
 		await Bun.write(path.join(dir, "src/oauth.ts"), "export const oauth = 1;\n");
+		await Bun.write(path.join(dir, "types/oauth.d.ts"), "export declare const oauth: number;\n");
+		await Bun.write(path.join(dir, "types/bun-global.d.ts"), "declare const Bun: unknown;\n");
+		await Bun.write(path.join(dir, "types/globals.d.mts"), "export interface Options {}\n");
+		await Bun.write(path.join(dir, "types/config.d.cts"), "export interface Config {}\n");
+		await Bun.write(path.join(dir, "src/sub/helper.d.ts"), "export declare const helper: number;\n");
 		await Bun.write(path.join(dir, "src/sub/helper.ts"), "export const helper = 1;\n");
 	}
 	if (withCodingAgent) {
@@ -79,6 +87,10 @@ describe("legacy pi virtual module package layout (issue #15208)", () => {
 				"@oh-my-pi/pi-agent-core/sub/helper",
 			]),
 		);
+		expect(keys).not.toContain("@oh-my-pi/pi-agent-core/bun/global");
+		expect(keys).not.toContain("@oh-my-pi/pi-agent-core/globals");
+		expect(keys).not.toContain("@oh-my-pi/pi-agent-core/types/config");
+		expect(keys).not.toContain("@oh-my-pi/pi-agent-core/sub/helper.d");
 		// Shims stay inside the installed coding-agent package.
 		expect(entries.find(entry => entry.key === "@oh-my-pi/pi-ai")?.importSpecifier).toBe(
 			path.join(layout.packageDir, "src/extensibility/legacy-pi-ai-shim.ts"),

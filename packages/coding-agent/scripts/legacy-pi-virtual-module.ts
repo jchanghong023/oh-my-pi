@@ -63,8 +63,11 @@ const BUNDLED_PACKAGES: readonly BundledPackage[] = [
 const TYPEBOX_MODULE_KEY = "typebox";
 const TYPEBOX_COMPAT_MODULE = "legacy-typebox.ts";
 const MAIN_THREAD_UNSAFE_WILDCARD_BASENAMES = new Set(["worker-entry"]);
-/** Export targets extensions can import as a module namespace; assets such as `.wasm` or notices are not. */
-const MODULE_TARGET = /\.(ts|tsx|mts|cts|js|mjs|cjs|jsx)$/;
+
+/** Assets and TypeScript declarations have no runtime module bindings for Bun AOT. */
+function isModuleTarget(target: string): boolean {
+	return /\.(ts|tsx|mts|cts|js|mjs|cjs|jsx)$/.test(target) && !/\.d\.[mc]?ts$/.test(target);
+}
 
 /** One namespace module the binary must retain for legacy extension imports. */
 export interface BundledPiEntry {
@@ -192,7 +195,7 @@ export async function collectBundledPiEntries(layout: LegacyPiLayout = DEFAULT_L
 		for (const exportKey in exportsField) {
 			if (!exportKey.startsWith("./") || exportKey === "." || exportKey.includes("*")) continue;
 			const target = exportImportTarget(exportsField[exportKey]);
-			if (target && !MODULE_TARGET.test(target)) continue;
+			if (target && !isModuleTarget(target)) continue;
 			addEntry(`${manifest.name}/${exportKey.slice(2)}`);
 		}
 
@@ -201,7 +204,7 @@ export async function collectBundledPiEntries(layout: LegacyPiLayout = DEFAULT_L
 			const sourcePattern = exportImportTarget(exportsField[exportKey]);
 			if (!sourcePattern) continue;
 			const pattern = parseWildcardPattern(exportKey, sourcePattern);
-			if (!pattern || !MODULE_TARGET.test(pattern.sourceSuffix)) continue;
+			if (!pattern || !isModuleTarget(pattern.sourceSuffix)) continue;
 			const rootWildcard = pattern.exportPrefix === "" || pattern.exportPrefix === "/";
 			if (rootWildcard && !pkg.rootWildcard) continue;
 

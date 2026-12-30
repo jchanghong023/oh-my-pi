@@ -15,6 +15,11 @@
 - **THEN** 只构建并覆盖所选的现有资产；Linux 资产在 Ubuntu-26.04 WSL 中构建。
 - **AND** 同时构建 Windows 和 Linux 资产时，两端的 Git 提交和 Bun 版本／修订必须一致，否则拒绝发布。
 
+#### Scenario: 含类型声明导出的独立版构建
+- **WHEN** 使用 Bun AOT 构建 Windows x64 modern 或 Linux x64 baseline 独立版，随包模块通过显式路径或通配符导出 TypeScript 类型声明
+- **THEN** 构建 MUST 保持 AOT 并生成能正常报告版本的可执行文件；不得将仅指向 `.d.ts`、`.d.mts` 或 `.d.cts` 的入口作为运行时模块加载
+- **AND** 同时提供类型声明和运行时代码的入口仍可加载其运行时代码，随包交付的类型声明保持不变。
+
 #### Scenario: 发布前校验与失败可见
 - **WHEN** 工作树或子模块不干净、身份不一致、上传地址非 HTTPS、或发布失败
 - **THEN** 拒绝继续并给出可识别的原因；上传令牌和签名 URL MUST NOT 出现在命令行、日志或错误输出中。

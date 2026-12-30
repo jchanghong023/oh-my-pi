@@ -49,6 +49,17 @@ v19.8.16（`83588ff44170f7d425c20e3d09a708fb8ee18a76`）复核：逐条对照上
 - Windows 夹具：上游为两个原生加载探针增加 `wasm.js` 和依赖目录链接；`offline-root.js` 是 fork 加载器的导入，仍需随探针复制。Fleet 新增 Bash 卡片用例，未补本地 `getLeafId`。两项 stats 跨盘适配在共享的 `useStatsSandbox`；保留密钥及 profile 隔离、daemon 清理、WebKit `.cmd`、路径与本地化断言、启动等待、Python 写入换行与内核清理、JS worker 释放，以及 ACP、规则、记忆、usage、恢复、启动、SDK、计划评审、回顾与 perf 的缓存或目录清理。技能隔离 home 与 skillshare 路径用例拆分仍有差异。两项 dock 字形固定已由上游 `3704e726e0` 覆盖；合并前 `model-cache-rewrites.test.ts` 未见历史记录中的 30 秒设置，不计作现存补丁。真实浏览器套件仍待环境验证；扩展打包仍调用 `zip -qr`，不是仓库修复。
 - Rust 夹具：上游 `ast_grep`、`sd` 更换差异库，direnv、rsync 与 Shell trace 更换编码库，未替代 Windows 路径、目录错误、命令、Perl、终端、取消及 DPI 适配。保留 `omp-ast` 按样本数采样、fold 探测可加载的 UTF-8 locale 和 xkb 测试直接调用 memfd 系统调用；Windows 与 CentOS 7 结果沿用历史记录。
 
+##### 旧版 Pi 模块注册表将纯类型声明作为运行时模块加载
+
+- 基线：上游 v19.9.0（`b07ddb6ca52430f54152e66b4212a3b8d524171b`）。
+- 症状：在 Fork 的 Windows 和 Linux 独立版 AOT 构建中，Bun 1.5.0 于 `BindModules` 阶段报 `the file was bound without BindOptions::runtime`，无法生成可执行文件。
+- 根因：上游新增 `@oh-my-pi/pi-utils/bun/global`，仅指向 `types/bun-global.d.ts`。模块收集器把显式导出的 `.d.ts` 当作可执行的 `.ts`，生成了对声明文件的动态导入。
+- 本地修复：`packages/coding-agent/scripts/legacy-pi-virtual-module.ts` 的 `collectBundledPiEntries` MUST 排除纯声明入口，保留实际可加载的模块和类型声明文件，不关闭 AOT。
+- 验证：在 `5031943dad` 使用 Bun 1.5.0（`9749a871a`）对照编译。原清单在 Windows x64 modern 和 Linux x64 baseline 均复现崩溃；仅从内存清单移除 `bun/global` 后两端均编译成功，`--version` 均输出 `omp/19.9.0`。
+- 上游状态：未提交。
+- 本轮复核：上游基线与 Fork 的模块收集器、`pi-utils` 导出配置相同；AOT 为 Fork 的构建方式。
+- 移除条件：上游已避免将纯类型声明注册为运行时模块，撤销本地修复后两端均能正常构建并保留可执行模块。
+
 ##### `/mcp resources` 和 `/mcp prompts` 将服务器失败误报为空
 
 - 基线：`056783de1d6e8d8017e5546f3cbc4aac4753f529`。
