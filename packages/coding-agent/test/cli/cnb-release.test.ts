@@ -21,11 +21,15 @@ const source = {
 	JCHTOOLS_UPDATE_SOURCE: "CNB",
 };
 
-function serveRelease(assets: unknown[], download?: (url: string) => Response) {
+function serveRelease(
+	assets: unknown[],
+	download?: (url: string) => Response,
+	release?: { tag_name?: string; draft?: boolean; prerelease?: boolean },
+) {
 	return vi.spyOn(globalThis, "fetch").mockImplementation(
 		asGlobalFetch(input => {
 			const url = String(input);
-			if (url === metadataUrl) return Response.json({ tag_name: tag, assets });
+			if (url === metadataUrl) return Response.json({ tag_name: tag, assets, ...release });
 			if (download) return download(url);
 			throw new Error(`Unexpected CNB request: ${url}`);
 		}),
@@ -33,6 +37,17 @@ function serveRelease(assets: unknown[], download?: (url: string) => Response) {
 }
 
 afterEach(() => vi.restoreAllMocks());
+
+it.each([
+	["mismatched tag", { tag_name: `${tag}-other` }],
+	["draft", { draft: true }],
+	["prerelease", { prerelease: true }],
+] as const)("rejects a CNB release with a valid attachment but a %s", async (_reason, invalid) => {
+	await withEnv(source, async () => {
+		serveRelease([asset], undefined, invalid);
+		await expect(fetchCnbReleaseInfo(binaryName)).rejects.toThrow("mismatched, draft, or prerelease");
+	});
+});
 
 it("does not select an ambiguous CNB attachment even when both entries have valid metadata", async () => {
 	await withEnv(source, async () => {

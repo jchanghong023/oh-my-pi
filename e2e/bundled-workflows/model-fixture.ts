@@ -14,11 +14,7 @@ interface Request {
 }
 
 export type Reply = string | { name: string; args: Record<string, unknown> };
-interface ProviderFailure {
-	status: number;
-	error: string;
-}
-type ScriptedReply = Reply | ProviderFailure | ((request: Request) => Reply | ProviderFailure);
+type ScriptedReply = Reply | ((request: Request) => Reply);
 export const tool = (name: string, args: Record<string, unknown>): Reply => ({ name, args });
 
 export interface LocalModel {
@@ -73,9 +69,6 @@ export async function localModel(t: Context, settings: Record<string, unknown> =
 				);
 			}
 			const reply = typeof next === "function" ? next(request) : (next ?? "UNEXPECTED-MODEL-TURN");
-			if (typeof reply === "object" && "status" in reply) {
-				return Response.json({ error: { message: reply.error, type: "server_error" } }, { status: reply.status });
-			}
 			const delta =
 				typeof reply === "string"
 					? { role: "assistant", content: reply }

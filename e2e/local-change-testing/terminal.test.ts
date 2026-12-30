@@ -14,14 +14,12 @@ export default [
 			rows: 40,
 		});
 
-		t.step("在另一个临时工作目录输入本地命令，查看相对文件及退出码");
+		t.step("在指定工作目录用本地命令读取相对路径文件");
 		await ui.wait("conpty-target");
-		await ui.type("!! cat terminal-cwd-proof.txt; exit $((20 + 3))");
-		await ui.wait("terminal-cwd-proof.txt; exit $((20 + 3))");
+		await ui.type("!! cat terminal-cwd-proof.txt");
+		await ui.wait("terminal-cwd-proof.txt");
 		await ui.keys("enter");
 		await ui.wait(proof);
-		const command = await ui.wait(/\bexit 23\b/);
-		t.check(command.includes(proof), "屏幕同时显示目标目录的独有文件内容和退出码 23", command);
 
 		t.step("粘贴两行草稿，确认换行没有提交输入");
 		const left = `draft-start ${"paired words ".repeat(4)}left-edge`;

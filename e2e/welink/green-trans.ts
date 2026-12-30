@@ -1,4 +1,4 @@
-import { createServer as createTcpServer, type Server, type Socket } from "node:net";
+import type { Server, Socket } from "node:net";
 import * as tls from "node:tls";
 import type { Context } from "../helpers/suite";
 
@@ -23,8 +23,7 @@ export const LOOPBACK = "127.0.0.1";
 export const FTP_USER = "welink-e2e-user";
 export const FTP_PASSWORD = "welink-e2e:password";
 
-export type Transfer = { bytes: Buffer; endCode?: 426; hold?: "data" | "completion"; chunkIntervalMs?: number };
-type Passive = { server: Server; socket?: Promise<tls.TLSSocket> };
+type Passive = { server: Server; socket: Promise<tls.TLSSocket> };
 
 function listen(server: Server, port: number): Promise<number> {
 	const { promise, resolve, reject } = Promise.withResolvers<number>();
@@ -53,9 +52,7 @@ export async function greenTrans(t: Context) {
 	const passiveServers = new Set<Server>();
 	const errors: string[] = [];
 	let connections = 0;
-	let listings = 0;
 	let activeControls = 0;
-	let activeData = 0;
 	const mock = {
 		files,
 		requests,
@@ -63,27 +60,9 @@ export async function greenTrans(t: Context) {
 		get connections() {
 			return connections;
 		},
-		get listings() {
-			return listings;
-		},
 		get activeControls() {
 			return activeControls;
 		},
-		get activeData() {
-			return activeData;
-		},
-		loginFailures: 0,
-		stallNextPassiveHandshake: false,
-		stalledHandshakeAt: 0,
-		stalledHandshakeClosed: false,
-		list: (): Transfer => ({
-			bytes: Buffer.from([...files].map(([name, bytes]) => entry(name, bytes.length)).join("\r\n")),
-		}),
-		retrieve: (name: string): Transfer | undefined => {
-			const bytes = files.get(name);
-			return bytes && { bytes };
-		},
-		delete: (name: string): 250 | 450 => (files.delete(name) ? 250 : 450),
 	};
 
 	function track(socket: Socket) {
@@ -97,23 +76,16 @@ export async function greenTrans(t: Context) {
 		const connection = ++connections;
 		++activeControls;
 		let passive: Passive | undefined;
-		let timer: NodeJS.Timeout | undefined;
 		function closePassive() {
 			if (passive?.server.listening) passive.server.close();
-			clearInterval(timer);
 		}
 		socket.once("close", () => {
 			--activeControls;
 			closePassive();
 		});
 		const reply = (code: number, text = "fixture") => socket.write(`${code} ${text}\r\n`);
-		async function transfer(result: Transfer | undefined) {
+		async function transfer(result: Buffer | undefined) {
 			if (!passive) throw new Error("Transfer without PASV");
-			if (!passive.socket) {
-				// The control channel is healthy; only the passive data TLS handshake stalls.
-				reply(150);
-				return;
-			}
 			const data = await passive.socket;
 			if (!result) {
 				reply(550);
@@ -121,30 +93,10 @@ export async function greenTrans(t: Context) {
 				return;
 			}
 			reply(150);
-			if (result.hold === "data") return;
-			const end = () =>
-				data.end(() => {
-					if (result.hold !== "completion") reply(result.endCode ?? 226);
-				});
-			if (result.chunkIntervalMs === undefined) {
-				data.write(result.bytes);
-				end();
-				return;
-			}
-			let index = 0;
-			const sendChunk = () => {
-				if (index === 6) {
-					closePassive();
-					end();
-					return;
-				}
-				const length = result.bytes.length;
-				data.write(result.bytes.subarray(Math.floor((index * length) / 6), Math.floor((++index * length) / 6)));
-			};
-			sendChunk();
-			const interval = setInterval(sendChunk, result.chunkIntervalMs);
-			timer = interval;
-			data.once("close", () => clearInterval(interval));
+			data.write(result);
+			data.end(() => {
+				reply(226);
+			});
 		}
 		async function handle(line: string) {
 			const split = line.indexOf(" ");
@@ -156,8 +108,7 @@ export async function greenTrans(t: Context) {
 					reply(arg === FTP_USER ? 331 : 530);
 					break;
 				case "PASS":
-					if (arg !== FTP_PASSWORD || mock.loginFailures > 0) {
-						if (mock.loginFailures > 0) --mock.loginFailures;
+					if (arg !== FTP_PASSWORD) {
 						reply(530);
 						socket.end();
 					} else reply(230);
@@ -173,31 +124,16 @@ export async function greenTrans(t: Context) {
 					break;
 				case "PASV": {
 					closePassive();
-					const stallHandshake = mock.stallNextPassiveHandshake;
-					mock.stallNextPassiveHandshake = false;
-					const accepted = stallHandshake ? undefined : Promise.withResolvers<tls.TLSSocket>();
-					const server = accepted
-						? tls.createServer({ cert, key }, data => {
-								data.on("error", () => {});
-								++activeData;
-								data.once("close", () => --activeData);
-								accepted.resolve(data);
-								server.close();
-							})
-						: createTcpServer(data => {
-								data.once("data", bytes => {
-									if (bytes[0] === 0x16) mock.stalledHandshakeAt = performance.now();
-									else errors.push("Expected a TLS handshake record on passive TCP");
-								});
-								data.once("close", () => {
-									mock.stalledHandshakeClosed = true;
-								});
-								server.close();
-							});
+					const accepted = Promise.withResolvers<tls.TLSSocket>();
+					const server = tls.createServer({ cert, key }, data => {
+						data.on("error", () => {});
+						accepted.resolve(data);
+						server.close();
+					});
 					server.on("connection", track);
 					passiveServers.add(server);
 					server.once("close", () => passiveServers.delete(server));
-					passive = { server, socket: accepted?.promise };
+					passive = { server, socket: accepted.promise };
 					const port = await listen(server, 0);
 					if (socket.destroyed) {
 						server.close();
@@ -207,14 +143,13 @@ export async function greenTrans(t: Context) {
 					break;
 				}
 				case "MLSD":
-					++listings;
-					await transfer(mock.list());
+					await transfer(Buffer.from([...files].map(([name, bytes]) => entry(name, bytes.length)).join("\r\n")));
 					break;
 				case "RETR":
-					await transfer(mock.retrieve(arg));
+					await transfer(files.get(arg));
 					break;
 				case "DELE":
-					reply(mock.delete(arg));
+					reply(files.delete(arg) ? 250 : 450);
 					break;
 				default:
 					errors.push(`Unexpected command: ${verb}`);

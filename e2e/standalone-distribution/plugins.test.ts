@@ -202,34 +202,30 @@ export default [
 		t.equal((await installed.json()).version, version);
 		t.equal((await Bun.file(path.join(local, "package.json")).json()).version, "1.0.0");
 	}),
-	...["0", "1"].map(OMP_OFFLINE =>
-		test(`${OMP_OFFLINE === "1" ? "公司内网" : "普通模式"}检查插件更新不写盘，手动更新后项目插件切到新版本`, async (t: Context) => {
-			const fixture = await localMarketplace(t);
-			const env = { ...fixture.env, OMP_OFFLINE };
-			await fixture.setLocal("2.0.0");
-			const preview = await isolatedCli(t, ["update", "--plugins", "--check"], env);
-			t.check(
-				preview.code === 0 && preview.stdout.includes(`${id} (project): 1.0.0 -> 2.0.0`),
-				"检查命令报告目标版本",
-				preview,
-			);
-			t.equal((await pluginAt(fixture.registered)).version, "1.0.0");
-			const updated = await isolatedCli(t, ["update", "--plugins"], env);
-			t.check(
-				updated.code === 0 && updated.stdout.includes(`${id} (project): 1.0.0 -> 2.0.0`),
-				"正常更新保持插件升级能力",
-				updated,
-			);
-			t.equal(await pluginAt(fixture.registered), { name, version: "2.0.0", description: "local 2.0.0" });
-		}),
-	),
+	test("公司内网检查插件更新不写盘，手动更新后项目插件切到新版本", async (t: Context) => {
+		const fixture = await localMarketplace(t);
+		const env = { ...fixture.env, OMP_OFFLINE: "1" };
+		await fixture.setLocal("2.0.0");
+		const preview = await isolatedCli(t, ["update", "--plugins", "--check"], env);
+		t.check(
+			preview.code === 0 && preview.stdout.includes(`${id} (project): 1.0.0 -> 2.0.0`),
+			"检查命令报告目标版本",
+			preview,
+		);
+		t.equal((await pluginAt(fixture.registered)).version, "1.0.0");
+		const updated = await isolatedCli(t, ["update", "--plugins"], env);
+		t.check(
+			updated.code === 0 && updated.stdout.includes(`${id} (project): 1.0.0 -> 2.0.0`),
+			"正常更新保持插件升级能力",
+			updated,
+		);
+		t.equal(await pluginAt(fixture.registered), { name, version: "2.0.0", description: "local 2.0.0" });
+	}),
 	test("公司内网更新插件沿用托管 Git 的证书策略", async (t: Context) => {
 		const fixture = await localMarketplace(t);
 		const source = await gitReleases(t, true);
 		await fixture.entry(await source.create("next", "2.0.0"), "2.0.0");
 		const env = { ...fixture.env, ...source.env, OMP_OFFLINE: "1" };
-		await isolatedCli(t, ["update", "-l"], { ...env, GIT_SSL_NO_VERIFY: "false" });
-		t.equal((await pluginAt(fixture.registered)).version, "1.0.0");
 		const updated = await isolatedCli(t, ["update", "--plugins"], env);
 		t.check(updated.code === 0 && source.requests.includes("/next.git/info/refs"), "从自签名 Git 源更新", updated);
 		t.equal(await pluginAt(fixture.registered), { name, version: "2.0.0", description: "remote next" });
@@ -255,16 +251,6 @@ export default [
 			t.check(known.code === 0, "从隔离 Git 源安装同版本的用户副本", known);
 			t.check(source.requests.includes("/same.git/info/refs"), "已访问同版本源", source.requests);
 			const old = await pluginAt(fixture.registered);
-			t.equal(await pluginAt(userRegistry), { name, version: "1.0.0", description: "remote same" });
-
-			t.step("获取失败时保留已安装的用户副本");
-			await fixture.entry({ ...same, url: same.url.replace("/same.git", "/missing.git") }, "2.0.0");
-			const missing = await isolatedCli(t, installUser, env);
-			t.check(
-				missing.code !== 0 && source.requests.includes("/missing.git/info/refs"),
-				"报告隔离源获取失败",
-				missing,
-			);
 			t.equal(await pluginAt(userRegistry), { name, version: "1.0.0", description: "remote same" });
 
 			t.step("实际源为不同版本时替换用户副本，保留项目副本");

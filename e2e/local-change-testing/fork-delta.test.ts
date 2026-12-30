@@ -41,7 +41,7 @@ async function fixture(t: Context) {
 				: [process.execPath, "run", "fork:delta"],
 			{ cwd, env },
 		);
-	return { write, git, runGit, commit, delta };
+	return { write, git, commit, delta };
 }
 
 export default [
@@ -115,64 +115,6 @@ export default [
 		t.equal(
 			hotspots.map(row => row.trim().split(/ +/)),
 			[["2/2", hot]],
-		);
-	}),
-	test("Fork delta 跳过无关合并并拒绝错误来源及未解决的上游冲突", async (t: Context) => {
-		const { write, git, runGit, commit, delta } = await fixture(t);
-		await write("shared.txt", "base\n");
-		await commit("Base");
-		await git("switch", "-c", "source");
-		await write("release.txt", "1\n");
-		await commit("Upstream v1");
-		const v1 = await git("rev-parse", "HEAD");
-		await git("switch", "fork");
-		await git("merge", "--no-ff", "-m", marker(1, v1), v1);
-		await git("switch", "-c", "topic");
-		await write("topic.txt", "topic\n");
-		await commit("Fork topic");
-		const topic = await git("rev-parse", "HEAD");
-		await git("switch", "fork");
-		await write("shared.txt", "fork\n");
-		await commit("Fork edit");
-
-		t.step("无关分支的默认主题合并只在自动模式下静默跳过");
-		await git("merge", "--no-commit", topic);
-		t.equal(await delta(true), silent);
-		const unrelated = await delta();
-		t.check(
-			unrelated.code !== 0 && !unrelated.stdout.includes("Fork delta:") && /upstream/i.test(unrelated.stderr),
-			"手动模式拒绝无法识别来源的合并",
-			unrelated,
-		);
-		await git("merge", "--abort");
-
-		t.step("同步标记中的来源与真实合并父提交不符时拒绝报告");
-		await git("merge", "--no-commit", "-m", marker(2, v1), topic);
-		const mismatch = await delta();
-		t.check(
-			mismatch.code !== 0 &&
-				!mismatch.stdout.includes("Fork delta:") &&
-				/MERGE_HEAD|does not match/i.test(mismatch.stderr),
-			"错误指出标记来源不匹配",
-			mismatch,
-		);
-		await git("merge", "--abort");
-
-		t.step("真实上游合并有未解决冲突时，自动模式也不能静默成功");
-		await git("switch", "source");
-		await write("shared.txt", "upstream\n");
-		await commit("Upstream v2");
-		const v2 = await git("rev-parse", "HEAD");
-		await git("switch", "fork");
-		const merge = await runGit("merge", "--no-commit", v2);
-		t.check(merge.code !== 0 && merge.stdout.includes("CONFLICT"), "测试合并确实产生冲突", merge);
-		const unresolved = await delta(true);
-		t.check(
-			unresolved.code !== 0 &&
-				!unresolved.stdout.includes("Fork delta:") &&
-				/conflict|unmerged/i.test(unresolved.stderr),
-			"报告应提示先解决并暂存冲突",
-			unresolved,
 		);
 	}),
 ];

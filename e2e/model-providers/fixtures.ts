@@ -12,16 +12,11 @@ export interface WireRequest {
 	body: Record<string, unknown>;
 }
 
-export function service(
-	t: Context,
-	respond: (wire: WireRequest) => Response | Promise<Response>,
-	tls?: { cert: string; key: string },
-) {
+export function service(t: Context, respond: (wire: WireRequest) => Response | Promise<Response>) {
 	const requests: WireRequest[] = [];
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
-		tls,
 		async fetch(request) {
 			const wire = {
 				method: request.method,
@@ -78,21 +73,16 @@ export async function fence(
 	origin: string,
 	routes: Record<string, string> = {},
 	options: {
-		tunnelOrigins?: string[];
-		proxyOrigin?: string;
 		registryAttempts?: string;
 	} = {},
 ) {
-	const proxyOrigin = options.proxyOrigin ?? origin;
 	const preload = nodePath.join(t.cwd, "fixture-http.ts");
 	await Bun.write(
 		preload,
 		`
 import * as fs from "node:fs";
 const loopback = ${JSON.stringify(origin)};
-const proxyOrigin = ${JSON.stringify(proxyOrigin)};
 const routes = ${JSON.stringify(routes)};
-const tunnelOrigins = ${JSON.stringify(options.tunnelOrigins ?? [])};
 const registryAttempts = ${JSON.stringify(options.registryAttempts ?? null)};
 if (registryAttempts) {
 	for (const name of ["spawn", "spawnSync"] as const) {
@@ -111,12 +101,6 @@ if (registryAttempts) {
 const nativeFetch = globalThis.fetch;
 globalThis.fetch = Object.assign(async function(input, init) {
 	const url = new URL(input instanceof Request ? input.url : input);
-	// A production origin can use the native transport only through a loopback
-	// CONNECT proxy with a closed allowlist. An absent or different proxy fails.
-	if (tunnelOrigins.includes(url.origin)) {
-		if (init?.proxy !== proxyOrigin) throw new Error("E2E required its local CONNECT proxy");
-		return nativeFetch(input, init);
-	}
 	const prefix = Object.hasOwn(routes, url.origin) ? routes[url.origin] : undefined;
 	if (prefix !== undefined) {
 		const request = new Request(url, input instanceof Request ? new Request(input, init) : init);
@@ -131,7 +115,7 @@ globalThis.fetch = Object.assign(async function(input, init) {
 	await Bun.write(nodePath.join(t.cwd, "bunfig.toml"), 'preload = ["./fixture-http.ts"]\n');
 	const probe = nodePath.join(t.cwd, "fixture-probe.ts");
 	await Bun.write(probe, "if (!(globalThis as Record<string, unknown>).__ompE2eHttpFence) process.exit(1);\n");
-	const proxy = { PI_PROXY: proxyOrigin, HTTPS_PROXY: proxyOrigin, HTTP_PROXY: proxyOrigin, ALL_PROXY: proxyOrigin };
+	const proxy = { PI_PROXY: origin, HTTPS_PROXY: origin, HTTP_PROXY: origin, ALL_PROXY: origin };
 	const result = await t.run([process.execPath, probe], { env: proxy });
 	if (result.code !== 0) t.block(`子进程无法启用本地 HTTP 隔离：${result.stderr}`);
 	return proxy;
@@ -147,14 +131,14 @@ export function jsonl(stdout: string): Record<string, unknown>[] {
 export const testToken = "fixture-company-token";
 export const testVectorToken = "fixture-company-vector-token";
 
-export async function companySettings(t: Context, chat: string, vector?: string, token = testToken) {
+export async function companySettings(t: Context, chat: string, vector?: string) {
 	const claudeDir = nodePath.join(t.dir, "claude-fixture");
 	await Bun.write(
 		nodePath.join(claudeDir, "settings.json"),
 		JSON.stringify({
 			env: {
 				ANTHROPIC_BASE_URL: chat,
-				ANTHROPIC_AUTH_TOKEN: token,
+				ANTHROPIC_AUTH_TOKEN: testToken,
 				...(vector
 					? { OMP_COMPANY_EMBEDDING_API_URL: vector, OMP_COMPANY_EMBEDDING_API_KEY: testVectorToken }
 					: {}),

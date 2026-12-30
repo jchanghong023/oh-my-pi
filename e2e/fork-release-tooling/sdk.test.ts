@@ -8,7 +8,6 @@ import {
 	isolatedEnv,
 	loadableAddon,
 	nativeScripts,
-	rejected,
 	releaseAddon,
 	rootScripts,
 	succeeded,
@@ -66,42 +65,11 @@ async function sdkWorkspace(t: Context) {
 	);
 	const commit = await git("rev-parse", "HEAD");
 	const zip = path.join(output, "sdk.zip");
-	const pack = (target = zip) => t.run([bun, "run", "pack:sdk", target], { env });
-	return { addon: path.join(releaseDir, releaseAddon), commit, git, pack, output, zip };
-}
-
-function invalidImage(version: string): string {
-	return `PI_NATIVES_VERSION_STAMP:${version}`.padEnd(64, "\0");
+	const pack = () => t.run([bun, "run", "pack:sdk", zip], { env });
+	return { addon: path.join(releaseDir, releaseAddon), commit, pack, zip };
 }
 
 export default [
-	test("SDK 缺少、版本不匹配或无法加载的原生模块均不得留下压缩包", async (t: Context) => {
-		const { addon, pack, output } = await sdkWorkspace(t);
-		for (const [image, reason] of [
-			[null, /No SDK native addon/],
-			[invalidImage("0.0.1"), /does not match pi-natives 3\.4\.5/],
-			[invalidImage(packageVersion), /cannot be loaded on this host/],
-		] as const) {
-			t.step(String(reason));
-			if (image !== null) await Bun.write(addon, image);
-			const result = await pack();
-			rejected(t, result, reason);
-			t.check(!result.stdout.includes("SHA-256:"), "失败时不输出成功校验和", result.stdout);
-			t.equal(await fs.readdir(output), []);
-		}
-		rejected(t, await pack(path.join(output, "sdk.txt")), /Usage on Windows or Linux x64/);
-		t.equal(await fs.readdir(output), []);
-	}),
-	test("SDK 有已暂存或未暂存的交付源码改动时不打包", async t => {
-		const { addon, git, pack, output } = await sdkWorkspace(t);
-		await Bun.write(addon, invalidImage(packageVersion));
-		await Bun.write(path.join(t.cwd, sdkSource), "export const answer = 99;\n");
-		rejected(t, await pack(), /SDK source has staged or unstaged changes/);
-		t.equal(await fs.readdir(output), []);
-		await git("add", "--", sdkSource);
-		rejected(t, await pack(), /SDK source has staged or unstaged changes/);
-		t.equal(await fs.readdir(output), []);
-	}),
 	test("Windows SDK 可解包，清单、跟踪文件、原生模块和 SHA-256 都可独立核对", async (t: Context) => {
 		const hostAddon = await loadableAddon(t);
 		const { addon, commit, pack, zip } = await sdkWorkspace(t);

@@ -59,6 +59,7 @@ describe("AgentSession magic keyword settings", () => {
 		["please jchw this", [], []],
 		["please jcho this", [], []],
 		["please jchw this", ["task"], []],
+		["please jchw this", ["eval"], []],
 		["jevify this commit", ["task"], []],
 		["jevify this commit", ["eval"], ["jevify-notice"]],
 	] as const)("%s with tools %j appends notices %j", async (text, toolNames, expected) => {

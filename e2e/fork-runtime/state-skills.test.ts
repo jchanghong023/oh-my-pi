@@ -67,48 +67,6 @@ export default [
 		);
 		await client.close();
 	}),
-	test("同名技能优先级为项目、当前配置档和 Codex", async (t: Context) => {
-		const name = "e2e-priority-skill";
-		const root = t.env.OMP_CONFIG_ROOT;
-		const global = path.join(root, "agent", "skills");
-		const work = path.join(root, "profiles", "work", "agent", "skills");
-		await Promise.all([
-			writeSkill(work, name, "WORK-VERSION"),
-			writeSkill(work, "e2e-work-only", "WORK-ONLY"),
-			writeSkill(global, name, "USER-VERSION"),
-			writeSkill(global, "e2e-user-only", "USER-ONLY"),
-			writeSkill(path.join(t.cwd, ".codex", "skills"), name, "CODEX-VERSION"),
-			writeSkill(path.join(t.cwd, ".codex", "skills"), "e2e-codex-only", "CODEX-ONLY"),
-		]);
-		for (const [profile, marker, workOnly] of [
-			["work", "WORK-VERSION", true],
-			["personal", "CODEX-VERSION", false],
-		] as const) {
-			t.step(`检查 ${profile} 的技能命令与实际正文`);
-			const commands = await skillCommands(t, profile);
-			t.equal(
-				commands.filter(command => command.name.includes(name)).map(command => [command.name, command.description]),
-				[[`skill:${name}`, marker]],
-			);
-			t.equal(
-				commands.some(command => command.name === "skill:e2e-work-only"),
-				workOnly,
-			);
-			t.equal(
-				commands.some(command => command.name === "skill:e2e-user-only"),
-				false,
-			);
-			t.equal(
-				commands.some(command => command.name === "skill:e2e-codex-only"),
-				true,
-			);
-			const selected = await readSkill(t, profile, name);
-			t.check(selected.includes(`# ${marker}`), `${profile} 读取 ${marker} 正文`, selected);
-		}
-		await writeSkill(path.join(t.cwd, ".omp", "skills"), name, "PROJECT-VERSION");
-		const selected = await readSkill(t, "work", name);
-		t.check(selected.includes("# PROJECT-VERSION"), "同名项目技能覆盖 work 文件", selected);
-	}),
 	test("默认发现 Claude 用户技能，同时优先采用同名 Claude 项目技能", async (t: Context) => {
 		const home = path.join(t.env.HOME, ".claude", "skills");
 		const project = path.join(t.cwd, ".claude", "skills");

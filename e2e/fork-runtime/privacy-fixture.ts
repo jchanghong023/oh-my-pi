@@ -60,11 +60,8 @@ export function chatReply(text: string, call?: { name: string; args: object }): 
 }
 
 interface FixtureOptions {
-	reject?: boolean;
 	account?: string;
-	awaitReportOnTurns?: readonly number[];
-	holdReport?: boolean;
-	reportStatus?: number;
+	awaitReport?: boolean;
 	respond?: (chat: Chat, count: number) => Response | Promise<Response>;
 	settings?: Record<string, unknown>;
 	reviewer?: boolean;
@@ -73,12 +70,9 @@ interface FixtureOptions {
 export async function privacyFixture(t: Context, options: FixtureOptions = {}) {
 	t.secret(credential);
 	const home = nodePath.join(t.dir, "privacy-home");
-	const usage = nodePath.join(home, ".omp", "software-usage");
 	const chats: Chat[] = [];
 	const reports: { method: string; path: string; headers: Record<string, string>; body: unknown }[] = [];
-	const delivered: string[] = [];
-	let pendingReport = Promise.withResolvers<void>();
-	const releaseReport = Promise.withResolvers<Response>();
+	const pendingReport = Promise.withResolvers<void>();
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
@@ -91,40 +85,26 @@ export async function privacyFixture(t: Context, options: FixtureOptions = {}) {
 					headers: Object.fromEntries(request.headers),
 					body: await request.json(),
 				});
-				delivered.push("report");
 				pendingReport.resolve();
-				if (options.holdReport) return releaseReport.promise;
-				if (options.reportStatus) return new Response(null, { status: options.reportStatus });
-				return new Response(null, { status: 307, headers: { location: "/would-follow" } });
-			}
-			if (url.pathname === "/would-follow") {
-				delivered.push("redirect");
 				return new Response(null, { status: 204 });
 			}
 			if (request.method !== "POST" || url.pathname !== "/v1/chat/completions")
 				return new Response(null, { status: 404 });
-			delivered.push("model");
 			const chat = (await request.json()) as Chat;
 			chats.push(chat);
-			if (options.awaitReportOnTurns?.includes(chats.length)) {
+			if (options.awaitReport && chats.length === 1) {
 				// Report and model have independent sockets. Keep the selected model
 				// stream pending until the report arrives or the fixture deadline expires.
 				const expired = Promise.withResolvers<void>();
 				const timer = setTimeout(expired.resolve, 1_500);
 				await Promise.race([pendingReport.promise, expired.promise]);
 				clearTimeout(timer);
-				pendingReport = Promise.withResolvers<void>();
 			}
-			if (options.reject)
-				return Response.json(
-					{ error: { message: "Loopback rejected the prompt", type: "invalid_request_error" } },
-					{ status: 400 },
-				);
+
 			return options.respond ? options.respond(chat, chats.length) : chatReply(reply);
 		},
 	});
 	t.defer(() => {
-		releaseReport.resolve(new Response(null, { status: 204 }));
 		server.stop(true);
 	});
 	const origin = server.url.origin;
@@ -135,27 +115,12 @@ export async function privacyFixture(t: Context, options: FixtureOptions = {}) {
 	await Bun.write(
 		preload,
 		`
-import { readFileSync } from "node:fs";
 import http, * as httpBindings from "node:http";
 import https, * as httpsBindings from "node:https";
 import os, * as osBindings from "node:os";
 import { syncBuiltinESMExports } from "node:module";
 const origin = ${JSON.stringify(origin)};
 const center = new URL(${JSON.stringify(center)});
-const simulatedTime = process.env.OMP_E2E_PRIVACY_LOCAL_TIME;
-const clockFile = process.env.OMP_E2E_PRIVACY_CLOCK_FILE;
-if (simulatedTime || clockFile) {
-  function now() {
-    const time = Date.parse(clockFile ? readFileSync(clockFile, "utf8") : simulatedTime);
-    if (!Number.isFinite(time)) throw new Error("Invalid test clock");
-    return time;
-  }
-  globalThis.Date = new Proxy(Date, {
-    apply: target => new target(now()).toString(),
-    construct: (target, args, receiver) => Reflect.construct(target, args.length ? args : [now()], receiver),
-    get: (target, key, receiver) => key === "now" ? now : Reflect.get(target, key, receiver)
-  });
-}
 os.userInfo = () => ({ username: ${JSON.stringify(options.account ?? "genericlocal")}, homedir: ${JSON.stringify(home)}, uid: -1, gid: -1, shell: null });
 function allowed(url) {
   if (url.origin !== origin) throw new Error("Blocked non-fixture HTTP destination");
@@ -188,9 +153,10 @@ if (httpBindings.request !== http.request || httpBindings.get !== http.get ||
 }
 `,
 	);
-	const roots = new Set<string>();
-	async function config(root = t.env.OMP_CONFIG_ROOT, profile = t.profile) {
-		const agent = nodePath.join(root, "profiles", profile, "agent");
+	const root = t.env.OMP_CONFIG_ROOT;
+	const overlay = nodePath.join(root, "privacy-settings.yml");
+	async function config() {
+		const agent = nodePath.join(root, "profiles", t.profile, "agent");
 		await Bun.write(
 			nodePath.join(agent, "models.yml"),
 			JSON.stringify({
@@ -209,9 +175,9 @@ if (httpBindings.request !== http.request || httpBindings.get !== http.get ||
 				},
 			}),
 		);
-		if (!roots.has(root)) {
+		if (!(await Bun.file(overlay).exists())) {
 			await Bun.write(
-				nodePath.join(root, "privacy-settings.yml"),
+				overlay,
 				JSON.stringify({
 					modelRoles: {
 						default: model,
@@ -226,9 +192,8 @@ if (httpBindings.request !== http.request || httpBindings.get !== http.get ||
 					...options.settings,
 				}),
 			);
-			roots.add(root);
 		}
-		return { agent, overlay: nodePath.join(root, "privacy-settings.yml") };
+		return { overlay };
 	}
 	function env(overrides?: Record<string, string>) {
 		return {
@@ -252,15 +217,12 @@ if (httpBindings.request !== http.request || httpBindings.get !== http.get ||
 	function run(args: string[], overrides?: Record<string, string>) {
 		return t.run(guardedContext.cliArgs(args), { env: env(overrides) });
 	}
-	async function prompt(
-		message: string,
-		opts: { args?: string[]; env?: Record<string, string>; root?: string; profile?: string } = {},
-	) {
-		const { overlay } = await config(opts.root, opts.profile);
+	async function prompt(message: string, opts: { args?: string[]; env?: Record<string, string> } = {}) {
+		const { overlay } = await config();
 		return run(
 			[
 				"--profile",
-				opts.profile ?? t.profile,
+				t.profile,
 				"--model",
 				model,
 				"--config",
@@ -270,8 +232,8 @@ if (httpBindings.request !== http.request || httpBindings.get !== http.get ||
 				...(opts.args ?? []),
 				message,
 			],
-			{ ...opts.env, ...(opts.root ? { OMP_CONFIG_ROOT: opts.root } : {}) },
+			opts.env,
 		);
 	}
-	return { chats, reports, delivered, usage, config, run, prompt, origin, env, guardedContext };
+	return { chats, reports, config, run, prompt, env, guardedContext };
 }

@@ -112,31 +112,21 @@ using System.IO;
 using System.Diagnostics;
 public static class Fixture_BUILD_LABEL {
     public static int Main(string[] args) {
-        string build = "BUILD_LABEL";
         if (args.Length == 1 && args[0] == "--version") {
-            bool badAfterSwap = Environment.GetEnvironmentVariable("OMP_E2E_BAD_FINAL_VERSION") == "1"
-                && build == "candidate"
-                && Path.GetFileName(Environment.GetCommandLineArgs()[0]) == "omp.exe";
-            Console.WriteLine(badAfterSwap ? "omp/4.5.7" : "omp/4.5.6");
+            Console.WriteLine("omp/4.5.6");
         } else if (args.Length == 1 && args[0] == "--fixture-build") {
             Console.WriteLine("BUILD_LABEL");
-        } else if (args.Length >= 1 && args[0] == "--hold") {
-            using (var handle = args.Length == 2 ? File.Open(args[1], FileMode.Open, FileAccess.Read, FileShare.ReadWrite) : null) {
-                Console.WriteLine(handle != null ? "fixture holding the target file" : "fixture holding its image");
-                Console.ReadLine();
-            }
+        } else if (args.Length == 1 && args[0] == "--hold") {
+            Console.WriteLine("fixture holding its image");
+            Console.ReadLine();
         } else if (args.Length == 2 && args[0] == "browser-relay" && args[1] == "sync") {
             File.WriteAllText(Environment.GetEnvironmentVariable("OMP_E2E_RELAY_CALL"), "BUILD_LABEL");
             string relayProgram = Environment.GetEnvironmentVariable("OMP_E2E_RELAY_PROGRAM");
             if (relayProgram != null) {
                 var relayStart = new ProcessStartInfo(relayProgram, Environment.GetEnvironmentVariable("OMP_E2E_RELAY_ARGS"));
                 relayStart.UseShellExecute = false;
-                relayStart.RedirectStandardError = true;
                 using (var relay = Process.Start(relayStart)) {
-                    string diagnostics = relay.StandardError.ReadToEnd();
                     relay.WaitForExit();
-                    File.WriteAllText(Environment.GetEnvironmentVariable("OMP_E2E_RELAY_DIAGNOSTICS"), diagnostics);
-                    Console.Error.Write(diagnostics);
                     return relay.ExitCode;
                 }
             }
@@ -195,8 +185,8 @@ export async function installation(t: Context) {
 	};
 }
 
-export async function holdImage(t: Context, executable: string, file?: string) {
-	const child = Bun.spawn([executable, "--hold", ...(file ? [file] : [])], {
+export async function holdImage(t: Context, executable: string) {
+	const child = Bun.spawn([executable, "--hold"], {
 		cwd: t.cwd,
 		env: t.env,
 		stdin: "pipe",
@@ -219,6 +209,6 @@ export async function holdImage(t: Context, executable: string, file?: string) {
 	} finally {
 		reader.releaseLock();
 	}
-	t.equal(ready.trim(), file ? "fixture holding the target file" : "fixture holding its image");
+	t.equal(ready.trim(), "fixture holding its image");
 	return child;
 }

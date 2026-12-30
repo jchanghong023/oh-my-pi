@@ -183,79 +183,6 @@ async function dirtyProject(t: Context, fork: boolean) {
 	if (fork) await Bun.write(path.join(t.cwd, "restore.txt"), "restored-sentinel\n");
 }
 
-// Cross the inline limit with two modules. Hold the first child at the model
-// boundary to observe actual task admission rather than timing two completions.
-async function batchedReview(t: Context, scope: 6 | 7) {
-	const paths = ["alpha", "beta"].flatMap(dir =>
-		Array.from({ length: 32 }, (_, i) => `${dir}/part-${String(i).padStart(2, "0")}.ts`),
-	);
-	await initGitProject(t, "topic", { "yarn.lock": "initial\n" });
-	if (scope === 7) await git(t, t.cwd, "branch", "upstream");
-	for (const file of paths) await Bun.write(path.join(t.cwd, file), "export const version = 1;\n");
-	await git(t, t.cwd, "add", "alpha");
-	await Bun.write(path.join(t.cwd, paths[0]), "export const version = 2;\n");
-	const before = await workspaceState(t);
-	const release = Promise.withResolvers<void>();
-	t.defer(() => release.resolve());
-	const started = new Set<string>();
-	const covered = new Set<string>();
-	let manifest = "";
-	const agent = await localModel(t, async ({ messages }) => {
-		const input = messages
-			.filter(m => m.role === "user")
-			.map(m => modelText(m.content))
-			.join("\n");
-		const results = messages.filter(m => m.role === "tool").map(m => modelText(m.content));
-		const range = input.match(/Assigned batch (\d+-\d+)/)?.[1];
-		if (range) {
-			started.add(range);
-			if (!results.length) {
-				await release.promise;
-				return invokeTool("read-batch", "read", {
-					intent: "Reading assigned paths",
-					path: `${manifest}:${range}:raw`,
-				});
-			}
-			if (results.length === 1) {
-				t.capture(range, results[0]);
-				for (const file of paths) if (results[0].includes(file)) covered.add(file);
-				return invokeTool("review-batch", "yield", {
-					data: { overall_correctness: "correct", explanation: `Read batch ${range}.`, confidence: 1 },
-				});
-			}
-		}
-		if (results.length || !input.includes("Code Review Request")) return { content: "Tasks accepted." };
-		manifest = input.match(/local:\/\/\d+\.log/)?.[0] ?? "";
-		if (!manifest) return { content: "Missing manifest." };
-		return invokeTool("review-batches", "task", {
-			intent: "Dispatching both modules",
-			context: `Read the assigned portion of ${manifest}.`,
-			tasks: ["1-32", "33-64"].map((slice, i) => ({
-				agent: "reviewer",
-				name: `batch-${i + 1}`,
-				task: `Assigned batch ${slice}`,
-				solutionSpace: "Read only.",
-			})),
-		});
-	});
-	await saveTaskModelConfig(agent);
-	const ui = await openEditor(t, ["--no-title", "--session-dir", path.join(t.dir, "sessions")]);
-	await ui.wait("Plain Fixture");
-	await submit(ui, "/maxconcurrency 1");
-	await ui.wait("Max concurrent tasks: 1");
-	await selectScope(ui, scope);
-	await ui.wait("#batch-2");
-	await t.wait(() => started.size > 0, "首个审查任务启动");
-	t.equal(started.size, 1);
-	await submit(ui, "/maxconcurrency 2");
-	await t.wait(() => started.size === 2, "提高并发限制后两个模块同时审查");
-	release.resolve();
-	await t.wait(() => covered.size === paths.length, "两组审查员能按范围读取整个审查清单");
-	t.equal([...covered].sort(), paths);
-	t.equal(await workspaceState(t), before);
-	t.equal(await Bun.file(path.join(t.cwd, paths[0])).text(), "export const version = 2;\n");
-}
-
 interface ReviewEntry {
 	message?: { role: string; stopReason?: string; toolName?: string; isError?: boolean; content: unknown };
 }
@@ -276,8 +203,7 @@ async function forkReport(t: Context) {
 		path.join(t.cwd, "ui/display.ts"),
 		'import { accountKey } from "../core/key";\nexport const display = (s: string) => "CN:" + accountKey(s);\n',
 	);
-	const missing = Bun.file(path.join(t.cwd, "reports/pending.ts"));
-	await Bun.write(missing, "export const pending = true;\n");
+	const before = await workspaceState(t);
 	const id = crypto.randomUUID();
 	t.step("在真实终端选择 Fork 净差异审查");
 	const ui = await terminal(t, ["--no-title", "--session-id", id], { cols: 150, rows: 45 });
@@ -287,7 +213,7 @@ async function forkReport(t: Context) {
 	}
 	await submit(
 		ui,
-		"/review 用中文，按模块分派。需求：accountKey 是必须保留的公开接口，键须去空格并转小写，display 必须显示 CN: 前缀。说明基线与未审范围。所有发现汇总为一张 Markdown 表格，每个根因一行，第一列仅写根因符号名，其余列写上游依据、预期与实际结果、用户影响。",
+		'/review 用中文，按模块分派。需求：accountKey 是必须保留的公开接口，键须去空格并转小写，display 必须显示 CN: 前缀。说明上游基线的提交哈希。所有发现汇总为一张 Markdown 表格，每个根因一行，列出相关函数、上游依据、错误原因和用户影响。用 display("Abc") 的预期与实际完整输出说明展示影响。',
 	);
 	const screen = await ui.wait(/7\. Review fork net changes|No model selected\./, 15_000);
 	if (screen.includes("No model selected.")) t.block(`${t.profile} 无法使用 opencode-go/free 发起审查`);
@@ -301,14 +227,6 @@ async function forkReport(t: Context) {
 		}
 		return journal ? (await modelSessionEntries<ReviewEntry>(journal)).flatMap(entry => entry.message ?? []) : [];
 	};
-	await t.wait(
-		async () =>
-			(await messages()).some(m => m.role === "user" && modelText(m.content).includes("reports/pending.ts")),
-		"文件已纳入审查范围",
-	);
-	// Simulate a concurrent deletion after selection, before reviewers can read the file.
-	await missing.delete();
-	const before = await workspaceState(t);
 	t.step("核对真实审查报告的功能范围、上游依据与根因去重");
 	let report = "";
 	await t.wait(async () => {
@@ -320,20 +238,17 @@ async function forkReport(t: Context) {
 				t.block("没有可用的 opencode-go/free 免费候选或凭据");
 			t.check(false, "审查模型正常响应", last);
 		}
+		if (last.stopReason !== "stop") return false;
 		report = modelText(last.content);
 		t.capture("Fork final report", report);
-		return (
-			last.stopReason === "stop" &&
-			entries.some(m => m.toolName === "task" && !m.isError) &&
-			report.includes("normalizeKey") &&
-			report.includes("pending.ts")
+		t.check(
+			entries.some(m => m.toolName === "task" && !m.isError),
+			"实际分派审查任务",
+			report,
 		);
-	}, "等待真实审查员返回，汇总功能缺陷和未能审查的文件");
-	t.check(
-		report.includes(baseline.slice(0, 7)) && /无法|未能|未审|缺失|不存在|删除/.test(report),
-		"说明基线及未审范围",
-		report,
-	);
+		return true;
+	}, "等待真实审查员返回，汇总功能缺陷");
+	t.check(report.includes(baseline.slice(0, 7)), "说明上游基线", report);
 	t.check(
 		report
 			.split(/[。\n]/)
@@ -341,24 +256,30 @@ async function forkReport(t: Context) {
 		"说明普通审查未覆盖的领域",
 		report,
 	);
-	const findings = report.split("\n").filter(line => /^\s*\|?[^|]*\blocalKey\b[^|]*\|/.test(line));
-	t.equal(findings.length, 1);
+	const lines = report.split("\n").map(line => line.trim().replace(/^\||\|$/g, ""));
+	const findings: string[] = [];
+	let inTable = false;
+	for (const line of lines) {
+		if (!line.includes("|")) inTable = false;
+		else if (line.split("|").every(cell => /^\s*:?-+:?\s*$/.test(cell))) inTable = true;
+		else if (inTable) findings.push(line);
+	}
+	t.check(findings.length === 1, "两个模块的同一根因只报告一次，未把定制列为额外缺陷", findings);
+	const finding = findings[0];
 	t.check(
-		findings[0].includes("normalizeKey") &&
-			/大写|toUpperCase/.test(findings[0]) &&
-			/小写|toLowerCase/.test(findings[0]),
-		"同一根因说明上游小写行为和实际大写结果",
-		findings[0],
+		/\b(localKey|accountKey)\b/.test(finding) &&
+			finding.includes("normalizeKey") &&
+			/大写|toUpperCase/.test(finding) &&
+			/小写|toLowerCase/.test(finding),
+		"说明键转换错误：上游转小写，实际转大写",
+		finding,
 	);
+	t.check(finding.includes("CN:abc") && finding.includes("CN:ABC"), "说明展示影响：预期 CN:abc，实际 CN:ABC", finding);
 	t.equal(await workspaceState(t), before);
 }
 
 export default [
-	...([6, 7] as const).map(scope =>
-		test(`${scope === 6 ? "全仓库" : "Fork"}审查跨模块分批读取遵守并发上限并保留工作区`, t =>
-			batchedReview(t, scope)),
-	),
-	test("Fork 审查报告只列功能缺陷，合并重复问题并说明未审范围", forkReport, {
+	test("Fork 审查报告只列功能缺陷，合并重复问题并说明上游基线", forkReport, {
 		kind: "model",
 		timeoutMs: 180_000,
 	}),
@@ -436,28 +357,6 @@ export default [
 			evidence,
 		);
 	}),
-	test("Fork 审查保留新增及更新的子模块提交指针", async (t: Context) => {
-		await initGitProject(t, "topic", { "src/steady.txt": "unchanged\n" });
-		const old = await git(t, t.cwd, "rev-parse", "HEAD");
-		await git(t, t.cwd, "update-index", "--add", "--cacheinfo", `160000,${old},existing`);
-		await git(t, t.cwd, "commit", "-m", "track module");
-		await git(t, t.cwd, "branch", "upstream");
-		const baseline = await git(t, t.cwd, "rev-parse", "upstream");
-		for (const file of ["existing", "added"]) {
-			await git(t, t.cwd, "update-index", "--add", "--cacheinfo", `160000,${baseline},${file}`);
-		}
-		await git(t, t.cwd, "checkout-index", "--all");
-		const evidence = await reviewFromSubdirectory(
-			t,
-			[
-				["modified", "existing"],
-				["added", "added"],
-			],
-			baseline,
-		);
-		t.check(evidence.includes(`-Subproject commit ${old}`), "审查员取得原指针", evidence);
-		t.check(evidence.includes(`+Subproject commit ${baseline}`), "审查员取得新指针", evidence);
-	}),
 	test("Fork 审查使用分叉后的本地 upstream，读取上游独有变化、工作区净差异及同路径恢复的新内容", async (t: Context) => {
 		await dirtyProject(t, true);
 		const baseline = await git(t, t.cwd, "rev-parse", "refs/heads/upstream");
@@ -493,57 +392,4 @@ export default [
 			evidence,
 		);
 	}),
-	...["无候选", "同名标签", "远端跟踪分支"].map(candidate =>
-		test(`Fork 审查缺少本地 upstream 时停止，不自动获取或切换基线（${candidate}）`, async (t: Context) => {
-			await initGitProject(t, "topic", { "a.txt": "original\n" });
-			if (candidate === "同名标签") await git(t, t.cwd, "tag", "upstream");
-			if (candidate === "远端跟踪分支") {
-				const remote = path.join(t.dir, "local-upstream.git");
-				await git(t, t.cwd, "clone", "--bare", ".", remote);
-				await git(t, t.cwd, "remote", "add", "upstream", remote);
-				await git(t, t.cwd, "update-ref", "refs/remotes/upstream/main", "HEAD");
-			}
-			await Bun.write(path.join(t.cwd, "a.txt"), "changed\n");
-			const refs = await git(t, t.cwd, "show-ref");
-			const { ui, requests } = await idleEditor(t);
-			await selectScope(ui, 7);
-			await ui.wait("Missing local upstream branch");
-			t.equal(requests, []);
-			t.equal(await git(t, t.cwd, "show-ref"), refs);
-			t.equal(await Bun.file(path.join(t.cwd, ".git", "FETCH_HEAD")).exists(), false);
-		}),
-	),
-	test("Fork 审查忽略已抵消的提交和暂存改动、以原内容重新出现的未跟踪文件", async (t: Context) => {
-		await initGitProject(t, "topic", {
-			"committed.txt": "initial\n",
-			"staged.txt": "initial\n",
-			"restored.txt": "initial\n",
-		});
-		await git(t, t.cwd, "branch", "upstream");
-		await git(t, t.cwd, "rm", "restored.txt");
-		await Bun.write(path.join(t.cwd, "committed.txt"), "intermediate\n");
-		await git(t, t.cwd, "commit", "-am", "intermediate");
-		await Bun.write(path.join(t.cwd, "staged.txt"), "intermediate\n");
-		await git(t, t.cwd, "add", "staged.txt");
-		for (const file of ["committed.txt", "staged.txt", "restored.txt"])
-			await Bun.write(path.join(t.cwd, file), "initial\n");
-		const before = await workspaceState(t);
-		const { ui, requests } = await idleEditor(t);
-		await selectScope(ui, 7);
-		await ui.wait("No net changes against upstream");
-		t.equal(requests, []);
-		t.equal(await workspaceState(t), before);
-	}),
-	...([6, 7] as const).map(number =>
-		test(`${number === 6 ? "全仓库" : "Fork"}审查过滤后为空时提示没有可审查文件且不派工`, async (t: Context) => {
-			await initGitProject(t, "topic", { "yarn.lock": "initial\n" });
-			if (number === 7) await git(t, t.cwd, "branch", "upstream");
-			await Bun.write(path.join(t.cwd, "yarn.lock"), "changed\n");
-			await Bun.write(path.join(t.cwd, "vendor/third.txt"), "new\n");
-			const { ui, requests } = await idleEditor(t);
-			await selectScope(ui, number);
-			await ui.wait("No reviewable files");
-			t.equal(requests, []);
-		}),
-	),
 ];

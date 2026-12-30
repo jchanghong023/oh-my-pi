@@ -12,7 +12,6 @@ export interface RequestFrame {
 	wireBytes?: number;
 	bodyBytes: number;
 	transport: "http" | "ws";
-	connection?: number;
 	encoding?: string;
 }
 
@@ -33,42 +32,22 @@ export function provider(
 	t: Context,
 	options: {
 		http?: (request: RequestFrame, index: number) => Response | Promise<Response>;
-		ws?: (request: RequestFrame, index: number) => ObjectFrame[];
-		compressSocket?: boolean;
-		roster?: () => ObjectFrame;
 	} = {},
 ) {
 	const requests: RequestFrame[] = [];
-	let connection = 0;
-	const server = Bun.serve<{ id: number }>({
+
+	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
-		async fetch(request, server) {
+		async fetch(request) {
 			const pathname = new URL(request.url).pathname;
-			if (pathname === "/api/v1/models" && request.method === "GET" && options.roster)
-				return Response.json(options.roster());
 			if (pathname !== "/v1/responses") return new Response(null, { status: 404 });
 			if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
-				if (options.ws && server.upgrade(request, { data: { id: ++connection } })) return;
 				return new Response(null, { status: 400 });
 			}
 			const frame = await readHttpFrame(request);
 			requests.push(frame);
 			return options.http ? options.http(frame, requests.length) : answer("MODEL-OK", requests.length);
-		},
-		websocket: {
-			perMessageDeflate: options.compressSocket ?? true,
-			message(socket, message) {
-				const source = message.toString();
-				const frame: RequestFrame = {
-					transport: "ws",
-					connection: socket.data.id,
-					body: JSON.parse(source),
-					bodyBytes: Buffer.byteLength(source),
-				};
-				requests.push(frame);
-				for (const event of options.ws?.(frame, requests.length) ?? []) socket.send(JSON.stringify(event));
-			},
 		},
 	});
 	t.defer(() => {
@@ -99,13 +78,7 @@ export function refusal(status: number, message: string): Response {
 
 export const mainModel = "openai/e2e-main";
 
-export async function configure(
-	t: Context,
-	url: string,
-	settings: ObjectFrame = {},
-	summaryUrl?: string,
-	codex?: { provider: string; model: string },
-) {
+export async function configure(t: Context, url: string, settings: ObjectFrame = {}, summaryUrl?: string) {
 	const model = (id: string, contextWindow: number, reasoning = false) => ({
 		id,
 		name: id,
@@ -123,22 +96,14 @@ export async function configure(
 		auth: "none",
 		models,
 	});
-	const selected = codex ? `${codex.provider}/${codex.model}` : mainModel;
+	const selected = mainModel;
 	const providers = {
-		[codex?.provider ?? "openai"]: codex
-			? {
-					baseUrl: url,
-					api: "openai-codex-responses",
-					apiKey: "fixture-codex-key",
-					models: [model(codex.model, 480_000)],
-				}
-			: endpoint(url, [
-					model("e2e-main", 480_000),
-					model("e2e-small", 16_000),
-					model("e2e-worker", 128_000),
-					{ ...model("e2e-vision", 480_000), input: ["text", "image"] },
-					{ ...model("e2e-cost", 480_000), cost: { input: 10_000, output: 0, cacheRead: 0, cacheWrite: 0 } },
-				]),
+		openai: endpoint(url, [
+			model("e2e-main", 480_000),
+			model("e2e-small", 16_000),
+			model("e2e-worker", 128_000),
+			{ ...model("e2e-vision", 480_000), input: ["text", "image"] },
+		]),
 		...(summaryUrl ? { "e2e-summary": endpoint(summaryUrl, [model("digest", 480_000, true)]) } : {}),
 	};
 	const agent = path.join(t.env.OMP_CONFIG_ROOT!, "profiles", t.profile, "agent");

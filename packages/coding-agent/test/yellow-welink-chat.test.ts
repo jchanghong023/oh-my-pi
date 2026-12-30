@@ -4,11 +4,18 @@ import type { AgentSessionEventListener } from "../src/session/agent-session-eve
 import { ChatBatch, watchReplies } from "../src/welink/yellow-chat";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
-it("filters reply fragments before timing the quiet window", () => {
+const imageFiles = Buffer.from(
+	JSON.stringify([{ file_name: "截图.png", file_path: "C:\\WeLink\\ReceiveFiles\\截图.png" }]),
+).toString("base64");
+
+it.each([
+	{ kind: "text", text: "补充", files: "" },
+	{ kind: "an image without a caption", text: "", files: imageFiles },
+])("times the quiet window from $kind and ignores later reply fragments", ({ text, files }) => {
 	const batch = new ChatBatch();
 	const record = { time: 0, files: "" };
 	batch.append([{ ...record, id: 1, text: "/welink on" }], 0);
-	batch.append([{ ...record, id: 2, text: "补充" }], 1000);
+	batch.append([{ ...record, id: 2, text, files }], 1000);
 	batch.append(
 		[
 			{ ...record, id: 3, text: "【OMP】\n第一段" },
@@ -18,7 +25,10 @@ it("filters reply fragments before timing the quiet window", () => {
 	);
 	expect(batch.ready(2999)).toBe(false);
 	expect(batch.ready(3000)).toBe(true);
-	expect(batch.messages.map(m => m.text)).toEqual(["/welink on", "补充"]);
+	expect(batch.messages.map(m => [m.text, m.files])).toEqual([
+		["/welink on", ""],
+		[text, files],
+	]);
 });
 
 it("sends only visible progress and complete replies, never drafts or late messages from a previous session", () => {

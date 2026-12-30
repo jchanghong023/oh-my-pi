@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { parseArgs } from "node:util";
 import { getBaseConfigRoot } from "@oh-my-pi/pi-utils/dirs";
 import { tryAcquireFileLock, type FileLockHandle } from "@oh-my-pi/pi-utils/file-lock";
-import { execute, safe, type Selected, type Status } from "./helpers/runtime";
+import { caseTimeout, execute, safe, type Selected, type Status } from "./helpers/runtime";
 import type { TestCase } from "./helpers/suite";
 
 const root = path.dirname(import.meta.dir);
@@ -149,6 +149,8 @@ async function blocked(item: Selected, reason: string) {
 
 // Each lock spans setup, execution and cleanup. An exclusive case holds both leases.
 async function schedule(cases: Selected[]) {
+	// Start long parallel cases early so shorter ones can fill the other lane.
+	cases.sort((a, b) => Number(!!a.exclusive) - Number(!!b.exclusive) || caseTimeout(b) - caseTimeout(a));
 	const active = new Map<string, Promise<void>>();
 	const lockRoot = path.join(getBaseConfigRoot(), "profiles");
 	let next = 0;
@@ -157,15 +159,11 @@ async function schedule(cases: Selected[]) {
 			for (const item of cases.slice(next)) await blocked(item, "已取消");
 			break;
 		}
-		let index = next;
-		if (active.size && cases[next].exclusive) {
-			while (index < cases.length && cases[index].exclusive) index++;
-			if (index === cases.length) {
-				await Promise.race(active.values());
-				continue;
-			}
+		const item = cases[next];
+		if (active.size && item.exclusive) {
+			await Promise.race(active.values());
+			continue;
 		}
-		const item = cases[index];
 		if (active.size < profiles.length) {
 			const leases: FileLockHandle[] = [];
 			let owner: string | undefined;
@@ -179,8 +177,7 @@ async function schedule(cases: Selected[]) {
 			}
 			if (owner && (!item.exclusive || leases.length === profiles.length)) {
 				const profile = owner;
-				if (index === next) next++;
-				else cases.splice(index, 1);
+				next++;
 				const job = execute(root, item, profile, cancel.signal)
 					.then(save)
 					.catch(error => problem(item.spec, `${item.name}: ${error}`))

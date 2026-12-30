@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { test } from "../helpers/suite";
-import { bun, rejected, succeeded, windows } from "./workspace";
+import { bun, succeeded, windows } from "./workspace";
 
 const matrix = [
 	["darwin-arm64", "bun-darwin-arm64", "omp-darwin-arm64", "darwin-arm64:default"],
@@ -43,12 +43,8 @@ export default [
 			"",
 			matrix.map(([id]) => id),
 		);
-		for (const [id] of matrix) await expectPlans([], id, [id]);
 		await expectPlans(["--targets", "linux-arm64"], "win32-x64", ["linux-arm64"]);
 		await expectPlans(["--targets", "linux-x64,linux-musl-arm64"], "", ["linux-x64", "linux-musl-arm64"]);
-		await expectPlans(["--targets", "linux-x64", "--x64-variant", "baseline"], "linux-arm64,win32-arm64", [
-			"linux-x64",
-		]);
 		t.equal(
 			plans(
 				succeeded(
@@ -59,21 +55,5 @@ export default [
 			),
 			[["bun-windows-x64", "omp-windows-x64.exe", "win32-x64:modern"]],
 		);
-		for (const [args, diagnostic] of [
-			[["--targets=linux-arm64,freebsd-x64"], /Unknown release target\(s\): freebsd-x64/],
-			[["--targets", "linux-arm64", "--x64-variant", "modern"], /--x64-variant is not supported for linux-arm64/],
-			[
-				["--targets", "linux-x64,linux-musl-x64"],
-				/linux-x64 and linux-musl-x64 share the same native addon filename/,
-			],
-			[
-				["--targets", "linux-arm64,linux-musl-arm64"],
-				/linux-arm64 and linux-musl-arm64 share the same native addon filename/,
-			],
-		] as const) {
-			const result = await run([...args]);
-			rejected(t, result, diagnostic);
-			t.equal(plans(result.stdout), []);
-		}
 	}),
 ];

@@ -29,105 +29,6 @@ for (const location of [
 const record = (event: Record<string, unknown>) => {
 	fs.appendFileSync(path.join(root, "boundary.jsonl"), JSON.stringify(event) + "\n");
 };
-const wallClock = Date.now;
-const workerToken = process.env.OMP_YELLOW_INSTANCE;
-if (workerToken && /^[a-f0-9-]{36}$/.test(workerToken) && scriptIsForwarder()) {
-	const clock = path.join(root, "fixed-seal-clock");
-	if (fs.existsSync(clock)) {
-		const timestamp = fs.readFileSync(clock, "utf8").trim();
-		if (!/^\d{13}$/.test(timestamp)) throw new Error("Invalid synthetic worker clock");
-		Date.now = () => Number(timestamp);
-	}
-	// Fault injection is confined to this test's detached process. No host PID is accepted.
-	const crash = path.join(root, `crash-${workerToken}`);
-	const steadyControl = path.join(root, "virtual-steady-offset");
-	let advance = 0;
-	const controlsSteadyClock = fs.existsSync(steadyControl);
-	if (controlsSteadyClock) {
-		const monotonic = performance.now.bind(performance);
-		Object.defineProperty(performance, "now", { value: () => monotonic() + advance });
-	}
-	const watcher = setInterval(() => {
-		if (controlsSteadyClock) {
-			const value = Number(fs.readFileSync(steadyControl, "utf8"));
-			if (Number.isSafeInteger(value) && value >= advance) advance = value;
-		}
-		if (!fs.existsSync(crash)) return;
-		record({ kind: "worker-crash", token: workerToken });
-		process.kill(process.pid, "SIGKILL");
-	}, 50);
-	watcher.unref();
-}
-if (scriptIsForwarder("stop") && process.env.OMP_E2E_YELLOW_VIRTUAL_STOP === "1") {
-	// Keep the product's full retry count while virtualizing the waiter's timer ticks only.
-	const sleep = Bun.sleep;
-	Bun.sleep = value => sleep(value === 200 ? 0 : value);
-}
-
-function scriptIsForwarder(action = "start") {
-	return process.argv[1]?.endsWith("cli.ts") && process.argv[2] === "yellow-welink" && process.argv[3] === action;
-}
-
-const chatClock = path.join(root, "virtual-chat-clock");
-if (process.argv[1]?.endsWith("cli.ts") && process.argv.includes("--yellow-welink") && fs.existsSync(chatClock)) {
-	let now = wallClock();
-	const sample = () => {
-		const value = fs.readFileSync(chatClock, "utf8").trim();
-		if (!/^\d{13}$/.test(value) || Number(value) === now) return;
-		now = Number(value);
-		record({ kind: "chat-clock", at: now });
-	};
-	sample();
-	Date.now = () => now;
-	setInterval(sample, 50).unref();
-}
-
-let delayedImage: number | bigint | undefined;
-const readFile = Bun.file;
-Bun.file = ((...args: unknown[]) => {
-	const file = Reflect.apply(readFile, Bun, args) as Bun.BunFile;
-	const name = args[0];
-	if (typeof name !== "string" || !underRoot(name) || !/^e2e-(?:steer|retry)\.png$/.test(path.basename(name)))
-		return file;
-	const bytes = file.bytes.bind(file);
-	Object.defineProperty(file, "bytes", {
-		value: async () => {
-			const attachment = path.basename(name);
-			record({ kind: "attachment-read", name: attachment, at: wallClock() });
-			const data = await bytes();
-			if (attachment === "e2e-steer.png") delayedImage = Bun.hash(data);
-			return data;
-		},
-	});
-	return file;
-}) as typeof Bun.file;
-
-// Delay only the bytes of a marked synthetic image at the runtime codec,
-// after WeLink has selected a busy/idle route and while admission awaits normalization.
-Bun.Image = new Proxy(Bun.Image, {
-	construct(target, args, newTarget) {
-		const image = Reflect.construct(target, args, newTarget) as Bun.Image;
-		const [input] = args;
-		if (delayedImage === undefined || !(input instanceof Uint8Array) || Bun.hash(input) !== delayedImage)
-			return image;
-		const metadata = image.metadata.bind(image);
-		Object.defineProperty(image, "metadata", {
-			value: async () => {
-				const release = path.join(root, "release-steer-image");
-				if (!fs.existsSync(release)) {
-					record({ kind: "attachment-codec", at: wallClock() });
-					const deadline = wallClock() + 10000;
-					while (!fs.existsSync(release)) {
-						if (wallClock() >= deadline) throw new Error("Synthetic image codec was not released");
-						await Bun.sleep(25);
-					}
-				}
-				return metadata();
-			},
-		});
-		return image;
-	},
-});
 const realOpen = ffi.dlopen;
 function open<Fns extends Record<string, ffi.FFIFunction>>(
 	file: string | Bun.BunFile | URL,
@@ -142,7 +43,6 @@ function open<Fns extends Record<string, ffi.FFIFunction>>(
 	const library = realOpen(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "winsqlite3.dll"), symbols);
 	const api = library.symbols as unknown as {
 		sqlite3_open_v2: (...args: unknown[]) => number;
-		sqlite3_exec: (...args: unknown[]) => number;
 	};
 	return {
 		close: () => library.close(),
@@ -156,15 +56,6 @@ function open<Fns extends Record<string, ffi.FFIFunction>>(
 			},
 			sqlite3_key(_db: unknown, key: Buffer, length: number) {
 				return key.subarray(0, length).toString() === "synthetic-e2e-key" ? 0 : 1;
-			},
-			sqlite3_exec(db: unknown, sql: Buffer, ...args: unknown[]) {
-				const query = sql.toString().split("\0", 1)[0];
-				if (query.includes(" AND RECORD_ID IN (")) {
-					const interrupted = fs.existsSync(path.join(root, "interrupt-history")) && /\b102\b/.test(query);
-					record({ kind: "message-read", query, interrupted });
-					if (interrupted) return 10; // SQLITE_IOERR from the mock client
-				}
-				return api.sqlite3_exec(db, sql, ...args);
 			},
 		},
 	} as unknown as ffi.Library<Fns>;

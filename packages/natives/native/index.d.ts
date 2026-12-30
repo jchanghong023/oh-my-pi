@@ -365,7 +365,10 @@ export declare class EditSession {
   setArgsJson(argsJson: string): void
   /** Arguments are complete; triggers the final untrimmed preview. */
   finish(): void
-  /** Resolve document targets for approval without writing or publishing snapshots. */
+  /**
+   * Resolve document targets for approval without writing or publishing
+   * snapshots.
+   */
   documentTargets(): Promise<Array<string>>
   /**
    * Stage and apply the finished edit through `writer`. Never rejects for

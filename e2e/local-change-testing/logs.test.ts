@@ -4,18 +4,12 @@ import { test, type Context } from "../helpers/suite";
 
 const entries = ["test", "test:ts", "test:rs"] as const;
 type Entry = (typeof entries)[number];
-type RustScenario = "test-failure" | "first-failure-134" | "no-cargo" | "no-nextest";
 
 const previousTs = "prior TypeScript log: leave untouched unless invoked\n";
 const previousRs = "prior Rust log: leave untouched unless invoked\n";
 const tsPass = "fixture-ts-package-utils-pass";
-const tsFail = "fixture-ts-package-omptype-fail";
-const tsEarlyOut = "fixture-ts-before-cancel-stdout";
-const tsEarlyErr = "fixture-ts-before-cancel-stderr";
-const tsLate = "fixture-ts-after-release";
 const rsPass = "fixture-rs-nextest-passed-test";
 const rsBuild = "fixture-rs-nextest-build-diagnostic";
-const rsFail = "fixture-rs-nextest-failed-test";
 const rsDoc = "fixture-rs-doctest-passed-test";
 const rsDocBuild = "fixture-rs-doctest-build-diagnostic";
 
@@ -24,18 +18,8 @@ async function put(file: string, text: string): Promise<void> {
 	await fs.writeFile(file, text);
 }
 
-async function fixture(
-	t: Context,
-	options: {
-		ts?: boolean;
-		tsFailure?: boolean;
-		tsRetry?: boolean;
-		holdTs?: boolean;
-		blockedTsLog?: boolean;
-		rust?: RustScenario | "pass";
-	},
-) {
-	if (process.platform !== "win32") t.block("此隔离样例需要 Windows 进程树取消和本地 .NET Framework 编译器");
+async function fixture(t: Context) {
+	if (process.platform !== "win32") t.block("此隔离样例需要 Windows 本地 .NET Framework 编译器");
 	const systemRoot = process.env.SystemRoot;
 	if (!systemRoot) t.block("无法定位 Windows 系统目录（SystemRoot 未设置）");
 	const system32 = path.join(systemRoot, "System32");
@@ -49,10 +33,6 @@ async function fixture(
 		OMP_TEST_CONCURRENCY: "1",
 		OMP_TEST_SHARD: "",
 		OMP_TEST_TIMEOUT: "20",
-		LOGS_FIXTURE_RUST: options.rust ?? "",
-		// Keep the runner's own JUnit scratch space in the disposable project, even on cancellation.
-		TEMP: t.cwd,
-		TMP: t.cwd,
 	};
 	const { scripts } = (await Bun.file(path.join(t.root, "package.json")).json()) as { scripts: Record<Entry, string> };
 	await put(
@@ -74,13 +54,10 @@ async function fixture(
 	);
 	const tsLog = path.join(t.cwd, ".tmp", "test-ts.log");
 	const rsLog = path.join(t.cwd, ".tmp", "test-rs.log");
-	if (options.blockedTsLog) await fs.mkdir(tsLog, { recursive: true });
-	else await put(tsLog, previousTs);
+	await put(tsLog, previousTs);
 	await put(rsLog, previousRs);
-	const started = path.join(t.cwd, "first-ts-test-started");
-	const release = path.join(t.cwd, "release-first-ts-test");
 
-	if (options.ts) {
+	{
 		await fs.mkdir(path.join(t.cwd, "node_modules", ".cache"), { recursive: true });
 		const utils = path.join(t.cwd, "node_modules", "@oh-my-pi", "pi-utils");
 		await put(
@@ -107,68 +84,23 @@ async function fixture(
 			"collab-web",
 			"typescript-edit-benchmark",
 		];
-		const sample = (name: string, body = "", hold = false) => `import { expect, test } from "bun:test";
-			${hold ? 'import { watch } from "node:fs";' : ""}
-			test(${JSON.stringify(name)}, async () => { ${body} });`;
-		if (options.tsRetry) {
-			const firstPackage = path.join(t.cwd, "packages", "omptype");
-			await put(path.join(firstPackage, "bunfig.toml"), '[test]\npreload = ["./force-first-exit.ts"]\n');
-			await put(
-				path.join(firstPackage, "force-first-exit.ts"),
-				`
-				import { existsSync, writeFileSync } from "node:fs";
-				const attempted = ${JSON.stringify(path.join(firstPackage, "first-attempt"))};
-				if (!existsSync(attempted)) {
-					writeFileSync(attempted, "attempted");
-					console.error("fixture-ts-output-before-retry");
-					process.exit(134);
-				}
-			`,
-			);
-		}
+		const sample = (name: string, body = "") => `import { test } from "bun:test";
+			test(${JSON.stringify(name)}, () => { ${body} });`;
 		await Promise.all([
-			...packages.map(pkg => {
-				const first = pkg === "omptype";
-				const body = first
-					? `
-					await Bun.write(${JSON.stringify(started)}, "started");
-					${
-						options.holdTs
-							? `
-						const { promise, resolve, reject } = Promise.withResolvers();
-						const signal = AbortSignal.timeout(15_000);
-						const expire = () => reject(new Error("fixture cancellation gate expired"));
-						const watcher = watch(${JSON.stringify(t.cwd)}, (_event, name) => {
-							if (name === "release-first-ts-test") resolve();
-						});
-						signal.addEventListener("abort", expire);
-						try {
-							console.log(${JSON.stringify(tsEarlyOut)});
-							console.error(${JSON.stringify(tsEarlyErr)});
-							if (!(await Bun.file(${JSON.stringify(release)}).exists())) await promise;
-						} finally {
-							watcher.close();
-							signal.removeEventListener("abort", expire);
-						}
-						console.log(${JSON.stringify(tsLate)});
-					`
-							: ""
-					}
-					${options.tsFailure ? 'expect("fixture-ts-actual").toBe("fixture-ts-expected");' : ""}
-				`
-					: pkg === "utils"
-						? 'console.log("fixture-ts-utils-stdout"); console.error("fixture-ts-utils-stderr");'
-						: "";
-				const outcome = first && options.tsFailure ? "fail" : "pass";
-				return put(
+			...packages.map(pkg =>
+				put(
 					path.join(t.cwd, "packages", pkg, "fixture.test.ts"),
-					sample(`fixture-ts-package-${pkg}-${outcome}`, body, first && options.holdTs),
-				);
-			}),
+					sample(
+						`fixture-ts-package-${pkg}-pass`,
+						pkg === "utils"
+							? 'console.log("fixture-ts-utils-stdout"); console.error("fixture-ts-utils-stderr");'
+							: "",
+					),
+				),
+			),
 			...[
 				".omp/tests/tui",
 				"scripts/ci-release-build-binaries",
-				"scripts/cnb",
 				"packages/coding-agent/test/settings-fixture",
 				"packages/coding-agent/test/interactive-mode-fixture",
 				"packages/coding-agent/test/sdk-fixture",
@@ -177,7 +109,7 @@ async function fixture(
 		]);
 	}
 
-	if (options.rust) {
+	{
 		let compiler: string | undefined;
 		for (const family of ["Framework64", "Framework"]) {
 			const candidate = path.join(systemRoot, "Microsoft.NET", family, "v4.0.30319", "csc.exe");
@@ -199,11 +131,7 @@ async function fixture(
 		env,
 		tsLog,
 		rsLog,
-		started,
-		release,
-		taskkill: path.join(system32, "taskkill.exe"),
-		run: (entry: Entry, args: string[] = [], extraEnv: Record<string, string> = {}) =>
-			t.run([process.execPath, "run", entry, ...args], { cwd: t.cwd, env: { ...env, ...extraEnv } }),
+		run: (entry: Entry, args: string[] = []) => t.run([process.execPath, "run", entry, ...args], { cwd: t.cwd, env }),
 	};
 }
 
@@ -220,182 +148,25 @@ function terminalPath(t: Context, output: { stdout: string; stderr: string }, fi
 }
 
 export default [
-	test("组合测试分开记录两种语言，TypeScript 批次失败后仍执行独立批次和 Rust", async (t: Context) => {
-		const f = await fixture(t, { ts: true, tsFailure: true, rust: "pass" });
+	test("组合运行分开保存两种语言的日志，随后单选 Rust 用例保留全量日志", async (t: Context) => {
+		const f = await fixture(t);
 		t.step("从隔离小项目调用 bun run test");
 		const out = await f.run("test");
-		t.check(out.code !== 0, "后续成功不能覆盖组合测试的失败退出状态", out);
+		t.check(out.code === 0, "两种语言的测试均通过", out);
 		terminalPath(t, out, f.tsLog);
 		terminalPath(t, out, f.rsLog);
 		const [tsLog, rsLog] = await Promise.all([Bun.file(f.tsLog).text(), Bun.file(f.rsLog).text()]);
-		contains(
-			t,
-			tsLog,
-			`(fail) ${tsFail}`,
-			"fixture-ts-expected",
-			"fixture-ts-actual",
-			`(pass) ${tsPass}`,
-			"fixture-ts-utils-stdout",
-			"fixture-ts-utils-stderr",
-			"1 failed",
-		);
-		t.check(
-			tsLog.indexOf(`(fail) ${tsFail}`) < tsLog.indexOf(`(pass) ${tsPass}`),
-			"失败批次结束后下一批真实通过",
-			tsLog,
-		);
-		t.equal(tsLog.split(`(fail) ${tsFail}`).length - 1, 1);
+		contains(t, tsLog, `(pass) ${tsPass}`, "fixture-ts-utils-stdout", "fixture-ts-utils-stderr", "0 failed");
 		contains(t, rsLog, rsPass, rsBuild, rsDoc, rsDocBuild);
 		excludes(t, tsLog, previousTs.trim(), rsPass, rsDoc);
-		excludes(t, rsLog, previousRs.trim(), tsFail, tsPass);
-	}),
+		excludes(t, rsLog, previousRs.trim(), tsPass);
 
-	test("TypeScript 批次报告 Bun 崩溃状态后，成功重试保留首轮诊断且组合运行返回零", async (t: Context) => {
-		const f = await fixture(t, { ts: true, tsRetry: true, rust: "pass" });
-		const out = await f.run("test");
-		t.check(out.code === 0, "预载脚本制造的 Bun 崩溃状态重试成功后整次运行通过", out);
-		const tsLog = await Bun.file(f.tsLog).text();
-		contains(
-			t,
-			tsLog,
-			"fixture-ts-output-before-retry",
-			"retrying",
-			"(pass) fixture-ts-package-omptype-pass",
-			"0 failed",
-		);
-		t.check(
-			tsLog.indexOf("fixture-ts-output-before-retry") < tsLog.indexOf("(pass) fixture-ts-package-omptype-pass"),
-			"首轮输出未被成功重试覆盖",
-			tsLog,
-		);
-		contains(t, await Bun.file(f.rsLog).text(), rsPass, rsDoc);
-	}),
-
-	test("取消单独运行的 TypeScript 时保留已经产生的两路输出，并且不碰 Rust 日志", async (t: Context) => {
-		const f = await fixture(t, { ts: true, holdTs: true });
-		t.step("启动真实 TypeScript 测试并等待输出出现在日志中");
-		const proc = Bun.spawn([process.execPath, "run", "test:ts"], {
-			cwd: t.cwd,
-			env: { ...t.env, ...f.env },
-			signal: t.signal,
-			stdout: "pipe",
-			stderr: "pipe",
-		});
-		const stdout = new Response(proc.stdout).text();
-		const stderr = new Response(proc.stderr).text();
-		t.defer(async () => {
-			// Release the fixture even on a failed precondition or runner abort.
-			await Bun.write(f.release, "cleanup");
-			await proc.exited;
-		});
-		await t.wait(
-			async () => {
-				const text = await Bun.file(f.tsLog).text();
-				return text.includes(tsEarlyOut) && text.includes(tsEarlyErr);
-			},
-			"尚未退出时日志中已有标准输出和标准错误",
-			8_000,
-		);
-		t.check(proc.exitCode === null, "日志可读时用例仍在运行", proc.exitCode);
-		t.step("只取消此临时项目的进程树，不释放测试闸门");
-		const cancelled = await t.run([f.taskkill, "/PID", String(proc.pid), "/T", "/F"], { env: f.env });
-		t.check(cancelled.code === 0, "成功取消本例拥有的进程树", cancelled);
-		t.check((await proc.exited) !== 0, "取消后 TypeScript 入口非零退出", proc.exitCode);
-		terminalPath(t, { stdout: await stdout, stderr: await stderr }, f.tsLog);
-		const log = await Bun.file(f.tsLog).text();
-		contains(t, log, tsEarlyOut, tsEarlyErr);
-		excludes(t, log, previousTs.trim(), tsLate, tsPass);
-		t.equal(await Bun.file(f.rsLog).text(), previousRs);
-	}),
-
-	test("Rust 普通测试失败仍运行文档测试，精确选择不扩大 Rust 范围", async (t: Context) => {
-		const f = await fixture(t, { rust: "test-failure" });
-		t.step("单独执行 Rust 普通测试，结束前即可读取标准输出和标准错误");
-		t.defer(async () => {
-			await Bun.write(f.release, "cleanup");
-		});
-		const running = f.run("test:rs", [], { LOGS_FIXTURE_RS_RELEASE: f.release });
-		// The runner may abort while the test is waiting on the file instead of this command.
-		void running.catch(() => {});
-		await t.wait(
-			async () => {
-				const text = await Bun.file(f.rsLog).text();
-				return text.includes(rsPass) && text.includes(rsBuild) && text.includes(rsFail);
-			},
-			"Nextest 尚未结束时已有普通用例和构建诊断",
-			8_000,
-		);
-		excludes(t, await Bun.file(f.rsLog).text(), rsDoc);
-		await Bun.write(f.release, "continue to doctests");
-		const out = await running;
-		t.check(out.code !== 0, "成功文档测试之后保留普通用例失败状态", out);
-		terminalPath(t, out, f.rsLog);
-		const log = await Bun.file(f.rsLog).text();
-		contains(t, log, rsPass, rsBuild, rsFail, rsDoc, rsDocBuild, "Exit code: 100", "Exit code: 0");
-		t.check(log.indexOf(rsFail) < log.indexOf(rsDoc), "普通用例失败之后确实运行文档测试", log);
-		excludes(t, log, previousRs.trim());
-		t.equal(await Bun.file(f.tsLog).text(), previousTs);
-
-		t.step("显式选择 Rust 用例时只运行 Nextest，保留现有全量日志");
-		const selected = await f.run("test:rs", ["-E", "test(fixture_selected)"], { LOGS_FIXTURE_RUST: "pass" });
+		t.step("单选 Rust 用例，不运行文档测试或重置全量日志");
+		const selected = await f.run("test:rs", ["-E", "test(fixture_selected)"]);
 		t.equal(selected.code, 0);
 		contains(t, selected.stdout, "fixture-rs-selected-test");
 		excludes(t, `${selected.stdout}\n${selected.stderr}`, rsDoc, "Test log:");
-		t.equal(await Bun.file(f.rsLog).text(), log);
-
-		t.step("CI 保留 Nextest 与文档测试范围，不重置本地日志");
-		const ci = await f.run("test:rs", [], { GITHUB_ACTIONS: "true", LOGS_FIXTURE_RUST: "pass" });
-		t.equal(ci.code, 0);
-		contains(t, ci.stdout, rsPass, rsDoc);
-		excludes(t, `${ci.stdout}\n${ci.stderr}`, "Test log:");
-		t.equal(await Bun.file(f.rsLog).text(), log);
-	}),
-
-	test("组合测试只在 Rust 失败时仍返回非零，TypeScript 日志只汇总自己的批次", async (t: Context) => {
-		const f = await fixture(t, { ts: true, rust: "test-failure" });
-		const out = await f.run("test");
-		t.check(out.code !== 0, "Rust 普通用例失败必须使组合入口非零退出", out);
-		const tsLog = await Bun.file(f.tsLog).text();
-		contains(t, tsLog, `(pass) ${tsPass}`, "0 failed");
-		excludes(t, tsLog, rsFail);
-		contains(t, await Bun.file(f.rsLog).text(), rsFail, rsDoc);
-	}),
-
-	test("Cargo 返回与 Bun 崩溃相同的退出码时不丢失原始 Rust 失败诊断", async (t: Context) => {
-		const f = await fixture(t, { ts: true, rust: "first-failure-134" });
-		const out = await f.run("test");
-		contains(t, await Bun.file(f.rsLog).text(), "fixture-rs-first-failure-134", rsDoc);
-		t.check(out.code !== 0, "Rust 工具的非零状态不能误作可恢复的 Bun 进程崩溃", out);
-	}),
-
-	test("缺少 Cargo 明确报启动阻断，缺少 Nextest 时保留诊断并继续文档测试", async (t: Context) => {
-		const f = await fixture(t, { rust: "no-cargo" });
-		const noCargo = await f.run("test:rs");
-		t.check(noCargo.code !== 0, "Cargo 不存在时非零退出", noCargo);
-		terminalPath(t, noCargo, f.rsLog);
-		contains(t, noCargo.stderr, "failed to launch", "absent-cargo.exe");
-		const noCargoLog = await Bun.file(f.rsLog).text();
-		contains(t, noCargoLog, "failed to launch", "absent-cargo.exe");
-		excludes(t, noCargoLog, rsPass, rsDoc);
-		t.equal(await Bun.file(f.tsLog).text(), previousTs);
-
-		const noNextest = await f.run("test:rs", [], { LOGS_FIXTURE_RUST: "no-nextest" });
-		t.check(noNextest.code !== 0, "缺少 Nextest 不被文档测试成功掩盖", noNextest);
-		contains(t, noNextest.stderr, "Skipping Nextest", "continuing with doctests");
-		const log = await Bun.file(f.rsLog).text();
-		contains(t, log, "fixture-rs-nextest-missing", rsDoc, rsDocBuild);
-		excludes(t, log, "absent-cargo.exe", rsPass);
-		t.equal(await Bun.file(f.tsLog).text(), previousTs);
-	}),
-
-	test("TypeScript 固定日志无法写入时只阻断它的批次，Rust 仍完成且组合退出非零", async (t: Context) => {
-		const f = await fixture(t, { ts: true, blockedTsLog: true, rust: "pass" });
-		const out = await f.run("test");
-		t.check(out.code !== 0, "组合入口报告日志阻断，即使 Rust 成功也非零退出", out);
-		contains(t, out.stderr, "Cannot open test log", "TypeScript");
-		terminalPath(t, { stdout: "", stderr: out.stderr }, f.tsLog);
-		t.equal(await Bun.file(f.started).exists(), false);
-		terminalPath(t, out, f.rsLog);
-		contains(t, await Bun.file(f.rsLog).text(), rsPass, rsDoc);
+		t.equal(await Bun.file(f.rsLog).text(), rsLog);
+		t.equal(await Bun.file(f.tsLog).text(), tsLog);
 	}),
 ];

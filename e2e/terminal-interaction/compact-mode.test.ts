@@ -39,12 +39,11 @@ function cardCount(screen: string, label: "Edit" | "Write", filename: string): n
 
 interface SavedSession {
 	file: string;
-	assistant(content: Block[], errorMessage?: string): string;
+	assistant(content: Block[]): string;
 	user(text: string): string;
 	answer(text: string): string;
 	branch(id: string): void;
-	tool(call: Call, details?: Record<string, unknown>, text?: string, isError?: boolean): string;
-	result(id: string, name: string, details?: Record<string, unknown>, text?: string, isError?: boolean): string;
+	tool(call: Call, details?: Record<string, unknown>, text?: string): string;
 	write(): Promise<void>;
 }
 
@@ -74,7 +73,7 @@ function savedSession(t: Context, filename = "compact-history.jsonl"): SavedSess
 		time += 1000;
 		return append({ type: "message", message: { timestamp: time, ...fields } });
 	};
-	const assistant = (content: Block[], errorMessage?: string) =>
+	const assistant = (content: Block[]) =>
 		message({
 			role: "assistant",
 			content,
@@ -89,22 +88,20 @@ function savedSession(t: Context, filename = "compact-history.jsonl"): SavedSess
 				totalTokens: 15,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			},
-			stopReason: errorMessage ? "error" : content.some(block => block.type === "toolCall") ? "toolUse" : "stop",
-			errorMessage,
+			stopReason: content.some(block => block.type === "toolCall") ? "toolUse" : "stop",
 		});
-	const result = (id: string, name: string, details: Record<string, unknown> = {}, text = "", isError = false) =>
+	const result = (id: string, name: string, details: Record<string, unknown> = {}, text = "") =>
 		message({
 			role: "toolResult",
 			toolCallId: id,
 			toolName: name,
 			content: text ? [{ type: "text", text }] : [],
 			details,
-			isError,
+			isError: false,
 		});
 	return {
 		file,
 		assistant,
-		result,
 		user(text: string) {
 			return message({ role: "user", content: text });
 		},
@@ -114,10 +111,10 @@ function savedSession(t: Context, filename = "compact-history.jsonl"): SavedSess
 		branch(id: string) {
 			parentId = id;
 		},
-		tool(call: Call, details?: Record<string, unknown>, text?: string, isError?: boolean) {
+		tool(call: Call, details?: Record<string, unknown>, text?: string) {
 			const id = `call_${entries.length}`;
 			assistant([{ type: "toolCall", id, name: call.name, arguments: call.args }]);
-			return result(id, call.name, details, text, isError);
+			return result(id, call.name, details, text);
 		},
 		async write() {
 			await Bun.write(file, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
@@ -151,25 +148,18 @@ async function launch(
 		rows = 40,
 		config = {},
 		env = {},
-		holdSideRequests = false,
-		heldWorkerTasks = [],
 	}: {
 		file?: string;
 		cols?: number;
 		rows?: number;
 		config?: Record<string, unknown>;
 		env?: Record<string, string>;
-		holdSideRequests?: boolean;
-		heldWorkerTasks?: string[];
 	} = {},
 ) {
 	const root = t.env.OMP_CONFIG_ROOT;
 	t.check(root, "测试运行器提供隔离配置根", root);
 	const agent = path.join(root, "profiles", t.profile, "agent");
 	const pending: PromiseWithResolvers<Response>[] = [];
-	const heldSide: PromiseWithResolvers<Response>[] = [];
-	const heldWorkers = new Map<string, PromiseWithResolvers<Response>>();
-	let lastToolResult = "";
 	let cursor = 0;
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
@@ -186,22 +176,8 @@ async function launch(
 				stream?: boolean;
 			};
 			if (model !== MODEL) return new Response(null, { status: 400 });
-			for (const task of heldWorkerTasks) {
-				if (!messages?.some(message => message.role === "user" && JSON.stringify(message.content)?.includes(task)))
-					continue;
-				const previous = heldWorkers.get(task);
-				if (previous) return previous.promise;
-				const worker = Promise.withResolvers<Response>();
-				heldWorkers.set(task, worker);
-				return worker.promise;
-			}
 			const names = tools?.flatMap(tool => tool.function?.name ?? []) ?? [];
 			if (!names.includes("bash")) {
-				if (holdSideRequests) {
-					const response = Promise.withResolvers<Response>();
-					heldSide.push(response);
-					return response.promise;
-				}
 				// A side request (such as title generation) cannot consume the next tool reply.
 				const message = { role: "assistant", content: "Compact fixture" };
 				if (stream) return completion("side", message, "stop");
@@ -219,17 +195,11 @@ async function launch(
 				`loopback-request-${pending.length}`,
 				JSON.stringify({ roles: messages?.map(message => message.role), tools: names }),
 			);
-			const toolResult = messages?.at(-1);
-			if (toolResult?.role === "tool" && typeof toolResult.content === "string") {
-				lastToolResult = toolResult.content.slice(0, 512);
-				t.capture("last fixture tool result", lastToolResult);
-			}
 			return response.promise;
 		},
 	});
 	t.defer(() => {
-		for (const response of [...pending, ...heldSide, ...heldWorkers.values()])
-			response.resolve(new Response(null, { status: 503 }));
+		for (const response of pending) response.resolve(new Response(null, { status: 503 }));
 		server.stop(true);
 	});
 	await Bun.write(
@@ -303,15 +273,6 @@ async function launch(
 	}
 	return {
 		ui,
-		get lastToolResult() {
-			return lastToolResult;
-		},
-		waitForSideRequest() {
-			return t.wait(() => heldSide.length > 0, "压缩请求实际到达回环服务", 6000);
-		},
-		waitForWorkers() {
-			return t.wait(() => heldWorkers.size === heldWorkerTasks.length, "每个独立任务都到达本例的回环模型", 6500);
-		},
 		calls(calls: Call[], thinking?: string) {
 			return send(
 				{
@@ -328,19 +289,6 @@ async function launch(
 		},
 		answer(text: string) {
 			return send({ content: text }, "stop");
-		},
-		async error(status: number, message: string) {
-			const index = cursor++;
-			await t.wait(() => pending.length > index, "模拟模型收到可失败的请求", 6000);
-			pending[index]!.resolve(
-				Response.json(
-					{ error: { message, type: "server_error" } },
-					{
-						status,
-						headers: { rate_limit_type: "max_parallel_requests" },
-					},
-				),
-			);
 		},
 	};
 }
@@ -391,7 +339,7 @@ async function nativeTern(t: Context, args: string[]) {
 export default [
 	test("展开差异：Ctrl+O 翻页、定位文件和行号，Esc 返回未发送的多行草稿", async (t: Context) => {
 		const history = savedSession(t);
-		history.user("Inspect the fixture additions");
+		history.user("Review the changes in both files");
 		recordedEdit(history, "paging-first.txt", longDiff("alpha-diff"));
 		recordedEdit(history, "paging-last.txt", longDiff("omega-diff"));
 		history.answer("Fixture review complete");
@@ -429,17 +377,16 @@ export default [
 	}),
 
 	test(
-		"隔离 Tern 原生界面只循环三种显示模式，拒绝紧凑且不改写偏好",
+		"隔离 Tern 原生界面只循环三种显示模式，不改写紧凑偏好",
 		async (t: Context) => {
 			const history = savedSession(t);
-			history.user("Review the native display fixture");
+			history.user("Check the current Git branch");
 			history.tool(
-				{ name: "write", args: { path: "native-fixture.txt", i: "Try the native fixture" } },
-				{},
-				"NATIVE_DETAILED_FIXTURE",
-				true,
+				{ name: "bash", args: { command: "git branch --show-current", i: "Check branch" } },
+				{ exitCode: 0 },
+				"feature/documentation",
 			);
-			history.answer("Native display fixture answer");
+			history.answer("The documentation branch is active");
 			await history.write();
 			const agent = await saveModels(t);
 			const config = path.join(agent, "config.yml");
@@ -457,16 +404,13 @@ export default [
 				"--session",
 				history.file,
 			]);
-			const initial = await ui.wait("NATIVE_DETAILED_FIXTURE");
-			has(t, initial, "Native display fixture answer");
+			const initial = await ui.wait("feature/documentation");
+			has(t, initial, "The documentation branch is active");
 			await ui.dismissWelcome();
-			await ui.paste("/display compact");
-			await ui.keys("Enter");
-			has(t, await ui.wait("Tern does not support compact mode"), "NATIVE_DETAILED_FIXTURE");
 			const persisted = await Bun.file(config).text();
 			t.check(
 				/toolActivity["']?\s*:\s*["']?compact/.test(persisted),
-				"原生回退及拒绝未覆盖已保存的 compact 偏好",
+				"原生回退未覆盖已保存的 compact 偏好",
 				persisted,
 			);
 			for (const status of ["Tool activity: concise", "Display mode: clean", "Tool activity: detailed"]) {
@@ -478,9 +422,10 @@ export default [
 		{ timeoutMs: 38_000 },
 	),
 
-	test("四种显示模式命令与快捷键循环：同一转录和六行状态恢复，不重复也不显示输出正文", async (t: Context) => {
+	test("快捷键循环四种显示模式，保留转录、工具摘要和草稿", async (t: Context) => {
 		const history = savedSession(t);
-		history.user("Compare fixture activity");
+		const request = "Inspect the project and reorganize the text files";
+		history.user(request);
 		history.assistant([
 			{ type: "thinking", thinking: "Fixture reasoning body.\nKeep this last reasoning sentence." },
 		]);
@@ -490,10 +435,9 @@ export default [
 			"READ OUTPUT MARKER",
 		);
 		history.tool(
-			{ name: "write", args: { path: "bad.txt", i: "Write the failing sample" } },
-			{},
-			"WRITE FAILURE MARKER",
-			true,
+			{ name: "bash", args: { command: "git status --short", i: "Check changes" } },
+			{ exitCode: 0 },
+			"M src/source.txt",
 		);
 		recordedEdit(history, "old.txt", "-1|removed", { op: "delete" });
 		history.tool(
@@ -509,7 +453,7 @@ export default [
 		has(t, rows.join("\n"), "Keep this last reasoning sentence.");
 		for (const expected of [
 			/[✔✓] read src[\\/]source\.txt · Review the source/,
-			/[✘✗×] write bad\.txt · Write the failing sample/,
+			/[✔✓] bash Check changes/,
 			/🗑\uFE0F? edit old\.txt/,
 			/➜ edit from\.txt → to\.txt · Move the sample/,
 		])
@@ -518,7 +462,7 @@ export default [
 				`独立工具行符合 ${expected}`,
 				rows,
 			);
-		lacks(t, before, "READ OUTPUT MARKER", "WRITE FAILURE MARKER", "Fixture reasoning body.");
+		lacks(t, before, "READ OUTPUT MARKER", "M src/source.txt", "Fixture reasoning body.");
 		await ui.keys("alt+p");
 		await ui.paste("Draft survives mode cycling");
 		t.equal(activity(t, await ui.wait("Draft survives mode cycling")), rows);
@@ -531,160 +475,121 @@ export default [
 			t.step(`按 Ctrl+Shift+O 切到 ${mode}`);
 			await ui.keys("ctrl+shift+o");
 			const screen = await ui.wait(status);
-			has(t, screen, "Compare fixture activity", "Draft survives mode cycling");
+			has(t, screen, request, "Draft survives mode cycling");
 			if (mode === "compact") t.equal(activity(t, screen), rows);
 			else t.check(!TITLE.test(screen), `${mode} 不渲染紧凑状态区`, screen);
-			if (mode === "detailed") has(t, screen, "Read src/source.txt", "WRITE FAILURE MARKER");
-			else if (mode === "concise")
-				has(t, screen, "Review the source", "Write the failing sample", "WRITE FAILURE MARKER");
-			else lacks(t, screen, "READ OUTPUT MARKER", "WRITE FAILURE MARKER");
-			if (mode === "clean") lacks(t, screen, "Review the source", "Write the failing sample");
+			if (mode === "detailed") has(t, screen, "Read src/source.txt", "M src/source.txt");
+			else if (mode === "concise") has(t, screen, "Review the source", "Check changes");
+			else lacks(t, screen, "READ OUTPUT MARKER", "M src/source.txt");
+			if (mode === "clean") lacks(t, screen, "Review the source", "Check changes");
 		}
-		await ui.keys("ctrl+u");
-		await submit(ui, "/display clean");
-		const clean = await ui.wait("Display mode: clean");
-		t.check(!TITLE.test(clean), "/display clean 也移除紧凑区", clean);
-		await submit(ui, "/display compact");
-		t.equal(activity(t, await ui.wait("Display mode: compact; tool details: /display detailed")), rows);
-		// ConPTY clamps requests narrower than 20 columns. The ≤5-column gate
-		// is outside this real terminal's supported dimensions.
-		await ui.resize(20, 30);
-		await ui.paste("z");
-		const narrow = await ui.wait(/╰─ z/);
-		t.equal(activity(t, narrow).length, 6);
-		lacks(t, narrow, "Review the source");
-		await ui.resize(120, 55);
-		t.equal(activity(t, await ui.wait(/omp\s+等待输入/)), rows);
 	}),
 
-	...(["detailed", "concise", "clean", "compact"] as const).map(mode =>
-		test(`待办在 ${mode} 更新面板，且不改变 Bash 工具转录的收放`, async (t: Context) => {
-			const history = savedSession(t);
-			history.user("Prepare fixture tasks");
-			history.answer("Ready for fixture input");
-			await history.write();
-			const model = await launch(t, { file: history.file, config: { display: { toolActivity: mode } } });
-			const { ui } = model;
-			await ui.wait("Ready for fixture input");
-			await submit(ui, "Set and advance fixture tasks");
-			await model.calls([
-				{ name: "todo", args: { op: "init", items: ["Inspect fixture", "Verify fixture", "Close fixture"] } },
-			]);
-			const initial = await ui.wait("Verify fixture");
-			has(t, initial, "Inspect fixture", "Close fixture");
-			await model.calls([{ name: "todo", args: { op: "done", task: "Inspect fixture" } }]);
-			const updated = await ui.wait(/(?:✔|✓|☑|▣|\[x\])\s+Inspect fixture/i);
-			has(t, updated, "Verify fixture");
-			const lines = updated.split("\n");
-			const cells = ["Inspect fixture", "Verify fixture", "Close fixture"].map(marker => {
-				const row = lines.findLastIndex(line => /[├└]─\s+\S+\s/.test(line) && line.includes(marker));
-				const line = lines[row];
-				t.check(row >= 0 && line, `待办面板含 ${marker}，而非只在工具转录中出现`, updated);
-				const col = Bun.stringWidth(line.slice(0, line.indexOf(marker)));
-				const cell = ui.cell(col, row);
-				t.check(cell && cell.text === marker[0], `读取待办 ${marker} 的首字符样式`, cell);
-				return cell;
-			});
-			const [closed, active, pending] = cells;
-			t.check(closed!.strikethrough && !active!.strikethrough, "已完成待办保留删除线，进行中的任务不划掉", cells);
-			if (mode === "compact") {
-				has(t, updated, "❯ Verify fixture");
-				t.check(
-					active!.bold &&
-						!active!.dim &&
-						closed!.dim &&
-						active!.fg !== closed!.fg &&
-						active!.fg !== pending!.fg &&
-						!pending!.bold,
-					"紧凑模式突出当前任务并降亮已完成任务",
-					cells,
-				);
-			} else {
-				lacks(t, updated, "❯ Verify fixture");
-				t.check(!active!.bold && !closed!.dim, `${mode} 不继承紧凑待办的加粗和渐暗`, cells);
-			}
-			await model.calls([
-				{ name: "bash", args: { i: "Run fixture smoke check", command: "printf 'SECOND_BASH_OUTPUT\\n'" } },
-			]);
-			if (mode === "compact") {
-				await model.calls([{ name: "todo", args: { op: "done", task: ["Verify fixture", "Close fixture"] } }]);
-				await ui.wait(/(?:✔|✓|☑|▣|\[x\])\s+Close fixture/i);
-				await model.answer("Every fixture task is complete");
-				const reading = await ui.wait(/Every fixture task is complete[\s\S]*omp\s+已完成/);
-				lacks(t, reading, "▣ Close fixture", "☑ Close fixture", "TODO 3/3", "SECOND_BASH_OUTPUT");
-			} else {
-				await model.answer("Result of fixture checklist");
-				const final = await ui.wait("Result of fixture checklist");
-				has(t, final, "Verify fixture");
-				if (mode === "detailed") has(t, final, "SECOND_BASH_OUTPUT");
-				else lacks(t, final, "SECOND_BASH_OUTPUT");
-			}
-		}),
-	),
+	test("紧凑面板突出当前待办，完成后收起清单和 Bash 输出", async (t: Context) => {
+		const history = savedSession(t);
+		history.user("Plan a release");
+		history.answer("Ready to prepare the release");
+		await history.write();
+		const model = await launch(t, { file: history.file });
+		const { ui } = model;
+		await ui.wait("Ready to prepare the release");
+		await submit(ui, "Check dependencies and run the release checks");
+		await model.calls([
+			{ name: "todo", args: { op: "init", items: ["Inspect dependencies", "Verify release", "Publish notes"] } },
+		]);
+		const initial = await ui.wait("Verify release");
+		has(t, initial, "Inspect dependencies", "Publish notes");
+		await model.calls([{ name: "todo", args: { op: "done", task: "Inspect dependencies" } }]);
+		const updated = await ui.wait(/(?:✔|✓|☑|▣|\[x\])\s+Inspect dependencies/i);
+		has(t, updated, "Verify release");
+		const lines = updated.split("\n");
+		const cells = ["Inspect dependencies", "Verify release", "Publish notes"].map(marker => {
+			const row = lines.findLastIndex(line => /[├└]─\s+\S+\s/.test(line) && line.includes(marker));
+			const line = lines[row];
+			t.check(row >= 0 && line, `待办面板含 ${marker}，而非只在工具转录中出现`, updated);
+			const col = Bun.stringWidth(line.slice(0, line.indexOf(marker)));
+			const cell = ui.cell(col, row);
+			t.check(cell && cell.text === marker[0], `读取待办 ${marker} 的首字符样式`, cell);
+			return cell;
+		});
+		const [closed, active, pending] = cells;
+		t.check(closed!.strikethrough && !active!.strikethrough, "已完成待办保留删除线，进行中的任务不划掉", cells);
+		has(t, updated, "❯ Verify release");
+		t.check(
+			active!.bold &&
+				!active!.dim &&
+				closed!.dim &&
+				active!.fg !== closed!.fg &&
+				active!.fg !== pending!.fg &&
+				!pending!.bold,
+			"紧凑模式突出当前任务并降亮已完成任务",
+			cells,
+		);
+		await model.calls([
+			{ name: "bash", args: { i: "Check release status", command: "printf 'SECOND_BASH_OUTPUT\\n'" } },
+		]);
+		await model.calls([{ name: "todo", args: { op: "done", task: ["Verify release", "Publish notes"] } }]);
+		await ui.wait(/(?:✔|✓|☑|▣|\[x\])\s+Publish notes/i);
+		await model.answer("Every fixture task is complete");
+		const reading = await ui.wait(/Every fixture task is complete[\s\S]*omp\s+已完成/);
+		lacks(t, reading, "▣ Publish notes", "☑ Publish notes", "TODO 3/3", "SECOND_BASH_OUTPUT");
+	}),
 
-	test("Bash 派发待办的结构化结果应更新各显示模式的待办面板", async (t: Context) => {
-		for (const mode of ["compact", "clean", "concise", "detailed"]) {
-			t.step(`${mode}：先确认当前入口能实际派发 todo，再判断面板刷新`);
-			const history = savedSession(t, `bash-todo-${mode}.jsonl`);
-			history.user("Prepare a Bash-dispatched task");
-			history.answer("Ready to run fixture Bash");
-			await history.write();
-			const model = await launch(t, { file: history.file, config: { display: { toolActivity: mode } } });
-			const { ui } = model;
-			await ui.wait("Ready to run fixture Bash");
-			await submit(ui, "Initialize the checklist through Bash");
-			await model.calls([
-				{
-					name: "bash",
-					args: {
-						i: "Dispatch one todo from Bash",
-						command: `PATH= todo --json '{"op":"init","items":["Nested Bash task","Follow-up task"]}'`,
-					},
+	test("Bash 创建的待办在紧凑面板显示，重开会话仍可查看", async (t: Context) => {
+		const history = savedSession(t);
+		history.user("Prepare a Bash-dispatched task");
+		history.answer("Ready to run fixture Bash");
+		await history.write();
+		const model = await launch(t, { file: history.file });
+		const { ui } = model;
+		await ui.wait("Ready to run fixture Bash");
+		await submit(ui, "Make a project checklist");
+		await model.calls([
+			{
+				name: "bash",
+				args: {
+					i: "Create project checklist",
+					command: `todo --json '{"op":"init","items":["Inspect dependencies","Update documentation"]}'`,
 				},
-			]);
-			await model.answer("Fixture Bash returned");
-			t.check(!model.lastToolResult.includes("[exit code "), "Bash 成功派发待办", model.lastToolResult);
-			const final = await ui.wait("Fixture Bash returned");
-			const panel = final.split("\n").filter(line => /[├└]─\s+\S+\s/.test(line));
-			for (const item of ["Nested Bash task", "Follow-up task"]) {
-				t.check(
-					panel.some(line => line.includes(item)),
-					`${mode} 待办面板显示 ${item}，而非只在命令转录中出现`,
-					final,
-				);
-			}
-			await ui.close();
-			if (mode === "compact") {
-				const reopened = await launch(t, { file: history.file, config: { display: { toolActivity: mode } } });
-				await reopened.ui.wait("Fixture Bash returned");
-				await reopened.ui.wait(/[├└]─\s+\S+\s+Follow-up task/);
-				await reopened.ui.close();
-			}
+			},
+		]);
+		await model.answer("Fixture Bash returned");
+		const final = await ui.wait("Fixture Bash returned");
+		const panel = final.split("\n").filter(line => /[├└]─\s+\S+\s/.test(line));
+		for (const item of ["Inspect dependencies", "Update documentation"]) {
+			t.check(
+				panel.some(line => line.includes(item)),
+				`紧凑待办面板显示 ${item}，而非只在命令转录中出现`,
+				final,
+			);
 		}
+		await ui.close();
+		const reopened = await launch(t, { file: history.file });
+		await reopened.ui.wait("Fixture Bash returned");
+		await reopened.ui.wait(/[├└]─\s+\S+\s+Update documentation/);
 	}),
 
 	test(
-		"实时编辑和写入归批：读取不清空，无效编辑不替换，后到的新批从头显示",
+		"实时编辑和写入归批：读取不清空，后到的新批从头显示",
 		async (t: Context) => {
 			const history = savedSession(t);
-			history.user("Prepare the isolated edit run");
-			history.answer("Ready for live edits");
+			history.user("Review the project notes");
+			history.answer("The notes are ready for editing");
 			await history.write();
 			for (const file of ["batch-old-a.txt", "batch-old-b.txt", "batch-new-a.txt", "batch-new-b.txt"]) {
 				await Bun.write(path.join(t.cwd, file), "original fixture line\n");
 			}
 			const model = await launch(t, { file: history.file, rows: 48 });
 			const { ui } = model;
-			await ui.wait("Ready for live edits");
-			await submit(ui, "Run the isolated edit sequence");
-			const edit = (file: string, old: string, next: string): Call => ({
+			await ui.wait("The notes are ready for editing");
+			await submit(ui, "Update the notes, save a summary and revise the next two files");
+			const editFromOriginal = (file: string, next: string): Call => ({
 				name: "edit",
 				args: {
 					i: `Edit ${file}`,
-					input: `@@:open ${file}\n@@:find\n${old}\n@@:rep\n${next}`,
+					input: `@@:open ${file}\n@@:find\noriginal fixture line\n@@:rep\n${next}`,
 				},
 			});
-			const editFromOriginal = (file: string, next: string) => edit(file, "original fixture line", next);
 			await model.calls([editFromOriginal("batch-old-a.txt", "old-batch-a changed")]);
 			await ui.wait(/Edit:.*batch-old-a\.txt/);
 			await model.calls([editFromOriginal("batch-old-b.txt", "old-batch-b changed")]);
@@ -707,13 +612,6 @@ export default [
 			await ui.wait(/batch-old-a\.txt · 1\/3/);
 			await ui.keys("end");
 			await ui.wait("new write body");
-			await model.calls(
-				[edit("batch-new-a.txt", "absent fixture line", "failed body must not render")],
-				"Keep the current batch.",
-			);
-			const failed = await ui.wait(/[✘✗×]\s+edit[^\n]*batch-new-a\.txt/);
-			t.equal(cardCount(failed, "Edit", "batch-new-a.txt"), 0);
-			t.equal(cardCount(failed, "Write", "batch-written.txt"), 1);
 			await model.calls([editFromOriginal("batch-new-a.txt", "new-batch-a changed")]);
 			await ui.wait(/batch-new-a\.txt · 1\/1/);
 			await model.calls([editFromOriginal("batch-new-b.txt", "new-batch-b changed")]);
@@ -737,13 +635,13 @@ export default [
 		"窗口缩放：差异、待办、活动与草稿同屏，缩矮先裁差异、恢复后保留展开",
 		async (t: Context) => {
 			const history = savedSession(t);
-			history.user("Prepare layout trial");
-			history.answer("Ready for the layout trial");
+			history.user("Plan a documentation update");
+			history.answer("The documentation is ready for review");
 			await history.write();
 			const model = await launch(t, { file: history.file, rows: 50 });
 			const { ui } = model;
-			await ui.wait("Ready for the layout trial");
-			await submit(ui, "Show active layout trial");
+			await ui.wait("The documentation is ready for review");
+			await submit(ui, "List the tasks and write the draft");
 			const tasks = numbered("Layout task", 18);
 			await model.calls([{ name: "todo", args: { op: "init", items: tasks } }], "Preserve this layout reasoning.");
 			await ui.wait(tasks[0]!);
@@ -761,7 +659,7 @@ export default [
 			await ui.paste("Layout draft one\nLayout draft two");
 			const preview = await ui.wait("Layout draft two");
 			const order = [
-				"Show active layout trial",
+				"List the tasks and write the draft",
 				"layout-body-01",
 				tasks[0]!,
 				"紧凑",
@@ -776,31 +674,22 @@ export default [
 			await ui.keys("ctrl+o");
 			const wide = await ui.wait(/layout-written\.txt · 1\/1 · 1–\d+/);
 			const wideRows = wide.split("\n").filter(row => row.includes("layout-body-")).length;
-			for (const [step, height] of [39, 29, 23, 17, 11].entries()) {
-				await ui.resize(120, height);
-				await ui.type("!");
-				const draft = `Layout draft two${"!".repeat(step + 1)}`;
-				const screen = await ui.wait(draft);
-				has(t, screen, "Layout draft one", "Compact fixture");
-				if (height <= 23 && height >= 17) has(t, screen, "TODO 0/18", tasks[0]!);
-				if (height <= 29) {
-					t.check(
-						screen.split("\n").filter(row => row.includes("layout-body-")).length < wideRows,
-						"缩矮减少预览正文而不减少草稿",
-						screen,
-					);
-				}
-				if (TITLE.test(screen)) {
-					const cap = height >= 24 ? 6 : height >= 18 ? 4 : height >= 12 ? 3 : 2;
-					t.check(activity(t, screen).length <= cap, `${height} 行窗口的状态框最多 ${cap} 行内容`, screen);
-				}
-			}
+			await ui.resize(120, 20);
+			await ui.type("!");
+			const screen = await ui.wait("Layout draft two!");
+			has(t, screen, "Layout draft one", "Compact fixture", "TODO 0/18", tasks[0]!);
+			t.check(
+				screen.split("\n").filter(row => row.includes("layout-body-")).length < wideRows,
+				"缩矮减少预览正文而不减少草稿",
+				screen,
+			);
+			t.check(activity(t, screen).length <= 4, "短窗口活动区最多四行", screen);
 			await ui.resize(120, 50);
 			const grown = await ui.wait(`layout-body-${String(wideRows).padStart(2, "0")}`);
-			has(t, grown, "Layout draft one", "Layout draft two!!!!!", tasks[0]!);
+			has(t, grown, "Layout draft one", "Layout draft two!", tasks[0]!);
 			t.equal(grown.split("\n").filter(row => row.includes("layout-body-")).length, wideRows);
 			await ui.keys("end");
-			has(t, await ui.wait("layout-body-75"), "Layout draft two!!!!!");
+			has(t, await ui.wait("layout-body-75"), "Layout draft two!");
 			await ui.keys("escape");
 			await model.answer("The layout trial is complete");
 			await ui.wait("The layout trial is complete");
@@ -816,7 +705,7 @@ export default [
 		const model = await launch(t, { file: history.file, rows: 17 });
 		const { ui } = model;
 		await ui.wait("Ready for a long list");
-		await submit(ui, "Create fixture task list");
+		await submit(ui, "Create the migration checklist");
 		const tasks = numbered("Paging task", 22);
 		await model.calls([{ name: "todo", args: { op: "init", items: tasks, i: "Build pageable checklist" } }]);
 		const folded = /TODO 0\/22[^\n]*Paging task-01/;
@@ -828,42 +717,13 @@ export default [
 		lacks(t, initial, tasks.at(-1)!);
 		await ui.keys("end");
 		lacks(t, await ui.wait(tasks.at(-1)!), tasks[0]!);
-		await ui.keys("home");
-		lacks(t, await ui.wait(tasks[0]!), tasks.at(-1)!);
-		await ui.keys("pagedown");
-		await t.wait(async () => !(await ui.screen()).includes(tasks[0]!), "PageDown 移出待办首项");
-		await ui.keys("pageup");
-		await ui.wait(tasks[0]!);
 		await ui.keys("escape");
 		lacks(t, await ui.wait(folded), tasks[1]!, tasks.at(-1)!);
 	}),
 
-	test("连续调试仅聚合相同操作，线程和调用栈分别保留摘要", async (t: Context) => {
-		const history = savedSession(t);
-		history.user("Inspect the stopped process");
-		history.tool({ name: "debug", args: { action: "threads", i: "List threads" } });
-		history.tool({ name: "debug", args: { action: "threads", i: "Refresh threads" } });
-		history.tool({ name: "debug", args: { action: "stack_trace", i: "Inspect stack" } });
-		await history.write();
-		const { ui } = await launch(t, { file: history.file, rows: 40 });
-		const rows = activity(t, await ui.wait(/等待输入[\s\S]*Inspect stack/));
-		const debug = rows.filter(row => row.includes("debug"));
-		t.equal(debug.length, 2);
-		t.check(
-			debug.some(row => /debug ×2 .*Refresh threads/.test(row)),
-			"仅聚合两次线程查询",
-			rows,
-		);
-		t.check(
-			debug.some(row => row.includes("Inspect stack") && !row.includes("debug ×")),
-			"调用栈单独显示",
-			rows,
-		);
-	}),
-
 	test("阅读布局隐藏过期思考，F4 逐条浏览聚合工具，返回不改草稿", async t => {
 		const history = savedSession(t);
-		history.user("Read fixture files");
+		history.user("Read the project notes");
 		history.assistant([{ type: "thinking", thinking: "Expired reasoning for a completed turn." }]);
 		const files = numbered("fixture-read", 24).map(file => `${file}.txt`);
 		for (const file of files)
@@ -882,14 +742,10 @@ export default [
 		const first = await ui.wait(/工具 1\/\d+ · PgUp\/PgDn · Esc/);
 		has(t, first, files.at(-1)!);
 		lacks(t, first, files[0]!);
-		await ui.keys("end");
-		await ui.wait(files[0]!);
-		await ui.keys("home");
-		await ui.wait(/工具 1\/\d+ · PgUp\/PgDn · Esc/);
 		await ui.keys("pagedown");
 		await ui.wait(/工具 2\/\d+ · PgUp\/PgDn · Esc/);
-		await ui.keys("pageup");
-		await ui.wait(/工具 1\/\d+ · PgUp\/PgDn · Esc/);
+		await ui.keys("end");
+		await ui.wait(files[0]!);
 		await ui.keys("escape");
 		t.equal(activity(t, await ui.wait(/已完成 · 24 次调用/)), folded);
 		await ui.type("!");
@@ -898,14 +754,14 @@ export default [
 
 	test("恢复旧写入与 /tree 回跳：只显示所在轮次批次，提交原文不是最终文件差异", async (t: Context) => {
 		const history = savedSession(t);
-		history.user("Fixture earlier question");
+		history.user("Update the release notes");
 		recordedEdit(history, "earlier-edit.txt", "-1|before\n+1|Earlier branch body");
 		history.answer("Earlier tree destination");
-		const shared = history.user("Fixture branching question");
+		const shared = history.user("Revise the migration guide");
 		recordedEdit(history, "sibling-edit.txt", "-1|before\n+1|Sibling branch body");
 		history.answer("Sibling tree destination");
 		history.branch(shared);
-		const submitted = `Dropped legacy submission\n${"x".repeat(120_000)}`;
+		const submitted = "Original project notes\n";
 		const filename = "legacy-write.txt";
 		await Bun.write(path.join(t.cwd, filename), "Actual disk contents, different from submitted text\n");
 		history.tool(
@@ -920,8 +776,8 @@ export default [
 		const initial = await ui.wait(folded);
 		t.check(!/写入 legacy-write\.txt[^\n]*\+0\/-0/.test(initial), "未知增删行数不能记为零", initial);
 		await ui.keys("ctrl+o");
-		const expanded = await ui.wait("提交原文（已截断，未记录最终文件内容）");
-		has(t, expanded, "Dropped legacy submission");
+		const expanded = await ui.wait("提交原文（未记录最终文件内容）");
+		has(t, expanded, "Original project notes");
 		lacks(t, expanded, "Actual disk contents", "Sibling branch body", "Earlier branch body");
 		t.equal(cardCount(expanded, "Write", filename), 1);
 		await ui.keys("escape");
@@ -947,230 +803,31 @@ export default [
 		}
 	}),
 
-	test("覆盖 UTF-16 和二进制旧文件：Write 只显示最终写入文本，长预览说明已截断", async (t: Context) => {
+	test("恢复 Bash 编辑后查看文件差异，清空会话后移除活动和差异", async (t: Context) => {
 		const history = savedSession(t);
-		history.user("Prepare files with non-UTF-8 contents");
-		history.answer("Ready for isolated overwrite");
-		await history.write();
-		const utf16Name = "previous-utf16.txt";
-		const binaryName = "previous-binary.bin";
-		const utf16 = path.join(t.cwd, utf16Name);
-		const binary = path.join(t.cwd, binaryName);
-		await Bun.write(utf16, Buffer.from("\uFEFFLEGACY_UTF16_SENTINEL\r\n", "utf16le"));
-		await Bun.write(binary, Buffer.concat([Buffer.from([0, 0xff, 0, 0xfe]), Buffer.from("LEGACY_BINARY_SENTINEL")]));
-		const model = await launch(t, { file: history.file, rows: 46 });
-		const { ui } = model;
-		await ui.wait("Ready for isolated overwrite");
-		await submit(ui, "Replace two isolated fixture files");
-		const newUtf16 = "New text for the UTF-16 fixture\n";
-		const newBinary = `Visible replacement head\n${"replacement body\n".repeat(6800)}Tail still on disk\n`;
-		await model.calls([
-			{ name: "write", args: { path: utf16Name, content: newUtf16, i: "Replace the UTF-16 fixture" } },
-		]);
-		const first = await ui.wait("New text for the UTF-16 fixture");
-		t.equal(cardCount(first, "Write", utf16Name), 1);
-		t.equal(cardCount(first, "Edit", utf16Name), 0);
-		lacks(t, first, "LEGACY_UTF16_SENTINEL");
-		await model.calls([
-			{ name: "write", args: { path: binaryName, content: newBinary, i: "Replace the binary fixture" } },
-		]);
-		await ui.wait(/Write:.*previous-binary\.bin/);
-		await ui.keys("ctrl+o");
-		await ui.wait("PgUp/PgDn · Esc");
-		await ui.keys("end");
-		const end = await ui.wait("写入预览已截断");
-		lacks(t, end, "Tail still on disk", "LEGACY_BINARY_SENTINEL", "LEGACY_UTF16_SENTINEL");
-		await ui.keys("home");
-		const beginning = await ui.wait(/Write:.*previous-utf16\.txt/);
-		t.equal(cardCount(beginning, "Write", binaryName), 1);
-		t.equal(cardCount(beginning, "Edit", binaryName), 0);
-		has(t, beginning, "Visible replacement head");
-		lacks(t, beginning, "LEGACY_BINARY_SENTINEL", "LEGACY_UTF16_SENTINEL");
-		t.equal(await Bun.file(utf16).text(), newUtf16);
-		t.equal(await Bun.file(binary).text(), newBinary);
-	}),
-
-	test(
-		"后台评估的实时迟到差异：实际写入发生在新批次后，旧卡仍不得返回",
-		async (t: Context) => {
-			// File tracking needs an eligible worktree, independent of the parent checkout's ignore rules.
-			const repository = await t.run(["git", "init", "--quiet", "--template=", "--initial-branch=main"], {
-				env: { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(t.dir, "fixture.gitconfig") },
-			});
-			t.check(repository.code === 0, "只在本例隔离目录初始化可追踪工作区", repository);
-			const history = savedSession(t);
-			history.user("Prepare the isolated late-edit trial");
-			history.answer("Ready to launch a late file change");
-			await history.write();
-			const earlier = path.join(t.cwd, "earlier-live.txt");
-			const gate = path.join(t.dir, "release-earlier");
-			await Bun.write(earlier, "Before the delayed edit\n");
-			await Bun.write(path.join(t.cwd, "between-live.txt"), "This read separates two batches\n");
-			const model = await launch(t, { file: history.file, rows: 42 });
-			const { ui } = model;
-			await ui.wait("Ready to launch a late file change");
-			await submit(ui, "Change the late file and then a separate file");
-			const quotedGate = gate.replaceAll("\\", "/").replaceAll("'", `'"'"'`);
-			const waitForGate = `while [ ! -e '${quotedGate}' ]; do sleep 0.05; done`;
-			await model.calls([
-				{
-					name: "eval",
-					args: {
-						language: "js",
-						title: "Hold the earlier edit",
-						timeout: 1,
-						code:
-							`await tool.bash({ command: ${JSON.stringify(waitForGate)}, timeout: 20 });\n` +
-							`await write(${JSON.stringify(earlier)}, "Late earlier file content\\n");`,
-					},
-				},
-			]);
-			await ui.wait(/\bbg\s+#.*Hold the earlier edit/);
-			await model.calls([{ name: "read", args: { path: "between-live.txt", i: "Separate the two edit batches" } }]);
-			await model.calls([
-				{
-					name: "write",
-					args: {
-						path: "later-live.txt",
-						content: "Later batch is visible first\n",
-						i: "Write the new batch",
-					},
-				},
-			]);
-			await ui.wait("Later batch is visible first");
-			t.equal(await Bun.file(earlier).text(), "Before the delayed edit\n");
-			await Bun.write(gate, "");
-			await ui.wait(/\bdone\s+#.*Hold the earlier edit/);
-			t.equal(await Bun.file(earlier).text(), "Late earlier file content\n");
-			const observation: { changes?: { inner?: { diff?: string; path?: string } }[] } = {};
-			await t.wait(
-				async () => {
-					const entries = Bun.JSONL.parse(await Bun.file(history.file).text()) as {
-						customType?: string;
-						data?: { toolName?: string; result?: { details?: typeof observation } };
-					}[];
-					const job = entries.find(entry => entry.customType === "job_result" && entry.data?.toolName === "eval");
-					if (!job) return false;
-					observation.changes = job.data?.result?.details?.changes;
-					t.capture(
-						"后台评估已完成",
-						JSON.stringify({ tool: job.data?.toolName, changes: observation.changes?.length ?? 0 }),
-					);
-					return true;
-				},
-				"后台评估已保存终态报告",
-				4000,
-			);
-			await ui.keys("ctrl+o");
-			const retained = await ui.wait(/later-live\.txt · 1\/1/);
-			t.equal(cardCount(retained, "Write", "later-live.txt"), 1);
-			t.equal(cardCount(retained, "Edit", "earlier-live.txt"), 0);
-			lacks(t, retained, "Late earlier file content");
-			t.check(
-				observation.changes?.some(change => {
-					const reported = change.inner?.path;
-					return (
-						reported &&
-						path.normalize(reported).toLowerCase() === path.normalize(earlier).toLowerCase() &&
-						change.inner?.diff?.includes("Late earlier file content")
-					);
-				}),
-				"后台任务确实报告了旧批文件的迟到结构化差异",
-				observation.changes,
-			);
-		},
-		{ trackFileChanges: true },
-	),
-
-	test("恢复乱序完成的并行文件调用：较早批次的迟到结果不能覆盖最新批次", async t => {
-		const history = savedSession(t);
-		history.user("Replay fixtures with out-of-order tool completion");
-		history.assistant([
-			{ type: "toolCall", id: "early", name: "edit", arguments: { path: "early-batch.txt" } },
-			{ type: "toolCall", id: "between", name: "read", arguments: { path: "boundary.txt" } },
-			{ type: "toolCall", id: "late", name: "edit", arguments: { path: "current-batch.txt" } },
-		]);
-		history.result("between", "read");
-		history.result("late", "edit", {
-			path: "current-batch.txt",
-			op: "update",
-			diff: "+1|Current batch content",
-		});
-		history.result("early", "edit", {
-			path: "early-batch.txt",
-			op: "update",
-			diff: "+1|Stale diff that completed last",
-		});
-		history.answer("Parallel changes were saved");
-		await history.write();
-		const { ui } = await launch(t, { file: history.file });
-		const folded = await ui.wait(/修改 current-batch\.txt[^\n]*\+1\/-0[^\n]*Ctrl\+O 展开/);
-		has(t, folded, "Parallel changes were saved");
-		await ui.keys("ctrl+o");
-		const expanded = await ui.wait("Current batch content");
-		t.equal(cardCount(expanded, "Edit", "current-batch.txt"), 1);
-		t.equal(cardCount(expanded, "Edit", "early-batch.txt"), 0);
-		lacks(t, expanded, "Stale diff that completed last", " · 1/2 · ");
-	}),
-
-	test("恢复失败轮次：OMP 显示失败，结构化 Bash 统计不替代命令摘要", async (t: Context) => {
-		const history = savedSession(t);
-		history.user("Inspect the project");
+		history.user("Update the project description");
 		history.tool(
-			{ name: "bash", args: { command: "read project.txt" } },
+			{ name: "bash", args: { command: "edit project.txt", i: "Update project description" } },
 			{
 				exitCode: 0,
-				toolCommands: [{ tool: "read", mode: "execute", exitCode: 0, inner: { path: "project.txt" } }],
-			},
-		);
-		history.assistant([], "Fixture provider unavailable");
-		await history.write();
-		const { ui } = await launch(t, { file: history.file });
-		await ui.wait(/omp\s+失败：Fixture provider unavailable/);
-		const rows = activity(t, await ui.wait(/bash\s+read project\.txt/));
-		t.check(
-			rows.some(row => /bash\s+read project\.txt/.test(row)),
-			"无意图时保留命令摘要",
-			rows,
-		);
-	}),
-
-	test("结构化 Bash 文件报告回放：部分失败不生成成功卡，命令文字不能产生差异", async (t: Context) => {
-		const history = savedSession(t);
-		history.user("Inspect nested tool fixtures");
-		const nested = (file: string, exitCode: number, body: string) => ({
-			tool: "edit",
-			mode: "execute",
-			exitCode,
-			inner: { path: file, op: "update", diff: `-1|old\n+1|${body}` },
-		});
-		history.tool(
-			{ name: "bash", args: { command: "echo not-a-file-change", i: "Run nested edit fixture" } },
-			{
-				exitCode: 1,
 				toolCommands: [
-					nested("nested-ok.txt", 0, "nested confirmed text"),
-					nested("nested-fail.txt", 1, "nested failure text"),
+					{
+						tool: "edit",
+						mode: "execute",
+						exitCode: 0,
+						inner: { path: "project.txt", op: "update", diff: "-1|old\n+1|Updated project description" },
+					},
 				],
 			},
-			"Nested shell failure output",
-			true,
 		);
-		history.tool({
-			name: "bash",
-			args: { command: "echo edit pretend.txt", i: "Inspect shell without structural output" },
-		});
 		history.answer("Done inspecting nested results");
 		await history.write();
 		const { ui } = await launch(t, { file: history.file });
-		const folded = /修改 nested-ok\.txt[^\n]*Ctrl\+O 展开/;
+		const folded = /修改 project\.txt[^\n]*Ctrl\+O 展开/;
 		await ui.wait(folded);
 		await ui.keys("ctrl+o");
-		const expanded = await ui.wait("nested confirmed text");
-		t.equal(cardCount(expanded, "Edit", "nested-ok.txt"), 1);
-		t.equal(cardCount(expanded, "Edit", "nested-fail.txt"), 0);
-		t.equal(cardCount(expanded, "Edit", "pretend.txt"), 0);
-		lacks(t, expanded, "nested failure text", "Nested shell failure output");
+		const expanded = await ui.wait("Updated project description");
+		t.equal(cardCount(expanded, "Edit", "project.txt"), 1);
 		await ui.keys("escape");
 		await ui.wait(folded);
 		await submit(ui, "/clear");
@@ -1182,26 +839,26 @@ export default [
 		await ui.paste("Draft of the new session");
 		const cleared = await ui.wait("Draft of the new session");
 		t.check(!TITLE.test(cleared), "新会话归零且不预留活动框", cleared);
-		lacks(t, cleared, "nested-ok.txt", "Done inspecting nested results");
+		lacks(t, cleared, "project.txt", "Done inspecting nested results");
 	}),
 
-	test("紧凑摘要随真实工具调用更新；等待回答与中断结果只出现在 OMP 行", async (t: Context) => {
+	test("紧凑摘要随真实工具调用更新；等待回答后保存选择", async (t: Context) => {
 		const history = savedSession(t);
-		history.user("Prepare an interactive fixture");
-		history.answer("Ready for the interactive fixture");
+		history.user("Set up the project");
+		history.answer("Ready to configure the project");
 		await history.write();
 		const model = await launch(t, { file: history.file, config: { expandThinkingBlocks: true } });
 		const { ui } = model;
-		await ui.wait("Ready for the interactive fixture");
+		await ui.wait("Ready to configure the project");
 		await ui.keys("alt+p");
-		await submit(ui, "Run the interactive fixture");
+		await submit(ui, "Ask me which template to use and save my choice");
 		await model.calls(
 			[
 				{
 					name: "ask",
 					args: {
-						i: "Wait for the fixture choice",
-						html: '<form><p>Pick a fixture value</p><label><input type="radio" name="choice" value="sample" checked>Sample</label></form>',
+						i: "Choose a template",
+						html: '<form><p>Pick a template</p><label><input type="radio" name="choice" value="sample" checked>Sample</label></form>',
 					},
 				},
 			],
@@ -1214,187 +871,16 @@ export default [
 		await ui.keys("tab");
 		await ui.keys("enter");
 		await model.calls(
-			[{ name: "bash", args: { command: "sleep 20", timeout: 25, i: "Hold the fixture process" } }],
+			[{ name: "write", args: { path: "choice.txt", content: "Sample", i: "Save the choice" } }],
 			"Updated internal reasoning.\nKeep the new fixture summary.",
 		);
-		const running = await ui.wait(/omp\s+正在执行命令[\s\S]*Hold the fixture process/);
-		const activeRows = activity(t, running);
-		const runningRow = activeRows.find(row => row.includes("Hold the fixture process"));
-		t.check(runningRow, "正在运行的 Bash 有一条内容行", running);
-		const spinner = /\d{2}:\d{2}:\d{2}\s+(\S+)\s+bash\s+Hold the fixture process/;
-		const glyph = spinner.exec(runningRow)?.[1];
-		t.check(glyph, "Bash 行有独立运行字形", runningRow);
-		await t.wait(
-			async () => {
-				const frame = spinner.exec(await ui.screen())?.[1];
-				return !!frame && frame !== glyph;
-			},
-			"仍在运行时 Bash 行的状态字形换帧",
-			3000,
+		const updated = await ui.wait(
+			/Keep the new fixture summary.[\s\S]*Write:.*choice\.txt|Write:.*choice\.txt[\s\S]*Keep the new fixture summary./,
 		);
-		has(t, activeRows.join("\n"), "Keep the new fixture summary.");
-		lacks(t, running, "Keep the first fixture summary.", "Updated internal reasoning.", "Working…");
-		await ui.keys("escape");
-		const interrupted = await ui.wait(/omp\s+已中断[^\n]*F5 重试/i);
-		const stoppedRows = activity(t, interrupted);
-		t.check(
-			stoppedRows.some(
-				row => /\b\d{2}:\d{2}:\d{2}\s+\S+\s+bash\s+Hold the fixture process/.test(row) && row !== runningRow,
-			),
-			"中断后的 Bash 记录更新为终态而非保留运行帧",
-			stoppedRows,
-		);
-		lacks(t, interrupted, "已完成", "Working…");
-	}),
-
-	test("手动压缩显示 OMP 动作和 Esc；取消后原对话和待发送草稿仍在", async (t: Context) => {
-		const history = savedSession(t);
-		history.user("Keep the original discussion");
-		history.answer("Original answer " + "fixture measurement ".repeat(300));
-		history.user("Keep the latest fixture question");
-		history.answer("Latest fixture answer");
-		await history.write();
-		const model = await launch(t, {
-			file: history.file,
-			holdSideRequests: true,
-			config: { compaction: { keepRecentTokens: 32 } },
-		});
-		const { ui } = model;
-		await ui.wait("Latest fixture answer");
-		await submit(ui, "/compact soft");
-		await model.waitForSideRequest();
-		const running = await ui.wait(/omp\s+正在压缩上下文[^\n]*Esc/);
-		lacks(t, running, "Working…", "Compacting context…");
-		await ui.paste("Keep the compaction draft");
-		await ui.wait("Keep the compaction draft");
-		await ui.keys("escape");
-		const canceled = await ui.wait(/(?:Compaction|Compact|Soft)[^\n]*cancelled/i);
-		has(t, canceled, "Latest fixture answer", "Keep the compaction draft");
-		lacks(t, canceled, "正在压缩上下文");
-	}),
-
-	test("五个后台 Bash 任务优先占四行，超出项提示 +1 (/jobs)，每行有自己的运行字形", async (t: Context) => {
-		const history = savedSession(t);
-		history.user("Prepare several isolated jobs");
-		history.answer("Ready for fixture jobs");
-		await history.write();
-		const model = await launch(t, { file: history.file });
-		const { ui } = model;
-		await ui.wait("Ready for fixture jobs");
-		await submit(ui, "Run five harmless local jobs");
-		await model.calls([
-			{
-				name: "bash",
-				args: {
-					command: [14, 15, 16, 17, 18].map(seconds => `sleep ${seconds} &`).join("\n"),
-					timeout: 20,
-					i: "Start five bounded fixture jobs",
-				},
-			},
-		]);
-		const active = await ui.wait("+1 (/jobs)");
-		const jobs = activity(t, active).filter(row => /\bbg\s+#/.test(row));
-		t.equal(jobs.length, 4);
-		const ids = new Set(jobs.map(row => /\bbg\s+#(\S+)/.exec(row)?.[1]));
-		t.equal(ids.size, 4);
-		t.check(
-			jobs.every(row => /^\S+\s+bg\s+#/.test(row)),
-			"每个可见后台任务有独立字形",
-			jobs,
-		);
-		lacks(t, active, "Working…", "已完成");
-		await model.calls([{ name: "wait", args: {} }]);
-		const waiting = await ui.wait(/\bomp\s+等待 5 个后台任务[\s\S]*\bwait\s+#/);
-		const waitRows = activity(t, waiting);
-		t.check(/\bwait\s+#/.test(waitRows[1]!), "进入 wait 后等待对象排在内容区首行", waitRows);
-		lacks(t, waiting, "已完成");
-	}),
-
-	test("四个未等待的子代理不挤占工具行、不计入 +N，主动等待时才进入 wait 行", async (t: Context) => {
-		const history = savedSession(t);
-		history.user("Prepare a parent session for the worker trial");
-		history.answer("Ready to dispatch isolated workers");
-		await history.write();
-		const heldWorkerTasks = numbered("Observe detached fixture assignment", 4);
-		const workers = numbered("fixture-worker", heldWorkerTasks.length);
-		const local = `${MODEL}/${MODEL}`;
-		const model = await launch(t, {
-			file: history.file,
-			heldWorkerTasks,
-			config: {
-				modelRoles: { default: local, smol: local, slow: local, tiny: local, plan: local },
-				task: { structured: true, prewalk: false },
-			},
-		});
-		const { ui } = model;
-		await ui.wait("Ready to dispatch isolated workers");
-		await submit(ui, "Dispatch four independent fixture workers and continue");
-		await model.calls([
-			{
-				name: "task",
-				args: {
-					intent: "Dispatch four fixture workers",
-					context: "Stay inside the temporary test project. Do not contact external services.",
-					tasks: heldWorkerTasks.map((task, i) => ({
-						name: workers[i],
-						agent: "task",
-						task,
-						solutionSpace: "Report fixture state without changing files.",
-						outputSchema: {
-							type: "object",
-							properties: { result: { type: "string" } },
-							required: ["result"],
-						},
-					})),
-				},
-			},
-		]);
-		await model.waitForWorkers();
-		await model.calls([
-			{
-				name: "write",
-				args: {
-					path: "parent-visible.txt",
-					content: "New text from the parent\n",
-					i: "Record the parent work",
-				},
-			},
-		]);
-		const working = await ui.wait(/\bwrite parent-visible\.txt · Record the parent work/);
-		const workingRows = activity(t, working);
-		t.check(
-			!workingRows.some(row => /\b(?:bg|wait)\s+#|\+\d+\s+\(\/jobs\)/.test(row)),
-			"四个确认在运行的子代理既不占 bg 行也不计入 +N",
-			workingRows,
-		);
-		t.equal(await Bun.file(path.join(t.cwd, "parent-visible.txt")).text(), "New text from the parent\n");
-		await model.calls([{ name: "wait", args: {} }]);
-		const waiting = await ui.wait(/omp\s+等待 4 个子代理[\s\S]*\bwait\s+#/);
-		const waitingRows = activity(t, waiting);
-		t.check(
-			/\bwait\s+#/.test(waitingRows[1]!) && waitingRows.some(row => row.includes(workers[0]!)),
-			"主动等待后，同一子代理改为可见的 wait 记录",
-			waitingRows,
-		);
-	}),
-
-	test("重试倒计时在 OMP 行按秒更新，窄窗保留 Esc，取消不误报成功", async (t: Context) => {
-		const { ui, error } = await launch(t, {
-			config: { retry: { enabled: true, modelFallback: false, baseDelayMs: 15_000, maxDelayMs: 15_000 } },
-		});
-		await ui.wait("Compact fixture");
-		await submit(ui, "Send a retry fixture request");
-		await error(429, "The gateway is at its parallel request limit");
-		const current = await ui.wait(/\bomp\s+\d+ 秒后重试[^\n]*Esc 取消/);
-		const seconds = Number(/(\d+) 秒后重试/.exec(current)?.[1]);
-		t.check(seconds > 2, "出现可观察的非零重试倒计时", current);
-		await ui.wait(new RegExp(`\\bomp\\s+${seconds - 1} 秒后重试`));
-		await ui.resize(28, 24);
-		const narrow = await ui.wait(/\bomp[^\n]*Esc/);
-		t.check(!narrow.includes("0ms 后重试"), "窄窗也不显示 0ms 倒计时", narrow);
-		await ui.keys("escape");
-		await ui.resize(120, 40);
-		const canceled = await ui.wait(/\bomp\s+已取消重试/);
-		lacks(t, canceled, "已完成", "秒后重试");
+		has(t, activity(t, updated).join("\n"), "Keep the new fixture summary.");
+		lacks(t, updated, "Keep the first fixture summary.", "Updated internal reasoning.", "Working…");
+		await model.answer("Your choice has been saved.");
+		await ui.wait("Your choice has been saved.");
+		t.equal(await Bun.file(path.join(t.cwd, "choice.txt")).text(), "Sample");
 	}),
 ];

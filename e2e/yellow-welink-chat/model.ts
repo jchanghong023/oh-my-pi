@@ -13,14 +13,12 @@ export async function enter(ui: Editor, text: string) {
 	await ui.keys("enter");
 }
 
-export async function setTakeover(ui: Editor, mode: "on" | "off", timeoutMs?: number) {
+export async function setTakeover(ui: Editor, mode: "on" | "off") {
 	await enter(ui, `/welink ${mode}`);
-	await ui.wait(mode === "on" ? "WeLink 接管中" : "WeLink 仅接收", timeoutMs);
+	await ui.wait(mode === "on" ? "WeLink 接管中" : "WeLink 仅接收");
 }
 
 const modelId = "yellow-fixture";
-export const mobileInstruction =
-	"All user-facing replies, including progress updates and final answers, MUST use concise mobile plain text.";
 export interface WireMessage {
 	role: string;
 	content: unknown;
@@ -36,10 +34,6 @@ interface Plan {
 	gate?: Promise<void>;
 	beforeGate?: string;
 	tool?: { name: string; args: Record<string, unknown> };
-}
-interface ModelOptions {
-	modelIds?: string[];
-	plan?: (request: WireRequest) => Plan | undefined;
 }
 export function textOf(message: WireMessage | undefined) {
 	const content = message?.content;
@@ -57,15 +51,9 @@ export function textOf(message: WireMessage | undefined) {
 		? text.replace(/^(?:<system-(reminder|notice)>[\s\S]*?<\/system-\1>\s*)+/, "")
 		: text;
 }
-export async function model(
-	t: Context,
-	env: Record<string, string>,
-	settings: Record<string, unknown> = {},
-	options: ModelOptions = {},
-) {
+export async function model(t: Context, env: Record<string, string>) {
 	const requests: WireRequest[] = [];
 	const plans: Plan[] = [];
-	const ids = options.modelIds ?? [modelId];
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
@@ -74,14 +62,14 @@ export async function model(
 			if (req.method !== "POST" || new URL(req.url).pathname !== "/v1/chat/completions")
 				return new Response(null, { status: 404 });
 			const body = (await req.json()) as WireRequest;
-			if (!ids.includes(body.model) || !body.stream || !Array.isArray(body.messages))
+			if (body.model !== modelId || !body.stream || !Array.isArray(body.messages))
 				return new Response(null, { status: 400 });
 			// The public custom-provider entry also sends a capability probe; it isn't a session turn.
 			const probe =
 				body.messages.length === 1 &&
 				textOf(body.messages[0]).trim() === "What is 17 times 23? Answer with only the number.";
 			if (!probe) requests.push(body);
-			const plan: Plan | undefined = probe ? { text: "391" } : (options.plan?.(body) ?? plans.shift());
+			const plan: Plan | undefined = probe ? { text: "391" } : plans.shift();
 			t.capture(
 				"mock-model",
 				JSON.stringify({
@@ -160,39 +148,37 @@ export async function model(
 		path.join(agent, "config.yml"),
 		JSON.stringify({
 			defaultModel: selection,
-			enabledModels: ids.map(id => `yellow-test/${id}`),
+			enabledModels: [selection],
 			modelRoles: { default: selection, smol: selection },
 			retry: { enabled: false },
 			compaction: { enabled: false },
 			composer: { predictions: false },
-			...settings,
 		}),
 	);
-	const writeModels = (available: string[]) =>
-		Bun.write(
-			path.join(agent, "models.yml"),
-			JSON.stringify({
-				providers: {
-					"yellow-test": {
-						api: "openai-completions",
-						apiKey: "synthetic-model-key",
-						baseUrl: `${baseUrl}/v1`,
-						compat: { supportsDeveloperRole: true },
-						models: available.map(id => ({
-							id,
+	await Bun.write(
+		path.join(agent, "models.yml"),
+		JSON.stringify({
+			providers: {
+				"yellow-test": {
+					api: "openai-completions",
+					apiKey: "synthetic-model-key",
+					baseUrl: `${baseUrl}/v1`,
+					compat: { supportsDeveloperRole: true },
+					models: [
+						{
+							id: modelId,
 							input: ["text", "image"],
 							contextWindow: 64000,
 							maxTokens: 4096,
-						})),
-					},
+						},
+					],
 				},
-			}),
-		);
-	await writeModels(ids);
+			},
+		}),
+	);
 	return {
 		requests,
 		plans,
-		writeModels,
 		args: [
 			"--no-extensions",
 			"--no-skills",

@@ -16,19 +16,17 @@ interface ChatMessage {
 
 interface ChatRequest {
 	model: string;
-	tool_choice?: unknown;
 	messages: ChatMessage[];
 	tools?: Array<{ function: { name: string } }>;
 }
 
-type FinishReason = "stop" | "tool_calls" | "length";
+type FinishReason = "stop" | "tool_calls";
 
 interface ModelCall {
 	body: ChatRequest;
 	cancelled: boolean;
 	requestText: string;
 	write(delta: Record<string, unknown>, finish?: FinishReason, inputTokens?: number): void;
-	fail(): void;
 }
 
 export function messageText(message: ChatMessage): string {
@@ -100,15 +98,6 @@ export async function goalFixture(t: Context, settings: Record<string, unknown> 
 				body,
 				cancelled: false,
 				requestText: body.messages.map(messageText).join("\n"),
-				fail() {
-					if (call.cancelled || finished) return;
-					finished = true;
-					const failure = {
-						error: { message: "Loopback provider rejected the request.", type: "upstream_error" },
-					};
-					streamController.enqueue(encoder.encode(`data: ${JSON.stringify(failure)}\n\n`));
-					streamController.close();
-				},
 				write(delta, finish, inputTokens = 100) {
 					if (call.cancelled || finished) return;
 					const chunk = {
@@ -165,9 +154,7 @@ export async function goalFixture(t: Context, settings: Record<string, unknown> 
 		statusLine: { preset: "custom", leftSegments: ["model"], rightSegments: [] },
 	};
 	const configFile = path.join(agentDir, "config.yml");
-	const configure = (override: Record<string, unknown> = {}) =>
-		Bun.write(configFile, JSON.stringify({ ...base, ...settings, ...override }));
-	await configure();
+	await Bun.write(configFile, JSON.stringify({ ...base, ...settings }));
 	await Bun.write(
 		path.join(agentDir, "models.yml"),
 		JSON.stringify({
@@ -190,7 +177,6 @@ export async function goalFixture(t: Context, settings: Record<string, unknown> 
 
 	return {
 		calls,
-		configure,
 		async open(args: string[] = []) {
 			const ui = await terminal(
 				t,

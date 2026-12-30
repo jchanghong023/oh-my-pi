@@ -325,7 +325,10 @@ describe("CompactFileDiff live rendering", () => {
 		deliver(diff, {
 			...editEvent("second", "second.ts"),
 			toolName: "write",
-			result: { content: [], details: { resolvedPath: "second.ts", filePreview: { content: "line\n".repeat(20) } } },
+			result: {
+				content: [],
+				details: { resolvedPath: "second.ts", filePreview: { content: "written_value\n".repeat(20) } },
+			},
 		});
 		expect(text(diff)).toContain("修改 1 · 写入 1 +1/-1（部分统计）");
 		expect(Bun.stripANSI(diff.render(10)[0]!)).toContain("2 项变更");
@@ -336,6 +339,12 @@ describe("CompactFileDiff live rendering", () => {
 		expect(text(diff)).toContain("second.ts · 2/2 · 21–23/23 · 整批 28–30/30 · PgUp/PgDn · Esc");
 		expect(Bun.stripANSI(diff.render(40).at(-1)!)).toContain("second.ts · 2/2 · 21–23/23 · Esc");
 		expect(Bun.stripANSI(diff.render(20).at(-1)!)).toContain("second.ts");
+
+		diff.handleKey("pageUp");
+		available = 1;
+		const onlyRow = text(diff);
+		expect(onlyRow).toContain("written_value");
+		expect(onlyRow).not.toMatch(/\n|PgUp|Esc/);
 	});
 	it("draws the upstream card by default and caps it to the rows", () => {
 		initTheme();

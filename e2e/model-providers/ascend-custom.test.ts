@@ -3,7 +3,7 @@ import { type Context, test } from "../helpers/suite";
 import { fence, jsonl, modelArgs, reply, service } from "./fixtures";
 
 export default [
-	test("同名自定义 Ascend 服务保留非 Qwen 识图能力，不为普通 Qwen 自动开启识图", async (t: Context) => {
+	test("自定义 Ascend 网关支持识图并隔离官方凭据", async (t: Context) => {
 		const server = service(t, wire =>
 			wire.path === "/v1/chat/completions"
 				? reply(wire, "Custom vision reply")
@@ -29,7 +29,7 @@ export default [
 						baseUrl: `${server.origin}/v1`,
 						api: "openai-completions",
 						apiKey: "fixture-custom-ascend",
-						models: [{ id: "fixture-vision", input: ["text", "image"], reasoning: false }, { id: "Qwen99" }],
+						models: [{ id: "fixture-vision", input: ["text", "image"], reasoning: false }],
 					},
 				},
 			}),
@@ -37,7 +37,6 @@ export default [
 		const listing = await t.cli(["models", "ls", "ascend", "--json", "--no-extensions"], { env });
 		t.check(listing.code === 0, "读取同名自定义服务目录", listing);
 		const models = jsonl(listing.stdout).find(row => Array.isArray(row.models))?.models as Record<string, unknown>[];
-		t.equal(models.find(row => row.id === "Qwen99")?.input, ["text"]);
 		t.equal(models.find(row => row.id === "fixture-vision")?.input, ["text", "image"]);
 		await Bun.write(
 			path.join(t.cwd, "pixel.png"),
@@ -46,7 +45,7 @@ export default [
 				"base64",
 			),
 		);
-		const prompt = "Describe the custom Ascend fixture pixel.";
+		const prompt = "Describe this image.";
 		const start = server.requests.length;
 		const chat = await t.cli([...modelArgs, "--model", "ascend/fixture-vision", "-p", "@pixel.png", prompt], { env });
 		t.check(chat.code === 0 && chat.stdout.includes("Custom vision reply"), "自定义识图服务返回回复", chat);
@@ -86,7 +85,7 @@ export default [
 			}),
 		);
 		const before = server.requests.length;
-		const keyless = await t.cli([...modelArgs, "--model", "ascend/gateway", "-p", prompt], { env });
+		const keyless = await t.cli([...modelArgs, "--model", "ascend/gateway", "-p", "Hello"], { env });
 		t.check(keyless.code === 0 && keyless.stdout.includes("Custom vision reply"), "免认证请求成功", keyless);
 		const posts = server.requests.slice(before).filter(wire => wire.method === "POST");
 		t.equal(

@@ -43,9 +43,7 @@ export default [
 			fetch(request) {
 				const pathname = new URL(request.url).pathname;
 				requests.push(pathname);
-				return pathname === route && requests.length === 1
-					? new Response(compressed)
-					: new Response(null, { status: 404 });
+				return pathname === route ? new Response(compressed) : new Response(null, { status: 404 });
 			},
 		});
 		t.defer(() => {
@@ -71,7 +69,7 @@ export default [
 			path.join(t.env.OMP_CONFIG_ROOT, "profiles", t.profile, "natives", "grammars", grammarName),
 		);
 		for (const run of ["install", "reuse"]) {
-			t.step(run === "install" ? "首次结构搜索，从回环镜像安装语法" : "新进程再次搜索，镜像不再提供语法");
+			t.step(run === "install" ? "首次结构搜索，从回环镜像安装语法" : "新进程再次搜索，复用已安装的语法");
 			const before = fixture.chats.length;
 			const client = await rpc(t, [...fixture.args, "--no-session", "--tools", "ast_grep"], {
 				env: { ...fixture.env, PI_GRAMMARS_URL: mirror.url.origin },

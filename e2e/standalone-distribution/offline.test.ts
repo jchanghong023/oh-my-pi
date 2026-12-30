@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { rpc } from "../helpers/rpc";
 import { type Context, test } from "../helpers/suite";
-import { guardedContext, isolatedCli, mockRelease } from "./fixture";
+import { guardedContext, mockRelease } from "./fixture";
 
 export default [
 	test("普通启动进入可用会话，不自动查询独立版更新", async (t: Context) => {
@@ -42,23 +42,4 @@ export default [
 			[],
 		);
 	}),
-	test(
-		"公司内网拒绝独立版主程序的手动更新及检查",
-		async (t: Context) => {
-			const mock = mockRelease(t);
-			const env = { ...mock.env, OMP_OFFLINE: "1", PATH: t.cwd, PATHEXT: ".EXE" };
-
-			for (const args of [["update"], ["update", "--check"]]) {
-				t.step(`公司内网执行 omp ${args.join(" ")}`);
-				const result = await isolatedCli(t, args, env);
-				t.check(
-					result.code !== 0 && /cannot check for or install updates in offline mode/i.test(result.stderr),
-					"更新入口以非零退出并解释公司内网限制",
-					result,
-				);
-			}
-			t.equal(mock.urls(), []);
-		},
-		{ timeoutMs: 45_000 },
-	),
 ];

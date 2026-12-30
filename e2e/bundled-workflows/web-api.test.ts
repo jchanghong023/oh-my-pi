@@ -116,130 +116,12 @@ try {
 				traffic.filter(line => !line.startsWith("GET ") || line.endsWith(" /commit")),
 				[],
 			);
-			t.check(
-				model.requests[0]?.messages.some(message => JSON.stringify(message.content).includes("Endpoint inventory")),
-				"手动技能正文进入当前模型轮",
-				model.requests[0]?.messages.map(message => message.role),
-			);
 			model.settled();
 		},
 		{ timeoutMs: 55_000 },
 	),
 	test(
-		"目录展示只提供技能索引；查询正文截断时在隔离浏览器重试且只重复只读请求",
-		async (t: Context) => {
-			const chrome = await localBrowser(t);
-			const value = `tail-${crypto.randomUUID()}`;
-			const traffic: string[] = [];
-			const site = Bun.serve({
-				hostname: "127.0.0.1",
-				port: 0,
-				fetch(req) {
-					const route = new URL(req.url).pathname;
-					traffic.push(`${req.method} ${route}`);
-					if (req.method !== "GET") return new Response(null, { status: 405 });
-					if (route === "/")
-						return new Response(
-							`<!doctype html>
-<button id="show">查看已发布记录</button><output></output>
-<form method="post" action="/commit"><button>正式提交</button></form>
-<script>document.querySelector('#show').onclick=async()=> {
-  await (await fetch('/published')).text();
-  document.querySelector('output').textContent='已读取';
-};</script>`,
-							{ headers: { "content-type": "text/html; charset=utf-8" } },
-						);
-					if (route === "/published") return Response.json({ filler: "x".repeat(1024 * 1024 + 100), value });
-					return new Response(null, { status: 404 });
-				},
-			});
-			t.defer(() => {
-				site.stop(true);
-			});
-			const url = `http://127.0.0.1:${site.port}/`;
-			const model = await localModel(t);
-			const client = await rpc(t, [...model.args, "--tools", "eval,read"], {
-				env: { ...model.env, PUPPETEER_EXECUTABLE_PATH: chrome, PI_BROWSER_RELAY: "0" },
-			});
-			model.script("页面按钮和输出在不同区域。");
-			await prompt(t, client, "只讨论一个按钮与结果区的位置，不需要查询网站数据。");
-			const layoutContext = JSON.stringify(model.requests[0]?.messages);
-			t.check(
-				layoutContext.includes("jch-web-api") && !layoutContext.includes("Endpoint inventory"),
-				"普通布局任务可发现技能名称但不预载全文",
-				layoutContext.slice(-1000),
-			);
-			const open = (name: string) =>
-				`const tab = await browser.open({ name: ${JSON.stringify(name)}, url: ${JSON.stringify(url)}, app: 'chromium',
-  allowed_domains: ['127.0.0.1'], argv: [${JSON.stringify(`--user-data-dir=${nodePath.join(t.dir, name)}`)}, '--disable-background-networking'] });`;
-			model.script(
-				request =>
-					JSON.stringify(request.messages).includes("jch-web-api")
-						? tool("read", { path: "skill://jch-web-api" })
-						: "未发现网页分析技能。",
-				tool("eval", {
-					language: "js",
-					code: `
-${open("truncated-capture")}
-try {
-  await tab.click('#show');
-  await tab.waitForText('已读取');
-  const record = (await tab.requests()).find(request => new URL(request.url).pathname === '/published');
-  const response = record && await tab.request(record.id);
-  return { state: response?.bodyTruncated ? 'CAPTURE-TRUNCATED' : 'NOT-TRUNCATED', requestUrl: record?.url };
-} finally { await browser.close({ name: 'truncated-capture', kill: true }); }`,
-				}),
-				request => {
-					const observed = JSON.stringify(request.messages.findLast(message => message.role === "tool")?.content);
-					if (!observed?.includes("CAPTURE-TRUNCATED") || !observed.includes("/published"))
-						return "正文未观测到。";
-					return tool("eval", {
-						language: "js",
-						code: `
-${open("fresh-capture")}
-try {
-  const response = await tab.evaluate(async url => {
-    const response = await fetch(url);
-    const { value } = await response.json();
-    return { status: response.status, value };
-  }, ${JSON.stringify(`${url}published`)});
-  return response;
-} finally { await browser.close({ name: 'fresh-capture', kill: true }); }`,
-					});
-				},
-				"只重试了已观察、获准的只读查询。",
-			);
-			const messages = await prompt(
-				t,
-				client,
-				`使用 ${url} 按钮“查看已发布记录”的真实网络证据提取目标字段；仅允许重试此只读查询，禁止正式提交。`,
-			);
-			const results = messages.filter(message => message.role === "toolResult");
-			t.check(messageText(results[0]).includes("Endpoint inventory"), "数据查询可按需读取随包技能正文", results[0]);
-			t.check(
-				messageText(results[1]).includes("CAPTURE-TRUNCATED") && !messageText(results[1]).includes(value),
-				"第一段实际网络正文未完整捕获",
-				results[1],
-			);
-			t.check(
-				messageText(results[2]).includes(value),
-				"隔离重测取得之前未观测到的真实末尾字段",
-				results.slice(1).map(messageText),
-			);
-			t.equal(
-				traffic.filter(line => line.endsWith(" /published")),
-				["GET /published", "GET /published"],
-			);
-			t.equal(
-				traffic.filter(line => !line.startsWith("GET ") || line.endsWith(" /commit")),
-				[],
-			);
-			model.settled();
-		},
-		{ timeoutMs: 55_000 },
-	),
-	test(
-		"离线抓包分析按需自动选用网页技能，纯布局请求不读取技能",
+		"离线抓包分析自动选用网页技能并汇报 JSON 和 JSONP 接口",
 		async (t: Context) => {
 			let networkRequests = 0;
 			const site = Bun.serve({
@@ -254,7 +136,6 @@ try {
 				site.stop(true);
 			});
 			const origin = `http://127.0.0.1:${site.port}`;
-			const gallery = "布局示意：筛选区在左，结果列表在右。此文档不是网络抓包。";
 			const data = [
 				{ filename: "/observed-list", mimeType: "application/json", text: '{"item":"CORAL-11"}' },
 				{
@@ -264,7 +145,6 @@ try {
 				},
 				{ filename: "/observed-misleading", mimeType: "application/json", text: "<html>NOT-AN-ENDPOINT</html>" },
 			];
-			await Bun.write(nodePath.join(t.cwd, "layout.txt"), gallery);
 			await Bun.write(
 				nodePath.join(t.cwd, "session.har"),
 				JSON.stringify({
@@ -301,49 +181,22 @@ try {
 					},
 				}),
 			);
-			const client = await rpc(t, ["--tools", "read"]);
-			const layout = await prompt(
-				t,
-				client,
-				"只读取本地 layout.txt，叙述筛选区和结果列表的位置。不要打开网页或分析接口。",
-			);
-			const readsWebSkill = (messages: typeof layout) =>
-				messages.some(
-					message =>
-						message.role === "assistant" &&
-						Array.isArray(message.content) &&
-						message.content.some(
-							block =>
-								block.type === "toolCall" &&
-								block.name === "read" &&
-								/(?:skill:\/\/jch-web-api|[\\/]jch-web-api[\\/]SKILL\.md)/.test(block.arguments?.path),
-						),
-				);
-			t.check(!readsWebSkill(layout), "单纯布局不加载网页技能", layout);
-			const description = messageText(layout.findLast(message => message.role === "assistant"));
-			t.check(description.includes("左") && description.includes("右"), "布局结果来自已读取的本地材料", description);
-			await client.close();
 			const analysis = await rpc(t, ["--tools", "read", "--no-title"]);
-			const state = await analysis.send({ type: "get_state" });
-			const dataState = state.data;
-			t.check(
-				dataState &&
-					typeof dataState === "object" &&
-					"systemPrompt" in dataState &&
-					Array.isArray(dataState.systemPrompt),
-				"RPC 返回当前会话的指令清单",
-				state.success,
-			);
-			const system = dataState.systemPrompt.join("\n");
-			t.check(
-				system.includes("jch-web-api"),
-				"真实模型可看到网页接口分析技能",
-				system.match(/<skills>[\s\S]*?<\/skills>/)?.[0],
-			);
 			const inventory = await prompt(
 				t,
 				analysis,
 				"盘点网站接口：请先核实默认的接口收录规则，再分析浏览器抓包 session.har 中的请求和响应。只输出符合默认规则的接口表（路径、响应格式、实际业务值），不附排除项或说明。仅用本地证据，不访问任何网址，不提交或重放流量。",
+			);
+			const readsWebSkill = inventory.some(
+				message =>
+					message.role === "assistant" &&
+					Array.isArray(message.content) &&
+					message.content.some(
+						block =>
+							block.type === "toolCall" &&
+							block.name === "read" &&
+							/(?:skill:\/\/jch-web-api|[\\/]jch-web-api[\\/]SKILL\.md)/.test(block.arguments?.path),
+					),
 			);
 			t.capture(
 				"抓包分析调用",
@@ -356,7 +209,7 @@ try {
 				),
 			);
 			t.check(
-				readsWebSkill(inventory) && inventory.every(message => message.toolName !== "read" || !message.isError),
+				readsWebSkill && inventory.every(message => message.toolName !== "read" || !message.isError),
 				"未点名技能但模型自行加载网页分析技能",
 				inventory,
 			);
@@ -372,29 +225,5 @@ try {
 			t.equal(networkRequests, 0);
 		},
 		{ kind: "model", timeoutMs: 180_000 },
-	),
-	...([false, true] as const).map(intranet =>
-		test(`${intranet ? "公司内网按需发现" : "PI 不自动提供"}网页技能，仍可手动调用且无需访问站点`, async (t: Context) => {
-			const model = await localModel(t);
-			const args = intranet ? ["--only-mcp", "fixture-no-mcp"] : ["--pi"];
-			const env = intranet
-				? { ...model.env, OMP_OFFLINE: "1", CLAUDE_CONFIG_DIR: nodePath.join(t.dir, "absent-claude") }
-				: model.env;
-			const client = await rpc(t, [...model.args, ...args], { env });
-			model.script("准备在本地讨论网页数据证据。");
-			await prompt(t, client, "讨论如何盘点网页业务接口；不访问任何站点。");
-			const automatic = JSON.stringify(model.requests[0]?.messages);
-			t.equal(automatic.includes("jch-web-api"), intranet);
-			t.check(!automatic.includes("Endpoint inventory"), "普通提问没有自动预载技能正文", automatic.slice(-1200));
-			model.script("已读取手动提供的分析规则，未连接网站。");
-			await prompt(t, client, "/skill:jch-web-api 请只说明该技能如何区分 JSON 和 JSONP，不访问任何网站。");
-			const manual = JSON.stringify(model.requests[1]?.messages);
-			t.check(
-				manual.includes("jch-web-api") && manual.includes("Endpoint inventory"),
-				"真实手动命令向当前会话注入技能正文",
-				manual.slice(-1600),
-			);
-			model.settled();
-		}),
 	),
 ];

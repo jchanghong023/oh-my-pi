@@ -35,24 +35,12 @@ interface CaseOptions {
 	kind?: "normal" | "model" | "team";
 	timeoutMs?: number;
 	exclusive?: boolean;
-	/** Only the two file attribution scenarios need a workspace outside the OS temp privacy exclusion. */
-	trackFileChanges?: boolean;
 	skip?: string;
 }
 
 export interface TestCase extends CaseOptions {
 	name: string;
 	body: (t: Context) => Promise<void> | void;
-}
-
-export function processAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
-		throw error;
-	}
 }
 
 // Importing a file only declares cases. Nothing is launched by general test discovery.

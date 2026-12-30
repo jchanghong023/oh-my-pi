@@ -101,7 +101,6 @@ Bun.spawnSync = new Proxy(Bun.spawnSync, {
 
 // Keep real process enumeration and real termination, but authorize an OS
 // termination only for the explicitly owned fixture image and PID.
-let denyFirstStop = cleanEnv.OMP_E2E_FAIL_FIRST_STOP === "1";
 Bun.spawn = new Proxy(Bun.spawn, {
 	apply(spawn, receiver, [command, options]) {
 		const argv: string[] | undefined = Array.isArray(command) ? command : command?.cmd;
@@ -124,10 +123,6 @@ Bun.spawn = new Proxy(Bun.spawn, {
 				env.OMP_UPDATE_PROCESS_PATH?.toLowerCase() !== image.toLowerCase()
 			) {
 				throw new Error("Refusing to stop a process not owned by the distribution fixture");
-			}
-			if (denyFirstStop) {
-				denyFirstStop = false;
-				throw new Error("fixture process termination denied");
 			}
 		}
 		return Reflect.apply(spawn, receiver, options === undefined ? [command] : [command, options]);

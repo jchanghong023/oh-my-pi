@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { Context } from "../helpers/suite";
@@ -7,7 +6,7 @@ import { FTP_PASSWORD, FTP_USER, LOOPBACK } from "./green-trans";
 
 const MODEL = "inbox-fixture";
 const PROVIDER = "welink-loopback";
-export const MCP_SCOPE = ["--only-mcp", "welink-e2e-no-configured-server"] as const;
+const MCP_SCOPE = ["--only-mcp", "welink-e2e-no-configured-server"] as const;
 
 export async function isolatedHome(t: Context) {
 	const home = path.join(t.dir, "welink-home");
@@ -47,23 +46,12 @@ interface ChatRequest {
 	messages?: { role: string; content?: unknown }[];
 }
 
-export async function fixtureModel(
-	t: Context,
-	respond?: (request: ChatRequest) => Record<string, unknown> | undefined,
-) {
+export async function fixtureModel(t: Context) {
 	const requests: ChatRequest[] = [];
 	const rejected: string[] = [];
 	const hold = Promise.withResolvers<void>();
 	const profile = path.join(t.env.OMP_CONFIG_ROOT, "profiles", t.profile);
 	const agent = path.join(profile, "agent");
-	const mock = {
-		db: path.join(agent, "welink.sqlite"),
-		config: path.join(agent, "models.yml"),
-		requests,
-		rejected,
-		holdFirst: false,
-		finishFirst: hold.resolve,
-	};
 	const encoder = new TextEncoder();
 	const server = Bun.serve({
 		hostname: LOOPBACK,
@@ -97,12 +85,11 @@ export async function fixtureModel(
 						controller.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`));
 					};
 					chunk({ role: "assistant", content: "" }, null);
-					if (mock.holdFirst && number === 1) await hold.promise;
+					if (number === 1) await hold.promise;
 					// A live steer may cancel the held HTTP stream before it is released.
 					if (cancelled || request.signal.aborted) return;
-					const delta = respond?.(body) ?? { content: `模拟回执 ${number} 完成` };
-					chunk(delta, null);
-					chunk({}, delta.tool_calls ? "tool_calls" : "stop");
+					chunk({ content: `模拟回执 ${number} 完成` }, null);
+					chunk({}, "stop");
 					controller.enqueue(encoder.encode("data: [DONE]\n\n"));
 					controller.close();
 				},
@@ -127,27 +114,13 @@ export async function fixtureModel(
 	const apiKey = "test-loopback-only-not-a-real-key";
 	t.secret(apiKey);
 	await Bun.write(
-		mock.config,
+		path.join(agent, "models.yml"),
 		`providers:\n  ${PROVIDER}:\n    api: openai-completions\n    baseUrl: http://${LOOPBACK}:${server.port}/v1\n    apiKey: ${apiKey}\n    models:\n      - id: ${MODEL}\n        name: Inbox Fixture\n        input: [text, image]\n        contextWindow: 32768\n        maxTokens: 1024\n`,
 	);
-	if (respond) {
-		const model = `${PROVIDER}/${MODEL}`;
-		await Bun.write(
-			path.join(agent, "config.yml"),
-			JSON.stringify({
-				composer: { predictions: false },
-				mcp: { allowedServers: [MCP_SCOPE[1]] },
-				defaultModel: model,
-				enabledModels: [model],
-				modelRoles: { default: model, smol: model, slow: model, plan: model, task: model, vision: model },
-				task: { structured: true, prewalk: false },
-			}),
-		);
-	}
-	return mock;
+	return { requests, rejected, finishFirst: hold.resolve };
 }
 
-export async function launch(t: Context, env: Record<string, string>, ...args: string[]) {
+export async function launch(t: Context, env: Record<string, string>) {
 	return terminal(
 		t,
 		[
@@ -158,7 +131,7 @@ export async function launch(t: Context, env: Record<string, string>, ...args: s
 			"--thinking",
 			"off",
 			"--no-session",
-			...(args.includes("--tools") ? [] : ["--no-tools"]),
+			"--no-tools",
 			"--no-extensions",
 			"--no-skills",
 			"--no-context-files",
@@ -167,20 +140,8 @@ export async function launch(t: Context, env: Record<string, string>, ...args: s
 			"--no-spotlight",
 			"--no-title",
 			...MCP_SCOPE,
-			...args,
+			"--welink",
 		],
 		{ env, cols: 120, rows: 34 },
 	);
-}
-
-export function queue(filename: string) {
-	using db = new Database(filename, { readonly: true });
-	return db.transaction(() => {
-		const pending = db
-			.query<{ zip: Uint8Array }, []>("SELECT zip FROM inbox ORDER BY id")
-			.all()
-			.map(row => Buffer.from(row.zip));
-		const last = db.query<{ md5: string }, []>("SELECT md5 FROM last_sent").get()?.md5;
-		return { pending, last };
-	})();
 }

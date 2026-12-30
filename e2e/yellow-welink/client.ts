@@ -17,10 +17,7 @@ export interface BoundaryEvent {
 	keyPresent?: boolean;
 	name?: string;
 	copy?: string;
-	query?: string;
-	interrupted?: boolean;
 	token?: string;
-	at?: number;
 }
 export interface HistoryRow {
 	id: number;
@@ -86,7 +83,6 @@ export async function client(t: Context, instance = "owner") {
 	const writeRows = db.transaction((rows: HistoryRow[]) => {
 		for (const row of rows) insert.run(row.id, row.group, row.name, stamp + row.id * 1000, row.text, row.files ?? "");
 	});
-	const control = (file: string, value: string) => fs.writeFile(path.join(root, file), value);
 	const events = async (kind?: string): Promise<BoundaryEvent[]> => {
 		const file = Bun.file(path.join(root, "boundary.jsonl"));
 		if (!(await file.exists())) return [];
@@ -99,7 +95,6 @@ export async function client(t: Context, instance = "owner") {
 				return !kind || event.kind === kind ? [event] : [];
 			});
 	};
-	const confirm = (name: string) => fs.appendFile(log, `STOR ${name}\n226 Transfer complete.\n`);
 	const probe = await t.run([process.execPath, path.join(import.meta.dir, "probe.ts")], { env });
 	if (probe.code !== 0 || !probe.stdout.includes("mock process 4242 safe"))
 		t.block("WeLink 外部进程/DLL 隔离预检失败，未启动产品：" + probe.stderr);
@@ -115,8 +110,6 @@ export async function client(t: Context, instance = "owner") {
 		for (const stop of stops) await fs.writeFile(stop, "");
 		const limit = Date.now() + 10_000;
 		while (stops.some(isFileLockHeld)) {
-			await control("upload.release", "ok");
-			for (const event of (await events("upload")).slice(-1)) if (event.name) await confirm(event.name);
 			if (Date.now() >= limit) throw new Error("模拟 WeLink 后台实例没有释放本例租约");
 			await Bun.sleep(100);
 		}
@@ -128,9 +121,6 @@ export async function client(t: Context, instance = "owner") {
 		reply,
 		upload,
 		events,
-		baselineEvents,
-		control,
-		confirm,
 		rows: (...rows: HistoryRow[]) => writeRows(rows),
 		red: (id: number, text: string, files?: string) => ({ id, group: redGroup, name: "ReD_ - OmP", text, files }),
 		yellow: (id: number, text: string, files?: string) => ({

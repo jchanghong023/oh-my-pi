@@ -53,28 +53,6 @@ export function modelText(content: unknown): string {
 	return content.map(part => (typeof part?.text === "string" ? part.text : "")).join("\n");
 }
 
-/** An actual network stream which remains open until the caller releases it or OMP cancels. */
-export function heldReply(model: string, text: string, onCancel: () => void) {
-	const chunk = {
-		id: "acceptance-held-turn",
-		object: "chat.completion.chunk",
-		created: 1,
-		model,
-		choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }],
-	};
-	return new Response(
-		new ReadableStream<string>({
-			start(controller) {
-				controller.enqueue(`data: ${JSON.stringify(chunk)}\n\n`);
-			},
-			cancel() {
-				onCancel();
-			},
-		}),
-		{ headers: { "content-type": "text/event-stream" } },
-	);
-}
-
 export function invokeTool(id: string, name: string, args: Record<string, unknown>) {
 	return {
 		tool_calls: [{ index: 0, id, type: "function", function: { name, arguments: JSON.stringify(args) } }],

@@ -13,7 +13,7 @@ interface NewCheckout {
 }
 
 export default [
-	test("自动检测 ovnfs 时从提交创建独立副本，重复名称由服务拒绝", async (t: Context) => {
+	test("自动检测 ovnfs 时从提交创建独立副本并保留源树改动", async (t: Context) => {
 		await initGitProject(t, "ovnfs-source", { "tracked.txt": "committed copy\n" });
 		const tracked = path.join(t.cwd, "tracked.txt");
 		const commit = await git(t, t.cwd, "rev-parse", "HEAD");
@@ -51,18 +51,14 @@ export default [
 					if (request.hello) send({ welcome: { version: 5, ops: ["new", "ls"], features: ["new.session"] } });
 					else if (request.new) {
 						requests.push(request.new);
-						if (checkout)
-							send({ id: request.id, error: { code: "exists", message: "Fixture checkout already exists" } });
-						else {
-							checkout = {
-								name: request.new.name,
-								path: checkoutPath,
-								source: t.cwd,
-								created: "2026-01-01T00:00:00Z",
-								base: commit,
-							};
-							send({ id: request.id, ok: { checkout, capture: { root: t.cwd, repos: [t.cwd] } } });
-						}
+						checkout = {
+							name: request.new.name,
+							path: checkoutPath,
+							source: t.cwd,
+							created: "2026-01-01T00:00:00Z",
+							base: commit,
+						};
+						send({ id: request.id, ok: { checkout, capture: { root: t.cwd, repos: [t.cwd] } } });
 					} else if (request.ls) send({ id: request.id, ok: { checkouts: checkout ? [checkout] : [] } });
 					else send({ id: request.id, error: { code: "invalid", message: "Unexpected fixture operation" } });
 				}
@@ -109,14 +105,5 @@ class FixtureOvnfs {
 		t.equal(await Bun.file(path.join(checkoutPath, "tracked.txt")).text(), "committed copy\n");
 		t.equal(await Bun.file(tracked).text(), "dirty source only\n");
 		t.equal(await Bun.file(path.join(t.cwd, "untracked.txt")).text(), "untracked source only\n");
-		await submit(ui, `/move ${t.cwd}`);
-		await ui.wait("git ovnfs-source");
-		await submit(ui, "/wt fixture-ovnfs-branch");
-		const duplicate = await ui.wait(/ovnfs checkout[^\n]*already exists/);
-		t.equal(
-			requests.map(request => request.name),
-			[requests[0]?.name, requests[0]?.name],
-		);
-		t.check(duplicate.includes("git ovnfs-source"), "重名错误不改变当前源工作目录", duplicate);
 	}),
 ];

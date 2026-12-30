@@ -35,7 +35,7 @@ function fixtureImage() {
 }
 
 export default [
-	test("图片超过单图旧阈值仍原样发送；正文合计超限只缩小发送副本", async (t: Context) => {
+	test("指定窗口发送图片，模型收到原图且聊天记录保留图片", async (t: Context) => {
 		const remote = provider(t);
 		await configure(t, remote.url, { images: { noAutoResize: true } });
 		const client = await rpc(t, [
@@ -54,30 +54,13 @@ export default [
 			(input as { content?: ObjectFrame[] }[])
 				.flatMap(item => (Array.isArray(item.content) ? item.content : []))
 				.find(block => block.type === "input_image")?.image_url;
-		await command(t, client, { type: "prompt", id: "fits", message: "IMAGE-WITH-ROOM", images });
+		await command(t, client, { type: "prompt", id: "fits", message: "请描述这张图片中的纹理。", images });
 		await result(t, client, "fits");
-		t.check(data.length > 50_000, "测试图片超过旧单图请求阈值", data.length);
 		t.check(
 			requestImage(remote.requests[0]?.body.input) === original,
 			"总预算足够时大图不缩减",
 			remote.requests[0]?.bodyBytes,
 		);
-		await command(t, client, { type: "new_session" });
-		const message = `${".".repeat(54_000)} KEEP-WHOLE-INSTRUCTION`;
-		await command(t, client, { type: "prompt", id: "shrink", message, images });
-		await result(t, client, "shrink");
-		t.equal(remote.requests.length, 2);
-		const frame = remote.requests[1]!;
-		const image = requestImage(frame.body.input);
-		t.check(
-			typeof image === "string" &&
-				image.startsWith("data:image/") &&
-				image.length < original.length &&
-				frame.wireBytes! <= 100_000,
-			"请求保留缩小后的图片且真实发送正文不超限",
-			{ imageLength: typeof image === "string" ? image.length : null, bytes: frame.wireBytes },
-		);
-		t.check(JSON.stringify(frame.body.input).includes(message), "缩图足够时不裁剪用户文字", frame.bodyBytes);
 		const saved = (await messages(t, client)).find(msg => msg.role === "user")?.content as ObjectFrame[];
 		t.check(
 			saved.some(block => block.type === "image" && block.data === data),

@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { rpc } from "../helpers/rpc";
@@ -91,41 +92,70 @@ export default [
 			await Bun.write(path.join(base, `specs/${capability}/spec.md`), delta);
 			await Bun.write(path.join(base, "tasks.md"), tasks);
 			const client = await rpc(t, ["--tools", "openspec,read,write,edit"]);
+			t.step("校验已完成的 fast 变更");
 			const validation = await prompt(
 				t,
 				client,
-				`请先用内置 OpenSpec 工具校验已完成的 ${change} 变更；当前只校验，不改写或归档。`,
+				`请用内置 OpenSpec 工具校验变更 ${change} 的规格差异，报告是否通过。先不要修改文件或归档。`,
 			);
+			const evidence = (stage: string, messages: typeof validation) => {
+				t.capture(`${stage}最终回复`, messageText(messages.findLast(message => message.role === "assistant")));
+				const tools = messages.filter(message => message.role === "toolResult");
+				for (const [index, tool] of tools.entries()) {
+					t.capture(`${stage}-${index}-${tool.toolName}${tool.isError ? "-error" : ""}`, messageText(tool));
+				}
+				return tools;
+			};
+			const checks = evidence("校验", validation);
 			t.check(
-				validation.some(
-					message =>
-						message.role === "toolResult" &&
-						message.toolName === "openspec" &&
-						!message.isError &&
-						/"valid"\s*:\s*true/.test(messageText(message)),
-				),
-				"真实 OpenSpec 校验通过",
-				validation,
+				checks.some(tool => {
+					if (tool.toolName !== "openspec" || tool.isError) return false;
+					const result = JSON.parse(messageText(tool)) as {
+						items?: { type: string; id: string; valid: boolean }[];
+					};
+					return result.items?.some(item => item.type === "change" && item.id === change && item.valid === true);
+				}),
+				"内置 OpenSpec 校验通过指定变更",
+				checks.filter(tool => tool.toolName === "openspec").map(messageText),
 			);
 			t.equal(await fs.readFile(path.join(t.cwd, officialFile), "utf8"), existing);
+			t.equal(await fs.readFile(path.join(base, "tasks.md"), "utf8"), tasks);
+			t.equal(await fs.readFile(path.join(base, `specs/${capability}/spec.md`), "utf8"), delta);
+
+			t.step("同步并核对正式规格后归档");
 			const archived = await prompt(
 				t,
 				client,
-				`/skill:openspec-archive-change ${change} 我明确选择先同步正式规格并核对，再归档，不要实施变更。`,
+				`/skill:openspec-archive-change ${change} 的任务已完成。我选择同步 ${capability} 正式规格，请保留原有内容，写入后重新读取核对，确认同步成功再实际归档该变更。无需实施，简报结果即可。`,
 			);
-			t.check(
-				archived.some(
-					message =>
-						message.role === "toolResult" &&
-						message.toolName === "openspec" &&
-						!message.isError &&
-						/"changed"\s*:\s*true/.test(messageText(message)) &&
-						messageText(message).includes("archivePath"),
-				),
-				"实际调用内置归档工具完成移动",
-				archived,
-			);
+			const results = evidence("归档", archived);
+			const archive = path.join(t.cwd, "openspec/changes/archive");
+			const entries = existsSync(archive) ? await fs.readdir(archive) : [];
+			const active = existsSync(base);
 			const main = await fs.readFile(path.join(t.cwd, officialFile), "utf8");
+			t.capture(officialFile, main);
+			t.capture("变更目录", JSON.stringify({ active, entries }));
+			const moved = results.findIndex(tool => {
+				if (tool.toolName !== "openspec" || tool.isError) return false;
+				const result = JSON.parse(messageText(tool)) as { changed?: boolean; archivePath?: string };
+				return result.changed === true && !!result.archivePath?.endsWith(`-${change}`);
+			});
+			const trace = results.map(tool => `${tool.toolName}${tool.isError ? "失败" : ""}`);
+			t.check(moved >= 0, "内置 OpenSpec 实际归档指定变更", { active, entries, trace });
+			const written = results.findIndex(
+				tool => !tool.isError && (tool.toolName === "write" || tool.toolName === "edit"),
+			);
+			const readback = results
+				.slice(written + 1, moved)
+				.filter(tool => tool.toolName === "read" && !tool.isError)
+				.map(messageText)
+				.join("\n");
+			t.check(
+				written >= 0 && readback.includes("提示空报告") && readback.includes("没有报告记录"),
+				"移动前读回并核对同步的空报告要求",
+				{ written, moved, trace },
+			);
+			t.step("检查正式规格与归档文件");
 			t.check(
 				existing
 					.trim()
@@ -137,14 +167,12 @@ export default [
 				"同步新增规范正文，保留原目的和打印行为",
 				main,
 			);
-			t.equal(await Bun.file(path.join(base, "tasks.md")).exists(), false);
-			const archive = path.join(t.cwd, "openspec/changes/archive");
-			const entries = await fs.readdir(archive);
+			t.equal(active, false);
 			const name = entries.find(entry => entry.endsWith(`-${change}`));
 			t.check(name, "变更在归档目录而非活动目录", entries);
 			t.equal(await fs.readFile(path.join(archive, name, "tasks.md"), "utf8"), tasks);
 			t.equal(await fs.readFile(path.join(archive, name, `specs/${capability}/spec.md`), "utf8"), delta);
 		},
-		{ kind: "model", timeoutMs: 360_000 },
+		{ kind: "model", timeoutMs: 240_000 },
 	),
 ];

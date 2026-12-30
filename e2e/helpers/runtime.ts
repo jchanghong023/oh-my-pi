@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { createDiagnosticRedactor } from "@oh-my-pi/pi-utils/logger/redact";
 import { exec, type ExecResult } from "@oh-my-pi/pi-utils/ptree";
-import { removeWithRetries, TempDir } from "@oh-my-pi/pi-utils/temp";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { modelBlocked, prepareModel } from "./model";
 import type { Context, Options, TestCase } from "./suite";
 
@@ -15,6 +15,9 @@ export interface Selected extends TestCase {
 
 export type Status = "PASS" | "FAIL" | "SKIP" | "BLOCKED";
 const limits = { normal: 30_000, model: 120_000, team: 300_000 };
+export function caseTimeout(item: TestCase): number {
+	return item.timeoutMs ?? limits[item.kind ?? "normal"];
+}
 const redact = createDiagnosticRedactor();
 // File paths can be nested in JSON, Bun.inspect output, or the short Windows TEMP path.
 const home = new RegExp(
@@ -126,7 +129,8 @@ function checkRealArgs(args: string[]) {
 }
 
 export async function execute(root: string, item: Selected, profile: string, cancellation: AbortSignal) {
-	const { name, spec, file, kind = "normal", timeoutMs = limits[kind] } = item;
+	const { name, spec, file, kind = "normal" } = item;
+	const timeoutMs = caseTimeout(item);
 	const real = kind !== "normal";
 	const start = performance.now();
 	const controller = new AbortController();
@@ -154,16 +158,8 @@ export async function execute(root: string, item: Selected, profile: string, can
 		const dir = project.path();
 		const env = await environment(dir, profile);
 		// Project discovery stops at HOME. Keep trusted skill projects below that boundary.
-		let cwd = path.join(real && spec === "bundled-workflows" ? env.HOME : dir, "project");
-		if (item.trackFileChanges) {
-			const parent = path.join(root, ".tmp", "e2e");
-			await fs.mkdir(parent, { recursive: true });
-			const workspace = await fs.mkdtemp(path.join(parent, "workspace-"));
-			deferred.push(() => removeWithRetries(workspace));
-			cwd = workspace;
-		} else {
-			await fs.mkdir(cwd);
-		}
+		const cwd = path.join(real && spec === "bundled-workflows" ? env.HOME : dir, "project");
+		await fs.mkdir(cwd);
 		const daemonDir = env.OMP_DAEMON_DEFAULT_DIR;
 		const preload = project.join("record-cli.ts");
 		if (real) {

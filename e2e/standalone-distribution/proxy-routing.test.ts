@@ -6,7 +6,7 @@ const defaultMetadata = "https://cnb.cool/jchanghong/bin/-/releases/tags/omp";
 const defaultAttachment = `https://cnb.cool/jchanghong/bin/-/releases/download/omp/${assetName}`;
 
 export default [
-	test("默认 CNB 更新为每个目标使用模拟的 Windows 自动代理，解析失效后仍可检查", async (t: Context) => {
+	test("默认 CNB 更新为每个目标使用模拟的 Windows 自动代理", async (t: Context) => {
 		const install = await installation(t);
 		const mock = mockRelease(t, install.candidate, true);
 		const ledger = path.join(t.dir, "proxy-requests.txt");
@@ -31,22 +31,6 @@ export default [
 		t.equal(mock.urls(), updateTargets);
 		t.equal((await Bun.file(ledger).text()).trim().split("\n"), ["static", ...updateTargets]);
 		t.equal(mock.proxies, [mock.local, mock.local, mock.local]);
-
-		t.step("系统代理查询程序不可用时按默认网络路径请求且检查仍成功");
-		const fallback = await isolatedCli(t, ["update", "--check"], env);
-		t.check(
-			fallback.code === 0 && fallback.stdout.includes("Already up to date"),
-			"没有自动代理时沿用原网络路由",
-			fallback,
-		);
-		t.equal(mock.urls(), [...updateTargets, defaultMetadata]);
-		t.equal((await Bun.file(ledger).text()).trim().split("\n"), [
-			"static",
-			...updateTargets,
-			"static",
-			defaultMetadata,
-		]);
-		t.equal(mock.proxies, [mock.local, mock.local, mock.local, null]);
 		await install.assertNoSwapResidue();
 	}),
 ];

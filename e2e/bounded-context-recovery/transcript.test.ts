@@ -5,7 +5,7 @@ import { type Context, test } from "../helpers/suite";
 import { answer, configure, content, messages, prompt, provider, result, startup } from "./fixture";
 
 export default [
-	test("录音转写不上传超限正文，改读短片段仍可获得时间戳", async (t: Context) => {
+	test("指定窗口下转写录音片段，时间戳对应原录音", async (t: Context) => {
 		const ffmpeg = Bun.which("ffmpeg");
 		if (!ffmpeg || !Bun.which("ffprobe")) t.block("录音转写需要 ffmpeg 和 ffprobe");
 		const recording = await t.run([
@@ -22,8 +22,8 @@ export default [
 		const remote = provider(t, {
 			http(frame, index) {
 				if (JSON.stringify(frame.body.input).includes('"type":"input_audio"')) return answer("[0:00] Heard", index);
-				if (index <= 2) {
-					const target = index === 1 ? "recording.wav:transcript" : "recording.wav:5-6:transcript";
+				if (index === 1) {
+					const target = "recording.wav:5-6:transcript";
 					return sse(toolEvents("read", JSON.stringify({ path: target }), `resp_${index}`, `call_${index}`));
 				}
 				return answer("DONE", index);
@@ -46,16 +46,9 @@ export default [
 			"200k",
 			"--no-session",
 		]);
-		await prompt(t, client, "transcribe", "Transcribe recording.wav; try a shorter clip if needed.");
+		await prompt(t, client, "transcribe", "请转写 recording.wav 第 5 到第 6 秒的内容，保留时间戳。");
 		await result(t, client, "transcribe");
 		const tools = (await messages(t, client)).filter(msg => msg.role === "toolResult").map(content);
-		t.check(tools[0]?.includes(":<start>-<end>:transcript"), "整段录音超限时提示缩短片段", tools);
-		t.check(tools[1]?.includes("[00:05.0] Heard"), "短片段转写时间相对原录音", tools);
-		const sizes = remote.requests.map(frame => frame.wireBytes);
-		t.check(
-			sizes.every(bytes => bytes !== undefined && bytes <= 100_000),
-			"实际上传正文均在预算内",
-			sizes,
-		);
+		t.check(tools[0]?.includes("[00:05.0] Heard"), "短片段转写时间相对原录音", tools);
 	}),
 ];

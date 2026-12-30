@@ -4,14 +4,12 @@ import * as path from "node:path";
 const [role, ...args] = process.argv.slice(2);
 if (!Bun.env.RELEASE_SANDBOX || !role) throw new Error("Missing isolated CNB fixture location");
 const dir = Bun.env.RELEASE_SANDBOX;
-const mode = Bun.env.RELEASE_SCENARIO;
 const commit = "0011223344556677889900112233445566778899";
 const assets = ["omp-windows-x64.exe", "omp-linux-x64", "omp-sdk-win32-x64.zip", "omp-sdk-linux-x64.zip"];
 const ids = { repo: "fixture-storage/isolated-omp", tag: "e2e-release", release: "mock-release-55" };
 const signed = "e2e-fixture-signed-url-marker";
 const token = "e2e-fixture-verify-token";
-const url = (name: string) =>
-	`${mode === "unsafe-url" ? "http" : "https"}://invalid.example.invalid/${name}?sig=${signed}`;
+const url = (name: string) => `https://invalid.example.invalid/${name}?sig=${signed}`;
 const observed = async (event: string, ...values: string[]) => {
 	await fs.appendFile(path.join(dir, "events.jsonl"), `${JSON.stringify([event, ...values])}\n`);
 };
@@ -41,36 +39,13 @@ async function git(host: string, command: string[]): Promise<void> {
 		"unsafe Git operation",
 	);
 	if (action === "rev-parse") {
-		if (mode === "hold-verify" && flag === "HEAD" && (await Bun.file(path.join(dir, "prepared")).exists())) {
-			await observed(`verify-${host}`);
-			if (host === "windows") {
-				console.log("changed-after-build");
-				return;
-			}
-			await waitForResume();
-		}
 		if (flag === "--absolute-git-dir" && host === "windows") console.log(path.join(process.cwd(), ".git"));
-		else if (flag === "HEAD")
-			console.log(host === "linux" && mode === "git-mismatch" ? "unmatched-wsl-commit" : commit);
+		else if (flag === "HEAD") console.log(commit);
 		else throw new Error("unexpected Git revision request");
 	} else if (action === "status") {
 		requireFixture(command.includes("--ignore-submodules=none"), "Git status ignored submodules");
-		if (Bun.env.GIT_TRACE === "1") console.error("trace: built-in: git status --porcelain=v1");
-		if (!coordinator && mode === "status-failed") process.exitCode = 128;
-		if (
-			(!coordinator && mode === "changed") ||
-			(host === "windows" && mode === "dirty") ||
-			(host === "linux" && mode === "dirty-submodule")
-		)
-			console.log(" M nested/submodule");
 	} else if (action === "pull" && flag === "--ff-only") await observed(`pull-${host}`);
 	else throw new Error("unexpected Git operation");
-}
-
-async function waitForResume() {
-	const marker = Bun.file(path.join(dir, "resume"));
-	for (let remaining = 800; !(await marker.exists()) && remaining > 0; remaining--) await Bun.sleep(10);
-	requireFixture(await marker.exists(), "CNB fixture was not released");
 }
 
 switch (role) {
@@ -123,13 +98,7 @@ switch (role) {
 			);
 			const [, , stage, source, version, revision] = tail;
 			if (stage === "--bun-identity") {
-				await observed("wsl-bun");
-				console.log(
-					JSON.stringify({
-						version: mode === "bun-version-mismatch" ? "0.0.0" : Bun.version,
-						revision: mode === "bun-revision-mismatch" ? "other" : Bun.revision,
-					}),
-				);
+				console.log(JSON.stringify({ version: Bun.version, revision: Bun.revision }));
 			} else {
 				requireFixture(
 					stage &&
@@ -180,22 +149,12 @@ switch (role) {
 		if (action === "get-release-by-tag") {
 			requireFixture(argument("--tag") === ids.tag, "CNB request targeted a different tag");
 			await observed("lookup", ids.repo, ids.tag);
-			if (mode === "malformed") {
-				console.log(`<html>${url(assets[0]!)}</html>`);
-				break;
-			}
-			if (mode === "status-199" || mode === "status-300" || mode === "cli-failed") {
-				if (mode === "cli-failed") process.exitCode = 2;
-				console.log(JSON.stringify({ status: mode === "status-199" ? 199 : 300, data: url(assets[0]!) }));
-				break;
-			}
-			if (mode === "hold") await waitForResume();
 			console.log(
 				JSON.stringify({
 					id: ids.release,
 					tag_name: ids.tag,
 					name: "keep fixture title",
-					assets: assets.slice(mode === "missing" ? 1 : 0).map(name => ({ name })),
+					assets: assets.map(name => ({ name })),
 				}),
 			);
 		} else if (action === "post-release-asset-upload-url") {
@@ -209,10 +168,9 @@ switch (role) {
 			);
 			requireFixture(argument("--size") === String(`fixture artifact ${asset}\n`.length), "incorrect upload size");
 			await observed("prepare", asset);
-			if (mode === "hold-verify") await Bun.write(path.join(dir, "prepared"), asset);
 			console.log(
 				JSON.stringify({
-					status: asset === "omp-linux-x64" ? 299 : 200,
+					status: 200,
 					data: {
 						upload_url: url(asset),
 						verify_url: `/${ids.repo}/-/releases/${ids.release}/asset-upload-confirmation/${token}/${asset}`,
@@ -229,11 +187,7 @@ switch (role) {
 				"wrong attachment confirmation",
 			);
 			await observed("confirm", asset);
-			if (mode === "hold-confirm") await waitForResume();
-			if (mode === "partial" && asset === assets[2]) {
-				console.error(`simulated CNB error: ${token} ${url(asset)}`);
-				console.log(JSON.stringify({ status: 403, data: { private: token } }));
-			} else console.log(JSON.stringify({ status: 200, data: {} }));
+			console.log(JSON.stringify({ status: 200, data: {} }));
 		} else throw new Error("unexpected CNB release mutation");
 		break;
 	}

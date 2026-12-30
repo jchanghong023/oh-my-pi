@@ -223,13 +223,14 @@ describe("--max-context", () => {
 		[["--max-context", "30k"], 30_000, undefined],
 		[["--pi", "--max-context", "30000"], 30_000, true],
 		[["--max-context", "64K", "--pi"], 64_000, true],
+		[["--max-context", "9007199254740K"], 9_007_199_254_740_000, undefined],
 	] as const)("parses %j independently of PI mode", (argv, maxContext, pi) => {
 		const parsed = parseArgs([...argv, "continue"]);
 		expect(parsed).toMatchObject({ maxContext, messages: ["continue"], unrecognizedFlags: [] });
 		expect(parsed.pi).toBe(pi);
 	});
 
-	it.each([undefined, "0", "-1", "1.5", "30%", "30m", "9007199254740992", "--"])(
+	it.each([undefined, "0", "-1", "1.5", "30%", "30m", "9007199254740992", "9007199254741K", "--"])(
 		"rejects invalid context limit %j before launch",
 		value => {
 			const parse = () => parseArgs(value === undefined ? ["--max-context"] : ["--max-context", value]);

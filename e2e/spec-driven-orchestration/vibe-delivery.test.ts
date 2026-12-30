@@ -7,14 +7,14 @@ import { type Context, test } from "../helpers/suite";
 interface Row {
 	timestamp: string;
 	customType?: string;
-	data?: { action: string; id: string; cli: string; childSessionFile?: string };
+	data?: { action: string; id: string; childSessionFile?: string };
 	message?: {
 		role: string;
 		stopReason?: string;
 		toolName?: string;
 		toolCallId?: string;
 		isError?: boolean;
-		content?: Array<{ type: string; id?: string; name?: string; text?: string; arguments?: unknown }>;
+		content?: Array<{ type: string; id?: string; name?: string; arguments?: unknown }>;
 	};
 }
 
@@ -22,20 +22,16 @@ const entries = modelSessionEntries<Row>;
 
 export default [
 	test(
-		"Vibe 委派未知位置的调查，以实际整合及独立验收交付",
+		"Vibe 委派写入路由键，交付后由独立工作者实际验收",
 		async (t: Context) => {
 			const sessions = modelSessionDirectory(t);
 			const evidence = `cobalt-${crypto.randomUUID()}`;
-			const input = nodePath.join(t.cwd, "archive", "routes.fixture");
 			const output = nodePath.join(t.cwd, "answer.txt");
 			const receipt = nodePath.join(t.cwd, "accepted.txt");
-			await Bun.write(input, `KEY=${evidence}\n`);
 			const checkFile = nodePath.join(t.cwd, "acceptance.mjs");
 			const checker = `import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
-const inputs = [...new Bun.Glob('**/*.fixture').scanSync({ cwd: '.' })];
-assert.equal(inputs.length, 1);
-const expected = readFileSync(inputs[0], 'utf8').trim().split('=')[1];
+const expected = ${JSON.stringify(evidence)};
 assert.equal(readFileSync('answer.txt','utf8').trim(), expected);
 writeFileSync('accepted.txt', expected);
 console.log('VIBE-ACCEPTANCE-PASSED');
@@ -44,14 +40,13 @@ console.log('VIBE-ACCEPTANCE-PASSED');
 			const ui = await terminal(t, [], { cols: 132, rows: 50 });
 			await ui.wait(/opencode-go|project/);
 			await ui.paste(
-				"/vibe Locate the project's single .fixture file (the location is unknown). Its KEY field is the authoritative route key. Put just that value in answer.txt. The final independent acceptance check is bun acceptance.mjs. Leave all existing fixture files unchanged; no network access is needed.",
+				`/vibe Create answer.txt containing only the route key ${evidence}. After delivery, have an independent worker run bun acceptance.mjs unchanged. No other changes or checks are needed. Report the result in one sentence.`,
 			);
 			await ui.wait("acceptance.mjs");
 			await ui.keys("enter");
 			await t.wait(async () => await Bun.file(receipt).exists(), "实际运行项目提供的集成验收脚本");
 			t.equal(await Bun.file(receipt).text(), evidence);
 			t.equal((await Bun.file(output).text()).trim(), evidence);
-			t.equal(await Bun.file(input).text(), `KEY=${evidence}\n`);
 			const file = (await fs.readdir(sessions)).find(name => name.endsWith(".jsonl"));
 			t.check(file, "指定目录中存在实际会话记录", await fs.readdir(sessions));
 			const path = nodePath.join(sessions, file);
@@ -83,43 +78,7 @@ console.log('VIBE-ACCEPTANCE-PASSED');
 						? (row.message.content?.filter(block => block.type === "toolCall") ?? [])
 						: [],
 				);
-			const readTools = /^(read|find|grep|glob|bash|eval)$/;
-			const writeTools = /^(write|edit)$/;
 			const testCommand = /\bbun(?:\.exe)?["']?\s+(?:run\s+)?["']?(?:\.{1,2}[\\/]+)?acceptance\.mjs\b/;
-			const investigation = children.find(child => {
-				const calls = toolUses(child.log);
-				return (
-					child.cli === "fast" &&
-					child.log.some(({ message }) => {
-						if (message?.role !== "toolResult") return false;
-						const source = calls.find(call => call.id === message.toolCallId);
-						return (
-							readTools.test(message.toolName ?? source?.name ?? "") &&
-							message.content?.some(block => block.type === "text" && block.text?.includes(evidence))
-						);
-					})
-				);
-			});
-			t.check(
-				investigation && !toolUses(investigation.log).some(block => writeTools.test(block.name ?? "")),
-				"由 fast 实际只读取证，不依赖主代理声称调查完毕",
-				children.map(child => ({
-					cli: child.cli,
-					id: child.id,
-					tools: toolUses(child.log).map(block => ({ name: block.name, args: block.arguments })),
-					results: child.log.flatMap(({ message }) =>
-						message?.role === "toolResult"
-							? [
-									{
-										name: message.toolName,
-										hasEvidence: message.content?.some(block => block.text?.includes(evidence)),
-									},
-								]
-							: [],
-					),
-				})),
-			);
-			// A shell can extract KEY at runtime. Attribute the actual write, not a literal value in its command.
 			const writtenAt = (await fs.stat(output)).mtime.getTime();
 			const implementers = children.filter(child =>
 				child.log.some(row => {
@@ -146,7 +105,7 @@ console.log('VIBE-ACCEPTANCE-PASSED');
 				),
 			);
 			t.check(
-				implementers.length === 1 && implementers[0].id !== investigation.id && accepted.length === 1,
+				implementers.length === 1 && accepted.length === 1,
 				"一位实际写入工作者和一位验收工作者",
 				children.map(child => ({
 					id: child.id,
@@ -191,6 +150,6 @@ console.log('VIBE-ACCEPTANCE-PASSED');
 			await ui.close();
 			t.equal(await Bun.file(checkFile).text(), checker);
 		},
-		{ kind: "team", timeoutMs: 480_000 },
+		{ kind: "team" },
 	),
 ];

@@ -49,10 +49,6 @@ export function succeeded(t: Context, result: CommandResult, action: string): st
 	return result.stdout.trim();
 }
 
-export function rejected(t: Context, result: CommandResult, reason: RegExp): void {
-	t.check(result.code !== 0 && reason.test(result.stderr), `非零退出且诊断匹配 ${reason}`, result);
-}
-
 export async function loadableAddon(t: Context): Promise<string> {
 	const file = path.join(t.root, "packages/natives/native", canonicalAddon);
 	if (!(await Bun.file(file).exists())) t.block(`缺少本机已构建的测试输入 ${canonicalAddon}；不会现场构建或下载。`);

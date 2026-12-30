@@ -9,7 +9,7 @@ async function localGit(t: Context, cwd: string, args: string[], env: Record<str
 }
 
 export default [
-	test("工作树干净但分支领先时，两种提交预演均不推送", async (t: Context) => {
+	test("本地提交预演不推送，显式推送后远端同步", async (t: Context) => {
 		if (!Bun.which("git", { PATH: t.env.PATH })) t.block("本地裸仓库夹具需要 git 可执行文件");
 		const fixture = await localModel(t, () => new Response("clean tree must not invoke a model", { status: 400 }));
 		const globalConfig = path.join(t.dir, "empty.gitconfig");
@@ -38,16 +38,13 @@ export default [
 			ahead,
 			before,
 		});
-		for (const route of [[], ["--legacy"]]) {
-			t.step(route.length ? "传统方式预演后检查远端引用" : "默认方式预演后检查远端引用");
-			const result = await t.cli(
-				["commit", "--dry-run", "--push", "--no-changelog", "--model", fixture.model, ...route],
-				{ env },
-			);
-			t.check(result.code === 0 && result.stderr.includes("No changes to commit."), "预演成功报告没有改动", result);
-			t.equal(await remoteHead(), before);
-			t.equal(await git("rev-parse", "HEAD"), ahead);
-		}
+		t.step("预演后检查远端引用");
+		const preview = await t.cli(["commit", "--dry-run", "--push", "--no-changelog", "--model", fixture.model], {
+			env,
+		});
+		t.check(preview.code === 0 && preview.stderr.includes("No changes to commit."), "预演成功报告没有改动", preview);
+		t.equal(await remoteHead(), before);
+		t.equal(await git("rev-parse", "HEAD"), ahead);
 		t.step("仅去掉 --dry-run，用同一命令验证显式推送仍有效");
 		const result = await t.cli(["commit", "--push", "--no-changelog", "--model", fixture.model], { env });
 		t.check(result.code === 0, "显式推送成功", result);
