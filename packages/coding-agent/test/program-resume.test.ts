@@ -163,7 +163,7 @@ describe("OSC 7577 program resume reporting", () => {
 		expect(writes).toHaveLength(5);
 	});
 
-	it("does not clear on non-user teardown and clears when a command cannot be reported", () => {
+	it("does not clear on disposeProgramResume (/restart or non-user teardown) and clears when a command cannot be reported", () => {
 		process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
 		const state = start(SESSION_OK);
 		expect(writes).toHaveLength(1);
@@ -280,7 +280,8 @@ describe("--resume-prefix", () => {
 	const prefix = ["tern-kata", "agent", "--"];
 	const json = JSON.stringify(prefix);
 	const base = ["/usr/local/bin/omp"];
-	const report = (launchArgs: string[]) => buildResumeArgv("/tmp/s.jsonl", "/tmp", { launchArgs, baseCmd: base });
+	const report = (launchArgs: string[]) =>
+		buildResumeArgv("/tmp/s.jsonl", "/tmp", { launchArgs, baseCmd: base, report: true });
 
 	it("leads the report with the prefix and drops the flag", () => {
 		expect(report(["--resume-prefix", json, "--model", "opus"])).toEqual([
@@ -291,6 +292,12 @@ describe("--resume-prefix", () => {
 			"--model",
 			"opus",
 		]);
+	});
+
+	it("keeps the flag in the /restart command", () => {
+		const launchArgs = ["--resume-prefix", json, "--model", "opus"];
+		const cmd = buildResumeArgv("/tmp/s.jsonl", "/tmp", { launchArgs, baseCmd: base });
+		expect(cmd).toEqual([...base, "--restore", path.resolve("/tmp/s.jsonl"), ...launchArgs]);
 	});
 
 	it.each([

@@ -87,8 +87,11 @@ describe("InteractiveMode shutdown when the session store keeps failing (#12238)
 		await expectEscaped();
 	});
 
-	it("a failed shutdown arms a single-Ctrl+C escape hatch", async () => {
-		await mode.shutdown();
+	it.each([
+		["shutdown", (m: InteractiveMode) => m.shutdown()],
+		["restart", (m: InteractiveMode) => m.restart()],
+	] as const)("a failed %s arms a single-Ctrl+C escape hatch", async (_name, fail) => {
+		await fail(mode);
 		quitSpy.mockClear();
 
 		// One press long after the original gesture: the 500ms double-tap gate would normally just clear the editor.

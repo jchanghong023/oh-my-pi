@@ -16,7 +16,7 @@ export default [
 		const key = "startup.setupWizard";
 		t.step("读取启动向导默认设置并用公开命令只修改 work");
 		t.equal(await configValue(t, "work", key, env), false);
-		const write = await t.cli(["--profile", "work", "config", "set", key, "true"], { env });
+		const write = await t.cli(["--profile=work", "config", "set", key, "true"], { env });
 		t.check(write.code === 0, "保存 work 专属设置", write);
 		t.step("从新进程读取同一配置档及另一配置档，并核对实际落盘路径");
 		t.equal(await configValue(t, "work", key, env), true);

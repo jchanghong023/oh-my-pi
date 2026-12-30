@@ -238,10 +238,6 @@ export function composerFacts(props: {
 		if (state.weLinkActive) {
 			out.push({ key: "welink", role: "omp.composer.fact", priority: ids.length + 1, spans: [{ t: "WeLink" }] });
 		}
-		if (state.taskGoalStatus) {
-			const text = sanitizeStatusText(state.taskGoalStatus);
-			if (text) out.push({ key: "task_goal", role: "omp.composer.fact", priority: 0, spans: dim([{ t: text }]) });
-		}
 		return out;
 	});
 	const { byKey, keys } = keyedItems(facts);
@@ -433,11 +429,6 @@ export function StatusBarPreview(props: {
 		if (state.jobs > 0)
 			push("jobs", "right", 0, { spans: [{ t: `${state.jobs}`, s: "statusLineSubagents" }], icon: "job" });
 		collect("right", settings.rightSegments);
-		if (state.taskGoalStatus) {
-			const text = sanitizeStatusText(state.taskGoalStatus);
-			// Below jobs (order 0): the formal bar gives the goal the lowest priority, so it yields first.
-			if (text) push("task_goal", "right", -1, { spans: [{ t: text, s: "accent" }] });
-		}
 		const bar = (
 			<status key="bar" role="omp.status" transparent={settings.transparent === true}>
 				{segs}

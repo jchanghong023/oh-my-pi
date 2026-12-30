@@ -359,26 +359,19 @@ describe("OMP software usage", () => {
 		});
 	});
 
-	it("counts a manually set task goal but not agent-attributed continuation", async () => {
+	it("counts a user message but not an agent-attributed continuation", async () => {
 		await withEnv({ OMP_OFFLINE: undefined }, async () => {
 			const report = vi.spyOn(usage, "reportDailyOmpUsage").mockResolvedValue(false);
 			const { session, mock } = harness.create({
 				mock: {
-					responses: [
-						{ content: ["Continuation reply"] },
-						() => {
-							// Stop supervision before it can start a separate acceptance round.
-							session.clearTaskGoal();
-							return { content: ["Goal reply"] };
-						},
-					],
+					responses: [{ content: ["Continuation reply"] }, { content: ["User reply"] }],
 				},
 			});
-			await session.sendUserMessage("Automatic continuation", { attribution: "agent", taskGoalDelivery: true });
+			await session.sendUserMessage("Automatic continuation", { attribution: "agent" });
 			await afterImmediate();
 			expect(report).not.toHaveBeenCalled();
 
-			await session.setTaskGoal("Complete my task");
+			await session.sendUserMessage("Complete my task", { attribution: "user" });
 			await afterImmediate();
 			expect(mock.calls[1].context.messages).toContainEqual(
 				expect.objectContaining({ role: "user", content: [{ type: "text", text: "Complete my task" }] }),

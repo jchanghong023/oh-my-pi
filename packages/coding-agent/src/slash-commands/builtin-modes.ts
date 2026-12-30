@@ -384,13 +384,6 @@ const SAMPLING_PARAMETERS = [
 	accepts: (value: number) => boolean;
 }>;
 
-/** Why `/task-goal` is blocked in `ctx`: plan mode wins over the session-kind check. */
-export function taskGoalBlock(ctx: InteractiveModeContext): "plan" | "session" | undefined {
-	if (ctx.planModeEnabled) return "plan";
-	if (!ctx.session.allowsTaskGoal || ctx.viewSession !== ctx.session) return "session";
-	return undefined;
-}
-
 /** Keep session-bound secret references through text-only parsers without exposing their values. */
 function protectedCommand(command: ParsedSlashCommand, runtime: TuiSlashCommandRuntime): ParsedSlashCommand {
 	const richText = runtime.input?.richText;
@@ -399,77 +392,6 @@ function protectedCommand(command: ParsedSlashCommand, runtime: TuiSlashCommandR
 	const parsed = parseSlashCommand(richTextToLlmText(richText, { obfuscator }).trimStart());
 	return parsed?.name === command.name ? parsed : command;
 }
-
-/** Split the raw command without trimming the pasted objective. */
-function parseTaskGoalCommand(text: string): { verb: string; rest: string } {
-	const separator = text.search(/[:\s]/);
-	if (separator === -1) return { verb: "", rest: "" };
-	const tail = text.slice(separator + 1).replace(/^[:\t ]+/, "");
-	const match = /^(\S+)([\s\S]*)$/.exec(tail);
-	if (!match) return { verb: "", rest: "" };
-	const rest = match[2]!.replace(/^[ \t]+/, "").replace(/^\r?\n/, "");
-	return { verb: match[1]!.toLowerCase(), rest };
-}
-
-const TASK_GOAL_SLASH_COMMAND: SlashCommandSpec = {
-	name: "task-goal",
-	icon: "goal",
-	description: "Set an independently checked goal in the /team or /vibe main session",
-	inlineHint: "set <objective> | clear",
-	allowArgs: true,
-	subcommands: subcommands({
-		set: ["Set or replace the session goal", "<objective>"],
-		clear: "Clear the session goal",
-	}),
-	getTuiAutocompleteDescription: ({ ctx }) => {
-		const block = taskGoalBlock(ctx);
-		if (block === "plan") return "Task goal: blocked by plan mode";
-		if (block === "session") return "Task goal: /team or /vibe main session only";
-		return `Task goal: ${ctx.session.taskGoalState?.phase ?? "off"}`;
-	},
-	handleTui: async (command, runtime) => {
-		const { ctx } = runtime;
-		if (refuseImages(command, runtime)) return;
-		clearSubmittedText(runtime);
-		const block = taskGoalBlock(ctx);
-		if (block) {
-			ctx.showWarning(
-				block === "plan" ? "Exit plan mode first." : "/task-goal requires the /team or /vibe main session.",
-			);
-			return;
-		}
-		const { verb, rest } = parseTaskGoalCommand(protectedCommand(command, runtime).text);
-		if (verb === "set") {
-			if (!rest.trim()) {
-				ctx.showWarning("Usage: /task-goal set <objective>");
-				return;
-			}
-			if (ctx.isSessionChanging) {
-				ctx.showWarning("Wait for the session change to finish before setting a task goal.");
-				return;
-			}
-			try {
-				await ctx.session.setTaskGoal(rest, runtime.followUp ? "followUp" : "steer");
-			} catch (error) {
-				// A replace/clear between persisting this version and its delivery drops it by design.
-				if (!(error instanceof Error && error.name === "PromptDroppedError")) {
-					ctx.showError(errorMessage(error));
-				}
-			}
-			return;
-		}
-		if (verb === "clear") {
-			if (rest.trim()) {
-				ctx.showWarning("Usage: /task-goal clear");
-				return;
-			}
-			ctx.session.clearTaskGoal();
-			ctx.showStatus("Task goal cleared.");
-			return;
-		}
-		ctx.showWarning("Usage: /task-goal set <objective> | clear");
-	},
-};
 
 export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
@@ -560,8 +482,6 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				const planFile = runtime.ctx.planModePlanFilePath;
 				return `Plan: on${planFile ? ` (${path.basename(planFile)})` : ""}`;
 			}
-			const taskGoal = runtime.ctx.session.taskGoalState;
-			if (taskGoal && taskGoal.phase !== "complete") return "Plan: blocked by task-goal";
 			if (runtime.ctx.vibeModeEnabled) return "Plan: blocked by vibe mode";
 			if (runtime.ctx.preciseModeEnabled) return "Plan: blocked by precise mode";
 			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Plan: blocked by goal mode";
@@ -649,16 +569,9 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handleTui: (command, runtime) => {
 			if (refuseImages(command, runtime)) return;
 			clearSubmittedText(runtime);
-			const { session } = runtime.ctx;
-			const protectedInput = protectedCommand(command, runtime);
-			const objective =
-				session.allowsTaskGoal && session.taskGoalState
-					? protectedInput.text.slice(command.name.length + 1).replace(/^(?:\r\n|[\s:])/, "")
-					: protectedInput.args;
-			runtime.ctx.handleGoalQueueCommand(objective);
+			runtime.ctx.handleGoalQueueCommand(protectedCommand(command, runtime).args);
 		},
 	},
-	TASK_GOAL_SLASH_COMMAND,
 	{
 		...GOAL_MODE_SLASH_COMMAND,
 		name: "goal-autopilot",
@@ -720,20 +633,6 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			clearSubmittedText(runtime);
 			// Surface any inline prompt so the dispatcher returns it and the normal
 			// submit flow runs the first loop iteration (recording it as the loop prompt).
-			if (prompt) return { prompt };
-		},
-	},
-	{
-		name: "loopn",
-		icon: "loop",
-		description: "Cycle through prompts in order; Esc or /loopn stops",
-		inlineHint: '"prompt1" "prompt2" …',
-		allowArgs: true,
-		getTuiAutocompleteDescription: runtime => (runtime.ctx.loopNActive ? "LoopN: on" : "LoopN: off"),
-		handleTui: (command, runtime) => {
-			if (refuseImages(command, runtime)) return;
-			const prompt = runtime.ctx.handleLoopNCommand(protectedCommand(command, runtime).args);
-			clearSubmittedText(runtime);
 			if (prompt) return { prompt };
 		},
 	},

@@ -808,12 +808,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 			expect(mode.planModeEnabled).toBe(false);
 			await mode.handleVibeModeCommand(undefined, undefined, "team");
 			await term.waitFor(rows => rows.some(row => row.includes("Wait for the session change")));
-			if (memory) {
-				expect(term.text()).not.toContain("Nothing to delete");
-				await submitCommand("/task-goal set Finish before leaving", mode);
-				await term.waitFor(rows => rows.some(row => row.includes("before setting a task goal")));
-				expect(session.taskGoalState).toBeUndefined();
-			}
+			if (memory) expect(term.text()).not.toContain("Nothing to delete");
 
 			stopWorker.resolve();
 			await replacing;

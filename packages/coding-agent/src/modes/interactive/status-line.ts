@@ -50,8 +50,6 @@ import {
 } from "../view-model/overlays/codex-reset-fireworks";
 import { codexResetSnapshot, quotaFromReports } from "./status-quota";
 
-/** Reserved hook key the interactive mode uses for `/task-goal`; it is drawn as a bar segment, not a hook row. */
-export const TASK_GOAL_HOOK_KEY = "omp.task-goal";
 /** Least time between the starts of two git/jj reads asked for by run starts, turn ends and user commands. */
 const VCS_READ_INTERVAL_MS = 5_000;
 /** With `usage.refreshInterval` off, cached usage is re-read at most this often (no endpoint polls). */
@@ -779,7 +777,6 @@ export class SessionStatusLine implements StatusLineModel {
 		const stats = session.sessionManager.getUsageStatistics();
 		const collab = this.#collab();
 		const autoCompact = this.#autoCompact();
-		const taskGoalStatus = this.#hooks().get(TASK_GOAL_HOOK_KEY);
 
 		const advisorOverview = session.getAdvisorStatusOverview?.();
 		const advisorStatuses = advisorOverview?.configured ? advisorOverview.advisors.map(a => a.status) : [];
@@ -888,12 +885,8 @@ export class SessionStatusLine implements StatusLineModel {
 				? { treePosition: this.#treePosition() }
 				: {}),
 			...(this.#quota() ? { quota: this.#quota() } : {}),
-			...(taskGoalStatus ? { taskGoalStatus } : {}),
 			...(this.#weLinkActive() ? { weLinkActive: true } : {}),
-			hooks: [...this.#hooks()]
-				.filter(([key]) => key !== TASK_GOAL_HOOK_KEY)
-				.sort(([a], [b]) => a.localeCompare(b))
-				.map(([, text]) => text),
+			hooks: [...this.#hooks()].sort(([a], [b]) => a.localeCompare(b)).map(([, text]) => text),
 		};
 	}
 

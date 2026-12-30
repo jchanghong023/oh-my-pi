@@ -10,10 +10,8 @@
 - Same-name skills now have one entry: bundled skills win, then project `.omp`, active profile, Codex, and other sources. Source-prefixed aliases are no longer created.
 - CodeAgent uses `/login` → **CodeAgent** with your employee ID, not Windows registry credentials. If you used `codeagent-local`, sign in again and select a model from the shared gateway in `/model`.
 - Runtime logs now use fixed level files such as `error_omp.log` and are written by the connected daemon. Startup errors no longer require a log file: recoverable errors appear in the UI or on stderr, and fatal errors restore the terminal and print redacted diagnostics on stderr. Logs are not buffered for later delivery while disconnected.
-- Removed `/restart` and its extra Windows process. To resume a saved session, quit and run `omp --resume`.
 - WeLink transfers now use a separate ZIP per batch. Drain pending transfers before upgrading both ends together. The receiver ignores legacy `omp_welink.zip` files.
-- Use `--profile` instead of `-P` and `/review` instead of `/minireview`. Removed `minireviewer`; Team now uses `reviewer` for risky changes.
-- Removed `/task-goal config` and additional review rounds. A queued goal can start after the first acceptance and cleanup.
+- Use `/review` instead of `/minireview`. Removed `minireviewer`; Team now uses `reviewer` for risky changes.
 - Removed `/workspace`, `/minimal`, `/ultrathink`, `/orchestrate`, `/workflowz`, the `Alt+U` draft rewrite, and tool search and details in `/tree`. Branch navigation remains available.
 - Removed the bundled unit-test workflows, development skill suite, terminal drawing tool and browser sketchpad. User-installed skills and plugins remain available.
 - Standalone installers report errors in the terminal. If the Windows installer cannot update `PATH`, it preserves the installation and shows the error and a full-path command; if only the current terminal has a stale `PATH`, it recommends opening a new one. The maintainer-only `bun run local` and `bun run test:changed` scripts are no longer provided.
@@ -38,7 +36,6 @@
 - 使用 `--max-context` 时，所有主、子会话都用本机 `jchocr` 识别图片，聊天记录保留原图。对话和摘要模型只收到识别文字或状态；识别失败时提示原因，不回退上传图片。快速交接按识别后的文字用量判断是否触发和是否节省上下文。
 - 单次上传达到 95,000 字节或上下文达到压缩点（默认 80%）时，受限 Codex 会话优先自动快速交接已处理的历史，保留新输入和未完成工作。交接未生效但请求仍放得下时照常发送。
 - `/models` 中的 `@compress` 只用于提炼受限请求的发送内容，不负责快速交接。交接后仍超限、单次新增内容过大或原生压缩失败时，可用它提炼；未配置或提炼无效时在本地缩减，原始记录不变。
-- `/session` 显示最近一次模型 HTTP 请求的原始正文大小和上传正文大小，或 WebSocket 协商的压缩方式和压缩前的全量或增量消息大小。无法确认 WebSocket 压缩方式时显示 `unknown`。
 - `--max-context 30k` 为本次主、子会话按 30000 token 分配上下文，提醒模型分批读取文件。Codex 和 Cursor 不接受指定输出上限。自动压缩或交接后优先保留本轮用户要求；可单独使用或与 `--pi` 组合。
 - 使用 `--max-context` 缩减历史并恢复成功后，后续请求沿用缩减后的历史并追加新消息，避免立即重发之前舍弃的大段内容。本地聊天记录不变。
 - Unless `OMP_OFFLINE` is set, the first local user input actually sent to the model each day can trigger a CodeAgent usage report. It sends the system login name if it matches the employee-ID format, plus the app name and version, not the conversation. Changing profiles or configuration roots does not reset the daily limit; WeLink messages and automatic continuations do not trigger it. `--offline` alone does not disable reporting.
@@ -50,7 +47,7 @@
 - Windows 11 x64 可通过 `omp yellow-welink start|stop|status` 管理 redomp 群消息的后台转发。
 - Use `OMP_OFFLINE=1 omp --welink` to send GreenTrans messages to the main chat. WeLink reuses the FTPS login across three-second polls and reconnects automatically after a disconnect. New messages steer the active turn or start a turn when idle. Enable only for trusted senders.
 - Use `/maxconcurrency` to check the current session's subagent limit, `/maxconcurrency 1` through `/maxconcurrency 100` to change it temporarily, or `/maxconcurrency reset` to restore your configuration.
-- Added terminal `/goal-queue <objective>` to line up goals one at a time behind the current `/goal`, `/goal-autopilot`, or `/task-goal`. The next goal starts in the same mode after the current one completes and the session is idle. Use `/goal-queue` to list waiting goals, `clear` to discard them, or `retry` to retry a failed start. Waiting goals are not saved when you leave the session.
+- Added terminal `/goal-queue <objective>` to line up goals one at a time behind the current `/goal` or `/goal-autopilot`. The next goal starts in the same mode after the current one completes and the session is idle. Use `/goal-queue` to list waiting goals, `clear` to discard them, or `retry` to retry a failed start. Waiting goals are not saved when you leave the session.
 - Added `omp --pi` for a shorter base prompt and a fixed tool set: `read`, `bash`, `edit`, `write`, `task`, `wait`, and `eval`. Project context, rules, and `APPEND_SYSTEM.md` still load, and custom prompt overrides still apply.
 - Added `allowReadOnlyMCP` for SDK hosts to accept explicitly supplied read-only MCP proxies in a restricted session.
 - Added an opt-in `fast` OpenSpec workflow for small changes that need only a spec delta and task list. The default workflow is unchanged.
@@ -70,8 +67,7 @@
 - Added `/solution` to find the relevant IR from your request, maintain one or more automatically numbered SRs and their dependencies, and dispatch the existing reviewer only on explicit request.
 - Windows x64 and Linux glibc x64 standalone installers and updates can use public CNB releases and verify downloads before replacement.
 - Added `/display` with `detailed`, `concise`, `clean`, and `compact` modes. Compact mode shows current activity, tool summaries, and file diffs above the composer; `Ctrl+Shift+O` cycles modes without interrupting the turn. Legacy hidden-tool settings still load ([#2785](https://github.com/can1357/oh-my-pi/issues/2785)).
-- Added `/jchime` and `/loopn` for input method troubleshooting and ordered prompt loops.
-- `/task-goal set <objective>` and `/task-goal clear` run in the main Team or Vibe session. Once the agent is idle, an independent supervisor checks the last visible reply against the objective. The first pass completes the goal; missing work triggers follow-up and inconclusive results stay pending.
+- Added `/jchime` for input method troubleshooting.
 - Company intranet mode reuses Claude settings for company models and fills otherwise unset model roles.
 - `omp auth-gateway serve --session-memory=<MB>` sets how much memory the gateway uses for conversations kept between turns, for running it on small devices ([#24772](https://github.com/can1357/oh-my-pi/issues/24772)).
 - `models.yml` now documents and checks `compat.supportsObfuscationOptOut`; `false` stops omp sending `stream_options` on Responses requests, for proxies that reject it.
@@ -84,7 +80,6 @@
 - `/goal-autopilot` now asks the main agent to check its work against the original goal once before marking it complete. Regular `/goal` is unchanged.
 - `/review` keeps diff text and previews out of the main model’s request. Reviewers read their assigned changes directly.
 - `jch-web-api` 盘点网站接口时默认列出 JSON 和 JSONP 接口，并区分触发操作、已确认用途和抓包未覆盖的范围。
- - `/session info` shows transport, request compression and body size for every model. `none` means no data; `uncompressed` means the request was sent plain.
 - Windows standalone updates still check CNB, but download `omp.exe` directly from the company file server by default and verify it against CNB. With `JCHTOOLS_UPDATE_SOURCE=CNB`, downloads continue to use CNB.
 - Tern’s native interface and shortcut help offer Detailed, Concise, and Clean. A saved Compact preference opens as Detailed in Tern and still applies in ordinary terminals.
 - `bun run cnb` now builds Linux release assets in `Ubuntu-26.04` WSL with Zig while keeping glibc 2.17 compatibility. Windows-only releases still do not need WSL.
@@ -112,7 +107,7 @@
 - Hide Secrets defaults to off, so pasted credentials can enter the draft and be sent as plain text. Set `secrets.enabled` to `auto` to restore paste and `@s:` protection.
 - In compact terminal mode, file diffs appear above the todo list and yield space to todos, activity, and the composer in short windows.
 - Compact mode previews only the latest consecutive batch of edits, moving on as soon as the next batch reports a real change, including partial writes or managed edits that finish out of order.
-- `vibe_wait` defaults to ten minutes when given worker IDs and no timeout. Workers continue running if the wait times out or is interrupted.
+- `/vibe` follows upstream delegation and verification rules. `vibe_wait` defaults to 30 seconds even when watching specific workers.
 - Disabled automatic tool issue reporting (`report_issue`) in all sessions.
 - The English intranet system prompt covers Linux NFS, `/dev/shm`, and csh/tcsh startup for EDA projects.
 - On Linux in company intranet mode, agent Bash defaults to `en_US.UTF-8` for csh script compatibility; explicit locale settings and manually entered `!` commands keep their existing behavior.
@@ -144,11 +139,10 @@
 
 - 修复 Windows 和 Linux 独立版因加载纯类型声明而无法完成 Bun AOT 编译的问题。
 - 紧凑模式恢复会话时显示上轮失败或中断状态；Bash 没有意图说明时保留命令摘要。
-- 切换模型后，`/session` 仍显示最近一次请求的传输和压缩详情，并标明该请求使用的模型。
 - 重装独立版时保留来源不明的较新文件；Linux 并发安装不会用旧附件覆盖新版，卸载后遗留的空闲锁不阻止重装；Windows 不会结束大小写不同的另一安装目录中的会话。
 - 启动参数缺值时不再误执行更新或绕过 `--pi` 的扩展限制，扩展仍可覆盖同名开关；`--welink` 与导出不能同时使用。
 - `omp update --plugins` 与插件专用升级命令使用相同的托管 Git 证书设置。
-- 公司认证失效时，提交说明和目标验收不会把内容交给公网备用模型；显式选择的本地验收模型缺失时也不会改走线上。
+- 公司认证失效时，提交说明不会把内容交给公网备用模型。
 - 内网传统提交说明使用提交角色；离线补全使用当前环境的模型文件，后台推迟升级时仍能补全普通词语。
 - `--max-context` 也限制录音转写。连续重试保留已执行操作，上传超限时先舍弃无关旧回复再裁剪用户历史，并能处理大量短工具结果；费用触顶时打印模式返回退出码 3。
 - `omp -p` 显式指定的 `/fasthandleoff` 会执行快速交接，不再发起普通对话。
@@ -160,7 +154,6 @@
 - 停止准备中的预约或因凭据缺失退回输入后，不会在稍后或重开时自动执行。定时命令切换会话或生成待发正文后不重复执行，退稿按原顺序恢复。
 - 同名工作者不会在排队恢复时串到另一个会话；降低并发后仍先恢复被等待的子任务；Team 途中改派按提交顺序送达。
 - 工作池如实报告部分失败，已排队的工作会等待共享名额，调高并发后空闲工作者可以立即接单。
-- 独立验收不因压缩结束而重复发起；冲突的判定保留在待验收，不能直接触发完成或授权提示。
 - RPC 切换同编号会话副本时保留暂停目标；无人值守续跑按自动用户消息交给模型。
 - 内置 `scan` 不再继承可写扩展；受限 SDK 会话刷新外部工具后仍只开放获准的只读工具。
 - 退出会话或取消编辑器重载后不再重新连接外部工具；编辑器禁用服务时尊重实际配置来源，恢复后保留禁用选择。
@@ -173,7 +166,7 @@
 - 无人值守目标在压缩结束后重新等待十秒；浏览工作者时主会话照常接力，撤回循环首条会停止对应循环。
 - 从消息菜单另存分支后，黄区群聊不再遗漏下一次收件前的新消息。
 - Linux 长路径会话联系不到仍持锁的后台服务时停止写入；内网共享缓存中的不安全链接不再被当作可执行脚本。
-- 黄区群聊不会把 PDF 中的秘密引用当作本人授权，读取恢复后先补收再合批；手机停止也能暂停目标验收和中断前台压缩。
+- 黄区群聊不会把 PDF 中的秘密引用当作本人授权，读取恢复后先补收再合批；手机停止也能中断前台压缩。
 - 黄区转发缺少原包时不再用变化后的附件重建重发，启动时检查传输程序，换群后不沿用旧上传结果；红区跳过损坏的图片。
 - 内网 Bash 保留显式导出的语言设置，保存快照失败不重复运行启动脚本或转存系统临时目录；Python 自动回退不再漏掉已激活的 Conda 环境。
 - 内网启动不再为了记录日志同步写入会话盘，存储恢复后可继续记录新错误；缺少认证代理令牌时不打印带凭据的地址，诊断归档不混入其他编辑器会话的记录。
@@ -191,7 +184,6 @@
 - Python 内核启动超时不再误报普通失败；大型代码执行结果不再反复扫描已接收内容。
 - 从子目录发起本地审查时按仓库根目录读取差异；Tern 不可用时的设置说明与实际浏览器选择顺序一致。
 - `/review` 对比分支时给审查员的 Git 命令使用正确的三点范围；`reviewer` 和 `tester` 的指令重新区分禁止与建议避免。
-- 暂停的任务目标由用户新消息恢复时，首轮请求也会禁用提问工具，避免无人值守任务停下来等待回答。
 - Team 会分别调查互不依赖的事项，遇到停滞但出现新线索时保留原派单并增派工作者。
 - SQL 或 Redis 会话删除中断后，重新打开存储并再次删除会补清残留附件。
 - 本地组合测试不再将 Cargo 的失败误判为 Bun 崩溃并重跑，保留首次失败日志和退出状态。
@@ -241,7 +233,6 @@
 - `omp mv` no longer leaves a recreated source directory when a live session's model cache was stored inside the moved project.
 - OMP identifies a Chrome relay launcher with execute-only permissions even when OMP runs as root.
 - 启动或恢复会话时，不再重复清理终端滚动历史；欢迎页从首屏起按当前配置显示快捷键提示。
-- 直接设置或排队接力的监督目标会保留原文，包括边界空白和模型选择器。
 - 暂停 `/goal-autopilot` 后切回会话，原先启用的 `ask` 可以继续使用。
 - `--max-context` 不再把按要求只列出标题的完整回复当成截断而自动续答。
 - `/debug logs` 不再为筛选日志加载完整子对话，使用 `--no-session` 后执行 `/new` 也不会混入上一会话的子代理日志。
@@ -267,12 +258,11 @@
 - Closing a root session now waits for its workers' in-flight removal and cancels in-flight restores, so closed roots no longer return before their workers stop or revive them.
 - Session lookup checks the recorded working directory before offering to resume or move a session from a removed worktree. Unrelated pinned sessions stay out of the current project's picker but remain in the all-projects list.
 - A background role set to a local model no longer falls back to an online model when that model is missing, unavailable, or outside the role's candidate list, including custom providers and incompatible local models; an online primary with a later local fallback stays online.
-- A task-goal continuation refused because the session was busy is retried when it next becomes idle; other delivery failures stay pending without retry.
 - A `scan` wake turn stopped by its request budget now reports an invalid or empty final report as a failure to the parent and peers instead of a successful reply.
 - Compact file diffs show one card when Bash reports the same write through nested commands and snapshot changes. The expand shortcut works even while another widget has focus, and no shortcut is shown when it is unbound.
 - Compact mode rebuilds results and thinking summaries from the visible history after display switches, rewinds, or branch changes, without bringing back pre-`/clear` summaries. Stopping a wait shows an interruption, not a success.
 - Replaying the transcript during a turn keeps earlier request deltas under their original replies. Turn footers render in plain terminals, and saved step summaries survive view switches.
-- `/display` works while focused on a subagent. In that view, a handled Ctrl+Enter slash command clears only its submitted draft, and a failed command or submission returns it to the editor. Esc on a pending loop also pauses goal supervision.
+- `/display` works while focused on a subagent. In that view, a handled Ctrl+Enter slash command clears only its submitted draft, and a failed command or submission returns it to the editor.
 - Prompts returned to the editor by an expired preflight keep their arrival order and recognize a leading-space `=>` draft as a queue.
 - CLI commit and compression commands now print company model warnings to stderr.
 - `omp update` warns about a conflicting `omp` earlier on `PATH` on every standalone update path, and suggests the upstream installer on platforms without CNB binaries.
@@ -307,8 +297,6 @@
 - A corrupt or incomplete Git worktree registration now says the checkout was left in place and gives recovery guidance. `/wt` avoids branches involved in a paused rebase and can check out an unused branch from a bare repository.
 - A file read no longer sends the same editor bridge request twice.
 - Subagent conversations show shared instructions and submitted answers without expanding tools, and no longer report normal completion as an interruption.
-- After a failed history switch, `/task-goal` resumes checking new replies when you send another message.
-- Sending `/task-goal set` with Ctrl+Enter after removing audio preserves trailing whitespace.
 - `omp install` and `omp plugin install` now honor the same certificate settings for remote plugins.
 - Compact mode shows the first file read immediately instead of waiting for another tool call.
 - Multi-step tasks no longer stop at an intermediate JSON report, and reviewers keep findings submitted before their final result.
@@ -316,19 +304,18 @@
 - Closing one SDK session no longer prevents other sessions from waking parked agents.
 - If the first memory bank cannot embed a query, other banks can still recall by keyword.
 - With embeddings disabled, keyword recall no longer waits for a worker to compute unused query vectors.
-- `/display` and `/loopn` refuse images without discarding them.
+- `/display` refuses images without discarding them.
 - Step summaries survive the end of a turn, and compact mode in text terminals shows the completed turn's tool count and elapsed time.
 - Narrow compact status bars stay on one line, and settings show legacy `hidden` as `Clean`.
 - Non-Bash intranet commands no longer wait for the Bash Modules initialization script.
-- `/vibe` now directs its independent verifier to use applicable project checks unless the user restricts them.
 - Terminal update progress ends on its own line before subsequent messages or errors.
 - Custom `scan` agents keep their configured request budget. Team follow-up turns honor configured worker budgets, and batches that never launch no longer link to unrelated workers.
-- Refusing a session switch leaves Team and Vibe workers and pending work intact. A new main turn invalidates old goal reviews even while you are viewing a worker.
-- Queued goals are not saved before delivery. Clearing a waiting goal preserves the previous completed goal, and cancelling a history switch preserves a pending supervision request.
-- Stopping a loop or replacing an undelivered goal withdraws only its own messages, even during request preparation, without changing the next message's thinking effort. Unrelated side discussions no longer hold up the next loop step or queued goal.
+- Refusing a session switch leaves Team and Vibe workers and pending work intact.
+- Queued goals are not saved before delivery. Clearing a waiting goal preserves the previous completed goal.
+- Stopping a loop withdraws only its own messages, even during request preparation, without changing the next message's thinking effort. Unrelated side discussions no longer hold up the next loop step or queued goal.
 - Scheduled prompts preserve extension messages reserved for the next turn.
 - Escape cancels a stalled image or audio paste before closing the compact diff, without waiting for attachment preparation. A pending Enter sees the restored paths before it submits.
-- Work mode shortcuts preserve drafts started after submission. Pasted supervision objectives are sent as typed.
+- Work mode shortcuts preserve drafts started after submission.
 - Compact mode shows actual edit targets and workers being waited on, keeps recent job results after display switches, and avoids duplicate background Bash rows. Bash todo updates appear while the command is still running in every display mode.
 - Compact thinking summaries survive replay across compaction. Hidden thinking no longer delays the visible answer, and a paused run does not display final turn time early.
 - The conversation tree shows saved background-tool results, keeps tool details keyboard-accessible without mouse mode, and rewraps long records without repeatedly scanning the same line.
@@ -369,21 +356,17 @@
 - `omp worktree clear --all` leaves shared checkouts intact even under a configured worktree directory.
 - Cancelling a Bash command or reaching its timeout stops waiting for an unresponsive intranet Modules path.
 - Automatic session restore stops on invalid company credentials instead of starting a new chat with another provider.
-- Scheduled prompts and skills queued before a manual pause no longer resume `/task-goal` supervision.
-- Clearing or replacing a queued task goal and cancelling a queued schedule also withdraw their input during request preparation.
-- `/loopn` continues in the same conversation when `/loop` is configured to reset.
+- Cancelling a queued schedule also withdraws its input during request preparation.
 - Linux intranet Python Eval leaves time to try other interpreters if the preferred Python hangs.
 - Company intranet mode blocks plugin update checks, upgrades, and marketplace refreshes. Online `omp install` and `omp plugin install` also cannot replace an installed plugin, even with `--force`; first installs and local installs still work.
 - Compact mode shows numbered writes alongside edits, uses the available height, and reflects batch formatting. Restored writes also recognize home-relative paths and label submitted or truncated previews.
 - `--tools`, `--no-tools`, and `--plan-yolo` cannot override the fixed `--pi` tool set.
 - An `ask` request that times out unanswered is marked in compact mode.
 - `edit` no longer falsely rejects a file when the Windows document root's casing differs from the path.
-- Pressing Esc before the first reply now pauses `/task-goal` or a goal with waiting objectives instead of rewinding the conversation and losing the queue.
-- `/task-goal` resumes acceptance when you return from a worker to the idle main session.
+- Pressing Esc before the first reply now pauses a goal with waiting objectives instead of rewinding the conversation and losing the queue.
 - Reads and searches in the same tool batch now wait for earlier OpenSpec changes to finish writing.
 - Taking a queued scheduled prompt back (including via RPC) now cancels its schedule, so the text is not sent again automatically.
 - The Linux standalone installer no longer force-closes running OMP sessions; it warns and continues, and running sessions keep the old executable until restart.
-- Compaction no longer injects the `/task-goal` objective into model requests; the supervisor still uses the in-memory goal. Escape can pause a review without discarding a command draft.
 - On Windows, a failed session append no longer truncates a replacement session file while rolling back partial bytes.
 - On Windows, deleting a session with SQL or Redis storage now removes its artifacts instead of leaving them orphaned after the transcript is gone.
 - Switching branches with `/tree` preserves text and image drafts instead of replacing them with an earlier question.
@@ -413,7 +396,7 @@
 - Compact diff previews use the last visible row for file changes when the terminal clips a card.
 - A caller-chosen session ID cannot create a duplicate when a live draft is saved and closed during the session lookup, resumes the finished session instead of refusing an allowed ID, and creates under an ID whose unsaved draft claim was released.
 - `/team` asks before exiting while workers have running or queued work, including tasks sent directly to a worker, and defaults to keeping the team running.
-- Team and Vibe reserve acceptance checks for the independent verifier. Team checks results against the latest objective and reports environment blockers separately from defects.
+- Team reserves acceptance checks for an independent verifier, checks results against the latest objective and reports environment blockers separately from defects.
 - SDK packaging reports which native addon is needed when the addon directory is missing.
 - Compact mode prioritizes changed filenames over long diff previews, so later edits remain visible when the diff area fills up.
 - Restored `/vibe` toggling during entry and enabled structured review reports in `/team`.
@@ -475,13 +458,11 @@
 - With linked ancestors, LSP rename reports that the link moved rather than its target.
 - JS Eval completes when native code writes stdout without a trailing newline.
 - MCP reconnects established HTTP event listeners even when they have no event ID.
-- Cancelled LoopN prompts stay cancelled.
 - Scheduled prompts dequeue correctly and report hard-cap refusals; queued mode commands preserve drafts typed afterward.
 - `/requirements` disables `/tan` while active and applies deferred settings when you leave the mode.
 - Team respects user-configured limits on checks.
 - Workpool refusals are reported, and shared `/wt` operations preserve safety checks.
 - Anthropic replay preserves signed content alongside goal reminders.
-- Esc pauses task-goal supervision without discarding the goal.
 - Linux intranet Python Eval's managed fallback ignores stale Python and Conda environment variables.
 - Mnemopi respects environment flags when resolving memory and embedding configuration.
 - Cursor MCP calls respect the active work mode's tool roster. OpenSpec writes remain blocked in plan mode; reads, previews, and writes that touch an explicitly protected path ask for approval when allowed, without remembering the decision.
@@ -489,7 +470,6 @@
 - Install scripts accept `n` or Enter to decline force-closing running OMP sessions, reuse that consent for retries in the same install directory, and remove an idle install lock on uninstall so an empty directory and its PATH entry can be cleaned up.
 - A failed attempt to start a new, forked, or branched session leaves the original session connected and usable.
 - Session lock acquisition failures no longer split a session into new files with every write; writes stop with the underlying error instead.
-- Task-goal supervision reviews wait until subagents and background jobs started by the run finish instead of reviewing work still in progress.
 - Compact mode shortens long file paths in tool summaries so more activity fits on screen.
 - Eval cells keep receiving later responses after an oversized line of worker output with no newline.
 - `/reload-plugins` rediscovers task agents with the session's current directory and extension roots.
@@ -594,7 +574,7 @@
 
 ### Removed
 
-- `/vibe`, `/team`, and `/requirements` no longer prompt workers for periodic progress reports. Live activity and result delivery are unchanged.
+- `/team` and `/requirements` no longer prompt workers for periodic progress reports. Live activity and result delivery are unchanged.
 
 ## [19.9.0] - 2026-12-29
 

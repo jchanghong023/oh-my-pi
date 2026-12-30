@@ -18,7 +18,6 @@ const lazyCoworkFetch: FetchImpl = async (input, init) => {
 	return fn(input, init);
 };
 import type { Api, FetchImpl, Model } from "../types";
-import { requestBodySizes } from "./provider-response";
 import { getProxyForProvider, type SystemProxyRequestInit, withProxyInit } from "./proxy";
 import {
 	checkUploadHandoff,
@@ -27,7 +26,7 @@ import {
 	REQUEST_BODY_LIMIT,
 	type RequestBudget,
 } from "./request-budget";
-import { hasContentEncoding, wrapFetchForRequestCompression } from "./request-compression";
+import { rejectedUploadBytes, wrapFetchForRequestCompression } from "./request-compression";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
 import type * as TunnelFetchModule from "./tunnel-fetch";
 
@@ -240,26 +239,16 @@ export function transportFetch(
 		}
 		const response = await base(input, init);
 		const result = session ? await session.wrapResponse(response) : response;
-		const body = init?.body;
-		if (!tunnelUrl) {
-			const uploadBytes =
-				typeof body === "string"
-					? Buffer.byteLength(body)
-					: ArrayBuffer.isView(body) || body instanceof ArrayBuffer
-						? body.byteLength
-						: budget && body instanceof Blob
-							? body.size
-							: undefined;
-			if (uploadBytes !== undefined) {
-				const encoded = hasContentEncoding(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-				requestBodySizes.set(result, { uploadBytes, originalBytes: encoded ? undefined : uploadBytes });
-			}
+		if (budget && !tunnelUrl && (result.status === 403 || result.status === 413)) {
+			const body = init?.body;
+			const bytes = body instanceof Blob ? body.size : requestBodyBytes(body);
+			if (bytes !== undefined) rejectedUploadBytes.set(result, bytes);
 		}
 		return result;
 	};
 	if (direct.preconnect) fetch.preconnect = direct.preconnect;
 	const send = budget && !budget.independentGateway ? limitHttpBody(fetch, budget) : fetch;
-	const result: TransportFetch = budget ? wrapFetchForRequestCompression(send, model, undefined, budget) : fetch;
+	const result: TransportFetch = budget ? wrapFetchForRequestCompression(send, model, budget) : fetch;
 	const stamp: NonNullable<TransportFetch[typeof TRANSPORT_FETCH]> = {
 		source: fetchImpl,
 		beforeDispatch,

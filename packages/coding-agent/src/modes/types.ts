@@ -113,8 +113,6 @@ export type CompactionQueuedMessage = {
 	images?: ImageContent[];
 	/** `/queue` or queue shorthand admitted this as a message, not a command. */
 	literal?: boolean;
-	/** A LoopN item is literal text and belongs only to the cycle that queued it. */
-	loopNCycle?: readonly string[];
 };
 
 /**
@@ -159,12 +157,8 @@ export type SubmittedUserInput = {
 	 *  it). Normal user Enter carries "steer" to match the streaming-branch Enter;
 	 *  background/continuation submits omit it and default to "followUp". */
 	streamingBehavior?: "steer" | "followUp";
-	/** False sends the text literally: no extension command, template or skill rewrite. */
-	expandPromptTemplates?: boolean;
-	/** Check whether a loop-cycle submission may still be admitted. */
+	/** Check whether a loop submission may still be admitted. */
 	isStillCurrent?: PromptOptions["isStillCurrent"];
-	/** Observe the identities of any queued input so stopping a loop can withdraw them. */
-	onPromptQueued?: PromptOptions["onPromptQueued"];
 	/** Prompts sent after this one, in order, as the session prompt's `followUps`. */
 	followUps?: PromptFollowUp[];
 	/** Set by `submitInteractiveInput` for a custom-message submission: the session took it (started a turn or queued it into one). */
@@ -823,6 +817,8 @@ export interface InteractiveModeContext {
 	playWelcomeIntro(): void;
 	/** Close and quit. Operator quits are cancellable by extensions; pass `cancellable: false` for forced closes. */
 	shutdown(options?: { cancellable?: boolean }): Promise<void>;
+	/** Restart with the original launch flags, resuming this session. Refuse if the working directory was removed. */
+	restart(): Promise<void>;
 	/** Request graceful shutdown at the next fully settled boundary, including background turns. */
 	requestShutdown(): void;
 	checkShutdownRequested(): Promise<void>;
@@ -915,7 +911,7 @@ export interface InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; loopNEntry?: true; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
 	): void;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */
@@ -967,9 +963,7 @@ export interface InteractiveModeContext {
 			details?: Record<string, unknown>;
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
-			expandPromptTemplates?: boolean;
 			isStillCurrent?: PromptOptions["isStillCurrent"];
-			onPromptQueued?: PromptOptions["onPromptQueued"];
 			followUps?: PromptFollowUp[];
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
@@ -1318,11 +1312,7 @@ export interface InteractiveModeContext {
 	): Promise<boolean>;
 	/** True while `/guided-goal` is interviewing the user and no goal record exists yet. */
 	isGuidedGoalInterviewActive(): boolean;
-	/** `/loopn` holds an ordered prompt cycle. */
-	readonly loopNActive: boolean;
-	readonly loopNCycle: readonly string[] | undefined;
 	handleLoopCommand(args?: string): Promise<string | undefined>;
-	handleLoopNCommand(args?: string): string | undefined;
 	setLoopPrompt(prompt: string): void;
 	armLoopAutoSubmit(): void;
 	disableLoopMode(message?: string): void;

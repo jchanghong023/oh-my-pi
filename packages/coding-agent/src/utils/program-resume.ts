@@ -11,11 +11,13 @@
  * Per protocol:
  * - User-initiated quit (`shutdown()`) sends `clear=1` so the exited session
  *   is not brought back on the next terminal restart.
+ * - `/restart` does NOT send `clear=1` and forwards the captured token only to
+ *   the replacement omp process on the same PTY.
  * - A launcher that wraps omp passes `--resume-prefix '<json argv array>'`; the report then
  *   starts with those words and leaves the flag out. Only the launcher writes omp's argv, so
- *   no source check is needed. The terminal replays `<prefix…> omp --restore <file> …`
- *   without the flag, so the wrapper adds `--resume-prefix` itself each time it starts omp,
- *   the replayed start included.
+ *   no source check is needed. `/restart` keeps the flag, so the replacement reports it too.
+ *   The terminal replays `<prefix…> omp --restore <file> …` without the flag, so the wrapper
+ *   adds `--resume-prefix` itself each time it starts omp, the replayed start included.
  * - SIGHUP, SIGTERM, terminal loss, and crashes do NOT send `clear=1`.
  * - Resuming from a stop (`SIGCONT`) re-emits a fresh report with the current
  *   timestamp.
@@ -102,14 +104,14 @@ export function parseResumePrefix(raw: string | undefined): string[] {
 /**
  * Build the argv to relaunch/resume omp with its current flags, active profile,
  * current working directory (when `--cwd` was supplied at launch), and optional
- * on-disk `sessionFile` (`--restore`) for OSC 7577 reporting.
- * The launcher's `--resume-prefix` words lead the command and the flag is
- * left out of the kept flags.
+ * on-disk `sessionFile` (`--restore`). Shared by `/restart` and OSC 7577 reporting.
+ * With `report`, the launcher's `--resume-prefix` words lead the command and the flag is
+ * left out of the kept flags; otherwise (`/restart`) the flag stays in the argv.
  */
 export function buildResumeArgv(
 	sessionFile: string | undefined,
 	cwd: string,
-	options?: { launchArgs?: string[]; baseCmd?: string[] },
+	options?: { launchArgs?: string[]; baseCmd?: string[]; report?: boolean },
 ): string[] {
 	const launchArgs = options?.launchArgs ?? process.argv.slice(2);
 	const activeProfile = getActiveProfile();
@@ -118,7 +120,7 @@ export function buildResumeArgv(
 		launchArgs,
 		{
 			"--cwd": true,
-			"--resume-prefix": true,
+			...(options?.report ? { "--resume-prefix": true } : undefined),
 			...(activeProfile ? { "--profile": true } : undefined),
 		},
 		dropped,
@@ -230,6 +232,7 @@ export function reportProgramResume(): void {
 	const argv = buildResumeArgv(sessionFile, cwd, {
 		launchArgs: runtime.source.launchArgs?.(),
 		baseCmd: runtime.source.baseCmd?.(),
+		report: true,
 	});
 	const key = JSON.stringify({ argv, cwd });
 	if (key === runtime.reportedKey) return;
@@ -258,7 +261,7 @@ export function resendProgramResume(): void {
  * Remove the terminal's OSC 7577 record on user-initiated exit (`shutdown()`),
  * and latch reporting off so no late callback writes into the parent shell.
  *
- * MUST NOT be called on SIGHUP, SIGTERM, or terminal loss.
+ * MUST NOT be called on SIGHUP, SIGTERM, terminal loss, or `/restart`.
  */
 export function clearProgramResume(): void {
 	writeClearNow();
@@ -267,7 +270,8 @@ export function clearProgramResume(): void {
 }
 
 /**
- * Latch reporting off without clearing the terminal's record on terminal loss.
+ * Latch reporting off without clearing the terminal's record (used during
+ * `/restart` and non-user teardown so the record survives terminal loss).
  */
 export function disposeProgramResume(): void {
 	runtime.disposed = true;

@@ -3,7 +3,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybindings/config-file";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { cfgConfirmInterrupt, type DisplayMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import type { DisplayMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { ComposerOwner, InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
@@ -128,31 +128,6 @@ describe("InputController keybinding setup", () => {
 			sendKey(editor.node, editor.field, key("\r"));
 			expect(editor.text()).toBe(after);
 		}
-	});
-
-	it("stops LoopN before cancelling a retry, and leaves it running if the stop is declined", async () => {
-		const confirm = Promise.withResolvers<boolean>();
-		const pauseLoop = vi.fn();
-		const t = wired({
-			ctx: { loopNActive: true, pauseLoop, showHookConfirm: () => confirm.promise },
-			session: { isRetrying: true, isRetryRequestInFlight: true },
-		});
-		cfgConfirmInterrupt.set(t.ctx.settings, true);
-		t.press("escape");
-		expect(pauseLoop).not.toHaveBeenCalled();
-		expect(t.session.abortRetry).not.toHaveBeenCalled();
-		confirm.resolve(false);
-		await confirm.promise;
-		expect(pauseLoop).not.toHaveBeenCalled();
-		expect(t.session.abortRetry).not.toHaveBeenCalled();
-
-		const stop = Promise.withResolvers<boolean>();
-		Object.assign(t.ctx, { showHookConfirm: () => stop.promise });
-		t.session.abortRetry.mockImplementation(() => expect(pauseLoop).toHaveBeenCalledTimes(1));
-		t.press("escape");
-		stop.resolve(true);
-		await stop.promise;
-		expect(t.session.abortRetry).toHaveBeenCalledWith({ userInitiated: true });
 	});
 
 	it("routes model selector and display reset keys to separate actions", () => {
@@ -445,81 +420,6 @@ describe("InputController keybinding setup", () => {
 		return { ...t, handleCompactCommand, queueCompactionMessage };
 	}
 
-	it("only queues the current LoopN first prompt during compaction and stops the loop when it is dequeued", async () => {
-		let cycle: readonly string[] | undefined;
-		const setLoopPrompt = vi.fn();
-		const { ctx, editor, queueCompactionMessage } = withCompactionQueue({
-			ctx: {
-				handleLoopNCommand(args: string) {
-					if (args === "") {
-						cycle = undefined;
-						return undefined;
-					}
-					cycle = [args];
-					return args;
-				},
-				setLoopPrompt,
-			},
-			session: { isCompacting: true, popLastQueuedMessage: () => undefined },
-		});
-		Object.defineProperty(ctx, "loopNCycle", { get: () => cycle });
-		const controller = new InputController(ctx);
-		Object.assign(ctx, {
-			pauseLoop() {
-				cycle = undefined;
-				ctx.loopPrompt = undefined;
-			},
-		});
-		controller.setupEditorSubmitHandler();
-		const old = submitDraft(editor, "/loopn old prompt");
-		const stop = submitDraft(editor, "/loopn");
-		const current = submitDraft(editor, "/loopn new prompt");
-		await Promise.all([old, stop, current]);
-
-		expect(queueCompactionMessage.mock.calls).toEqual([
-			["new prompt", "steer", undefined, { loopNEntry: true, preserveDraft: true, richText: ["new prompt"] }],
-		]);
-		expect(ctx.compactionQueuedMessages).toEqual([
-			{ text: "new prompt", mode: "steer", images: undefined, loopNCycle: ["new prompt"], richText: ["new prompt"] },
-		]);
-		expect(ctx.compactionQueuedMessages[0]?.loopNCycle).toBe(cycle);
-		expect(ctx.compactionQueueOrigin).toEqual({ sessionId: "session-1", leafId: "entry-7" });
-		expect(setLoopPrompt.mock.calls).toEqual([["new prompt"]]);
-
-		controller.handleDequeue();
-		expect(editor.text()).toBe("new prompt");
-		expect(ctx.loopNCycle).toBeUndefined();
-	});
-
-	it.each(["enter", "ctrl+enter"] as const)(
-		"returns the /loopn draft with its recording on %s during compaction",
-		async key => {
-			const start = vi.fn();
-			const { ctx, editor } = withCompactionQueue({
-				ctx: { handleLoopNCommand: start },
-				session: { isCompacting: true },
-			});
-			const controller = new InputController(ctx);
-			const audio = { type: "audio" as const, data: base64("draft"), mimeType: "audio/mpeg" as const };
-			editor.setText('/loopn "First prompt"');
-			editor.attachAudio(audio, { link: "draft.mp3" });
-			if (key === "enter") {
-				controller.setupEditorSubmitHandler();
-				const text = editor.expandedText();
-				const richText = editor.richText();
-				editor.setRichText([]);
-				await editor.onSubmit?.(text, richText);
-			} else {
-				await controller.handleFollowUp();
-			}
-			expect(start).not.toHaveBeenCalled();
-			expect(ctx.compactionQueuedMessages).toEqual([]);
-			expect(editor.text()).toStartWith('/loopn "First prompt"');
-			expect(editor.pendingAudios).toEqual([audio]);
-			expect(editor.pendingAudioLinks).toEqual(["draft.mp3"]);
-		},
-	);
-
 	it("queues a follow-up /compact for the next yield instead of interrupting the run", async () => {
 		// Session queues popped like `AgentSession.popLastQueuedMessage`: steering first, then follow-ups.
 		const steering: string[] = [];
@@ -665,53 +565,17 @@ describe("InputController keybinding setup", () => {
 		expect(editor.pendingImageLinks).toEqual(["local://draft.png"]);
 	});
 
-	it.each(["/display compact", "/task-goal clear", "/loopn"])(
-		"keeps the draft typed while %s was still passing through an input extension",
-		async command => {
-			const hook = gate();
-			const t = createContext({
-				session: { extensionRunner: inputHookRunner(hook.hold), allowsTaskGoal: false },
-				ctx: { handleLoopNCommand: () => undefined },
-			});
-			new InputController(t.ctx).setupEditorSubmitHandler();
-			const submitting = submitDraft(t.editor, command);
-			await hook.entered;
-			t.editor.setText("new draft typed meanwhile");
-			hook.release();
-			await submitting;
-			expect(t.editor.text()).toBe("new draft typed meanwhile");
-			expect(t.session.prompt).not.toHaveBeenCalled();
-		},
-	);
-
-	it.each([
-		["enter", "steer"],
-		["ctrl+enter", "followUp"],
-	] as const)("preserves pasted literal objective content and trailing whitespace with %s", async (key, delivery) => {
-		const setTaskGoal = vi.fn(async () => {});
-		const t = wired({ session: { allowsTaskGoal: true, setTaskGoal } });
-		t.controller.setupEditorSubmitHandler();
-		const objective = "    Verify the literal footer :)\n- preserve its whitespace  \n\n";
-		t.paste(`/task-goal set\n${objective}`);
-
-		const set = nextCall(setTaskGoal);
-		t.press(key);
-		await set;
-
-		expect(setTaskGoal).toHaveBeenCalledWith(objective, delivery);
+	it("keeps the draft typed while /display was still passing through an input extension", async () => {
+		const hook = gate();
+		const t = createContext({ session: { extensionRunner: inputHookRunner(hook.hold) } });
+		new InputController(t.ctx).setupEditorSubmitHandler();
+		const submitting = submitDraft(t.editor, "/display compact");
+		await hook.entered;
+		t.editor.setText("new draft typed meanwhile");
+		hook.release();
+		await submitting;
+		expect(t.editor.text()).toBe("new draft typed meanwhile");
 		expect(t.session.prompt).not.toHaveBeenCalled();
-	});
-
-	it("preserves task-goal trailing whitespace on Ctrl+Enter after an audio chip is removed", async () => {
-		const setTaskGoal = vi.fn(async () => {});
-		const t = createContext({ session: { allowsTaskGoal: true, setTaskGoal } });
-		const objective = "Verify the literal footer  \n\n";
-		t.editor.attachAudio({ type: "audio", data: base64("draft"), mimeType: "audio/mpeg" });
-		t.editor.setText(`/task-goal set\n${objective}`);
-
-		await new InputController(t.ctx).handleFollowUp();
-
-		expect(setTaskGoal).toHaveBeenCalledWith(objective, "followUp");
 	});
 
 	it("returns input queued during compaction without deleting the newer draft's recording", () => {

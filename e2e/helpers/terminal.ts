@@ -85,11 +85,14 @@ function keyBytes(key: string): string {
 
 const envKey = "OMP_E2E_CONPTY_ENV";
 const envPreload = `
-const clean = JSON.parse(process.env.${envKey});
-for (const name of Object.keys(process.env)) {
-	if (!Object.hasOwn(clean, name.toUpperCase())) delete process.env[name];
+// The Windows restart supervisor forwards --preload to its already isolated child.
+if (process.env.${envKey}) {
+	const clean = JSON.parse(process.env.${envKey});
+	for (const name of Object.keys(process.env)) {
+		if (!Object.hasOwn(clean, name.toUpperCase())) delete process.env[name];
+	}
+	Object.assign(process.env, clean);
 }
-Object.assign(process.env, clean);
 `;
 
 /** Native startArgv inherits the Windows registry environment before applying explicit overrides. */

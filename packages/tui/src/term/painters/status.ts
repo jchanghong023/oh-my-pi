@@ -85,12 +85,6 @@ export interface StatusFitOptions {
 	readonly groups?: StatusGroups;
 	/** Shrink elastic segments in either group before dropping a segment. */
 	readonly shrinkAcrossGroups?: boolean;
-	/**
-	 * Segments that yield outright when the bar cannot fit them. Such a victim
-	 * drops before elastic segments give up cells, so an optional readout never
-	 * squeezes a higher-priority fact.
-	 */
-	readonly yieldsBeforeShrink?: (node: UiNode) => boolean;
 	/** Cells a non-empty group takes besides its segments, separators and edge spaces (end caps). */
 	readonly groupExtra?: { readonly left: number; readonly right: number };
 	/**
@@ -158,10 +152,6 @@ export function fitStatus(cx: PaintContext, segs: readonly UiNode[], options: St
 		}
 		if (!victim) break;
 		const side = victim.side === "left" ? left : right;
-		if (options.yieldsBeforeShrink?.(victim.node)) {
-			side.splice(side.indexOf(victim), 1);
-			continue;
-		}
 		let elastic: Slot | undefined;
 		for (const group of sides) {
 			if (group !== side && !options.shrinkAcrossGroups) continue;

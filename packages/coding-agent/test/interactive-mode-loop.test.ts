@@ -1,6 +1,5 @@
-import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { beforeAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
@@ -10,15 +9,10 @@ import type { LoopConditionVerdict } from "@oh-my-pi/pi-coding-agent/modes/loop-
 import { cfgLoopMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { submitDraft } from "./helpers/tcodingagen16";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
 describe("InteractiveMode loop auto-submit", () => {
-	const jobs = new AsyncJobManager({});
-	const harness = useModeHarness({ session: () => ({ agentId: "Main", asyncJobManager: jobs }) }, "all");
-	afterAll(async () => {
-		await jobs.dispose();
-	});
+	const harness = useModeHarness({}, "all");
 	let mode: InteractiveMode;
 	let session: AgentSession;
 	let pendingInput: Promise<SubmittedUserInput> | undefined;
@@ -353,163 +347,5 @@ describe("InteractiveMode loop auto-submit", () => {
 		await tick();
 		expect(resolved.map(input => input.text)).toEqual([prompt]);
 		expect(mode.addMessageToChat).toHaveBeenCalledTimes(rows);
-	});
-
-	it("fork regression: /loopn cycles through quoted prompts in the same session even in reset mode", async () => {
-		cfgLoopMode.set(settings, "reset");
-		const sessionId = session.sessionManager.getSessionId();
-		new InputController(mode).setupEditorSubmitHandler();
-		const inlineSkill = vi.spyOn(session, "promptCustomMessage").mockResolvedValue(true);
-		const status = vi.spyOn(mode.statusLine, "setHookStatus");
-		const inputs: SubmittedUserInput[] = [];
-		const waitForInput = () => {
-			pendingInput = mode.getUserInput();
-			void pendingInput.then(input => inputs.push(input));
-		};
-		const first = "/skill:recap go";
-		const second = "review the result";
-
-		waitForInput();
-		await submitDraft(mode.composer, `/loopn "${first}" "${second}"`);
-		expect(inputs.map(input => input.text)).toEqual([first]);
-		expect(inputs[0]?.expandPromptTemplates).toBe(false);
-		expect(inlineSkill).not.toHaveBeenCalled();
-		expect(status).toHaveBeenLastCalledWith("loopn", expect.stringContaining("1/2"));
-		mode.finishPendingSubmission(inputs[0]!);
-
-		waitForInput();
-		mode.composer.setDraft("half-typed follow-up");
-		await tick();
-		expect(inputs.map(input => input.text)).toEqual([first]);
-		expect(mode.composer.text()).toBe("half-typed follow-up");
-
-		mode.composer.setDraft("");
-		await tick();
-		expect(inputs.map(input => input.text)).toEqual([first, second]);
-		expect(session.sessionManager.getSessionId()).toBe(sessionId);
-		expect(status).toHaveBeenLastCalledWith("loopn", expect.stringContaining("2/2"));
-		mode.finishPendingSubmission(inputs[1]!);
-
-		waitForInput();
-		await tick();
-		expect(inputs.map(input => input.text)).toEqual([first, second, first]);
-		expect(inputs[2]?.expandPromptTemplates).toBe(false);
-		expect(status).toHaveBeenLastCalledWith("loopn", expect.stringContaining("1/2"));
-		mode.finishPendingSubmission(inputs[2]!);
-
-		waitForInput();
-		await submitDraft(mode.composer, "/loopn");
-		await tick();
-		expect(inputs.map(input => input.text)).toEqual([first, second, first]);
-		expect(status).toHaveBeenLastCalledWith("loopn", undefined);
-	});
-
-	it("advances /loopn past older jobs and /tan but waits for this round's descendant job cleanup", async () => {
-		new InputController(mode).setupEditorSubmitHandler();
-		const tangent = Promise.withResolvers<string>();
-		const oldWork = Promise.withResolvers<string>();
-		const cleanup = Promise.withResolvers<string>();
-		const started = Promise.withResolvers<void>();
-		const oldJobId = jobs.register("bash", "earlier work", () => oldWork.promise, { ownerId: "Main" });
-		jobs.register("task", "side conversation", () => tangent.promise, {
-			id: "loopn-tangent",
-			ownerId: "Main",
-			agentId: "loopn-tangent",
-			request: "Independent side question",
-		});
-
-		try {
-			pendingInput = mode.getUserInput();
-			await submitDraft(mode.composer, '/loopn "first item" "second item"');
-			const first = await pendingInput;
-			expect(first.text).toBe("first item");
-
-			jobs.publishCompleted(
-				"task",
-				"this turn's worker",
-				{ text: "worker finished" },
-				{
-					ownerId: "Main",
-					agentId: "loopn-worker",
-				},
-			);
-			const jobId = jobs.register(
-				"bash",
-				"this turn's work",
-				() => {
-					started.resolve();
-					return cleanup.promise;
-				},
-				{ ownerId: "loopn-worker" },
-			);
-			await started.promise;
-			mode.finishPendingSubmission(first);
-			pendingInput = mode.getUserInput();
-			let next: SubmittedUserInput | undefined;
-			void pendingInput.then(input => {
-				next = input;
-			});
-			await tick();
-			expect(next).toBeUndefined();
-
-			expect(jobs.cancel(jobId)).toBe(true);
-			await tick();
-			expect(next).toBeUndefined();
-
-			cleanup.resolve("cleaned up");
-			await tick();
-			await tick();
-			expect(jobs.getJob("loopn-tangent")?.status).toBe("running");
-			expect(jobs.getJob(oldJobId)?.status).toBe("running");
-			expect(next?.text).toBe("second item");
-			if (next) mode.finishPendingSubmission(next);
-		} finally {
-			cleanup.resolve("");
-			tangent.resolve("");
-			oldWork.resolve("");
-		}
-	});
-
-	it("stops /loopn when this round's shell job fails instead of submitting the next item", async () => {
-		new InputController(mode).setupEditorSubmitHandler();
-		const work = Promise.withResolvers<string>();
-		pendingInput = mode.getUserInput();
-		await submitDraft(mode.composer, '/loopn "first task" "second task"');
-		mode.finishPendingSubmission(await pendingInput);
-		const id = jobs.register("bash", "this round's shell job", () => work.promise, { ownerId: "Main" });
-
-		const resumed = vi.fn();
-		pendingInput = mode.getUserInput();
-		void pendingInput.then(resumed);
-		await tick();
-		work.reject(new Error("process exited with code 1"));
-		await jobs.getJob(id)!.promise;
-		await tick();
-
-		expect(resumed).not.toHaveBeenCalled();
-		expect(mode.loopNActive).toBe(false);
-	});
-
-	it("fork regression: interrupting /loopn while it waits for a job prevents the next submission", async () => {
-		new InputController(mode).setupEditorSubmitHandler();
-		const work = Promise.withResolvers<string>();
-		const firstInput = mode.getUserInput();
-		pendingInput = firstInput;
-		await submitDraft(mode.composer, '/loopn "first task" "second task"');
-		expect(mode.loopNActive).toBe(true);
-		mode.finishPendingSubmission(await firstInput);
-		const id = jobs.register("bash", "this round's shell job", () => work.promise, { ownerId: "Main" });
-
-		const resumed = vi.fn();
-		pendingInput = mode.getUserInput();
-		void pendingInput.then(resumed);
-		await tick();
-		mode.interruptFromPointer();
-		work.resolve("finished");
-		await jobs.getJob(id)!.promise;
-		await tick();
-
-		expect(resumed).not.toHaveBeenCalled();
-		expect(mode.loopNActive).toBe(false);
 	});
 });

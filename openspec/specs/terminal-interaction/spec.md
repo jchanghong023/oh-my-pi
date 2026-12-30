@@ -329,7 +329,7 @@ OMP 行 MUST 显示实际动作：执行工具、压缩上下文、重试、等�
 
 ### Requirement: 轮次用时和内置界面语言
 
-终端 MUST 默认启用 Usage Lines（`display.usage.enabled`），且 Usage Items（`display.usage.items`）MUST 默认包含轮末汇总的 Turn time（`turn.time`），不包含额外的 Request delta（`request.delta`，用 `Δ` 标记）。用户可分别选择这两项；关闭 Usage Lines 时两者均不显示。内置界面 MUST 使用英文，欢迎区保留中文使用提示、新功能标题和字体提醒；`/task-goal` 在状态区使用 `session-task-goal` 规定的中文阶段文案。
+终端 MUST 默认启用 Usage Lines（`display.usage.enabled`），且 Usage Items（`display.usage.items`）MUST 默认包含轮末汇总的 Turn time（`turn.time`），不包含额外的 Request delta（`request.delta`，用 `Δ` 标记）。用户可分别选择这两项；关闭 Usage Lines 时两者均不显示。内置界面 MUST 使用英文，欢迎区保留中文使用提示、新功能标题和字体提醒。
 
 #### Scenario: 使用默认界面
 - **WHEN** 用户启动默认配置的终端并完成一轮有用时数据的对话

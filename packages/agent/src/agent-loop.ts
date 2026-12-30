@@ -1659,7 +1659,7 @@ async function runLoopBody(
 				};
 				try {
 					if (config.syncContextBeforeModelCall) {
-						await config.syncContextBeforeModelCall(currentContext, signal);
+						await config.syncContextBeforeModelCall(currentContext, signal, turnMessages);
 					}
 					prep.laps.lap("syncContextMs");
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
@@ -1668,16 +1668,8 @@ async function runLoopBody(
 						continue;
 					}
 
-					const exclusions = config.getRequestToolExclusions?.(turnMessages);
-					currentContext.excludedToolNames = exclusions;
-					const tools = currentContext.tools;
-					if (exclusions && tools?.some(tool => exclusions.includes(tool.name))) {
-						currentContext.tools = tools.filter(tool => !exclusions.includes(tool.name));
-					}
 					if (!reportOnly && !directiveResolvedForTurn) {
-						const directive = signal?.aborted
-							? undefined
-							: config.getToolChoice?.(exclusions ? currentContext.tools : undefined);
+						const directive = signal?.aborted ? undefined : config.getToolChoice?.();
 						const softReq = isSoftToolRequirement(directive) ? directive : undefined;
 						hostToolChoice = directive === undefined || isSoftToolRequirement(directive) ? undefined : directive;
 						softRequiredTool = softReq?.toolName;
@@ -2371,19 +2363,6 @@ function openLiveSteering(
 		isWithdrawn: messages => messages.some(message => config.isWithdrawnQueuedMessage?.(message)),
 		accept: messages => config.onLiveSteeringAccepted?.(messages),
 		toProvider: async (messages, signal) => {
-			// Steering cannot remove tools from an open request. Deliver it at the
-			// next boundary if it needs a different roster.
-			const exclusions = config.getRequestToolExclusions?.(messages);
-			if (
-				exclusions?.some(
-					name =>
-						prepared.context.tools?.some(tool => tool.name === name) ||
-						prepared.context.inactiveTools?.some(tool => tool.name === name) ||
-						prepared.context.supersededTools?.some(tool => tool.name === name),
-				)
-			) {
-				return undefined;
-			}
 			const transformed = config.transformContext
 				? await config.transformContext(messages, bound(signal))
 				: messages;
@@ -2487,8 +2466,6 @@ async function prepareProviderCall(
 	}
 	const supportsVideoRead =
 		model.compat !== undefined && "supportsVideoRead" in model.compat && model.compat.supportsVideoRead === true;
-	const exclusions = context.excludedToolNames;
-	const includeTool = exclusions && ((tool: { name: string }) => !exclusions.includes(tool.name));
 	const toolOptions: NormalizeToolsOptions = {
 		injectIntent: !!config.intentTracing,
 		intentDescription: config.intentDescription,
@@ -2498,21 +2475,17 @@ async function prepareProviderCall(
 	let llmContext: Context = {
 		systemPrompt: context.systemPrompt,
 		messages: normalizedMessages,
-		tools: wire
-			? includeTool
-				? wire.tools.filter(includeTool)
-				: [...wire.tools]
-			: normalizeTools(context.tools, toolOptions),
+		tools: wire ? [...wire.tools] : normalizeTools(context.tools, toolOptions),
 	};
 	if (wire?.superseded) {
-		llmContext.supersededTools = includeTool ? wire.superseded.filter(includeTool) : [...wire.superseded];
+		llmContext.supersededTools = [...wire.superseded];
 	}
 	// Before the transform too, so a request-size clamp in it measures the withdrawn definitions the provider
 	// re-declares; recomputed below against what the transform returns. Standby tools are normalized like
 	// `tools`, so a standby tool's definition matches the one it is sent with once active.
 	if (config.sentToolDefinitions) {
 		const standbyTools = wire ? wire.standby : normalizeTools(context.standbyTools, toolOptions);
-		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, standbyTools, exclusions);
+		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, standbyTools);
 	}
 	laps?.lap("buildContextMs");
 	if (config.transformProviderContext) {
@@ -2551,7 +2524,7 @@ async function prepareProviderCall(
 		if (llmContext.tools) config.sentToolDefinitions.record(llmContext.tools);
 		if (llmContext.inactiveTools) config.sentToolDefinitions.record(llmContext.inactiveTools);
 		// The transformed standby definitions, when no request has declared tools yet.
-		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, llmContext.inactiveTools, exclusions);
+		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, llmContext.inactiveTools);
 	}
 	laps?.lap("finishContextMs");
 	return { model, context: llmContext, promptToolWireTools, ownedDialect, laps };

@@ -16,7 +16,6 @@ import {
 	legacyTextToRichText,
 	numberedChipLabel,
 	obfuscateRichText,
-	richTextFromProviderText,
 	richTextToLlmText,
 	richTextToPlainCopy,
 	shiftAudioAtoms,
@@ -117,7 +116,7 @@ import {
 	nextDisplayMode,
 } from "../settings";
 import { continuesConversation, conversationPosition } from "../utils/conversation-position";
-import { materializeImageChipLinks, sharedUiHelpers } from "../utils/ui-helpers";
+import { materializeImageChipLinks } from "../utils/ui-helpers";
 import {
 	extractImagePastePathsFromText,
 	extractImagePathFromText,
@@ -165,10 +164,8 @@ export function shouldSkipHistory(slashText: string): boolean {
 	const sep = firstWs === -1 ? firstColon : firstColon === -1 ? firstWs : Math.min(firstWs, firstColon);
 	const name = sep === -1 ? body : body.slice(0, sep);
 	const hasArgs = sep !== -1;
-	// Goals and their acceptance criteria are session-only, including rejected set attempts.
-	if (name === "goal-queue" || (name === "task-goal" && /^[:\t ]*set(?:\s|$)/i.test(body.slice(sep + 1)))) {
-		return true;
-	}
+	// Waiting objectives are session-only.
+	if (name === "goal-queue") return true;
 	// /login <anything> — parseCallbackInput() accepts redirect URLs, query
 	// strings (?code=...), and raw auth codes, all of which carry secrets.
 	if (name === "login" && hasArgs) return true;
@@ -266,13 +263,6 @@ const DETACHED_DRAFT_COMMANDS = new Set([
 function isDocumentModeCommand(text: string): boolean {
 	const name = parseSlashCommand(text)?.name;
 	return name === "requirements" || name === "solution";
-}
-
-/** Supervised goal submissions keep their body, including trailing whitespace. */
-function normalizeSubmissionText(text: string): string {
-	const leadingTrimmed = text.trimStart();
-	const name = parseSlashCommand(leadingTrimmed)?.name;
-	return name === "task-goal" || name === "goal-queue" ? leadingTrimmed : leadingTrimmed.trimEnd();
 }
 
 function looksLikePastedShellPrompt(code: string): boolean {
@@ -390,7 +380,6 @@ export class InputController {
 			readMacFileUrls: readMacFileUrlsFromClipboard,
 			isTerminalLocal: isClipboardTerminalLocal,
 		},
-		private readonly uiHelpers = sharedUiHelpers(ctx),
 		private readonly onInputDispatchIdle?: () => void,
 	) {}
 
@@ -706,7 +695,6 @@ export class InputController {
 	/**
 	 * Dispatches `text` as a steering prompt (queued behind a running turn, sent directly when idle).
 	 * The forwarding callback shares the draft recovery path with dispatch.
-	 * LoopN dispatch shares the compaction queue's admission and cancellation rules.
 	 */
 	async #promptSteer(
 		text: string,
@@ -715,26 +703,16 @@ export class InputController {
 		imageLinks: readonly (string | undefined)[] | undefined,
 		onForwarded: (forwarded: boolean) => void,
 		onError?: () => void,
-		loopNCycle?: readonly string[],
 		audios?: AudioContent[],
 	): Promise<void> {
-		const loopN = loopNCycle && this.uiHelpers.loopNPromptOptions(loopNCycle);
 		try {
 			const forwarded = await this.ctx.withLocalSubmission(
 				text,
-				() =>
-					this.ctx.session.prompt(text, {
-						streamingBehavior: "steer",
-						images,
-						audios,
-						richText,
-						...loopN,
-					}),
+				() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images, audios, richText }),
 				{ imageCount: images?.length ?? 0, richText },
 			);
-			if (loopN?.isStillCurrent() !== false) onForwarded(forwarded);
+			onForwarded(forwarded);
 		} catch (error) {
-			if (loopN?.isStillCurrent() === false) return;
 			this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
 			onError?.();
 		}
@@ -750,51 +728,17 @@ export class InputController {
 		if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text, richText);
 		return result === true ? undefined : result;
 	}
-	/**
-	 * Run a builtin slash command for one submission entry (editor Enter or the
-	 * follow-up key) and settle a `/loopn` first item as literal prompt text.
-	 * Returns the remaining prompt plus the started cycle, or `undefined` when
-	 * the command consumed the input or a LoopN cycle failed to start or stay
-	 * current; either way the caller stops dispatching this submission.
-	 * Errors propagate for the caller's entry-specific draft handling.
-	 */
+	/** Run a builtin for Enter or follow-up and preserve rich text for any remaining prompt. */
 	async #runBuiltinSlashCommandForEntry(
 		text: string,
-		commandName: string | undefined,
 		richText: readonly RichTextPart[] | undefined,
-		runtime: Omit<Parameters<typeof executeBuiltinSlashCommand>[1], "ctx" | "input"> & {
-			input: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks" | "audios"> & {
-				audioLinks?: readonly (string | undefined)[];
-			};
-		},
-	): Promise<
-		| { remaining: string; richText?: readonly RichTextPart[]; loopNCycle?: InteractiveModeContext["loopNCycle"] }
-		| undefined
-	> {
-		if (commandName === "loopn" && runtime.input.audios?.length) {
-			this.#restoreEntriesToEditor([{ text, ...runtime.input }]);
-			this.ctx.showWarning("/loopn takes text only; remove the attachments to run it");
-			return undefined;
-		}
-		const execution = executeBuiltinSlashCommand(text, { ...runtime, ctx: this.ctx });
-		// The handler starts the cycle synchronously; its result crosses an await.
-		const startedCycle = commandName === "loopn" ? this.ctx.loopNCycle : undefined;
-		const slashResult = await execution;
+		runtime: Omit<Parameters<typeof executeBuiltinSlashCommand>[1], "ctx">,
+	): Promise<{ remaining: string; richText?: readonly RichTextPart[] } | undefined> {
+		const slashResult = await executeBuiltinSlashCommand(text, { ...runtime, ctx: this.ctx });
 		// A returned string is the remaining prompt; history keeps the original
 		// slash command so Up Arrow recalls "/loop 10 fix bug", not "fix bug".
 		const remaining = this.#settleSlashCommand(text, slashResult, richText);
 		if (remaining === undefined) return undefined;
-		if (commandName === "loopn" && typeof slashResult === "string") {
-			if (!startedCycle || startedCycle !== this.ctx.loopNCycle) return undefined;
-			// Parsed arguments need not be a suffix of the draft, even when their plain text happens to match.
-			return {
-				remaining,
-				loopNCycle: startedCycle,
-				richText: richText
-					? flattenRichText(richTextFromProviderText(remaining, this.ctx.session.obfuscator, undefined, true))
-					: undefined,
-			};
-		}
 		return {
 			remaining,
 			richText:
@@ -1442,15 +1386,12 @@ export class InputController {
 			const viewSession = this.ctx.viewSession;
 			let aborted = false;
 			if (viewSession.isCompacting || this.ctx.session.isBackgroundCompacting) {
-				// LoopN must stop before compaction settles and advances to the next prompt.
-				if (this.ctx.loopNActive) this.ctx.pauseLoop();
 				safeAbort("compaction", () => viewSession.abortCompaction());
 				aborted = true;
 			}
 			if (viewSession.isRetrying) {
 				const cancelRetry = (): void => {
-					if (this.ctx.loopNActive) this.ctx.pauseLoop();
-					safeAbort("retry", () => this.ctx.session.abortRetry({ userInitiated: true }));
+					safeAbort("retry", () => this.ctx.session.abortRetry());
 				};
 				// A retry whose request already runs is the turn: cancelling it stops the turn, so it asks first.
 				if (viewSession.isRetryRequestInFlight) this.#confirmTurnStop(confirmed, cancelRetry);
@@ -1464,7 +1405,6 @@ export class InputController {
 			// Playback from the completed response can overlap the next agent
 			// turn. Silence it before interrupting any ongoing main-turn work.
 			vocalizer.clear();
-			if (!this.ctx.focusedAgentId && this.ctx.loopNActive) this.ctx.pauseLoop();
 			this.ctx.lastEscapeTime = 0;
 			return;
 		}
@@ -1481,14 +1421,11 @@ export class InputController {
 			return; // double-escape backtrack (/tree, /branch) stays main-only
 		}
 
-		// A merely enabled or already-paused loop must not swallow Esc from an idle task goal:
-		// fall through so the branches below keep their precedence and the idle goal branch pauses it.
-		if (this.ctx.loopModeEnabled && !this.#taskGoalOwnsEscapeOverLoop()) {
+		if (this.ctx.loopModeEnabled) {
 			// Esc suspends the loop even mid-iteration: abort the live turn,
 			// then drop the captured prompt so the 800ms auto-resubmit never
 			// fires. Loop stays enabled (paused) — the next manual prompt
-			// resumes with a new body. A non-streaming stop has no abort to pause
-			// a checking task goal, so stop it alongside the loop.
+			// resumes with a new body.
 			const pause = (): void => {
 				const streaming = this.ctx.session.isStreaming;
 				this.ctx.pauseLoop();
@@ -1500,7 +1437,6 @@ export class InputController {
 				this.ctx.cancelPendingSubmission();
 				// A setup cancelled before its turn starts emits no `agent_end`: hand the queue back here.
 				this.#restoreYieldCompactionOnStop();
-				if (!streaming) this.#pauseIdleTaskGoal();
 			};
 			if (this.ctx.session.isStreaming) this.#confirmTurnStop(confirmed, pause);
 			else pause();
@@ -1539,8 +1475,6 @@ export class InputController {
 			});
 		} else if (this.ctx.session.isBashRunning) {
 			this.ctx.session.abortBash();
-		} else if (this.#pauseTaskGoalOverDraftMode(awaitingAsyncWork)) {
-			this.ctx.lastEscapeTime = 0;
 		} else if (this.ctx.isBashMode) {
 			this.ctx.composer.setText("");
 			this.ctx.isBashMode = false;
@@ -1566,8 +1500,6 @@ export class InputController {
 		} else if (this.ctx.cancelAsk()) {
 			// No turn whose interrupt would cancel it (an extension command's or `agent_end` handler's ask).
 			this.ctx.lastEscapeTime = 0;
-		} else if (this.#pauseIdleTaskGoal()) {
-			this.ctx.lastEscapeTime = 0;
 		} else if (this.ctx.composer.text().trim()) {
 			// Esc must not destroy an in-progress draft.
 			this.ctx.lastEscapeTime = 0;
@@ -1589,49 +1521,6 @@ export class InputController {
 				}
 			}
 		}
-	}
-
-	/**
-	 * Esc while the main agent is idle but `/task-goal` is still supervising (checking) or waiting to
-	 * review pauses the goal, as manual stop does. An active dialog keeps Esc; the live turn and
-	 * maintenance branches above already own it.
-	 */
-	#pauseIdleTaskGoal(): boolean {
-		return this.#taskGoalPausable() && this.ctx.session.pauseTaskGoal();
-	}
-
-	/**
-	 * Esc over an unsubmitted `!` shell, `$` Python or `?` side-question draft pauses an eligible idle
-	 * goal before the draft-clearing branches, keeping the draft text and its mode. Only real work
-	 * keeps precedence: a running command, a live or background-waiting turn, and streaming are
-	 * handled above and below without reaching this branch. Without a goal the draft clears as before.
-	 */
-	#pauseTaskGoalOverDraftMode(awaitingAsyncWork: boolean): boolean {
-		if (!(this.ctx.isBashMode || this.ctx.isPythonMode || this.ctx.isBtwMode)) return false;
-		if (awaitingAsyncWork || this.ctx.session.isStreaming || this.ctx.session.isEvalRunning) return false;
-		return this.#pauseIdleTaskGoal();
-	}
-
-	/** Whether Esc may pause the goal: checking with no dialog holding Esc. Phase read first. */
-	#taskGoalPausable(): boolean {
-		const phase = this.ctx.session.taskGoalState?.phase;
-		if (phase !== "checking") return false;
-		return !this.ctx.editorAreaDialogOpen();
-	}
-
-	/**
-	 * Whether an idle task goal takes this Esc instead of the loop: the goal is pausable and the loop
-	 * has no live or pending iteration for Esc to cancel (streaming, a captured prompt awaiting or
-	 * deferring its next iteration, or a LoopN cycle). A merely enabled or already-paused loop would
-	 * only pause again, so the press falls through to {@link #pauseIdleTaskGoal} in its existing
-	 * precedence position; a live or pending iteration keeps the loop branch, whose streaming abort
-	 * already pauses the goal and whose non-streaming stop pauses a checking goal there. The
-	 * goal-preempting press changes only the goal.
-	 */
-	#taskGoalOwnsEscapeOverLoop(): boolean {
-		if (this.ctx.session.isStreaming || this.ctx.loopNActive) return false;
-		if (!this.ctx.loopModePaused && this.ctx.loopPrompt !== undefined) return false;
-		return this.#taskGoalPausable();
 	}
 
 	/** The double-← gesture on an empty composer. */
@@ -1821,22 +1710,22 @@ export class InputController {
 
 	/** Capture a draft and densely index only the images kept in its document. */
 	#captureDraft(text: string, richText?: readonly RichTextPart[]) {
-		text = normalizeSubmissionText(text);
+		text = text.trim();
 		const { pendingImages, pendingImageLinks, pendingAudios, pendingAudioLinks } = this.ctx.composer;
 		const obfuscator = this.ctx.session.obfuscator;
 		if (obfuscator?.obfuscates()) {
 			richText = obfuscateRichText(richText ?? text, obfuscator);
-			text = normalizeSubmissionText(richTextToLlmText(richText));
+			text = richTextToLlmText(richText).trim();
 		}
 		const compacted = richText ? compactImageAtoms(richText, pendingImages.length) : null;
 		if (compacted) {
 			richText = compacted.richText;
-			text = normalizeSubmissionText(richTextToLlmText(richText));
+			text = richTextToLlmText(richText).trim();
 		}
 		const compactedAudios = richText ? compactAudioAtoms(richText, pendingAudios.length) : null;
 		if (compactedAudios) {
 			richText = compactedAudios.richText;
-			text = normalizeSubmissionText(richTextToLlmText(richText));
+			text = richTextToLlmText(richText).trim();
 		}
 		const images = compacted ? compacted.keep.map(i => pendingImages[i]!) : [...pendingImages];
 		const imageLinks = compacted ? compacted.keep.map(i => pendingImageLinks[i]) : [...pendingImageLinks];
@@ -1882,10 +1771,7 @@ export class InputController {
 
 	/** Commands that change the conversation's work must stay with their submission origin. */
 	#returnStaleCommandDraft(origin: TuiSubmissionOrigin, draft: SubmissionDraft, hookText?: string): boolean {
-		const taskGoal =
-			parseSlashCommand(draft.text)?.name === "task-goal" ||
-			(hookText !== undefined && parseSlashCommand(hookText)?.name === "task-goal");
-		if (!taskGoal && !isDocumentModeCommand(draft.text) && !(hookText && isDocumentModeCommand(hookText))) {
+		if (!isDocumentModeCommand(draft.text) && !(hookText && isDocumentModeCommand(hookText))) {
 			return false;
 		}
 		const { session, focusedAgentId, sessionManager } = this.ctx;
@@ -1899,11 +1785,7 @@ export class InputController {
 		)
 			return false;
 		this.#restoreEntriesToEditor([draft]);
-		this.ctx.showStatus(
-			taskGoal
-				? "Conversation changed: task-goal command returned to the editor"
-				: "Conversation changed: document mode command returned to the editor",
-		);
+		this.ctx.showStatus("Conversation changed: document mode command returned to the editor");
 		return true;
 	}
 
@@ -1924,7 +1806,7 @@ export class InputController {
 		const result = await runner.emitInput(masked, images, "interactive");
 		if (result?.handled) return false;
 		if (result?.text !== undefined && result.text !== masked) {
-			text = normalizeSubmissionText(result.text);
+			text = result.text.trim();
 			// Extension input hooks still exchange provider-style media references.
 			richText = images?.length ? flattenRichText(legacyTextToRichText(text)) : undefined;
 		}
@@ -1968,7 +1850,7 @@ export class InputController {
 		if (!yellowChat) return;
 		const attached = composer.pendingImages.length > 0 || composer.pendingAudios.length > 0;
 		if (!yellowChat.on && (attached || !raw.trimStart().startsWith("/"))) return;
-		let text = normalizeSubmissionText(raw);
+		let text = raw.trim();
 		const interpretBare = yellowChat.on && document && !approvalOwnsComposer;
 		const armed = interpretBare ? this.#takeArmedBareCommand() : undefined;
 		const bare = interpretBare ? this.#resolveBareSlashCommand(text, raw, attached, armed) : undefined;
@@ -2062,7 +1944,6 @@ export class InputController {
 			if (
 				(!isSettingsInitialized() || cfgEmojiAutocomplete.get(settings)) &&
 				text &&
-				parseSlashCommand(text)?.name !== "task-goal" &&
 				!richText?.some(part => typeof part !== "string")
 			) {
 				text = expandEmoticons(text);
@@ -2221,7 +2102,6 @@ export class InputController {
 			}
 			({ text, richText, images: inputImages, imageLinks: inputImageLinks } = draft);
 			const hasInputImages = Boolean(inputImages?.length);
-			let loopNCycle: InteractiveModeContext["loopNCycle"];
 			const submittedMode = parseSlashCommand(text)?.name;
 			const draftDetached = submittedMode !== undefined && DETACHED_DRAFT_COMMANDS.has(submittedMode);
 
@@ -2257,12 +2137,12 @@ export class InputController {
 					audioLinks: draft.audioLinks,
 				};
 				try {
-					const settled = await this.#runBuiltinSlashCommandForEntry(text, submittedMode, richText, {
+					const settled = await this.#runBuiltinSlashCommandForEntry(text, richText, {
 						input,
 						draftDetached,
 					});
 					if (settled === undefined) return;
-					({ loopNCycle, remaining: text, richText } = settled);
+					({ remaining: text, richText } = settled);
 				} catch (error) {
 					// Detached mode commands (plan/vibe/goal/guided-goal) rethrow so
 					// this caller — the one that took the draft's images out of the
@@ -2274,8 +2154,6 @@ export class InputController {
 					return;
 				}
 			}
-			// The first item of `/loopn` is literal even when it looks like a command.
-			const loopNEntry = loopNCycle !== undefined;
 
 			// Collab guest: prompts execute on the host; local slash/skill/bash/
 			// python execution is host-only (builtins are gated inside
@@ -2308,12 +2186,11 @@ export class InputController {
 			// transcript and runnable mid-turn, so they never steer the running work.
 			// The side question carries text only, so the submitted attachments drop.
 			if (
-				!loopNEntry &&
-				(await this.#runSideFileCommand(text, {
+				await this.#runSideFileCommand(text, {
 					detach: () => this.#detachSideSubmission(draftText, submittedImages),
 					restore: () =>
 						restoreDetachedDraft(this.ctx.composer, richText ?? submittedText, inputImages, inputImageLinks),
-				}))
+				})
 			) {
 				return;
 			}
@@ -2321,7 +2198,7 @@ export class InputController {
 			// Skill commands follow the same Enter queueing rules as free text.
 			// During compaction, queue immediately so bash/python/loop-mode branches do
 			// not consume the skill before the compaction-resume path re-parses it.
-			if (!loopNEntry && isKnownSkillCommand(this.ctx, text, richText)) {
+			if (isKnownSkillCommand(this.ctx, text, richText)) {
 				// Capture here too: this branch's own early returns below would
 				// otherwise skip the non-skill capture further down.
 				if (this.#capturesLoopPrompt()) {
@@ -2344,7 +2221,7 @@ export class InputController {
 			}
 
 			// Handle bash command (! for normal, !! for excluded from context)
-			const mayExecute = !loopNEntry && !opensWithPaste(richText);
+			const mayExecute = !opensWithPaste(richText);
 			if (mayExecute && text.startsWith("!")) {
 				const isExcluded = text.startsWith("!!");
 				const command = isExcluded ? text.slice(2).trim() : text.slice(1).trim();
@@ -2386,16 +2263,12 @@ export class InputController {
 			}
 
 			// Queue input during compaction
-			if (this.ctx.session.isCompacting || (loopNEntry && this.ctx.yieldCompaction)) {
+			if (this.ctx.session.isCompacting) {
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-				// LoopN's first item is literal: arm it now and mark the queued entry so
-				// the drain sends it as prompt text instead of running it as a command.
-				if (loopNEntry) this.ctx.setLoopPrompt(text);
 				this.ctx.queueCompactionMessage(text, "steer", images, {
 					richText,
 					// Enter already reset the editor; text there now is newer typing.
 					preserveDraft: true,
-					...(loopNEntry ? { loopNEntry: true } : {}),
 				});
 				// An inline `/loop` body queued here arms the loop only when it is
 				// an actual model prompt. Skill/bash/python bodies never reach this
@@ -2409,7 +2282,7 @@ export class InputController {
 			// Extension commands are local actions. Execute them before the normal
 			// submission path creates an optimistic user message; otherwise a
 			// consumed command remains rendered like a prompt sent to the model.
-			if (!loopNEntry && this.#isLocalExtensionCommand(text)) {
+			if (this.#isLocalExtensionCommand(text)) {
 				this.#clearDraft(text, richText);
 				try {
 					await this.ctx.session.prompt(text, { images: inputImages, audios: inputAudios, richText });
@@ -2481,15 +2354,9 @@ export class InputController {
 						// retain a body whose dispatch rejects, resubmitting a failed
 						// prompt after every yield. A rejection leaves prior loop
 						// state untouched, so the previous body (if any) survives.
-						if ((submittedMode === "loop" || loopNEntry) && forwarded) this.ctx.setLoopPrompt(text);
-						// A locally consumed LoopN item starts no turn: end the cycle rather than
-						// leaving it armed with an item that can never advance.
-						else if (loopNEntry) this.ctx.pauseLoop();
+						if (submittedMode === "loop" && forwarded) this.ctx.setLoopPrompt(text);
 					},
-					() => {
-						if (loopNEntry) this.ctx.pauseLoop();
-					},
-					loopNCycle,
+					undefined,
 					inputAudios,
 				);
 				this.ctx.updatePendingMessagesDisplay();
@@ -2518,15 +2385,7 @@ export class InputController {
 				// streaming-branch Enter (above) and keeps the message from throwing
 				// AgentBusyError on that race.
 				const submission = this.ctx.startPendingSubmission(
-					{
-						text,
-						richText,
-						images,
-						imageLinks: inputImageLinks,
-						audios: inputAudios,
-						streamingBehavior: "steer",
-						...(loopNCycle ? this.uiHelpers.loopNPromptOptions(loopNCycle) : {}),
-					},
+					{ text, richText, images, imageLinks: inputImageLinks, audios: inputAudios, streamingBehavior: "steer" },
 					{ clearEditor: false },
 				);
 				this.ctx.onInputCallback(submission);
@@ -2551,7 +2410,6 @@ export class InputController {
 						if (!forwarded) parkLoop();
 					},
 					parkLoop,
-					loopNCycle,
 					inputAudios,
 				);
 				this.ctx.updatePendingMessagesDisplay();
@@ -3086,7 +2944,7 @@ export class InputController {
 		// the session's follow-ups are older than it: the follow-ups it holds go next, then the request.
 		const queued = yieldCompaction ? this.ctx.viewSession.getQueuedMessages() : undefined;
 		if (!queued || queued.steering.length > queued.liveSteered) {
-			const fromQueue = this.uiHelpers.popLastQueuedMessage();
+			const fromQueue = this.ctx.viewSession.popLastQueuedMessage();
 			if (fromQueue) return fromQueue;
 			if (this.ctx.focusedAgentId) return undefined;
 		}
@@ -3095,7 +2953,6 @@ export class InputController {
 			const last = compaction[compaction.length - 1];
 			this.ctx.compactionQueuedMessages = compaction.slice(0, -1);
 			if (compaction.length === 1) this.ctx.compactionQueueOrigin = undefined;
-			if (last.loopNCycle && last.loopNCycle === this.ctx.loopNCycle) this.ctx.pauseLoop();
 			return {
 				text: last.text,
 				richText: last.richText,
@@ -3477,7 +3334,6 @@ export class InputController {
 			sameConversation &&
 			(this.ctx.session.isCompacting || this.ctx.yieldCompaction) &&
 			!shouldSkipHistory(text) &&
-			queuedCommand !== "loopn" &&
 			queuedCommand !== "secrets"
 		) {
 			if (
@@ -3495,43 +3351,28 @@ export class InputController {
 			return;
 		}
 
-		let loopNCycle: InteractiveModeContext["loopNCycle"];
 		if (text) {
 			try {
 				const input = { richText, images, imageLinks, audios, audioLinks };
-				const settled = await this.#runBuiltinSlashCommandForEntry(text, queuedCommand, richText, {
+				const settled = await this.#runBuiltinSlashCommandForEntry(text, richText, {
 					input,
 					draftDetached: true,
 					followUp: origin.position,
 				});
 				if (settled === undefined) return;
-				({ loopNCycle, remaining: text, richText } = settled);
+				({ remaining: text, richText } = settled);
 			} catch (error) {
 				this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
 				return;
 			}
 		}
-		const loopNEntry = loopNCycle !== undefined;
-		if (loopNEntry && (this.ctx.session.isCompacting || this.ctx.yieldCompaction)) {
-			this.ctx.setLoopPrompt(text);
-			this.ctx.queueCompactionMessage(text, "followUp", images, { preserveDraft: true, loopNEntry: true, richText });
-			return;
-		}
 
-		if (!loopNEntry && text && (await this.#runSideFileCommand(text, restoreSideDraft))) return;
-
-		// A LoopN item is literal prompt text; arming it here lets the scheduler
-		// continue the sequence after this turn yields.
-		if (loopNEntry) this.ctx.setLoopPrompt(text);
-		const loopN = loopNCycle && this.uiHelpers.loopNPromptOptions(loopNCycle);
+		if (text && (await this.#runSideFileCommand(text, restoreSideDraft))) return;
 
 		// Skill commands invoke through the custom-message path regardless of
 		// which keybinding submitted them. Enter routes them as `steer`;
 		// Ctrl+Enter (this handler) routes them as `followUp`.
-		if (
-			!loopNEntry &&
-			(await this.#invokeSkillCommand(text, "followUp", images, imageLinks, { richText, preserveDraft: true }))
-		) {
+		if (await this.#invokeSkillCommand(text, "followUp", images, imageLinks, { richText, preserveDraft: true })) {
 			return;
 		}
 
@@ -3539,15 +3380,13 @@ export class InputController {
 		// queue rejection): restore both text AND pending images so an image-only
 		// or text+image draft can be retried, mirroring the main submit error path.
 		const restoreOnError = (error: unknown) => {
-			if (loopN?.isStillCurrent() === false) return;
 			this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
-			if (loopN && this.ctx.loopPrompt === text) this.ctx.pauseLoop();
 		};
 
 		if (this.ctx.session.isStreaming) {
 			this.ctx.composer.addToHistory(text, richText);
 			try {
-				const forwarded = await this.ctx.withLocalSubmission(
+				await this.ctx.withLocalSubmission(
 					text,
 					() => {
 						const pending = this.ctx.session.prompt(text, {
@@ -3555,14 +3394,12 @@ export class InputController {
 							images,
 							audios,
 							richText,
-							...loopN,
 						});
 						admitted();
 						return pending;
 					},
 					{ imageCount: images?.length ?? 0, richText },
 				);
-				if (!forwarded && loopN?.isStillCurrent()) this.ctx.pauseLoop();
 			} catch (error) {
 				restoreOnError(error);
 			}
@@ -3573,21 +3410,15 @@ export class InputController {
 		// Not streaming — just submit normally
 		this.ctx.composer.addToHistory(text, richText);
 		try {
-			const forwarded = await this.ctx.withLocalSubmission(
+			await this.ctx.withLocalSubmission(
 				text,
 				() => {
-					const pending = this.ctx.session.prompt(text, {
-						images,
-						audios,
-						richText,
-						...loopN,
-					});
+					const pending = this.ctx.session.prompt(text, { images, audios, richText });
 					admitted();
 					return pending;
 				},
 				{ imageCount: images?.length ?? 0, richText },
 			);
-			if (!forwarded && loopN?.isStillCurrent()) this.ctx.pauseLoop();
 		} catch (error) {
 			restoreOnError(error);
 		}

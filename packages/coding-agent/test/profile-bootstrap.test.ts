@@ -111,18 +111,15 @@ describe("extractProfileFlags", () => {
 		expect(extractProfileFlags([flag, ...profile])).toEqual({ argv: [flag], profile: "work", aliasName: undefined });
 	});
 
-	it.each(["--profile", "-P"])(
-		"selects a leading %s after extension-owned --skill without consuming the prompt",
-		flag => {
-			const extracted = extractProfileFlags(["--skill", flag, "work", "follow up"]);
-			expect(extracted.profile).toBe("work");
-			const parsed = parseArgs(extracted.argv, new Map([["skill", { type: "boolean" }]]));
-			expect(parsed.unknownFlags.get("skill")).toBe(true);
-			expect(parsed.skillPaths).toBeUndefined();
-			expect(parsed.messages).toEqual(["follow up"]);
-			expect(parseArgs(extracted.argv).skillPaths).toBeUndefined();
-		},
-	);
+	it("selects a profile after extension-owned --skill without consuming the prompt", () => {
+		const extracted = extractProfileFlags(["--skill", ...profile, "follow up"]);
+		expect(extracted.profile).toBe("work");
+		const parsed = parseArgs(extracted.argv, new Map([["skill", { type: "boolean" }]]));
+		expect(parsed.unknownFlags.get("skill")).toBe(true);
+		expect(parsed.skillPaths).toBeUndefined();
+		expect(parsed.messages).toEqual(["follow up"]);
+		expect(parseArgs(extracted.argv).skillPaths).toBeUndefined();
+	});
 
 	it("keeps built-in --skill paths and the end-of-options boundary", () => {
 		const extracted = extractProfileFlags(["--skill", "./local-skill", "--skill=-local", ...end]);

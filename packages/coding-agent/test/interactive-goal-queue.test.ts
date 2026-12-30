@@ -1,18 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from "bun:test";
-import * as agentCore from "@oh-my-pi/pi-agent-core";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as compaction from "@oh-my-pi/pi-agent-core/compaction";
 import type { Context } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { goalFromModeData } from "@oh-my-pi/pi-coding-agent/goals/state";
+import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { buildAvailableSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/available-commands";
-import { VIBE_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { stubTool } from "./helpers/agent-session-9";
-import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { pressKey } from "./helpers/mode-terminal";
 import { type ModeHarness, useModeHarness } from "./helpers/tcodingagen19";
 import { IMAGE_ONE } from "./helpers/tcodingagen23";
@@ -36,6 +35,12 @@ function pressSubmit({ mode }: ModeHarness): Promise<void> {
 function submit(h: ModeHarness, text: string): Promise<void> {
 	h.mode.composer.setText(text);
 	return pressSubmit(h);
+}
+
+async function startGoal(h: ModeHarness) {
+	const input = h.mode.getUserInput();
+	await submit(h, `/goal set ${ACTIVE}`);
+	await submitInteractiveInput(h.mode, h.session, await input);
 }
 
 function waitForRows(h: ModeHarness, ...parts: (string | RegExp)[]): Promise<void> {
@@ -87,7 +92,7 @@ async function releaseInputWaiter(h: ModeHarness, waiter: Promise<unknown>): Pro
 }
 
 describe("InteractiveMode /goal-queue command", () => {
-	let runTool: OmitThisParameter<agentCore.AgentTool["execute"]>;
+	let runTool: OmitThisParameter<AgentTool["execute"]>;
 	const h = useModeHarness({
 		terminal: { columns: 120, rows: 36 },
 		setup: ({ authStorage }) => {
@@ -95,7 +100,7 @@ describe("InteractiveMode /goal-queue command", () => {
 		},
 		session: () => ({
 			settings: Settings.isolated({
-				modelRoles: { smol: "anthropic/claude-sonnet-4-5" },
+				"goal.continuationModes": [],
 				"compaction.keepRecentTokens": 1,
 				"compaction.thresholdTokens": 1_000_000,
 				"compaction.methodOrder": ["soft"],
@@ -103,20 +108,13 @@ describe("InteractiveMode /goal-queue command", () => {
 			}),
 			toolRegistry: new Map([["read", stubTool("read", (...args) => runTool(...args))]]),
 			builtInToolNames: ["read"],
-			createVibeTools: () => VIBE_TOOL_NAMES.map(name => stubTool(name)),
 		}),
 	});
 
-	let reviews: string[];
 	beforeEach(async () => {
 		runTool = async () => ({ content: [{ type: "text", text: "Read complete." }] });
-		reviews = [];
 		vi.spyOn(vcs, "git").mockReturnValue(null);
 		vi.spyOn(vcs, "repo").mockReturnValue(null);
-		vi.spyOn(agentCore, "instrumentedCompleteSimple").mockImplementation(async (_model, context, _options, trace) => {
-			if (trace?.oneshotKind === "task_goal_review") reviews.push(requestText(context));
-			return createAssistantMessage("No verdict.");
-		});
 		await h.mode.init({ suppressWelcomeIntro: true });
 	});
 
@@ -129,8 +127,7 @@ describe("InteractiveMode /goal-queue command", () => {
 		await waitForRows(h, EMPTY);
 		expect(mock.calls).toHaveLength(0);
 
-		await submit(h, "/team");
-		await submit(h, `/task-goal set ${ACTIVE}`);
+		await startGoal(h);
 		const park = "clear stale caches\n  Acceptance: old builds must remain reproducible.";
 		await submit(h, `/goal-queue\n${park}`);
 		await submit(h, "/goal-queue retry the staging migration");
@@ -168,7 +165,7 @@ describe("InteractiveMode /goal-queue command", () => {
 		await h.term.waitFor(
 			rows => rows.findLastIndex(row => row.includes(EMPTY)) > rows.findLastIndex(row => lastQueued.test(row)),
 		);
-		expect(h.session.taskGoalState?.objective).toBe(ACTIVE);
+		expect(h.session.getGoalModeState()?.goal).toMatchObject({ objective: ACTIVE, status: "active" });
 		expect(mock.calls).toHaveLength(1);
 		const remoteCommands = await buildAvailableSlashCommands(
 			h.session,
@@ -192,8 +189,7 @@ describe("InteractiveMode /goal-queue command", () => {
 			],
 		});
 		h.session.agent.streamFn = mock.stream;
-		await submit(h, "/team");
-		const active = submit(h, `/task-goal set ${ACTIVE}`);
+		const active = startGoal(h);
 		const literal = "/goal-queue clear";
 		const waiting = "Verify the rollout plan.";
 		try {
@@ -221,7 +217,7 @@ describe("InteractiveMode /goal-queue command", () => {
 		expect(requestText(mock.calls.at(-1)!.context)).toContain(literal);
 	}, 10_000);
 
-	it("does not send waiting objectives to the main model, tools, compaction, review, or history", async () => {
+	it("does not send waiting objectives to the main model, tools, compaction, or history", async () => {
 		const inStream = Promise.withResolvers<void>();
 		const releaseStream = Promise.withResolvers<void>();
 		const inTool = Promise.withResolvers<void>();
@@ -264,9 +260,9 @@ describe("InteractiveMode /goal-queue command", () => {
 			],
 		});
 		h.session.agent.streamFn = mock.stream;
+		await h.session.setActiveToolsByName(["read"]);
 		await h.session.prompt("Earlier release discussion:\n" + "The rollback plan was reviewed.\n".repeat(160));
-		await submit(h, "/team");
-		const setting = submit(h, `/task-goal set ${ACTIVE}`);
+		const setting = startGoal(h);
 		let compacting: Promise<void> | undefined;
 		try {
 			await inStream.promise;
@@ -298,8 +294,7 @@ describe("InteractiveMode /goal-queue command", () => {
 		await waitForRows(h, streamingObjective, toolObjective, compactObjective);
 		const lastRequest = requestText(mock.calls.at(-1)!.context);
 		expect(lastRequest).toContain(ordinary);
-		await h.term.waitFor(() => reviews.some(review => review.includes("Regular follow-up acknowledged.")));
-		expect(reviews.every(review => review.includes(ACTIVE))).toBe(true);
+		expect(h.session.getGoalModeState()?.goal.objective).toBe(ACTIVE);
 		const log = await sessionLog(h);
 		expect(log).toContain(summary);
 		expect(log).toContain(ordinary);
@@ -312,7 +307,6 @@ describe("InteractiveMode /goal-queue command", () => {
 			log,
 			...prompts,
 			...compactionSources,
-			...reviews,
 			...mock.calls.map(call => requestText(call.context)),
 		];
 		for (const objective of [streamingObjective, toolObjective, compactObjective]) {

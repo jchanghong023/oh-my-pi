@@ -201,43 +201,15 @@ describe("input controller — slash command history (#3148)", () => {
 		expect(t.ctx.compactionQueuedMessages).toEqual([]);
 	});
 
-	it.each(["/queue", "=>"])("delivers a literal task-goal message queued with %s during compaction", async prefix => {
-		const text = "/task-goal set This is ordinary input";
-		const setTaskGoal = vi.fn(async () => {});
-		const t = makeCtx(true, [], { isCompacting: true, allowsTaskGoal: true, setTaskGoal });
+	it.each(["/queue", "=>"])("delivers a literal /goal message queued with %s during compaction", async prefix => {
+		const text = "/goal set This is ordinary input";
+		const t = makeCtx(true, [], { isCompacting: true });
 		const helpers = new UiHelpers(t.ctx);
 		t.ctx.isKnownSlashCommand = input => helpers.isKnownSlashCommand(input);
 		await t.submit(`${prefix} ${text}`);
 		Object.assign(t.session, { isCompacting: false });
 		await helpers.flushCompactionQueue();
 		expect(t.session.prompt).toHaveBeenCalledWith(text, expect.objectContaining({ runCommands: false }));
-		expect(setTaskGoal).not.toHaveBeenCalled();
-	});
-
-	it("returns a task-goal submission when history moves during the input hook", async () => {
-		const hold = gate();
-		const setTaskGoal = vi.fn(async () => {});
-		const t = makeCtx(false, [], {
-			allowsTaskGoal: true,
-			setTaskGoal,
-			sessionTransitionGeneration: 1,
-			extensionRunner: {
-				getCommand: () => undefined,
-				hasHandlers: (event: string) => event === "input",
-				emitInput: () => hold.hold(),
-			},
-		});
-		const text = "/task-goal set Original branch only";
-		const submitted = t.submit(text);
-		await hold.entered;
-		Object.assign(t.session, { sessionTransitionGeneration: 2 });
-		hold.release();
-		await submitted;
-		expect(setTaskGoal).not.toHaveBeenCalled();
-		expect(t.editor.text()).toBe(text);
-
-		await t.submit(text);
-		expect(setTaskGoal).toHaveBeenCalledWith("Original branch only", "steer");
 	});
 
 	it.each([

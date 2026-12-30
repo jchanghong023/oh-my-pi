@@ -617,7 +617,7 @@ ACP 显式关闭时 MUST 只清理由该连接的 `session/new` 创建、仍对�
 
 #### Scenario: 扩展布尔标志之后选择配置档
 
-- **WHEN** 扩展声明布尔 `--skill`，用户在根命令传入 `--skill -P work`
+- **WHEN** 扩展声明布尔 `--skill`，用户在根命令中紧接该标志指定 `work` 配置档
 - **THEN** 扩展收到开启标志，OMP 使用 `work` 配置档，不将预解析的参数当成技能路径。
 
 ##### 缺陷记录
@@ -658,7 +658,7 @@ ACP 显式关闭时 MUST 只清理由该连接的 `session/new` 创建、仍对�
 #### Scenario: 从外部目录以相对路径恢复会话
 
 - **WHEN** 在另一目录运行 `omp --cwd <root> --resume profiles/work/agent/sessions/s.jsonl`，且继承 `OMP_PROFILE=home`
-- **THEN** 自动选择 `work`，显式指定 `--profile work` 时也不会误报冲突。
+- **THEN** 自动选择 `work`，显式指定同一配置档时也不会误报冲突。
 
 ##### 缺陷记录
 

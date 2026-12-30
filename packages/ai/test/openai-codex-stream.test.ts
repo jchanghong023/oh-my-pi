@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
-import { completeSimple, getProviderDetails, streamSimple } from "@oh-my-pi/pi-ai";
+import { completeSimple, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import * as codexAttestation from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import {
@@ -33,7 +33,7 @@ import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { withTransportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { formatBytes, isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { withEnv } from "./helpers";
 import {
 	CHATGPT_BACKEND,
@@ -238,7 +238,6 @@ describe("openai-codex streaming", () => {
 		let upgrades = 0;
 		let requests = 0;
 		const upgradeHeaders = { "x-request-id": "req_upgrade", "x-codex-primary-used-percent": "43" };
-		const perMessageDeflate = opening === "prewarmed";
 		await using server = Bun.serve<undefined>({
 			hostname: "127.0.0.1",
 			port: 0,
@@ -250,7 +249,6 @@ describe("openai-codex streaming", () => {
 				return new Response("Expected a WebSocket upgrade", { status: 400 });
 			},
 			websocket: {
-				perMessageDeflate,
 				message(socket) {
 					order.push("request");
 					for (const event of codexResponseEvents({ text: "Hello", responseId: `resp_${++requests}` })) {
@@ -284,10 +282,6 @@ describe("openai-codex streaming", () => {
 		);
 		expect(upgrades).toBe(1);
 		expect(order).toEqual(["observer", "request", "request"]);
-		expect(getProviderDetails({ model, ...options }).fields).toContainEqual({
-			label: "Compression",
-			value: perMessageDeflate ? "permessage-deflate" : "none",
-		});
 	});
 
 	it("falls back to SSE after one rejected upgrade while a response observer inspects it", async () => {
@@ -2310,29 +2304,7 @@ describe("openai-codex streaming", () => {
 			systemPrompt: ["You are a helpful assistant.", "Use concise answers."],
 			messages: [{ role: "user", content: "First question", timestamp: Date.now() }],
 		};
-		const firstReply = await runCodex(model, firstContext, options);
-		const checkSize = (index: number) => {
-			const bytes = Buffer.byteLength(JSON.stringify(ws.requests[index]));
-			expect(getOpenAICodexWebSocketDebugStats(model, options)?.lastTurn?.request.webSocketRequest).toEqual({
-				bytes,
-				compression: "unknown",
-				incremental: index > 0,
-			});
-			expect(getProviderDetails({ model, ...options }).fields).toEqual(
-				expect.arrayContaining([
-					{ label: "Original body", value: formatBytes(bytes) },
-					{ label: "Uploaded body", value: "not observable" },
-				]),
-			);
-		};
-		checkSize(0);
-		const secondContext = nextTurn(firstContext, firstReply, "Second question 中文");
-		await runCodex(model, secondContext, options);
-		checkSize(1);
-		expect(getProviderDetails({ model, ...options }).fields).toContainEqual({
-			label: "Last request",
-			value: "incremental",
-		});
+		const { context: secondContext } = await runTurns(model, options, [firstContext, "Second question"]);
 
 		const [first, second] = ws.requests;
 		expect(first?.previous_response_id).toBeUndefined();
@@ -2435,7 +2407,6 @@ describe("openai-codex streaming", () => {
 		const model = createCodexTestModel();
 		using options = wsSession("ws-sanitized-replay");
 		await runTurns(model, options, ["First question", "Second question"]);
-		expect(getProviderDetails({ model, ...options }).fields).toContainEqual({ label: "Last request", value: "full" });
 
 		expect(ws.requests).toHaveLength(2);
 		expect(ws.requests[1]?.previous_response_id).toBeUndefined();
@@ -3469,35 +3440,6 @@ describe("openai-codex streaming", () => {
 			expect(fetchMock.requests).toHaveLength(1);
 		},
 	);
-
-	it("reports a failed Codex upload when the error body is interrupted", async () => {
-		const onResponse = vi.fn();
-		const result = await streamSimple(createSseTestModel(), createCodexTestContext(), {
-			apiKey: createCodexTestToken(),
-			requestBudget: { httpOnly: true },
-			fetch: async () =>
-				new Response(
-					new ReadableStream({
-						start(controller) {
-							controller.error(new Error("fixture interrupted error body"));
-						},
-					}),
-					{ status: 413, headers: { "x-request-id": "interrupted-upload" } },
-				),
-			onResponse,
-		}).result();
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("fixture interrupted error body");
-		expect(onResponse).toHaveBeenCalledTimes(1);
-		expect(onResponse).toHaveBeenCalledWith(
-			expect.objectContaining({
-				status: 413,
-				requestId: "interrupted-upload",
-				requestBody: expect.objectContaining({ uploadBytes: expect.any(Number) }),
-			}),
-			expect.objectContaining({ api: "openai-codex-responses" }),
-		);
-	});
 
 	it.each(["closed", "idle", "token-refresh"] as const)(
 		"replays the full transcript instead of a delta when the websocket reconnects (%s)",

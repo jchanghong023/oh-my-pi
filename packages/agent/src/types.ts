@@ -567,10 +567,11 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * Mutate the agent context here; use `beforeModelCall` to inspect the
 	 * provider-bound context.
 	 */
-	syncContextBeforeModelCall?: (context: AgentContext, signal?: AbortSignal) => void | Promise<void>;
-
-	/** Preview per-request tool exclusions for inputs that can still be recalled. */
-	getRequestToolExclusions?: (inputs: readonly AgentMessage[]) => readonly string[] | undefined;
+	syncContextBeforeModelCall?: (
+		context: AgentContext,
+		signal: AbortSignal | undefined,
+		inputs: readonly AgentMessage[],
+	) => void | Promise<void>;
 
 	/**
 	 * Asked after the complete provider context has been built, including
@@ -627,7 +628,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * reminder pays no message-cache invalidation), or `undefined` to fall back
 	 * to the static `toolChoice`.
 	 */
-	getToolChoice?: (requestTools?: AgentContext["tools"]) => ToolChoiceDirective | undefined;
+	getToolChoice?: () => ToolChoiceDirective | undefined;
 
 	/**
 	 * Soft-requirement lifecycle retained by the host when a pre-model-call
@@ -1363,8 +1364,6 @@ export interface AgentContext {
 	 * cached prefix intact. See {@link SentToolDefinitions.withInactiveTools}.
 	 */
 	standbyTools?: AgentTool<any>[];
-	/** Names excluded from this request, including tools a provider would otherwise re-declare from history. */
-	excludedToolNames?: readonly string[];
 }
 
 /**

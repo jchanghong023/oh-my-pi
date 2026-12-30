@@ -7,7 +7,6 @@ import {
 } from "@oh-my-pi/pi-catalog/compat/request-compression";
 import { $flag, logger } from "@oh-my-pi/pi-utils";
 import type { FetchImpl, Model } from "../types";
-import { requestBodySizes } from "./provider-response";
 import {
 	checkUploadHandoff,
 	recordSizeRefusal,
@@ -32,15 +31,8 @@ export const MIN_COMPRESSED_BODY_BYTES = 1024;
 const COMPRESSION_LEVEL = { gzip: 6, zstd: 3 } as const;
 const BOUNDED_COMPRESSION_LEVEL = { gzip: 9, zstd: 22 } as const;
 
-export interface RequestCompressionDiagnostics {
-	/** Set at dispatch, including retries. `null` means the body was sent plain. */
-	compression?: {
-		encoding: RequestBodyEncoding;
-		level: number;
-		originalBytes: number;
-		compressedBytes: number;
-	} | null;
-}
+/** Only rejected budgeted uploads need their actual serialized size for recovery. */
+export const rejectedUploadBytes = new WeakMap<Response, number>();
 
 /**
  * `<origin> <encoding>` pairs a host has rejected. Latched per host and
@@ -63,11 +55,9 @@ let httpSizeRefusals: WeakSet<Response> | undefined;
 type RequestHeaders = RequestInit["headers"];
 
 const COMPRESSION_HANDLED = Symbol("omp.compressionHandled");
-const COMPRESSION_DIAGNOSTICS = Symbol("omp.compressionDiagnostics");
 const boundedCompressionFetches = new WeakSet<FetchImpl>();
 type CompressionInit = RequestInit & {
 	[COMPRESSION_HANDLED]?: true;
-	[COMPRESSION_DIAGNOSTICS]?: RequestCompressionDiagnostics;
 };
 
 function requestUrl(input: string | URL | Request): string | undefined {
@@ -76,7 +66,7 @@ function requestUrl(input: string | URL | Request): string | undefined {
 	return undefined;
 }
 
-export function hasContentEncoding(headers: RequestHeaders): boolean {
+function hasContentEncoding(headers: RequestHeaders): boolean {
 	if (!headers) return false;
 	if (headers instanceof Headers) return headers.has("content-encoding");
 	if (Array.isArray(headers)) return headers.some(([name]) => name.toLowerCase() === "content-encoding");
@@ -118,10 +108,8 @@ function sendPlain(
 	base: FetchImpl,
 	input: string | URL | Request,
 	init: RequestInit | undefined,
-	diagnostics: RequestCompressionDiagnostics | undefined,
 	budget?: RequestBudget,
 ): Promise<Response> {
-	if (diagnostics) diagnostics.compression = null;
 	const sent = base(input, init);
 	return budget ? sent.then(response => inspectPlainResponse(response, input, init, budget)) : sent;
 }
@@ -216,7 +204,7 @@ async function inspectPlainResponse(
 	budget: RequestBudget,
 ): Promise<Response> {
 	if (response.status !== 413 && response.status !== 403) return response;
-	const bytes = requestBodySizes.get(response)?.uploadBytes ?? 0;
+	const bytes = rejectedUploadBytes.get(response) ?? 0;
 	if (response.status === 403) {
 		const body = await bodyText(response);
 		if (body === undefined || gatewayRefusal(response, body, bytes) !== "size") return response;
@@ -270,30 +258,15 @@ async function inspectCompressedResponse(
  * recurs uncompressed with the same status and a non-JSON body, that status
  * stops being re-checked for the host.
  */
-export function wrapFetchForRequestCompression(
-	base: FetchImpl,
-	model: Model,
-	diagnostics?: RequestCompressionDiagnostics,
-	budget?: RequestBudget,
-): FetchImpl {
-	// The bounded transport owns compression, so provider adapters only attach diagnostics.
-	if (boundedCompressionFetches.has(base)) {
-		if (!diagnostics) return base;
-		const observed: FetchImpl = (input, init) =>
-			base(input, { ...init, [COMPRESSION_DIAGNOSTICS]: diagnostics } as CompressionInit);
-		if (base.preconnect) observed.preconnect = base.preconnect;
-		boundedCompressionFetches.add(observed);
-		return observed;
-	}
+export function wrapFetchForRequestCompression(base: FetchImpl, model: Model, budget?: RequestBudget): FetchImpl {
+	if (boundedCompressionFetches.has(base)) return base;
 	const uploadBudget = budget?.independentGateway ? undefined : budget;
 	const wrapped: FetchImpl = async (input, init?: CompressionInit) => {
 		if (init?.[COMPRESSION_HANDLED]) return base(input, init);
-		const observation = init?.[COMPRESSION_DIAGNOSTICS] ?? diagnostics;
 		// In particular, a nested unbounded compressor must not recompress the
 		// plain fallback after the bounded transport has measured it.
 		if (budget) {
 			init?.signal?.throwIfAborted();
-			if (observation) observation.compression = null;
 			init = { ...init, [COMPRESSION_HANDLED]: true };
 		}
 		const raw = init?.body;
@@ -307,10 +280,10 @@ export function wrapFetchForRequestCompression(
 			hasContentEncoding(init?.headers) ||
 			!$flag("PI_REQUEST_COMPRESSION", true)
 		) {
-			return sendPlain(base, input, init, observation, budget);
+			return sendPlain(base, input, init, budget);
 		}
 		const policy = resolveRequestCompression(model, url);
-		if (!policy) return sendPlain(base, input, init, observation, budget);
+		if (!policy) return sendPlain(base, input, init, budget);
 		const origin = new URL(url).origin;
 		let originalBytes: number | undefined;
 		let smallestOversizedBody = Infinity;
@@ -329,7 +302,7 @@ export function wrapFetchForRequestCompression(
 					error: error instanceof Error ? error.message : String(error),
 				});
 				if (budget) continue;
-				return sendPlain(base, input, init, observation);
+				return sendPlain(base, input, init);
 			}
 			if (uploadBudget && compressed.byteLength > REQUEST_BODY_LIMIT) {
 				smallestOversizedBody = Math.min(smallestOversizedBody, compressed.byteLength);
@@ -342,15 +315,7 @@ export function wrapFetchForRequestCompression(
 				checkUploadHandoff(uploadBudget, compressed.byteLength, originalBytes);
 			}
 			const headers = withContentEncoding(init?.headers, encoding, budget !== undefined);
-			if (observation) {
-				observation.compression = { encoding, level, originalBytes, compressedBytes: compressed.byteLength };
-			}
 			const response = await base(input, { ...init, body: compressed, headers });
-			const sizes = requestBodySizes.get(response);
-			if (sizes) {
-				sizes.originalBytes = originalBytes;
-				sizes.encoding = encoding;
-			}
 			const suspect = await inspectCompressedResponse(response, policy, budget ? compressed.byteLength : undefined);
 			if (suspect === "size" && budget) {
 				recordHttpSizeRefusal(response, input, init, budget, originalBytes);
@@ -371,7 +336,7 @@ export function wrapFetchForRequestCompression(
 				rejected ??= { encoding, status: response.status };
 				continue;
 			}
-			const plain = await sendPlain(base, input, init, observation, budget);
+			const plain = await sendPlain(base, input, init, budget);
 			if (plain.ok) {
 				latchRejectedEncoding(origin, encoding, response.status);
 			} else if (suspect === "proxy" && plain.status === response.status) {
@@ -389,7 +354,7 @@ export function wrapFetchForRequestCompression(
 				rejectOversize(uploadBudget, Math.min(originalBytes, smallestOversizedBody), false, originalBytes);
 			}
 		}
-		return sendPlain(base, input, init, observation, budget);
+		return sendPlain(base, input, init, budget);
 	};
 	if (base.preconnect) wrapped.preconnect = base.preconnect;
 	if (budget) boundedCompressionFetches.add(wrapped);

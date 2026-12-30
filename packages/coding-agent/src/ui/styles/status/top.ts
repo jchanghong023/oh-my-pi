@@ -74,9 +74,6 @@ function bgSgr(theme: Theme, key: string): string {
 	return styled.slice(0, styled.indexOf("\u0000"));
 }
 
-/** Live-work badges the bar adds in front of the configured right segments. */
-const BADGES = new Set(["jobs", "task_goal"]);
-
 const isContext = (node: UiNode) => node.key() === "context_pct" || node.key() === "context_total";
 
 function embeddedPercent(percent: number): string {
@@ -116,8 +113,7 @@ export function statusOverflow(cx: PaintContext, segs: readonly UiNode[], fit: S
 	let row = "";
 	let used = 0;
 	for (const seg of segs) {
-		// The task-goal stage is deliberately droppable: wrapping it would add a row the bar must not grow.
-		if (shown.has(seg) || seg.key() === "task_goal") continue;
+		if (shown.has(seg)) continue;
 		let text = cx.paint(seg, width).rows[0] ?? "";
 		if (!text) continue;
 		// A look that cannot fit the row (a wide icon, a path prefix) is cut here,
@@ -281,7 +277,7 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 		look.contextLine === "embedded" &&
 		look.context.window > 0 &&
 		segs.some(isContext) &&
-		segs.some(seg => !isContext(seg) && !BADGES.has(seg.key() ?? ""));
+		segs.some(seg => !isContext(seg) && seg.key() !== "jobs");
 	if (embedded) segs = segs.filter(seg => !isContext(seg));
 	const gaugeWidth = embedded ? embeddedWidth(look.context) : 0;
 
@@ -289,7 +285,6 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 		separatorWidth: visibleWidth(sep.left),
 		groups: chip ? "right" : "both",
 		shrinkAcrossGroups: look.compactDefaults,
-		yieldsBeforeShrink: seg => seg.key() === "task_goal",
 		groupExtra: {
 			left: (caps ? visibleWidth(caps.right) : 0) + visibleWidth(bandCap),
 			right: caps ? visibleWidth(caps.left) : 0,

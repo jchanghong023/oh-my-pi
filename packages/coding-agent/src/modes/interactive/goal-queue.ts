@@ -3,11 +3,9 @@ import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { GoalModeState } from "../../goals/state";
 import type { AgentSession } from "../../session/agent-session";
 
-export type QueuedGoalMode = "goal" | "goal-autopilot" | "task-goal";
-
 /** One in-memory chain. Identity, not objective text, fences late completions and starts. */
 interface GoalBatch {
-	readonly mode: QueuedGoalMode;
+	readonly autopilot: boolean;
 	readonly epoch: number;
 	readonly items: string[];
 	readonly unsubscribe: () => void;
@@ -22,8 +20,8 @@ type CommandResult =
 	| { kind: "empty" | "cleared" | "no-owner" | "no-failure" };
 
 interface GoalQueueHooks {
-	isInputReady(mode: QueuedGoalMode): boolean;
-	modeBlock(mode: QueuedGoalMode): string | undefined;
+	isInputReady(): boolean;
+	modeBlock(): string | undefined;
 	prepareGoal(objective: string, autopilot: boolean): Promise<GoalModeState | void>;
 	discardPreparedGoal(): Promise<void>;
 	reportStartError(message: string, delivered: boolean): void;
@@ -63,21 +61,15 @@ export class InteractiveGoalQueue {
 				return;
 		}
 
-		const task = this.session.allowsTaskGoal ? this.session.taskGoalState : undefined;
 		const goal = this.session.getGoalModeState()?.goal;
-		const owner = task
-			? task.phase === "complete"
-				? undefined
-				: task.version
-			: goal?.status === "complete"
-				? undefined
-				: goal?.id;
-		if (!owner || (batch && batch.phase !== "running")) return { kind: "no-owner" };
+		if (!goal || goal.status === "complete" || goal.status === "dropped" || (batch && batch.phase !== "running")) {
+			return { kind: "no-owner" };
+		}
 		const running = (this.#batch ??= {
-			mode: task ? "task-goal" : (goal?.origin ?? "goal"),
+			autopilot: goal.origin === "goal-autopilot",
 			epoch: this.session.goalQueueEpoch,
 			items: [],
-			owner,
+			owner: goal.id,
 			phase: "running",
 			unsubscribe: this.session.subscribeGoalQueueChanges(() => this.schedule()),
 		});
@@ -96,31 +88,15 @@ export class InteractiveGoalQueue {
 
 	goalChanged(state: GoalModeState | undefined): void {
 		if (!state) return;
-		if (state.goal.status === "dropped") this.clear();
-		else this.#observeOwner(state.goal.id, false);
+		// Admission records the new owner before the session publishes the new goal.
+		const batch = this.#current();
+		if (batch && (state.goal.status === "dropped" || batch.owner !== state.goal.id)) this.clear();
 	}
 
-	taskGoalChanged(): void {
-		const state = this.session.taskGoalState;
-		if (!state) return;
-		if (state.phase === "complete") this.#finishOwner(state.version, true);
-		else this.#observeOwner(state.version, true);
-	}
-
-	/** Normal goals only release their queue after the mode has finished exiting. */
+	/** Release the queue only after goal mode has finished exiting. */
 	goalExited(id: string): void {
-		this.#finishOwner(id, false);
-	}
-
-	/** Admission records the new owner before the session publishes the new goal. */
-	#observeOwner(id: string, supervised: boolean): void {
 		const batch = this.#current();
-		if (batch && (supervised !== (batch.mode === "task-goal") || batch.owner !== id)) this.clear();
-	}
-
-	#finishOwner(id: string, supervised: boolean): void {
-		const batch = this.#current();
-		if (batch?.phase !== "running" || supervised !== (batch.mode === "task-goal") || batch.owner !== id) return;
+		if (batch?.phase !== "running" || batch.owner !== id) return;
 		batch.phase = "ready";
 		this.schedule();
 	}
@@ -132,14 +108,13 @@ export class InteractiveGoalQueue {
 		queueMicrotask(() => {
 			this.#checkPending = false;
 			const batch = this.#current();
-			if (batch?.phase !== "ready" || !this.hooks.isInputReady(batch.mode) || !this.session.isIdleForInput()) return;
+			if (batch?.phase !== "ready" || !this.hooks.isInputReady() || !this.session.isIdleForInput()) return;
 			void this.#start(batch);
 		});
 	}
 
 	async #start(batch: GoalBatch): Promise<void> {
 		batch.phase = "starting";
-		const supervised = batch.mode === "task-goal";
 		const objective = batch.items[0]!;
 		let goal: GoalModeState | undefined;
 		let delivered = false;
@@ -148,18 +123,16 @@ export class InteractiveGoalQueue {
 		let blocked: string | undefined;
 		const canDeliver = () => {
 			if (!current()) return false;
-			if (!this.hooks.isInputReady(batch.mode)) deferred = true;
+			if (!this.hooks.isInputReady()) deferred = true;
 			if (deferred) return false;
-			blocked = this.hooks.modeBlock(batch.mode);
+			blocked = this.hooks.modeBlock();
 			return !blocked;
 		};
 		try {
-			blocked = this.hooks.modeBlock(batch.mode);
+			blocked = this.hooks.modeBlock();
 			if (blocked) throw new Error(blocked);
-			if (!supervised) {
-				goal = (await this.hooks.prepareGoal(objective, batch.mode === "goal-autopilot")) || undefined;
-				if (!goal) throw new Error("Goal mode is unavailable in this session.");
-			}
+			goal = (await this.hooks.prepareGoal(objective, batch.autopilot)) || undefined;
+			if (!goal) throw new Error("Goal mode is unavailable in this session.");
 			if (!canDeliver()) throw new AgentBusyError();
 			await this.session.startQueuedGoal({ objective, goal }, canDeliver, owner => {
 				delivered = true;
@@ -175,14 +148,12 @@ export class InteractiveGoalQueue {
 				if (this.session.goalQueueEpoch === batch.epoch) this.hooks.reportStartError(errorMessage(error), true);
 				return;
 			}
-			if (!supervised) {
-				if (!this.session.goalRuntime.canCreateGoal()) {
-					// A different goal took over while our waiting objective was being prepared.
-					if (current()) this.clear();
-					return;
-				}
-				if (goal) await this.hooks.discardPreparedGoal();
+			if (!this.session.goalRuntime.canCreateGoal()) {
+				// A different goal took over while our waiting objective was being prepared.
+				if (current()) this.clear();
+				return;
 			}
+			if (goal) await this.hooks.discardPreparedGoal();
 			if (!current()) return;
 			if (!blocked && (deferred || error instanceof AgentBusyError)) {
 				batch.phase = "ready";

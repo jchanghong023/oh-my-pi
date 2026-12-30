@@ -460,7 +460,7 @@ export async function submitInteractiveInput(
 		} else if (input.resume) {
 			// No queue intent: a continue shortcut interrupts a running turn instead.
 			await session.resume();
-		} else if (input.expandPromptTemplates !== false && isKnownSkillCommand(skillHost, input.text, input.richText)) {
+		} else if (isKnownSkillCommand(skillHost, input.text, input.richText)) {
 			// Otherwise the model receives a literal `/skill:` token.
 			await invokeSkillCommandFromText(skillHost, input.text, streamingBehavior, {
 				...(input.richText && { richText: input.richText }),
@@ -481,10 +481,8 @@ export async function submitInteractiveInput(
 					images: input.images,
 					audios: input.audios,
 					streamingBehavior,
-					expandPromptTemplates: input.expandPromptTemplates,
 					followUps: input.followUps,
 					isStillCurrent: input.isStillCurrent,
-					onPromptQueued: input.onPromptQueued,
 				});
 			} catch (error: unknown) {
 				if (input.isStillCurrent?.() !== false) mode.showError(unknownErrorMessage(error));

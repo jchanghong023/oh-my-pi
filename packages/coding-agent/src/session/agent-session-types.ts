@@ -640,10 +640,6 @@ export interface PromptOptions {
 	attribution?: MessageAttribution;
 	/** Skip pre-send compaction checks for this prompt. */
 	skipCompactionCheck?: boolean;
-	/** Internal `/task-goal set` version: an in-memory user message that never lifts a manual pause. */
-	taskGoalSet?: string;
-	/** Internal task-goal continuation: agent-attributed user input the supervisor sent. */
-	taskGoalDelivery?: boolean;
 	/** Delegator's open-endedness description (task tool `solutionSpace`); replaces the prompt as `auto` thinking classification input. */
 	solutionSpace?: string;
 	/**
@@ -765,10 +761,6 @@ export interface SendUserMessageOptions {
 	isStillCurrent?: () => boolean;
 	onPromptQueued?: PromptOptions["onPromptQueued"];
 	onInputStarted?: PromptOptions["onInputStarted"];
-	/** Internal `/task-goal set` version: an in-memory user message that never lifts a manual pause. */
-	taskGoalSet?: string;
-	/** Internal task-goal continuation: agent-attributed user input the supervisor sent. */
-	taskGoalDelivery?: boolean;
 }
 
 /** Result from cycleModel(). */

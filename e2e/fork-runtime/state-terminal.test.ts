@@ -22,7 +22,7 @@ async function quit(t: Context, ui: Terminal) {
 }
 
 export default [
-	test("两个终端没有内置重启命令，正常退出后仍能恢复本终端记录", async (t: Context) => {
+	test("两个终端共用后台时仍可补全，正常退出后仍能恢复本终端记录", async (t: Context) => {
 		const fixture = await runtimeProvider(
 			t,
 			chat => {
@@ -43,11 +43,7 @@ export default [
 		});
 		const second = await terminal(t, [...fixture.args, "--no-session"], { env: { OMP_OFFLINE: "0" }, cols: 150 });
 		await Promise.all([first.wait("Runtime Fixture"), second.wait("Runtime Fixture")]);
-		t.step("两个终端共用后台，普通词语仍能补全，/restart 不作为补全候选");
-		await first.type("/resta");
-		const typed = await first.wait("/resta");
-		t.check(!typed.includes("/restart"), "原重启命令不出现在交互补全中", typed);
-		await first.keys("ctrl+u");
+		t.step("两个终端共用后台，普通词语仍能补全");
 		await second.type("please check t");
 		await second.wait("please check t");
 		await second.type("h");
@@ -57,8 +53,7 @@ export default [
 		await second.wait(/please check th[a-z]+!/i);
 		await second.keys("ctrl+u");
 		await second.type("Explain the package scripts");
-		const other = await second.wait("Explain the package scripts");
-		t.check(!other.includes("/resta"), "另一终端仅显示自身草稿", other);
+		await second.wait("Explain the package scripts");
 		await submit(first, "Describe the project structure");
 		const firstAnswer = await first.wait("First terminal wrote this answer");
 		t.check(!firstAnswer.includes("Explain the package scripts"), "两终端都能独立输入且无串话", firstAnswer);

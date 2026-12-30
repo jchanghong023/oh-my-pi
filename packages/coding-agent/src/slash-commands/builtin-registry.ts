@@ -23,7 +23,7 @@ import {
 import { BUILTIN_CONTROL_SLASH_COMMANDS } from "./builtin-control";
 import { BUILTIN_LIFECYCLE_SLASH_COMMANDS } from "./builtin-lifecycle";
 import { BUILTIN_MARKETPLACE_SLASH_COMMANDS, reloadTuiPluginState } from "./builtin-marketplace";
-import { BUILTIN_MODE_SLASH_COMMANDS, taskGoalBlock } from "./builtin-modes";
+import { BUILTIN_MODE_SLASH_COMMANDS } from "./builtin-modes";
 import { personalCommands } from "./builtin-personal";
 import { BUILTIN_SESSION_SLASH_COMMANDS } from "./builtin-session";
 import { BUILTIN_SKILLS_SLASH_COMMANDS } from "./builtin-skills";
@@ -154,15 +154,8 @@ function materializeTuiBuiltinSlashCommand(
 		materialized.getInlineHint = buildSubcommandInlineHint(subcommands);
 	} else if (subcommands) {
 		const options = { optional: cmd.subcommandOptional };
-		const complete = buildArgumentCompletions(subcommands, options);
-		const hint = buildSubcommandInlineHint(subcommands, options);
-		if (runtime && cmd.name === "task-goal") {
-			materialized.getArgumentCompletions = prefix => (taskGoalBlock(runtime.ctx) ? null : complete(prefix));
-			materialized.getInlineHint = text => (taskGoalBlock(runtime.ctx) ? null : hint(text));
-		} else {
-			materialized.getArgumentCompletions = complete;
-			materialized.getInlineHint = hint;
-		}
+		materialized.getArgumentCompletions = buildArgumentCompletions(subcommands, options);
+		materialized.getInlineHint = buildSubcommandInlineHint(subcommands, options);
 	} else {
 		const complete =
 			cmd.name === "move"

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
-import { getProviderDetails, streamSimple } from "@oh-my-pi/pi-ai";
+import { streamSimple } from "@oh-my-pi/pi-ai";
 import { type as schemaType } from "@oh-my-pi/omptype";
 import {
 	openOpenAIResponsesCompactionEventStream,
@@ -13,7 +13,6 @@ import type {
 	Model,
 	ProviderResponseMetadata,
 	ProviderSessionState,
-	RawSseEvent,
 	SimpleStreamOptions,
 	Tool,
 } from "@oh-my-pi/pi-ai/types";
@@ -345,7 +344,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		expect(f.counts()).toEqual({ ws: 2, upgrades: 1, http: 0 });
 	});
 
-	it("lets a negotiated socket accept an oversized continuation and reports its raw bytes", async () => {
+	it("lets a negotiated socket accept an oversized continuation", async () => {
 		const f = endpoint(undefined, { perMessageDeflate: true });
 		const requestBudget: RequestBudget = { httpOnly: false };
 		const first = await f.run({ requestBudget });
@@ -357,21 +356,8 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 			seed = Math.imul(seed, 1664525) + 1013904223;
 			data[i] = seed >>> 24;
 		}
-		const onSseEvent = mock((_event: RawSseEvent) => {});
-		expectText(await f.run({ requestBudget, onSseEvent }, f.next(first, data.toString("base64"))), "WS");
-		const bytes = Buffer.byteLength(JSON.stringify(f.requests[1]?.body));
-		expect(bytes).toBeGreaterThan(REQUEST_BODY_LIMIT);
-		expect(onSseEvent).toHaveBeenCalledWith(
-			expect.objectContaining({ webSocketRequest: { bytes, compression: "permessage-deflate", incremental: true } }),
-			f.model,
-		);
-		const diagnostics = onSseEvent.mock.calls.find(([event]) => event.webSocketRequest)?.[0];
-		expect(getProviderDetails({ model: f.model, webSocketRequest: diagnostics?.webSocketRequest }).fields).toEqual(
-			expect.arrayContaining([
-				{ label: "Last request", value: "incremental" },
-				{ label: "Uploaded body", value: "not observable" },
-			]),
-		);
+		expectText(await f.run({ requestBudget }, f.next(first, data.toString("base64"))), "WS");
+		expect(Buffer.byteLength(JSON.stringify(f.requests[1]?.body))).toBeGreaterThan(REQUEST_BODY_LIMIT);
 		expect(f.chain()).toEqual(["full:1", "resp_1:1"]);
 		expect(f.counts()).toEqual({ ws: 2, upgrades: 1, http: 0 });
 		expect(requestBudget.rejected).toBeUndefined();
@@ -522,14 +508,12 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		const f = endpoint(script("TURN 1", "TURN 2"));
 		const responses: ProviderResponseMetadata[] = [];
 		const observed: string[] = [];
-		const sizes: number[] = [];
 		const options: OpenAIResponsesOptions = {
 			headers: { "X-Test-Header": "preserved", "OpenAI-Organization": "test-org" },
 			onResponse: response => {
 				responses.push(response);
 			},
 			onSseEvent: event => {
-				if (event.webSocketRequest) sizes.push(event.webSocketRequest.bytes);
 				if (event.event) observed.push(event.event);
 				if (event.event === "response.output_text.delta") throw new Error("Diagnostic observer failed");
 			},
@@ -537,7 +521,6 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		for (const turn of [1, 2])
 			expect(await f.run(options)).toMatchObject({ ...textResult(`TURN ${turn}`), usage: { input: 5, output: 3 } });
 		expect(observed.filter(event => event === "response.output_text.delta")).toHaveLength(2);
-		expect(sizes).toEqual(f.requests.map(({ body }) => Buffer.byteLength(JSON.stringify(body))));
 		expect(responses.map(response => response.metadata)).toEqual([{ transport: "websocket", phase: "handshake" }]);
 		expect(responses[0]?.requestId).toBeUndefined();
 		const upgrade = f.upgrades[0];

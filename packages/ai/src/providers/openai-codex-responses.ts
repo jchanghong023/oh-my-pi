@@ -49,7 +49,6 @@ import type {
 	ToolResultMessage,
 	Usage,
 	UserMessage,
-	WebSocketRequestInfo,
 } from "../types";
 import { getPremiumServiceTierRequests, parseServiceTier, serviceTierOffersByAccount } from "../types";
 import {
@@ -78,8 +77,8 @@ import {
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
 import { getProxyForUrl } from "../utils/proxy";
-import { notifyProviderResponse, requestBodySizes } from "../utils/provider-response";
-import { type RequestCompressionDiagnostics, wrapFetchForRequestCompression } from "../utils/request-compression";
+import { notifyProviderResponse } from "../utils/provider-response";
+import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import { getHeadersFromError, getRetryAfterMsFromHeaders, type HeadersLike } from "../utils/retry-after";
 import { adaptSchemaForStrict, NO_STRICT, sanitizeSchemaForOpenAIResponses, toolWireSchema } from "../utils/schema";
 import { toWebSocketHeaders, toWebSocketUrl } from "../utils/websocket";
@@ -408,14 +407,13 @@ interface CodexResponseUsage {
 }
 
 /** Shape of the Codex request sent on the latest provider turn. */
-export interface OpenAICodexTurnRequestDiagnostics extends RequestCompressionDiagnostics {
+export interface OpenAICodexTurnRequestDiagnostics {
 	transport: "sse" | "websocket";
 	previousResponseIdPresent: boolean;
 	inputItemCount: number;
 	inputItemTypes: string[];
 	firstInputItemType?: string;
 	inputJsonBytes: number;
-	webSocketRequest?: WebSocketRequestInfo;
 	promptCacheKey?: string;
 	toolsHash?: string;
 	optionsHash: string;
@@ -2057,12 +2055,7 @@ async function openCodexWebSocketTransport(
 				: [...chainCarriedInput, ...(websocketRequest.input ?? [])];
 		}
 		requestContext.recordSentLivePrefix?.(websocketRequest);
-		const diagnostics = recordCodexTurnRequestDiagnostics(
-			websocketState,
-			websocketRequest,
-			"websocket",
-			canAppendBeforeRequest,
-		);
+		recordCodexTurnRequestDiagnostics(websocketState, websocketRequest, "websocket", canAppendBeforeRequest);
 		const requestBodyForState = cloneJsonTree(requestContext.transformedBody);
 		// `onPayload` may rewrite the outgoing frame (e.g. drop `stream_options` or
 		// change `service_tier`); recorded state must reflect what was actually
@@ -2096,7 +2089,6 @@ async function openCodexWebSocketTransport(
 		const eventStream = websocketConnection.streamRequest(
 			{
 				send: withCodexRoutingFieldsFirst(websocketRequest),
-				diagnostics,
 				beforePromptDispatch: options?.beforePromptDispatch,
 			},
 			timeouts,
@@ -2181,7 +2173,7 @@ async function openCodexSseTransport(
 				requestSetup.firstEventTimeoutMs,
 				options?.callerOwnsRetries ? 1 : options?.codexSseMaxAttempts,
 				codexRawEventObserver(options, model),
-				wrapFetchForRequestCompression(options?.fetch ?? fetch, model, diagnostics),
+				wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
 				options?.onResponse
 					? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
 					: undefined,
@@ -2200,7 +2192,7 @@ async function openCodexSseTransport(
 		delete wireBody.previous_response_id;
 	}
 	requestContext.recordSentLivePrefix?.(wireBody);
-	const diagnostics = recordCodexTurnRequestDiagnostics(state, wireBody, "sse", canAppendBeforeRequest);
+	recordCodexTurnRequestDiagnostics(state, wireBody, "sse", canAppendBeforeRequest);
 	// SSE turns never chain, so later reads need only the per-turn knobs (summary
 	// delivery, service tier); copying the whole transcript would be wasted work.
 	const requestBodyForState: RequestBody = {
@@ -3957,7 +3949,7 @@ function recordCodexTurnRequestDiagnostics(
 	request: Record<string, unknown>,
 	transport: CodexTransport,
 	canAppendBeforeRequest: boolean,
-): OpenAICodexTurnRequestDiagnostics | undefined {
+): void {
 	if (!state) return;
 	const input = request.input;
 	state.stats.lastInputItems = Array.isArray(input) ? input.length : 0;
@@ -3978,7 +3970,6 @@ function recordCodexTurnRequestDiagnostics(
 		request: buildCodexTurnRequestDiagnostics(request, transport, canAppendBeforeRequest),
 	};
 	CODEX_DEBUG && logger.debug("[codex] codex turn request diagnostics", { diagnostics: state.stats.lastTurn.request });
-	return state.stats.lastTurn.request;
 }
 
 function recordCodexTurnUsageDiagnostics(
@@ -4085,11 +4076,7 @@ interface CodexWebSocketRequestTimeouts {
 
 /** What {@link CodexWebSocketConnection.streamRequest} puts on the wire before reading a response. */
 type CodexWebSocketExchange =
-	| {
-			send: Record<string, unknown>;
-			beforePromptDispatch?: () => void;
-			diagnostics?: OpenAICodexTurnRequestDiagnostics;
-	  }
+	| { send: Record<string, unknown>; beforePromptDispatch?: () => void }
 	/** Read the successor the server creates from accepted steering; nothing is sent. */
 	| { attachSteerIds: readonly string[] };
 
@@ -4159,10 +4146,6 @@ class CodexWebSocketConnection {
 				},
 			},
 		});
-	}
-
-	get compression(): WebSocketRequestInfo["compression"] {
-		return this.#channel.compression;
 	}
 
 	isOpen(): boolean {
@@ -4545,7 +4528,6 @@ async function openCodexSseEventStream(
 			throw await CodexApiError.fromResponse(response);
 		} finally {
 			clearPreResponseTimeout?.();
-			if (onResponse && requestBodySizes.has(response)) void onResponse(response).catch(() => {});
 		}
 	}
 	updateCodexSessionMetadataFromHeaders(turnState, state, response.headers);

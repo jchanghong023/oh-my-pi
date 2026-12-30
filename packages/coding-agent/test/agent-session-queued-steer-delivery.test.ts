@@ -16,8 +16,6 @@ import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/inp
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { tryRunRpcSkillCommand } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { cfgMagicKeyword, cfgMagicKeywordsEnabled } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type CustomMessage, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -26,7 +24,6 @@ import { withTimeout } from "@oh-my-pi/pi-utils";
 import manualContinuePrompt from "../src/prompts/system/manual-continue.md" with { type: "text" };
 import { useSessionHarness } from "./helpers/agent-session-9";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
-import { submitDraft } from "./helpers/tcodingagen16";
 
 const COLLAB_PROMPT_TYPE = "collab-prompt";
 const IMAGE_SOURCE_PATH = "/tmp/private-project/screenshot.png";
@@ -146,52 +143,6 @@ describe("AgentSession queued steer delivery", () => {
 			agent: { getToolContext: toolCall => ({ toolCall }) as AgentToolContext },
 		});
 		return { session, sessionManager: session.sessionManager, mock: model };
-	}
-
-	function loopNInput(
-		session: AgentSession,
-		withLocalSubmission: InteractiveModeContext["withLocalSubmission"] = async (_text, submit) => submit(),
-	) {
-		let cycle: readonly string[] | undefined;
-		const ctx = createInteractiveModeContext({
-			session,
-			sessionManager: session.sessionManager,
-			withLocalSubmission,
-			skillCommands: new Map(),
-			fileSlashCommands: new Set(),
-			hasActiveBtw: () => false,
-			hasActiveOmfg: () => false,
-			isGuidedGoalInterviewActive: () => false,
-			get loopNCycle() {
-				return cycle;
-			},
-			handleLoopNCommand(args = ""): string | undefined {
-				if (cycle) {
-					cycle = undefined;
-					ctx.loopPrompt = undefined;
-					helpers.cancelQueuedLoopN();
-					return undefined;
-				}
-				cycle = [args];
-				return args;
-			},
-			setLoopPrompt(text) {
-				ctx.loopPrompt = text;
-			},
-		});
-		const helpers = new UiHelpers(ctx);
-		const controller = new InputController(ctx, undefined, helpers);
-		controller.setupEditorSubmitHandler();
-		return {
-			ctx,
-			submit: async (text: string) => {
-				await submitDraft(ctx.composer, text);
-			},
-			submitFollowUp: async (text: string) => {
-				ctx.composer.setText(text);
-				await controller.handleFollowUp();
-			},
-		};
 	}
 
 	/** Runs the `reviewer` skill through the RPC skill-command path. */
@@ -360,68 +311,6 @@ describe("AgentSession queued steer delivery", () => {
 		);
 	});
 
-	it("stops a promoted streaming LoopN prompt without removing another message with the same text", async () => {
-		const { session } = createSession(["initial", "steering answer", "follow-up answer", "new cycle answer"]);
-		const input = loopNInput(session);
-
-		const observed = await runWithYield(session, async () => {
-			await session.steer("duplicate");
-			const unrelated = session.agent.peekSteeringQueue()[0];
-			await input.submitFollowUp("/loopn duplicate");
-			const beforePromotion = session.getQueuedMessages().followUp;
-			const promoted = session.promoteQueuedMessage("duplicate");
-			await session.followUp("unrelated follow-up");
-
-			await input.submit("/loopn");
-			const afterStop = session.getQueuedMessages();
-			const keptOriginal = session.agent.peekSteeringQueue()[0] === unrelated;
-			await input.submit("/loopn restart");
-			return { beforePromotion, promoted, afterStop, keptOriginal, afterRestart: session.getQueuedMessages() };
-		});
-
-		expect(input.ctx.showError).not.toHaveBeenCalled();
-		expect(observed.beforePromotion).toEqual(["duplicate"]);
-		expect(observed.promoted).toBe(true);
-		expect(observed.afterStop).toMatchObject({ steering: ["duplicate"], followUp: ["unrelated follow-up"] });
-		expect(observed.keptOriginal).toBe(true);
-		expect(observed.afterRestart.followUp).toEqual(["unrelated follow-up"]);
-		expect(observed.afterRestart.steering).toEqual(["duplicate", "restart"]);
-		expect(userContents(session)).toEqual(texts("start", "duplicate", "unrelated follow-up", "restart"));
-	});
-
-	it("withdraws only the stopped LoopN item after dequeue but before the model request", async () => {
-		const { session, mock } = createSession([{ content: [PAUSE_CALL] }, "answer to the remaining input"]);
-		session.setSteeringMode("all");
-		const tool = await pauseTool(session);
-		const input = loopNInput(session);
-		const preparing = Promise.withResolvers<void>();
-		const releasePreparation = Promise.withResolvers<void>();
-		const run = session.prompt("start");
-		try {
-			await tool.started();
-			session.agent.addBeforeModelCallHook(async () => {
-				preparing.resolve();
-				await releasePreparation.promise;
-			});
-			await input.submit("/loopn canceled-loop-item");
-			await session.steer("keep this queued message");
-			tool.release();
-			await withTimeout(preparing.promise, 2_000, "the queued batch was not preparing its model request");
-			expect(session.agent.peekSteeringQueue()).toEqual([]);
-			await input.submit("/loopn");
-		} finally {
-			tool.release();
-			releasePreparation.resolve();
-			await run;
-			await session.waitForIdle();
-		}
-
-		expect(mock.calls).toHaveLength(2);
-		expect(sent(mock, 1)).toContain("keep this queued message");
-		expect(sent(mock, 1)).not.toContain("canceled-loop-item");
-		expect(userContents(session)).toEqual(texts("start", "keep this queued message"));
-	});
-
 	it("does not relax effort for a chillax steer withdrawn after dequeue", async () => {
 		const { session, mock } = harness.create({
 			model: getBundledModel("anthropic", "claude-sonnet-5-5"),
@@ -458,45 +347,6 @@ describe("AgentSession queued steer delivery", () => {
 
 		expect(mock.calls.map(call => call.options?.reasoning)).toEqual([Effort.High, Effort.High]);
 		expect(session.thinkingLevel).toBe(Effort.High);
-	});
-
-	it("never admits an old streaming LoopN prompt delayed across stop and restart", async () => {
-		const { session } = createSession(["initial", "new cycle answer"]);
-		const waiting = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const input = loopNInput(session, async (text, submit) => {
-			if (text === "old") {
-				waiting.resolve();
-				await release.promise;
-			}
-			return submit();
-		});
-
-		const observed = await runWithYield(session, async () => {
-			const stale = input.submit("/loopn old");
-			try {
-				await withTimeout(
-					Promise.race([
-						waiting.promise,
-						stale.then(() => {
-							throw new Error("The old LoopN submission finished before reaching dispatch");
-						}),
-					]),
-					2_000,
-					"old LoopN prompt did not reach dispatch",
-				);
-				await input.submit("/loopn");
-				await input.submit("/loopn restart");
-			} finally {
-				release.resolve();
-				await stale;
-			}
-			return { queued: session.getQueuedMessages().steering, loopPrompt: input.ctx.loopPrompt };
-		});
-
-		expect(input.ctx.showError).not.toHaveBeenCalled();
-		expect(observed).toEqual({ queued: ["restart"], loopPrompt: "restart" });
-		expect(userContents(session)).toEqual(texts("start", "restart"));
 	});
 
 	// Interrupt-and-send (empty Enter with a queued steer): the abort's own drain

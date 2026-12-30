@@ -6,8 +6,8 @@ import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { providerActiveNotice } from "@oh-my-pi/pi-catalog/compat/auth";
 import { batch, jsx } from "@oh-my-pi/pi-tui";
 import { logger } from "@oh-my-pi/pi-utils";
-import { flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
-import { legacyTextToRichText, richTextFromProviderText, richTextToLlmText, richTextToPlainCopy } from "../../atoms";
+import type { RichText, RichTextPart } from "@oh-my-pi/pi-wire";
+import { legacyTextToRichText, richTextToLlmText, richTextToPlainCopy } from "../../atoms";
 import { settings } from "../../config/settings";
 import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
@@ -341,14 +341,6 @@ export function imageLinksForMessage(
 	});
 }
 
-/** The one `UiHelpers` instance registered for each mode context; its queued-LoopN state is per-context singleton state. */
-const sharedByContext = new WeakMap<InteractiveModeContext, UiHelpers>();
-
-/** Return the context's sole `UiHelpers`, creating and registering it on first use. */
-export function sharedUiHelpers(ctx: InteractiveModeContext): UiHelpers {
-	return sharedByContext.get(ctx) ?? new UiHelpers(ctx);
-}
-
 export class UiHelpers {
 	/**
 	 * Tail of the transcript-replay chain. A replay stages the transcript and swaps the live block
@@ -379,9 +371,7 @@ export class UiHelpers {
 	/** Status, warning and error lines: a keyed status updates in place only with these below it. */
 	readonly #notices = new WeakSet<TranscriptBlock>();
 
-	constructor(private ctx: InteractiveModeContext) {
-		sharedByContext.set(ctx, this);
-	}
+	constructor(private ctx: InteractiveModeContext) {}
 
 	/**
 	 * Show a status message in the chat.
@@ -1075,7 +1065,7 @@ export class UiHelpers {
 		// running while the main session sits idle (#10447).
 		if (!resume && backgroundCallIds.size > 0) ctx.eventController?.markBackgroundCalls(backgroundCallIds);
 		// The idle recap is journaled only in history.db, never in the session file, so a replay
-		// (resume, rebuild) would drop it. Re-show the newest one while the conversation
+		// (resume, /restart, rebuild) would drop it. Re-show the newest one while the conversation
 		// has not moved since it was recorded and the view still stands at that point.
 		const sessionManager = ctx.viewSession.sessionManager;
 		// A replica shows history only.
@@ -1625,20 +1615,17 @@ export class UiHelpers {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; loopNEntry?: true; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
 	): void {
-		const cycle = options?.loopNEntry ? this.ctx.loopNCycle : undefined;
-		if (options?.loopNEntry && !cycle) return;
 		const queuedImages = images?.length ? images : undefined;
 		const richText = options?.richText;
 		if (this.ctx.compactionQueuedMessages.length === 0) {
 			this.ctx.compactionQueueOrigin = conversationPosition(this.ctx.sessionManager);
 		}
 		this.ctx.compactionQueuedMessages.push({
-			text: cycle || richText === undefined ? text : richTextToPlainCopy(richText),
+			text: richText === undefined ? text : richTextToPlainCopy(richText),
 			mode,
 			images: queuedImages,
-			...(cycle ? { loopNCycle: cycle } : {}),
 			...(richText === undefined ? {} : { richText }),
 		});
 		this.ctx.composer.addToHistory(text, richText);
@@ -1647,59 +1634,6 @@ export class UiHelpers {
 		this.ctx.showStatus(
 			queuedImages ? "Queued message with image for after compaction" : "Queued message for after compaction",
 		);
-	}
-
-	#queuedLoopN: { session: InteractiveModeContext["session"]; messages: readonly AgentMessage[] } | undefined;
-
-	popLastQueuedMessage() {
-		const session = this.ctx.viewSession;
-		const queued = this.#queuedLoopN;
-		if (!queued || queued.session !== session) return session.popLastQueuedMessage();
-		// The user message follows any companion notices in its admission group.
-		const user = queued.messages.at(-1);
-		const pending = user && queued.session.isQueuedMessage(user);
-		const popped = session.popLastQueuedMessage();
-		if (popped && pending && !queued.session.isQueuedMessage(user)) this.ctx.pauseLoop();
-		return popped;
-	}
-
-	cancelQueuedLoopN(): void {
-		const queued = this.#queuedLoopN;
-		this.#queuedLoopN = undefined;
-		if (queued) queued.session.withdrawUndeliveredQueuedMessages(queued.messages);
-		const pending = this.ctx.compactionQueuedMessages;
-		const hasStale = pending.some(message => !this.#isCurrentQueuedMessage(message));
-		if (hasStale) {
-			this.ctx.compactionQueuedMessages = pending.filter(message => this.#isCurrentQueuedMessage(message));
-		}
-		if (queued || hasStale) this.ctx.updatePendingMessagesDisplay();
-	}
-
-	#isCurrentQueuedMessage(message: CompactionQueuedMessage): boolean {
-		return message.loopNCycle === undefined || message.loopNCycle === this.ctx.loopNCycle;
-	}
-
-	/** Tie a literal LoopN prompt's admission and exact queue entries to the cycle that owns it. */
-	loopNPromptOptions(cycle: readonly string[], onQueued?: (queued: readonly AgentMessage[]) => void) {
-		const session = this.ctx.session;
-		const origin = conversationPosition(this.ctx.sessionManager);
-		const isStillCurrent = () =>
-			cycle === this.ctx.loopNCycle &&
-			session === this.ctx.session &&
-			!session.isSessionTransitioning &&
-			continuesConversation(this.ctx.sessionManager, origin);
-		return {
-			expandPromptTemplates: false,
-			isStillCurrent,
-			onPromptQueued: (messages: readonly AgentMessage[]) => {
-				if (!isStillCurrent()) {
-					session.withdrawUndeliveredQueuedMessages(messages);
-					return;
-				}
-				this.#queuedLoopN = { session, messages };
-				onQueued?.(messages);
-			},
-		};
 	}
 
 	/**
@@ -1718,48 +1652,19 @@ export class UiHelpers {
 		onEntryOwned: (message: CompactionQueuedMessage) => void,
 		canDispatch: () => boolean,
 	): Promise<boolean> {
-		if (!this.#isCurrentQueuedMessage(message)) return true;
-		// A LoopN item is literal prompt text even when it starts with `/`.
-		const cycle = message.loopNCycle;
-		if (cycle) {
-			const loopN = this.loopNPromptOptions(cycle);
-			try {
-				const forwarded = await this.ctx.withLocalSubmission(
-					message.text,
-					() =>
-						this.ctx.session.prompt(message.text, {
-							streamingBehavior: message.mode,
-							richText: message.richText,
-							images: message.images,
-							...loopN,
-							onPromptAdmitted: () => onEntryOwned(message),
-						}),
-					{ imageCount: message.images?.length ?? 0, richText: message.richText },
-				);
-				if (loopN.isStillCurrent()) this.#parkLoopOnLocalConsume(message.text, forwarded);
-			} catch (error) {
-				if (loopN.isStillCurrent()) this.#parkLoopOnLocalConsume(message.text, false);
-				throw error;
-			}
-			return true;
-		}
 		const text = message.richText ? richTextToLlmText(message.richText) : message.text;
 		const commandName = parseSlashCommand(text)?.name;
 		if (message.literal || commandName === "goal-queue") {
 			return this.#enqueueCompactionMessage(message, onQueued, canDispatch, true);
 		}
-		const isLoopNBuiltin = commandName === "loopn";
 		const workMode = parseWorkModeId(commandName) !== undefined;
-		if (workMode || isLoopNBuiltin) onEntryOwned(message);
+		if (workMode) onEntryOwned(message);
 		const handling = executeBuiltinSlashCommand(text, {
 			ctx: this.ctx,
 			input: message.images || message.richText ? { images: message.images, richText: message.richText } : undefined,
 			draftDetached: true,
 			replay: true,
 		});
-		// `/loopn` enters synchronously, but awaiting its result lets Esc or a
-		// new `/loopn` replace the cycle before the body is handed to the session.
-		const executedCycle = isLoopNBuiltin ? this.ctx.loopNCycle : undefined;
 		const builtin = await (workMode
 			? handling.catch((error: unknown) => {
 					restoreDetachedDraft(this.ctx.composer, message.richText ?? message.text, message.images);
@@ -1774,34 +1679,17 @@ export class UiHelpers {
 		}
 		if (!canDispatch()) return typeof builtin === "string";
 		if (typeof builtin === "string") {
-			// `/loopn` queued behind compaction returns its first item here; arm the
-			// cycle and keep that item literal, like the direct submit path.
-			if (isLoopNBuiltin && (!executedCycle || executedCycle !== this.ctx.loopNCycle)) return true;
-			// Once the raw command is consumed, its queued body belongs to the cycle,
-			// not to the batch rollback that can still retry unrelated inputs.
-			const loopN = executedCycle && this.loopNPromptOptions(executedCycle);
-			if (loopN) this.ctx.setLoopPrompt(builtin);
-			const richText = loopN
-				? flattenRichText(richTextFromProviderText(builtin, this.ctx.session.obfuscator, undefined, true))
-				: text.endsWith(builtin)
-					? stripDraftPrefix(message.richText, text.length - builtin.length)
-					: undefined;
-			try {
-				const forwarded = await this.ctx.session.prompt(builtin, {
-					streamingBehavior: message.mode,
-					images: message.images,
-					richText,
-					onPromptQueued: onQueued,
-					...loopN,
-					isStillCurrent: () => canDispatch() && loopN?.isStillCurrent() !== false,
-				});
-				if (loopN?.isStillCurrent() !== false) {
-					this.#parkLoopOnLocalConsume(loopN ? builtin : message.text, forwarded);
-				}
-			} catch (error) {
-				if (loopN?.isStillCurrent()) this.#parkLoopOnLocalConsume(builtin, false);
-				throw error;
-			}
+			const richText = text.endsWith(builtin)
+				? stripDraftPrefix(message.richText, text.length - builtin.length)
+				: undefined;
+			const forwarded = await this.ctx.session.prompt(builtin, {
+				streamingBehavior: message.mode,
+				images: message.images,
+				richText,
+				onPromptQueued: onQueued,
+				isStillCurrent: canDispatch,
+			});
+			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return true;
 		}
 		if (isKnownSkillCommand(this.ctx, text, message.richText)) {
@@ -1906,7 +1794,7 @@ export class UiHelpers {
 			return;
 		}
 
-		const queuedMessages = this.ctx.compactionQueuedMessages.filter(message => this.#isCurrentQueuedMessage(message));
+		const queuedMessages = this.ctx.compactionQueuedMessages;
 		this.ctx.compactionQueuedMessages = [];
 		this.ctx.updatePendingMessagesDisplay();
 		// On failure the batch goes back to the compaction queue, so the messages this flush pushed
@@ -1917,14 +1805,10 @@ export class UiHelpers {
 		const onDelivered = (queued: readonly AgentMessage[]) => {
 			deliveredByFlush.push(...queued);
 		};
-		// Commands and admitted LoopN items have their own owner; retrying the batch must not replay them.
+		// Handled commands have their own owner; retrying the batch must not replay them.
 		let ownedEntries: Set<CompactionQueuedMessage> | undefined;
 		const onEntryOwned = (message: CompactionQueuedMessage) => {
 			(ownedEntries ??= new Set()).add(message);
-			if (restored && message.loopNCycle) {
-				this.ctx.compactionQueuedMessages = this.ctx.compactionQueuedMessages.filter(entry => entry !== message);
-				this.ctx.updatePendingMessagesDisplay();
-			}
 		};
 		let next = 0;
 		let delivering = false;
@@ -1945,15 +1829,8 @@ export class UiHelpers {
 		const handBack = () => {
 			if (handedBack) return;
 			handedBack = true;
-			const remaining = queuedMessages
-				.slice(next)
-				.filter(message => this.#isCurrentQueuedMessage(message) && !ownedEntries?.has(message));
-			if (
-				firstPrompt &&
-				firstDispatched &&
-				this.#isCurrentQueuedMessage(firstPrompt) &&
-				!ownedEntries?.has(firstPrompt)
-			) {
+			const remaining = queuedMessages.slice(next).filter(message => !ownedEntries?.has(message));
+			if (firstPrompt && firstDispatched && !ownedEntries?.has(firstPrompt)) {
 				const admitted = firstAdmitted ?? firstQueued;
 				let restoreFirst = true;
 				if (admitted.length > 0) {
@@ -2020,10 +1897,7 @@ export class UiHelpers {
 			firstLeftOut = firstAdmitted !== undefined && !firstFailed;
 			session.dropQueuedMessages(firstLeftOut ? deliveredByFlush : [...deliveredByFlush, ...firstQueued]);
 			const batch = queuedMessages.filter(
-				message =>
-					this.#isCurrentQueuedMessage(message) &&
-					!ownedEntries?.has(message) &&
-					(!firstLeftOut || message !== firstPrompt),
+				message => !ownedEntries?.has(message) && (!firstLeftOut || message !== firstPrompt),
 			);
 			this.ctx.compactionQueuedMessages = batch.concat(this.ctx.compactionQueuedMessages);
 			this.ctx.compactionQueueOrigin ??= origin;
@@ -2043,7 +1917,6 @@ export class UiHelpers {
 				const text = message.richText ? richTextToLlmText(message.richText) : message.text;
 				if (
 					message.literal ||
-					message.loopNCycle ||
 					parseSlashCommand(text)?.name === "goal-queue" ||
 					!this.ctx.isKnownSlashCommand(text)
 				) {
@@ -2097,8 +1970,6 @@ export class UiHelpers {
 			const onFirstFailed = (error: unknown) => {
 				firstFailed = true;
 				if (handedBack) return;
-				if (!this.#isCurrentQueuedMessage(first)) return;
-				if (first.loopNCycle) this.#parkLoopOnLocalConsume(first.text, false);
 				if (!firstLeftOut) {
 					restoreQueue(error);
 					return;
@@ -2114,8 +1985,6 @@ export class UiHelpers {
 			const onFirstDropped = () => {
 				if (handedBack) return;
 				firstAdmitted = undefined;
-				if (!this.#isCurrentQueuedMessage(first)) return;
-				if (first.loopNCycle) this.#parkLoopOnLocalConsume(first.text, false);
 				if (!firstLeftOut) return;
 				putFirstBack();
 				this.ctx.updatePendingMessagesDisplay();
@@ -2126,12 +1995,7 @@ export class UiHelpers {
 			// recordLocalSubmission and dispose manually in the catch. Skill prompts
 			// are rebuilt as user-attributed custom messages so queued `/skill:` text
 			// is not sent as a literal prompt after compaction.
-			if (
-				this.#isCurrentQueuedMessage(first) &&
-				!first.literal &&
-				!first.loopNCycle &&
-				isKnownSkillCommand(this.ctx, first.text, first.richText)
-			) {
+			if (!first.literal && isKnownSkillCommand(this.ctx, first.text, first.richText)) {
 				const built = await buildSkillCommandPrompt(
 					this.ctx,
 					first.text,
@@ -2158,14 +2022,13 @@ export class UiHelpers {
 							else if (sent === false) onFirstDropped();
 						}, onFirstFailed);
 				}
-			} else if (this.#isCurrentQueuedMessage(first)) {
+			} else {
 				firstDispatched = true;
 				const disposeFirstPrompt = this.ctx.recordLocalSubmission(
 					first.text,
 					first.images?.length ?? 0,
 					first.richText,
 				);
-				const loopN = first.loopNCycle && this.loopNPromptOptions(first.loopNCycle, onFirstQueued);
 				const literalGoalQueue =
 					parseSlashCommand(first.richText ? richTextToLlmText(first.richText) : first.text)?.name ===
 					"goal-queue";
@@ -2176,9 +2039,8 @@ export class UiHelpers {
 						richText: first.richText,
 						onPromptQueued: onFirstQueued,
 						...((first.literal || literalGoalQueue) && { expandPromptTemplates: false, runCommands: false }),
-						...loopN,
 						onPromptAdmitted: onFirstAdmitted,
-						isStillCurrent: () => !handedBack && loopN?.isStillCurrent() !== false,
+						isStillCurrent: () => !handedBack,
 					})
 					.then(sent => {
 						if (sent) {
@@ -2188,9 +2050,6 @@ export class UiHelpers {
 						if (!canDispatch() && firstAdmitted === undefined) {
 							disposeFirstPrompt();
 							handBack();
-						} else if (first.loopNCycle) {
-							disposeFirstPrompt();
-							onFirstDropped();
 						}
 					})
 					.catch((error: unknown) => {

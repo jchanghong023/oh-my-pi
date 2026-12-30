@@ -731,8 +731,6 @@ import {
 } from "./session-tools";
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import type * as SoftwareUsage from "./software-usage";
-import { TaskGoalSupervisor, type TaskGoalState } from "./task-goal";
-import { reviewTaskGoal } from "./task-goal-review";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { streamBoundedRequest } from "./bounded-request";
@@ -881,7 +879,6 @@ const POST_PROMPT_DRAIN_TIMEOUT_MS = 5_000;
  * before the turn that delivers them starts, so a burst arriving together takes one turn.
  */
 const IDLE_DELIVERY_WINDOW_MS = 1_000;
-const TASK_GOAL_EXCLUDED_TOOLS = ["ask"] as const;
 const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
 /**
  * How long the first turn waits for deferred UI/RPC MCP startup (the sdk's startup barrier
@@ -1628,34 +1625,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#preciseModeState: PreciseModeState | undefined;
 	#goalModeState: GoalModeState | undefined;
 	#goalRuntime: GoalRuntime;
-	/** Terminal `/task-goal` supervision; created on the first set. */
-	#taskGoal: TaskGoalSupervisor | undefined;
-	/** Interactive attach is active; repeated `enableTaskGoal()` calls are no-ops. */
-	#taskGoalEnabled = false;
-	/** Undefined until setup is delivered; false after a partial history move until fresh user input; null without a visible reply. */
-	#taskGoalFinalReply: string | null | false | undefined;
-	/** Terminal repaint hook; the TUI owns its own projection and never sees a generic session event. */
-	#taskGoalOnChange: (() => void) | undefined;
 	/** In-flight goal-induced tool reconcile; the pre-model hook awaits this one only. */
 	#goalToolRefresh: Promise<void> | undefined;
 	/** Last ask-suppression state applied to the roster; only flips need a reconcile. */
 	#appliedGoalAskSuppression = false;
-	/** Admitted submissions owned by the supervisor's controlled send. */
-	#taskGoalOwnAdmissions = 0;
-	/** The run ended but an admitted submission still held the session; open its acceptance when it clears. */
-	#taskGoalPrimaryEndPending = false;
-	/** Bumped on every manual pause: user input queued before it never lifts the latch. */
-	#taskGoalPauseEpoch = 0;
-	/** Submission epoch per user message; absent means initiated after the last pause. */
-	readonly #taskGoalInputEpoch = new WeakMap<AgentMessage, number>();
-	/** A live steer can appear again in a request but may only resume the goal on its first delivery. */
-	readonly #taskGoalDeliveredInputs = new WeakSet<AgentMessage>();
-	/** A delivered set keeps its identity even after replacement, so it never enters persisted history. */
-	readonly #taskGoalSetVersions = new WeakMap<AgentMessage, string>();
-	/** Non-turn asides never lift a manual pause. */
-	readonly #taskGoalNonResumeMessages = new WeakSet<AgentMessage>();
-	/** The newest set message group still on a queue; a replacing set/clear withdraws it before delivery. */
-	#taskGoalQueuedSet: readonly AgentMessage[] | undefined;
 	readonly #advisors: SessionAdvisors;
 	/** Resolves once the resume-time advisor spend backfill settles. */
 	#advisorCostRestore: Promise<void> = Promise.resolve();
@@ -2081,7 +2054,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Also after rollbacks: a hook may have started a kernel for the abandoned target.
 			this.#eval.releaseStaleKernels();
 			resolve?.();
-			if (this.#taskGoalEnabled && this.#taskGoalFinalReply !== false) this.#taskGoal?.attach();
 			// Deliveries held while the transcript was swapped go to whichever session it settled on.
 			this.yieldQueue.requestIdleFlush();
 		},
@@ -3832,32 +3804,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#agentKind === "main") {
 			this.agent.setOnInputMessagesDispatched(messages => this.#onInputMessagesDispatched(messages));
 		}
-		if (this.#agentKind === "main" || this.#recovery.limit) {
-			this.agent.setRequestToolExclusions(inputs => {
-				// The roster preview receives the loop's actual turn batch before dispatch.
-				// Later previews for live steering do not belong to this request.
-				if (this.#boundedActiveMessages) this.#boundedTurnInputs ??= inputs;
-				if (this.#agentKind !== "main") return undefined;
-				const phase = this.#taskGoal?.state?.phase;
-				if (phase === undefined || phase === "complete") return undefined;
-				if (phase !== "paused") return TASK_GOAL_EXCLUDED_TOOLS;
-				// The roster is captured before the provider's recall checkpoint. Preview
-				// the mask here, but lift the pause only when the input is dispatched.
-				if (
-					this.#taskGoalEnabled &&
-					(this.#taskGoalFinalReply !== false || this.#activeAgentPromptGeneration === this.#promptGeneration) &&
-					inputs.some(
-						message =>
-							this.#isTaskGoalUserInput(message) &&
-							!this.#taskGoalDeliveredInputs.has(message) &&
-							(this.#taskGoalInputEpoch.get(message) ?? this.#taskGoalPauseEpoch) >= this.#taskGoalPauseEpoch,
-					)
-				) {
-					return TASK_GOAL_EXCLUDED_TOOLS;
-				}
-				return undefined;
-			});
-		}
 		// A subagent's streamed text reaches no output sink until the run settles
 		// (the parent sees only the yield), so a failed turn's partial prose is
 		// replay-safe and transient provider errors after it stay retryable —
@@ -4135,8 +4081,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			reconnectToAgent: () => this.#reconnectToAgent(),
 			drainStrandedQueuedMessages: () => {
 				this.#drainStrandedQueuedMessages();
-				// Manual compaction can finish without a new run to resume a deferred acceptance.
-				if (this.#isTaskGoalIdle()) this.#taskGoal?.onIdle();
 				if (this.#goalQueueListeners?.size) this.#scheduleRunCheck();
 			},
 			buildDisplaySessionContext: model => this.buildDisplaySessionContext(model),
@@ -4234,13 +4178,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			offersSpotlightCompaction: () => this.offersSpotlightCompaction(),
 			shake: (mode, options) => this.shake(mode, options),
 			dropImages: () => this.dropImages(),
-			generateHandoffDocument: (customInstructions, options) => {
-				const history = this.#filterTaskGoalSets(options.messages ?? this.agent.state.messages);
-				return this.#handoff.generateDocument(
-					customInstructions,
-					history ? { ...options, messages: history } : options,
-				);
-			},
+			generateHandoffDocument: (customInstructions, options) =>
+				this.#handoff.generateDocument(customInstructions, options),
 			removeAssistantMessageFromActiveContext: message =>
 				this.#recovery.removeAssistantMessageFromActiveContext(message),
 			dropPersistedAssistantTurn: message => this.#recovery.dropPersistedAssistantTurn(message),
@@ -4257,10 +4196,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.#maintenance = new SessionMaintenance(maintenanceHost);
 		this.addDisposer(
-			this.agent.addBeforeModelCallHook((_signal, context) => {
+			this.agent.addBeforeModelCallHook((_signal, context, inputs) => {
 				if (contextLimit) {
 					this.#boundedActiveMessages = context.messages;
-					this.#boundedTurnInputs = undefined;
+					this.#boundedTurnInputs = inputs;
 				}
 				return this.#maintenance.renderArchiveForModel(context.messages);
 			}),
@@ -5306,18 +5245,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#reloadScope.getStore() === this.#reloadGate ? undefined : this.#reloadGate;
 	}
 
-	async #admitSubmission<T>(work: () => Promise<T>, options?: { taskGoalOwn?: boolean }): Promise<T> {
+	async #admitSubmission<T>(work: () => Promise<T>): Promise<T> {
 		while (this.#inputBlocked) await this.#inputBlocked;
 		this.#admittedSubmissionCount++;
-		if (options?.taskGoalOwn) this.#taskGoalOwnAdmissions++;
 		try {
 			if (this.hasPendingDeferredExtensions) await this.loadDeferredExtensions();
 			return await this.#inLogContext(work);
 		} finally {
-			if (options?.taskGoalOwn) this.#taskGoalOwnAdmissions--;
 			if (--this.#admittedSubmissionCount === 0) this.#scheduleRunCheck();
 			this.#projectMoveWake?.();
-			if (this.#admittedSubmissionCount === 0) this.#maybeCompleteTaskGoalPrimaryEnd();
 			if (this.#admittedSubmissionCount === 0 && this.#admittedSubmissionsSettled) {
 				const settled = this.#admittedSubmissionsSettled;
 				this.#admittedSubmissionsSettled = undefined;
@@ -6083,19 +6019,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#onInputMessagesDispatched(messages: readonly AgentMessage[]): void {
-		if (this.#taskGoalEnabled && this.#taskGoal?.state) {
-			for (const message of messages) {
-				if (!this.#isTaskGoalUserInput(message)) continue;
-				// The next request can fold in a steer already acknowledged live.
-				// Drop the preceding reply there too, but never lift the pause twice.
-				if (typeof this.#taskGoalFinalReply === "string") this.#taskGoalFinalReply = null;
-				if (this.#taskGoalDeliveredInputs.has(message)) continue;
-				this.#taskGoalDeliveredInputs.add(message);
-				const epoch = this.#taskGoalInputEpoch.get(message);
-				if (epoch !== undefined && epoch < this.#taskGoalPauseEpoch) continue;
-				this.#noteTaskGoalUserTurn();
-			}
-		}
 		if (this.#reportOnlyPrompt || process.env.OMP_OFFLINE !== undefined) return;
 		let report = false;
 		for (const message of messages) {
@@ -6209,7 +6132,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Commit messages in emission order without waiting for notification listeners. */
 	#queueMessageEndPersistence(message: AgentMessage, promptGeneration: number): Promise<void> {
-		const key = this.#taskGoalSetVersions.has(message) ? undefined : sessionMessagePersistenceKey(message);
+		const key = sessionMessagePersistenceKey(message);
 		// Before the reply, so a move onto it keeps what its request left out. A reply without content records nothing:
 		// its request may never have gone out, and a retry evicts the same images again.
 		const recordEvictions =
@@ -6317,7 +6240,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#persistSessionMessageIfMissing(message: AgentMessage, archiveFrames?: number): void {
-		if (this.#taskGoalSetVersions.has(message)) return;
 		if (
 			message.role !== "user" &&
 			message.role !== "developer" &&
@@ -6547,9 +6469,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// turned each `onTurnEnd` into a seconds-long sync block (the
 		// `ui.loop-blocked` warnings tagged `subagent:*` in the bug report).
 		const branchKeys = this.#branchMessagesByKey();
-		const turnKeys = turnMessages.map(message =>
-			this.#taskGoalSetVersions.has(message) ? undefined : sessionMessagePersistenceKey(message),
-		);
+		const turnKeys = turnMessages.map(message => sessionMessagePersistenceKey(message));
 		const persistedKeys = new Set<string>();
 		for (let index = 0; index < turnMessages.length; index++) {
 			const key = turnKeys[index];
@@ -6651,8 +6571,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// turn: state-based lookups take over again.
 		if (event.type === "agent_start") {
 			this.#activeAgentPromptGeneration = eventPromptGeneration;
-			this.#taskGoalPrimaryEndPending = false;
-			this.#taskGoal?.onPrimaryStart();
 			// A run resumed from an unpaired assistant tail (retry of a failed tool
 			// batch) executes that turn's calls without a new message_end.
 			this.#runToolCallIds = new Set(event.resumedToolCallIds);
@@ -6692,18 +6610,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			this.#lastAssistantMessage = event.message;
 			this.#maintenance.noteAssistantTurn(event.message);
-			const captureReply =
-				this.#taskGoalFinalReply !== undefined &&
-				this.#taskGoalFinalReply !== false &&
-				this.#activeAgentPromptGeneration === eventPromptGeneration;
-			let reply: string | undefined;
 			for (const block of event.message.content) {
 				if (block.type === "toolCall") this.#runToolCallIds.add(block.id);
-				else if (captureReply && block.type === "text") {
-					reply = reply === undefined ? block.text : `${reply}\n${block.text}`;
-				}
 			}
-			if (reply?.trim()) this.#taskGoalFinalReply = reply;
 			this.#cacheWarmer?.onResponse(event.message);
 			const deferred = this.#deferredTitle;
 			if (deferred && !deferred.replied) {
@@ -6719,14 +6628,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// a non-thinking block, synchronously: a title fork snapshots the streaming
 		// reply before its first await.
 		if (event.type === "message_end") {
-			const version = this.#taskGoalSetVersions.get(event.message);
-			if (version === undefined) {
-				this.#noteTitleInput(event.message);
-				this.#noteTitleDrift(event.message);
-			} else if (this.#taskGoalFinalReply === undefined && this.#taskGoal?.state?.version === version) {
-				this.#taskGoalFinalReply = null;
-				this.#taskGoalQueuedSet = undefined;
-			}
+			this.#noteTitleInput(event.message);
+			this.#noteTitleDrift(event.message);
 		} else if (event.type === "message_update" && this.#titleInput) {
 			const kind = event.assistantMessageEvent.type;
 			if (kind === "text_start" || kind === "toolcall_start") {
@@ -7618,7 +7521,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#resolvePostPromptTasks();
 					// A skipped or failed continuation never starts its loop: the run may be over.
 					this.#scheduleRunCheck();
-					this.#maybeCompleteTaskGoalPrimaryEnd();
 				}
 			});
 	}
@@ -7746,24 +7648,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 					if (!this.agent.state.isStreaming) onStart?.();
 					if (request.options.reportOnly) this.#reportOnlyPrompt = true;
-					// Re-running an unanswered prompt has no new message_start for user input.
-					// Only an operator continuation that actually starts lifts the stop.
-					const pauseEpoch = this.#taskGoalPauseEpoch;
-					const unsubscribe =
-						request.options.source === "manual-continue" &&
-						this.#taskGoal?.state?.phase === "paused" &&
-						!this.agent.state.isStreaming
-							? this.agent.subscribe(event => {
-									if (event.type === "agent_start" && pauseEpoch === this.#taskGoalPauseEpoch) {
-										this.#noteTaskGoalUserTurn();
-									}
-								})
-							: undefined;
-					try {
-						await this.agent.continue(signal, request.options);
-					} finally {
-						unsubscribe?.();
-					}
+					await this.agent.continue(signal, request.options);
 					return { status: "completed" };
 				} catch (error) {
 					if (!(error instanceof AgentBusyError)) throw error;
@@ -8209,7 +8094,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#openRun(): void {
 		if (this.#runActive || this.#isDisposed) return;
-		if (typeof this.#taskGoalFinalReply === "string") this.#taskGoalFinalReply = null;
 		this.#runActive = true;
 		this.#runEnded = Promise.withResolvers<void>();
 		this.#emitRunState("running");
@@ -8246,22 +8130,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Re-check the open run, supervisor and any goal queue on the next microtask; triggers coalesce. */
+	/** Re-check the open run and any goal queue on the next microtask; triggers coalesce. */
 	#scheduleRunCheck(): void {
-		if (
-			this.#runCheckScheduled ||
-			(!this.#runActive && !this.#goalQueueListeners?.size && !(this.#taskGoalEnabled && this.#taskGoal?.state))
-		) {
-			return;
-		}
+		if (this.#runCheckScheduled || (!this.#runActive && !this.#goalQueueListeners?.size)) return;
 		this.#runCheckScheduled = true;
 		queueMicrotask(() => {
 			this.#runCheckScheduled = false;
 			this.#checkRun();
-			if (this.#taskGoalEnabled && this.#taskGoal?.state && this.#isTaskGoalIdle()) {
-				this.#maybeCompleteTaskGoalPrimaryEnd();
-				this.#taskGoal.onIdle();
-			}
 			if (!this.#goalQueueListeners) return;
 			for (const listener of this.#goalQueueListeners) {
 				try {
@@ -8324,38 +8199,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// the settle): nothing polls the queue any more, so it starts the next run.
 		this.#drainStrandedQueuedMessages();
 		void this.#notifyExtensionsLoopEnd(end.activeMessages);
-		// A client prompt's admission bracket outlives its run; the acceptance round
-		// opens once every admitted submission has settled and the session is idle.
-		if (this.#taskGoalEnabled) {
-			this.#taskGoalPrimaryEndPending = true;
-			this.#maybeCompleteTaskGoalPrimaryEnd();
-		} else this.#taskGoal?.onPrimaryEnd();
 	}
 
-	/** Open one acceptance round for the ended run once nothing else holds the session. */
-	#maybeCompleteTaskGoalPrimaryEnd(): void {
-		if (!this.#taskGoalPrimaryEndPending) return;
-		if (!this.#taskGoalEnabled) {
-			this.#taskGoalPrimaryEndPending = false;
-			return;
-		}
-		try {
-			if (!this.#isTaskGoalIdle()) return;
-			this.#taskGoalPrimaryEndPending = false;
-			this.#taskGoal?.onPrimaryEnd();
-		} catch (error) {
-			// Callers include `#admitSubmission`'s finally (before the settled wake)
-			// and microtask/post-prompt paths: a synchronous supervisor failure must
-			// never mask the prompt result, skip the wake, or escape uncaught.
-			logger.warn("Task-goal primary-end completion failed", { error: String(error) });
-		}
-	}
-
-	// =========================================================================
-	// Terminal task goal supervision (`/task-goal`)
-	// =========================================================================
-
-	/** Committed history, session or supervision changes invalidate the terminal's pending goal batch. */
+	/** Committed history or session changes invalidate the terminal’s pending goal batch. */
 	get goalQueueEpoch(): number {
 		return this.#goalQueueEpoch;
 	}
@@ -8374,7 +8220,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#isIdleForInput(admissions: number, inFlight: number): boolean {
 		return (
-			this.#isPrimaryIdle(admissions, inFlight) &&
+			!this.#isDisposed &&
+			!this.agent.state.isStreaming &&
+			this.#promptInFlightCount <= inFlight &&
+			!this.isSessionTransitioning &&
+			!this.#abortInProgress &&
+			!this.#runActive &&
+			this.#postPromptTasks.size === 0 &&
+			this.#abortUnwinds.size === 0 &&
+			this.#admittedSubmissionCount === admissions &&
+			this.#preparingSteers.size === 0 &&
+			this.#queueDrainPauseDepth === 0 &&
+			!this.#queuedMessageDrainScheduled &&
+			this.#pendingAgentContinueCount === 0 &&
+			!this.isCompacting &&
+			!this.agent.hasQueuedMessages() &&
+			!this.#irc.hasWakeable() &&
 			this.#settleCallbackFlushes === 0 &&
 			this.#goalToolRefresh === undefined &&
 			!this.isBackgroundCompacting &&
@@ -8386,290 +8247,38 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Dispatch a queued objective as its own turn, never as an idle-drained message or a steer. */
 	async startQueuedGoal(
-		input: { objective: string; goal?: GoalModeState },
+		input: { objective: string; goal: GoalModeState },
 		isStillCurrent: () => boolean,
 		onDelivered: (owner: string) => void,
 	): Promise<void> {
 		const { objective, goal } = input;
-		const priorTaskVersion = goal ? undefined : this.#taskGoal?.state?.version;
 		if (this.#goalToolRefresh) await this.#goalToolRefresh;
-		if (this.#isDisposed || !isStillCurrent() || (!goal && this.#taskGoal?.state?.version !== priorTaskVersion)) {
+		if (this.#isDisposed || !isStillCurrent()) {
 			throw new PromptDroppedError();
 		}
 		if (!this.isIdleForInput()) throw new AgentBusyError();
 
 		let delivered = false;
-		const onInputStarted = (owner: string): void => {
-			delivered = true;
-			// Record the admitted owner before activation notifies session observers.
-			onDelivered(owner);
-		};
-		const current = () => !delivered && isStillCurrent();
-		if (goal) {
-			await this.prompt(objective, {
-				expandPromptTemplates: false,
-				throwOnDrop: true,
-				idleOnly: true,
-				isStillCurrent: () => current() && this.#goalRuntime.canCreateGoal(),
-				queuedGoal: goal,
-				onInputStarted: () => {
-					onInputStarted(goal.goal.id);
-					void this.#goalRuntime.activatePreparedGoal(goal).catch(error => {
-						logger.warn("Failed to publish admitted goal", { error: String(error) });
-					});
-				},
-			});
-		} else {
-			if (!this.allowsTaskGoal) throw new Error("Task goals require a Team or Vibe session.");
-			const supervisor = this.#ensureTaskGoal();
-			const staged = supervisor.prepareGoal(objective);
-			await this.sendUserMessage(objective, {
-				attribution: "user",
-				taskGoalSet: staged.version,
-				idleOnly: true,
-				isStillCurrent: () =>
-					current() &&
-					this.#taskGoalEnabled &&
-					this.allowsTaskGoal &&
-					supervisor.state?.version === priorTaskVersion,
-				onInputStarted: () => {
-					this.#taskGoalPrimaryEndPending = false;
-					this.#taskGoalFinalReply = undefined;
-					onInputStarted(staged.version);
-					supervisor.activateGoal(staged);
-				},
-			});
-		}
+		await this.prompt(objective, {
+			expandPromptTemplates: false,
+			throwOnDrop: true,
+			idleOnly: true,
+			isStillCurrent: () => !delivered && isStillCurrent() && this.#goalRuntime.canCreateGoal(),
+			queuedGoal: goal,
+			onInputStarted: () => {
+				delivered = true;
+				onDelivered(goal.goal.id);
+				void this.#goalRuntime.activatePreparedGoal(goal).catch(error => {
+					logger.warn("Failed to publish admitted goal", { error: String(error) });
+				});
+			},
+		});
 		if (!delivered) throw new PromptDroppedError();
 	}
 
-	get allowsTaskGoal(): boolean {
-		const mode = this.#vibeModeState;
-		return mode?.enabled === true && (mode.workModeId === undefined || mode.workModeId === "team");
-	}
-
-	/** The current in-memory goal while terminal supervision is enabled. */
-	get taskGoalState(): TaskGoalState | undefined {
-		return this.#taskGoalEnabled ? this.#taskGoal?.state : undefined;
-	}
-
-	/**
-	 * Interactive attach: resume displaying and supervising the current in-memory goal.
-	 * A supplied callback replaces the terminal repaint hook, even while already enabled;
-	 * calling without one keeps the existing attachment. Repeated attaches are no-ops.
-	 */
-	enableTaskGoal(onChange?: () => void): void {
-		if (onChange) this.#taskGoalOnChange = onChange;
-		if (this.#isDisposed || this.#taskGoalEnabled) return;
-		this.#taskGoalEnabled = true;
-		if (this.#taskGoalFinalReply !== false && !this.isSessionTransitioning) {
-			this.#taskGoal?.attach();
-			// Catch up a deferred acceptance (detach-cancelled or busy-discarded)
-			// exactly once when this view returns already idle.
-			if (this.#isTaskGoalIdle()) this.#taskGoal?.onIdle();
-		}
-	}
-
-	/** Stop terminal supervision and drop the terminal repaint hook. */
-	suspendTaskGoal(): void {
-		const pendingEnd = this.#taskGoalPrimaryEndPending;
-		this.#taskGoalEnabled = false;
-		this.#taskGoalOnChange = undefined;
-		this.#taskGoalPrimaryEndPending = false;
-		this.#taskGoal?.detach();
-		// A run that already ended but could not open its acceptance round yet
-		// owes one deferred check on reattach, not a replayed verdict.
-		if (pendingEnd) this.#taskGoal?.onPrimaryEnd();
-	}
-
-	/** `/task-goal set`: deliver the exact text as an in-memory user message. */
-	async setTaskGoal(objective: string, queue?: "steer" | "followUp"): Promise<void> {
-		if (this.#isDisposed) throw new Error("Session is disposed");
-		if (!objective.trim()) throw new Error("Task goal must not be blank.");
-		const supervisor = this.#ensureTaskGoal();
-		this.#taskGoalEnabled = true;
-		// A primary-end pending from the previous version must not open an
-		// acceptance round for the new goal before its own run has ended.
-		this.#taskGoalPrimaryEndPending = false;
-		this.#withdrawQueuedTaskGoalSet();
-		this.#taskGoalFinalReply = undefined;
-		const version = supervisor.set(objective);
-		const isStillCurrent = () =>
-			supervisor.state?.version === version &&
-			supervisor.state.phase !== "paused" &&
-			this.#taskGoalFinalReply !== false;
-		try {
-			await this.sendUserMessage(objective, {
-				...(queue ? { deliverAs: queue } : {}),
-				attribution: "user",
-				taskGoalSet: version,
-				isStillCurrent,
-			});
-		} catch (error) {
-			// Replaced, cleared or stopped settings no longer own a delivery.
-			if (
-				error instanceof PromptDroppedError &&
-				(supervisor.state?.version !== version || supervisor.state.phase === "paused")
-			) {
-				return;
-			}
-			// Delivery failed while this set is still current: roll its supervisor
-			// entry back so the undelivered goal cannot strand the session in the
-			// executing phase (no set message will ever land to lift the latch).
-			if (this.#taskGoal?.state?.version === version) {
-				this.#withdrawQueuedTaskGoalSet();
-				supervisor.clear();
-				this.#taskGoalFinalReply = null;
-			}
-			throw error;
-		}
-	}
-
-	/** `/task-goal clear`: withdraw the undelivered set message, then cancel supervision. */
-	clearTaskGoal(): void {
+	#invalidateGoalQueue(): void {
 		this.#goalQueueEpoch++;
-		this.#taskGoalPrimaryEndPending = false;
-		this.#taskGoalFinalReply = undefined;
-		this.#withdrawQueuedTaskGoalSet();
-		this.#taskGoal?.clear();
 		this.#scheduleRunCheck();
-	}
-
-	/** Stop automatic work and keep the goal; false when there is no nonterminal goal. */
-	pauseTaskGoal(): boolean {
-		this.#taskGoalPrimaryEndPending = false;
-		const paused = this.#taskGoal?.pause() ?? false;
-		if (paused) {
-			this.#taskGoalPauseEpoch++;
-			if (this.#taskGoalQueuedSet) this.#withdrawQueuedTaskGoalSet();
-			if (this.#taskGoalFinalReply === undefined) this.#taskGoalFinalReply = null;
-		}
-		return paused;
-	}
-
-	#ensureTaskGoal(): TaskGoalSupervisor {
-		return (this.#taskGoal ??= new TaskGoalSupervisor({
-			isIdle: () => this.#isTaskGoalIdle(),
-			check: async (state, signal) => {
-				const verdict = await reviewTaskGoal(
-					{
-						settings: this.settings,
-						modelRegistry: this.#modelRegistry,
-						sessionId: () => this.sessionId,
-						telemetry: () => this.agent.telemetry,
-						costGate: () => this.#costGate,
-						getSessionProvider: () => this.model?.provider,
-						prepareStreamOptions: (options, provider) => this.prepareSimpleStreamOptions(options, provider),
-					},
-					state.objective,
-					typeof this.#taskGoalFinalReply === "string" ? this.#taskGoalFinalReply : undefined,
-					signal,
-				);
-				// A local slash command can finish without opening a run. Wait for
-				// that outcome; a real primary start already invalidates this verdict.
-				if (!signal.aborted) await this.waitForAdmittedSubmissions();
-				return verdict;
-			},
-			send: (text, isStillCurrent) => this.#sendTaskGoalMessage(text, isStillCurrent),
-			onChange: () => {
-				this.#taskGoalOnChange?.();
-				this.#syncGoalAskSuppression();
-			},
-		}));
-	}
-
-	/** A full session run has ended and nothing queued, admitted or post-prompt can still resume it. */
-	#isTaskGoalIdle(): boolean {
-		// During the supervisor's own controlled send, exempt its reservation
-		// and read the real loop state for everything else.
-		return (
-			this.#taskGoalEnabled &&
-			this.#taskGoalFinalReply !== undefined &&
-			this.#taskGoalFinalReply !== false &&
-			!this.#isMaintenanceBusy() &&
-			this.#isPrimaryIdle(this.#taskGoalOwnAdmissions, this.#taskGoalOwnAdmissions)
-		);
-	}
-
-	#isPrimaryIdle(ownAdmissions: number, ownInFlight: number): boolean {
-		return (
-			!this.#isDisposed &&
-			!this.agent.state.isStreaming &&
-			this.#promptInFlightCount <= ownInFlight &&
-			!this.isSessionTransitioning &&
-			!this.#abortInProgress &&
-			!this.#runActive &&
-			this.#postPromptTasks.size === 0 &&
-			this.#abortUnwinds.size === 0 &&
-			this.#admittedSubmissionCount === ownAdmissions &&
-			this.#preparingSteers.size === 0 &&
-			this.#queueDrainPauseDepth === 0 &&
-			!this.#queuedMessageDrainScheduled &&
-			this.#pendingAgentContinueCount === 0 &&
-			!this.isCompacting &&
-			!this.agent.hasQueuedMessages() &&
-			!this.#irc.hasWakeable()
-		);
-	}
-
-	/** Keep the goal on a failed move, but never judge the old transcript against the moved journal. */
-	#invalidateTaskGoalEvidence(): void {
-		if (!this.#taskGoal?.state) return;
-		this.#taskGoalFinalReply = false;
-		this.#withdrawQueuedTaskGoalSet();
-	}
-
-	#sendTaskGoalMessage(text: string, isStillCurrent: () => boolean): Promise<void> {
-		return this.sendUserMessage(text, {
-			attribution: "agent",
-			idleOnly: true,
-			isStillCurrent,
-			taskGoalDelivery: true,
-		});
-	}
-
-	/** Track this user message's submission epoch (or exclude one that never lifts a pause). */
-	#markTaskGoalInput(message: AgentMessage, setVersion?: string, pauseEpoch = this.#taskGoalPauseEpoch): void {
-		if (!this.#isTaskGoalUserInput(message)) return;
-		if (setVersion !== undefined) this.#taskGoalSetVersions.set(message, setVersion);
-		else this.#taskGoalInputEpoch.set(message, pauseEpoch);
-	}
-
-	#isTaskGoalUserInput(message: AgentMessage): boolean {
-		const userAuthored =
-			message.role === "developer"
-				? message.userInitiated === true // The manual shortcut uses a hidden directive.
-				: isUserAuthoredMessage(message) &&
-					!(message.role === "user" && (message.synthetic || message.attribution === "agent"));
-		return (
-			userAuthored &&
-			!this.#scheduledPromptMessages.has(message) &&
-			!this.#taskGoalSetVersions.has(message) &&
-			!this.#taskGoalNonResumeMessages.has(message)
-		);
-	}
-
-	/** A user-directed turn, unlike a background wake, lifts a manual pause. */
-	#noteTaskGoalUserTurn(): void {
-		if (typeof this.#taskGoalFinalReply === "string") this.#taskGoalFinalReply = null;
-		// A failed history move detached the supervisor and invalidated the old
-		// reply. Only delivered user input in the current context admits new evidence.
-		const recovering = this.#taskGoalFinalReply === false;
-		if (recovering) {
-			if (this.#activeAgentPromptGeneration !== this.#promptGeneration) return;
-			this.#taskGoalFinalReply = null;
-		}
-		const supervisor = this.#taskGoal;
-		if (!this.#taskGoalEnabled || !supervisor?.state) return;
-		supervisor.onUserMessage();
-		if (recovering) supervisor.attach();
-	}
-
-	/** Withdraw a set message that has not reached the model; delivered history stays. */
-	#withdrawQueuedTaskGoalSet(): void {
-		const tracked = this.#taskGoalQueuedSet;
-		this.#taskGoalQueuedSet = undefined;
-		if (tracked) this.#dropPendingInputGroup(tracked);
 	}
 
 	/** Withdraw this exact input group if the agent has not delivered it yet; true when anything was still undelivered. */
@@ -8720,25 +8329,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#reconcileQueuedMessageDrain();
 		return removed;
-	}
-
-	/** Take a still-queued set message back out of the transcript's future; delivered history stays. */
-	#withdrawTaskGoalSetMessage(message: AgentMessage, preserveGoal = false): void {
-		const version = this.#taskGoalSetVersions.get(message);
-		if (version === undefined || this.#taskGoal?.state?.version !== version) return;
-		// A delivered set message already lifted the latch (its `message_end` cleared
-		// the tracked group); only an undelivered one can be withdrawn. The version
-		// stays mapped so a late record is still never read as genuine user input.
-		if (!this.#taskGoalQueuedSet?.includes(message)) return;
-		this.#taskGoalQueuedSet = undefined;
-		this.#taskGoalFinalReply = null;
-		if (!preserveGoal) this.#taskGoal?.clear();
-	}
-
-	#filterTaskGoalSets(messages: readonly AgentMessage[]): AgentMessage[] | undefined {
-		return messages.some(message => this.#taskGoalSetVersions.has(message))
-			? messages.filter(message => !this.#taskGoalSetVersions.has(message))
-			: undefined;
 	}
 
 	/** Whether the latest model turn ended on its own with an answer: no error, abort, or stop mid-tool-use. */
@@ -9735,16 +9325,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#sessionTransitionGeneration;
 	}
 
-	#beginSessionTransition(options?: { preserveTaskGoal?: boolean }): Disposable {
+	#beginSessionTransition(): Disposable {
 		this.#sessionTransitionGeneration++;
 		// Before anything awaits: a reload keeps the session id, so only the transition itself can supersede
 		// a pending idle check or an in-flight recap that belong to the transcript being replaced.
 		this.#idleMaintenance?.invalidate();
 		if (this.#sessionTransitionDepth++ === 0) {
-			if (!options?.preserveTaskGoal) {
-				this.#taskGoalPrimaryEndPending = false;
-				this.#taskGoal?.detach();
-			}
 			const settled = Promise.withResolvers<void>();
 			this.#sessionTransitionSettled = settled.promise;
 			this.#resolveSessionTransition = settled.resolve;
@@ -9827,7 +9413,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		turn.released = true;
 		if (fromOutside) this.#queuedSessionTransitions--;
 		done.resolve();
-		if (this.#goalQueueListeners?.size || this.#taskGoal?.state) this.#scheduleRunCheck();
+		if (this.#goalQueueListeners?.size) this.#scheduleRunCheck();
 	}
 
 	/** Register cleanup that runs when this AgentSession adopts a different session ID. */
@@ -10103,8 +9689,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	beginDispose(): void {
 		this.#independentMoveWriter.assertWritable();
 		this.#isDisposed = true;
-		this.#taskGoalOnChange = undefined;
-		this.clearTaskGoal();
+		this.#invalidateGoalQueue();
 		this.#wakeInFlightDrainWaiters();
 		this.#wakeQueueDrainWaiters();
 		for (const dispose of this.#disposers.splice(0)) dispose();
@@ -10528,8 +10113,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	#closeAllProviderSessions(reason: string, preserveRequestTrace = false): void {
-		if (!preserveRequestTrace) this.requests.reset();
+	#closeAllProviderSessions(reason: string): void {
 		this.#closeRetiredProviderSessions();
 		for (const [providerKey, state] of this.#providerSessionState) {
 			try {
@@ -10550,7 +10134,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.isStreaming) return undefined;
 		const previousSessionId = this.sessionId;
 		const closedProviderSessions = this.#providerSessionState.size;
-		this.#closeAllProviderSessions("fresh session", true);
+		this.#closeAllProviderSessions("fresh session");
 		this.#maintenance.cancelSpeculation();
 		this.#freshProviderSessionId = Bun.randomUUIDv7();
 		this.#syncAgentSessionId();
@@ -10614,7 +10198,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#releaseQueuedTtsrReservations();
 		this.agent.reset();
 		this.#committedTranscriptGeneration++;
-		this.#invalidateTaskGoalEvidence();
 		this.#prunedTerminalFailure = undefined;
 		// The cleared context is a new transcript: an aside or held message captured for the old one drops
 		// its record instead of landing here (mirrors newSession()).
@@ -10668,7 +10251,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// on-disk record and the plain `transcript:true` export path keep the full
 		// pre-reset history.
 		this.sessionManager.appendResetBoundary();
-		this.clearTaskGoal();
+		this.#invalidateGoalQueue();
 
 		resetCapabilities();
 		this.#transcriptEpoch++;
@@ -12073,11 +11656,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#isGoalAskSuppressed(): boolean {
 		const goal = this.#goalModeState?.goal;
-		const taskPhase = this.#taskGoal?.state?.phase;
-		return (
-			(goal?.origin === "goal-autopilot" && goal.status === "active") ||
-			(taskPhase !== undefined && taskPhase !== "paused" && taskPhase !== "complete")
-		);
+		return goal?.origin === "goal-autopilot" && goal.status === "active";
 	}
 
 	/** Reconcile the roster only when the goal's ask suppression actually flips. */
@@ -12108,14 +11687,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async setVibeModeState(state: VibeModeState | undefined): Promise<void> {
 		if ((state?.enabled === true) !== (this.#vibeModeState?.enabled === true)) this.#forceHeadEvent();
-		const hadTaskGoalMode = this.allowsTaskGoal;
 		this.#vibeModeState = state;
 		if (!state?.enabled) this.#dropModeContext(VIBE_MODE_CONTEXT_MESSAGE_TYPE, "vibe-mode-exit");
-		if (hadTaskGoalMode && !this.allowsTaskGoal) {
-			const hadTaskGoal = this.#taskGoal?.state !== undefined;
-			this.clearTaskGoal();
-			if (hadTaskGoal) await this.#tools.drainToolRegistryMutations();
-		}
 	}
 
 	/** Current `/precise` mode state for this session, when enabled. */
@@ -12686,21 +12259,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<boolean> {
 		if (this.#collabReplica) throw new CollabReplicaTurnError();
-		return this.#admitSubmission(
-			async () => {
-				const cancelledYieldAsk = this.#recovery.cancelPendingYieldAsk();
-				if (cancelledYieldAsk && !options?.streamingBehavior) {
-					await this.#drainAgentEndMaintenance();
-					while (this.#promptInFlightCount > 0 && !this.agent.state.isStreaming && !this.#isDisposed) {
-						const { promise, resolve } = Promise.withResolvers<void>();
-						this.#inFlightDrainWaiters.add(resolve);
-						await promise;
-					}
+		return this.#admitSubmission(async () => {
+			const cancelledYieldAsk = this.#recovery.cancelPendingYieldAsk();
+			if (cancelledYieldAsk && !options?.streamingBehavior) {
+				await this.#drainAgentEndMaintenance();
+				while (this.#promptInFlightCount > 0 && !this.agent.state.isStreaming && !this.#isDisposed) {
+					const { promise, resolve } = Promise.withResolvers<void>();
+					this.#inFlightDrainWaiters.add(resolve);
+					await promise;
 				}
-				return this.#prompt(text, options);
-			},
-			{ taskGoalOwn: options?.taskGoalDelivery === true },
-		);
+			}
+			return this.#prompt(text, options);
+		});
 	}
 
 	/**
@@ -12741,9 +12311,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.hasInterruptibleInput || this.agent.peekDeliveringMessages().some(isDisplayableQueuedMessage);
 			await this.abort({
 				reason: USER_INTERRUPT_LABEL,
-				// The `.`/`c` continue reuses the interrupt label for the aborted turn,
-				// but it is the operator resuming work, not stopping the goal.
-				pauseTaskGoal: false,
 				deliverQueuedMessages: queued,
 				detachTools: queued,
 			});
@@ -12835,7 +12402,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, scheduled);
 			try {
 				// An idle-only send must not claim the interrupted turn's reserved maintenance resume.
-				if (options?.idleOnly || options?.taskGoalDelivery === true) throw new AgentBusyError();
+				if (options?.idleOnly) throw new AgentBusyError();
 				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, scheduled);
 			} finally {
 				release(outcome.sessionClaimed);
@@ -13087,12 +12654,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 		);
 		const preflightGeneration = this.#promptGeneration;
-		// Goal settings deliver literal objective text, not model mentions or other input shortcuts.
-		const taskGoalSetting = options?.taskGoalSet !== undefined;
 		const input = await this.#prepareUserInput(
 			expanded.text,
 			expanded.richText,
-			!taskGoalSetting && !options?.synthetic && options?.attribution !== "agent",
+			!options?.synthetic && options?.attribution !== "agent",
 			{ images: options?.images, audios: options?.audios },
 		);
 		if (this.#promptGeneration !== preflightGeneration) {
@@ -13115,12 +12680,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// with the message via prependMessages — not as a separate steer — so the
 		// model sees both in the same turn (#14093). A queued prompt announces only
 		// the aliases it references and nothing queued ahead of it announces.
-		const sessionAgentNotice =
-			taskGoalSetting || options?.synthetic
-				? undefined
-				: this.isStreaming
-					? this.#takeQueuedSessionAgentNotice(expandedText, streamingBehavior)
-					: this.#tools.takeSessionAgentNotice();
+		const sessionAgentNotice = options?.synthetic
+			? undefined
+			: this.isStreaming
+				? this.#takeQueuedSessionAgentNotice(expandedText, streamingBehavior)
+				: this.#tools.takeSessionAgentNotice();
 		const prependNotices = sessionAgentNotice ? [...keywordNotices, sessionAgentNotice] : keywordNotices;
 
 		// Agent-initiated synthetic prompts (auto-continue, plan, reminders) are not user turns.
@@ -13153,7 +12717,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				promptGeneration: queueGeneration,
 				isStillCurrent: options?.isStillCurrent,
 				scheduled,
-				taskGoalSet: options?.taskGoalSet,
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued && !scheduled) this.#reportDroppedPrompt(typedText, options, followUps);
@@ -13241,7 +12804,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptQueued: options?.onPromptQueued,
 				isStillCurrent: options?.isStillCurrent,
 				scheduled,
-				taskGoalSet: options?.taskGoalSet,
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued && !scheduled) this.#reportDroppedPrompt(typedText, options, followUps);
@@ -13274,7 +12836,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		if (scheduled) this.#scheduledPromptMessages.set(message, scheduled);
 		if (options?.inputSource) (this.#inputSources ??= new WeakMap()).set(message, options.inputSource);
-		this.#markTaskGoalInput(message, options?.taskGoalSet);
 		if (this.activeVoiceCall) markDuringLiveCall(message);
 
 		const preludeMessages: AgentMessage[] = [];
@@ -13373,14 +12934,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options?: CustomPromptOptions,
 	): Promise<boolean> {
-		const pauseEpoch = this.#taskGoalPauseEpoch;
-		return this.#admitSubmission(() => this.#promptCustomMessage(message, options, pauseEpoch));
+		return this.#admitSubmission(() => this.#promptCustomMessage(message, options));
 	}
 
 	async #promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options: CustomPromptOptions | undefined,
-		pauseEpoch: number,
 	): Promise<boolean> {
 		const followUps = this.#createPromptFollowUps(options?.followUps);
 		try {
@@ -13390,9 +12949,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// prompts and the CLI initial message must not start during a blocking compaction.
 			const release = await this.#maintenance.waitForMaintenanceCleanup();
 			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
-			if (!release) return await this.#dispatchCustomPrompt(message, options, outcome, followUps, pauseEpoch);
+			if (!release) return await this.#dispatchCustomPrompt(message, options, outcome, followUps);
 			try {
-				return await this.#dispatchCustomPrompt(message, options, outcome, followUps, pauseEpoch);
+				return await this.#dispatchCustomPrompt(message, options, outcome, followUps);
 			} finally {
 				release(outcome.sessionClaimed);
 			}
@@ -13433,7 +12992,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options: CustomPromptOptions | undefined,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
-		pauseEpoch: number,
 	): Promise<boolean> {
 		if (options?.isStillCurrent?.() === false) {
 			followUps?.handBack();
@@ -13479,7 +13037,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				throw new AgentBusyError();
 			}
 
-			const queued = await this.#queueCustomMessage(message, streamingBehavior, pauseEpoch, {
+			const queued = await this.#queueCustomMessage(message, streamingBehavior, {
 				queueChipText: options?.queueChipText,
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
@@ -13534,7 +13092,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				outcome.sessionClaimed = this.agent.state.isStreaming;
 				throw new AgentBusyError();
 			}
-			const queued = await this.#queueCustomMessage(message, streamingBehavior, pauseEpoch, {
+			const queued = await this.#queueCustomMessage(message, streamingBehavior, {
 				queueChipText: options?.queueChipText,
 				preprocessed: { content: preparedMessage.content },
 				prependMessages: queuedNotices,
@@ -13549,7 +13107,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			outcome.sessionClaimed = queued;
 			return queued || options?.isStillCurrent === undefined;
 		}
-		this.#markTaskGoalInput(preparedMessage, undefined, pauseEpoch);
 		const dispatchResult = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
 			followUpBatch: followUps,
@@ -13874,7 +13431,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			| "idleOnly"
 			| "queuedGoal"
 			| "isStillCurrent"
-			| "taskGoalDelivery"
 		> & {
 			prependMessages?: AgentMessage[];
 			/** See {@link CustomPromptOptions}. */
@@ -14773,7 +14329,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.#queueDrainPauseDepth === 0) {
 				this.#scheduleIdleQueueDrain();
 				this.#resumeStrandedIrcAsides();
-				if (this.#goalQueueListeners?.size || this.#taskGoal?.state) this.#scheduleRunCheck();
+				if (this.#goalQueueListeners?.size) this.#scheduleRunCheck();
 			}
 		}
 	}
@@ -14833,7 +14389,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			promptGeneration?: number;
 			isStillCurrent?: () => boolean;
 			scheduled?: ScheduledPrompt;
-			taskGoalSet?: string;
 		},
 	): Promise<boolean> {
 		while (this.#inputBlocked) await this.#inputBlocked;
@@ -14850,7 +14405,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// was in flight and drop a record that would otherwise land in a
 		// different session's queue.
 		const sessionGeneration = this.#sessionGeneration;
-		const interpretUserShortcuts = attribution === "user" && options?.taskGoalSet === undefined;
+		const interpretUserShortcuts = attribution === "user";
 		const input =
 			options?.preparedInput ??
 			(await this.#prepareUserInput(text, options?.richText, interpretUserShortcuts, {
@@ -14921,7 +14476,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				timestamp: timestamp ?? Date.now(),
 			};
 			if (this.activeVoiceCall) markDuringLiveCall(userMessage);
-			this.#taskGoalNonResumeMessages.add(userMessage);
 			if (options?.inputSource) (this.#inputSources ??= new WeakMap()).set(userMessage, options.inputSource);
 			this.#queuedMessageRawText.set(userMessage, rawText);
 			records.push(userMessage);
@@ -14945,7 +14499,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rawText,
 			richText,
 			options?.scheduled,
-			options?.taskGoalSet,
 			options?.inputSource,
 		);
 		if (queued.length === 0) return false;
@@ -14973,7 +14526,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		rawText: string,
 		richText?: readonly RichTextPart[],
 		scheduled?: ScheduledPrompt,
-		taskGoalSet?: string,
 		inputSource?: PromptInputSource,
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
@@ -14981,11 +14533,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			role: "user",
 			content,
 			...(richText && { richText }),
-			...(mode === "steer" && taskGoalSet === undefined && { steering: true }),
+			...(mode === "steer" && { steering: true }),
 			attribution,
 			timestamp,
 		};
-		this.#markTaskGoalInput(userMessage, taskGoalSet);
 		if (this.activeVoiceCall) markDuringLiveCall(userMessage);
 		this.#queuedMessageRawText.set(userMessage, rawText);
 		const group = [...companions, userMessage];
@@ -14995,21 +14546,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// Queue publication notifies listeners synchronously; an interrupt can
 		// take the user message back before prompt()'s onPromptQueued callback.
-		if (taskGoalSet !== undefined) this.#taskGoalQueuedSet = group;
 		if (scheduled) {
 			this.#scheduledPromptMessages.set(userMessage, scheduled);
 			const attempt = this.#scheduledPromptAttempts.get(scheduled);
 			if (attempt) attempt.queued = group;
 		}
 		for (const message of group) {
-			if (taskGoalSet !== undefined && this.#taskGoalQueuedSet !== group) return [];
 			if (mode === "steer") this.agent.steer(message);
 			else {
 				if (scheduled && !this.#scheduledPrompts.isPending(scheduled)) break;
 				this.agent.followUp(message);
 			}
 		}
-		if (taskGoalSet !== undefined && this.#taskGoalQueuedSet !== group) return [];
 		if (mode === "followUp") return group;
 		// Wake any listener parked on steering arrival (the ACP permission
 		// gate): the message is on the queue now, so its wait ends even
@@ -15196,18 +14744,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#scheduleQueuedMessageDrain();
 	}
 
-	#scheduleQueuedMessageDrain(rewindTaskGoal?: readonly AgentMessage[]): void {
-		const canDrain = () =>
-			this.#canAutoContinueForFollowUp(
-				rewindTaskGoal !== undefined &&
-					rewindTaskGoal === this.#taskGoalQueuedSet &&
-					this.#taskGoal?.state?.phase !== "paused",
-			);
+	#scheduleQueuedMessageDrain(): void {
 		if (
 			this.#queuedMessageDrainScheduled ||
 			this.#queueDrainPauseDepth > 0 ||
 			this.#queuedMessageDrainBlocked ||
-			!canDrain() ||
+			!this.#canAutoContinueForFollowUp() ||
 			!this.agent.hasQueuedMessages()
 		) {
 			return;
@@ -15218,7 +14760,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queuedOnly: true,
 			shouldContinue: () => {
 				this.#queuedMessageDrainScheduled = false;
-				return this.#queueDrainPauseDepth === 0 && canDrain() && this.agent.hasQueuedMessages();
+				return (
+					this.#queueDrainPauseDepth === 0 && this.#canAutoContinueForFollowUp() && this.agent.hasQueuedMessages()
+				);
 			},
 			onSkip: () => {
 				this.#queuedMessageDrainScheduled = false;
@@ -15233,7 +14777,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Gate for idle-path queued-message auto-continue (see `#scheduleQueuedMessageDrain`).
 	 */
-	#canAutoContinueForFollowUp(restoringRewindGoal = false): boolean {
+	#canAutoContinueForFollowUp(): boolean {
 		if (this.isRetrying) return false;
 		// An ACP client that defers agent-initiated turns owns turn
 		// lifecycle, and a queued steer/follow-up may only resume while a
@@ -15250,9 +14794,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.isStreaming) return false;
 		// A deliberate user interrupt holds follow-ups until explicit input resumes the
 		// session. A queued steer may still wake it; the drain starts with queued input
-		// regardless of the existing context tail. An undelivered task-goal setting
-		// restored after a cancelled rewind is also a deliberate user request.
-		return restoringRewindGoal || this.agent.peekSteeringQueue().length > 0 || !this.#advisors.autoResumeSuppressed;
+		// regardless of the existing context tail.
+		return this.agent.peekSteeringQueue().length > 0 || !this.#advisors.autoResumeSuppressed;
 	}
 
 	queueDeferredMessage(message: CustomMessage): void {
@@ -15506,7 +15049,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #queueCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		deliverAs: "steer" | "followUp" | "aside",
-		pauseEpoch: number,
 		options?: {
 			queueChipText?: string;
 			/** Content already normalized by the caller; skips re-normalizing. */
@@ -15551,7 +15093,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: await this.#normalizeAgentMessageImages(appMessage);
 		if (deliverAs === "aside" && (await this.#sessionGenerationChanged(sessionGeneration))) return false;
 		if (options?.isStillCurrent?.() === false) return false;
-		this.#markTaskGoalInput(normalizedAppMessage, undefined, pauseEpoch);
 		if (deliverAs === "aside") {
 			// Non-interrupting: rides the same step-boundary aside poll as
 			// sendCustomMessage's streaming aside branch — not an agent-core queue
@@ -15883,7 +15424,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					rawText: text,
 					isStillCurrent: options?.isStillCurrent,
 					onPromptQueued: options?.onPromptQueued,
-					taskGoalSet: options?.taskGoalSet,
 				}))
 			) {
 				throw new PromptDroppedError();
@@ -15912,10 +15452,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			isStillCurrent: options?.isStillCurrent,
 			onPromptQueued: options?.onPromptQueued,
 			onInputStarted: options?.onInputStarted,
-			// The supervisor uses its own guarded idleness check, not the full input gate.
-			idleOnly: options?.idleOnly && !options.taskGoalDelivery,
-			taskGoalSet: options?.taskGoalSet,
-			taskGoalDelivery: options?.taskGoalDelivery,
+			idleOnly: options?.idleOnly,
 		});
 		if (options?.idleOnly && accepted !== true) throw new PromptDroppedError();
 	}
@@ -15926,8 +15463,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
-	#throwIfControlledIdleMaintenanceBusy(options?: Pick<PromptOptions, "idleOnly" | "taskGoalDelivery">): void {
-		if ((options?.idleOnly || options?.taskGoalDelivery === true) && this.#isMaintenanceBusy()) {
+	#throwIfControlledIdleMaintenanceBusy(options?: Pick<PromptOptions, "idleOnly">): void {
+		if (options?.idleOnly && this.#isMaintenanceBusy()) {
 			throw new AgentBusyError();
 		}
 	}
@@ -16007,7 +15544,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: m => !isUserAuthoredQueuedMessage(m) && !isHiddenUserCompanion(m);
 		for (const message of [...steeringAll, ...followUpAll]) {
 			if (!keep(message)) {
-				this.#withdrawTaskGoalSetMessage(message, options?.forInterrupt);
 				if (message.role === "custom" && message.customType === "ttsr-injection") {
 					this.#ttsr.releaseDeferredReservationFromDetails(message.details);
 				}
@@ -16144,14 +15680,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	dropQueuedMessages(messages: Iterable<AgentMessage>): void {
 		const dropped = new Set(messages);
 		if (dropped.size === 0) return;
-		const steering = this.agent.peekSteeringQueue();
-		const followUp = this.agent.peekFollowUpQueue();
-		const undelivered = this.agent.peekUndeliveredQueuedMessages();
-		for (const message of dropped) {
-			if (steering.includes(message) || followUp.includes(message) || undelivered.includes(message)) {
-				this.#withdrawTaskGoalSetMessage(message);
-			}
-		}
 		this.agent.dropPendingQueuedMessages(dropped);
 		this.#reconcileQueuedMessageDrain();
 	}
@@ -16166,7 +15694,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (index < 0) return undefined;
 
 		const removed = selected[index];
-		this.#withdrawTaskGoalSetMessage(removed);
 		this.agent.replaceQueue(queue, this.#withoutQueuedUserMessage(selected, index));
 		this.#retireDequeuedSchedule(removed);
 		this.#reconcileQueuedMessageDrain();
@@ -16247,7 +15774,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const fromSteer = lastUserIndex(steering);
 		if (fromSteer >= 0) {
 			const removed = steering[fromSteer];
-			this.#withdrawTaskGoalSetMessage(removed);
 			this.agent.replaceQueues(this.#withoutQueuedUserMessage(steering, fromSteer), followUp.slice());
 			this.#retireDequeuedSchedule(removed);
 			this.#reconcileQueuedMessageDrain();
@@ -16256,7 +15782,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const fromFollowUp = lastUserIndex(followUp);
 		if (fromFollowUp >= 0) {
 			const removed = followUp[fromFollowUp];
-			this.#withdrawTaskGoalSetMessage(removed);
 			this.agent.replaceQueues(steering.slice(), this.#withoutQueuedUserMessage(followUp, fromFollowUp));
 			this.#retireDequeuedSchedule(removed);
 			this.#reconcileQueuedMessageDrain();
@@ -16295,14 +15820,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			index = pending.indexOf(message);
 		}
 		if (index >= 0) {
-			this.#withdrawTaskGoalSetMessage(message);
 			this.agent.replaceQueue(queue, this.#withoutQueuedUserMessage(pending, index));
 			this.#retireDequeuedSchedule(message);
 			this.#reconcileQueuedMessageDrain();
 			return true;
 		}
 		if (!this.#heldQueuedMessages.has(message)) return false;
-		this.#withdrawTaskGoalSetMessage(message);
 		const held = [...this.#heldQueuedMessages];
 		const heldIndex = held.indexOf(message);
 		for (let i = this.#queuedUserGroupStart(held, heldIndex); i <= heldIndex; i++) {
@@ -16542,8 +16065,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#buildReplanTitleContext(): string {
-		const messages = this.agent.state.messages;
-		return buildReplanTitleContext(this.#filterTaskGoalSets(messages) ?? messages);
+		return buildReplanTitleContext(this.agent.state.messages);
 	}
 
 	/**
@@ -17086,15 +16608,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptDropped = handler;
 	}
 
-	/** Stop work before a transcript edit; hold any undelivered goal until the history decision. */
-	async abortForRewind(options?: { holdTaskGoalQueue?: boolean }): Promise<(() => void) | undefined> {
-		let restoreTaskGoal: (() => void) | undefined;
+	/** Stop work before a transcript edit. */
+	async abortForRewind(): Promise<void> {
 		await this.withQueueDrainPaused(async () => {
-			// The summary dialog can still be cancelled. Stop acceptance for this
-			// round and leave the retained goal pending, not manually paused.
-			this.#taskGoal?.onRewindAbort();
-			await this.abort({ reason: USER_INTERRUPT_LABEL, pauseTaskGoal: false });
-			this.#taskGoalPrimaryEndPending = false;
+			await this.abort({ reason: USER_INTERRUPT_LABEL });
 			this.#cancelOwnAsyncJobs();
 			await Promise.all([
 				this.waitForIdle(),
@@ -17111,33 +16628,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#pendingNextTurnMessages = [];
 			this.#scheduledHiddenNextTurnGeneration = undefined;
 			this.#releaseQueuedTtsrReservations();
-			const taskGoalGroup = this.#taskGoalQueuedSet;
-			if (taskGoalGroup) {
-				const steering = this.agent.peekSteeringQueue().filter(message => taskGoalGroup.includes(message));
-				const followUp = this.agent.peekFollowUpQueue().filter(message => taskGoalGroup.includes(message));
-				const generation = this.#sessionGeneration;
-				const leaf = this.sessionManager.getLeafId();
-				if (steering.length > 0 || followUp.length > 0) {
-					restoreTaskGoal = () => {
-						if (
-							this.#isDisposed ||
-							this.#sessionGeneration !== generation ||
-							this.sessionManager.getLeafId() !== leaf ||
-							this.#taskGoalQueuedSet !== taskGoalGroup
-						) {
-							return;
-						}
-						for (const message of steering) this.agent.steer(message);
-						for (const message of followUp) this.agent.followUp(message);
-						this.#scheduleQueuedMessageDrain(taskGoalGroup);
-					};
-				}
-			}
 			this.agent.clearAllQueues();
 			this.#toolChoiceQueue.clear();
 		});
-		if (options?.holdTaskGoalQueue) return restoreTaskGoal;
-		restoreTaskGoal?.();
 	}
 
 	/**
@@ -17164,20 +16657,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		detachTools?: boolean;
 		/** Internal `/compact` startup keeps the manual-compaction marker alive while aborting the active turn. */
 		preserveCompaction?: boolean;
-		/**
-		 * Whether this abort pauses `/task-goal` supervision. Defaults to a genuine
-		 * `USER_INTERRUPT_LABEL` stop, not interrupt-and-send. Internal callers
-		 * that reuse the label only for transcript fidelity pass `false`.
-		 */
-		pauseTaskGoal?: boolean;
 	}): Promise<void> {
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		const userInterrupt = isInterruptReason(options?.reason);
-		// Latch the task goal before any await on the operator's own stop; internal
-		// aborts (transitions, compaction, retry) never pause it.
-		if (options?.pauseTaskGoal ?? (options?.reason === USER_INTERRUPT_LABEL && !options.deliverQueuedMessages)) {
-			this.pauseTaskGoal();
-		}
 		const scheduledRestorationWrite = this.#scheduledPromptRestorationWrite;
 		this.#scheduledPromptRestorationWrite = undefined;
 		this.#pendingAbortErrorId = userInterrupt ? AIError.create(AIError.Flag.UserInterrupt) : undefined;
@@ -17424,7 +16906,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<boolean> {
 		const queued = this.#enterSessionTransition(() => this.newSession(options, replacement));
 		if (queued) return queued;
-		using _transition = this.#beginSessionTransition({ preserveTaskGoal: true });
+		using _transition = this.#beginSessionTransition();
 		if (!replacement) this.#assertVibeSessionTransitionAllowed("start a new session");
 		if (options?.sessionId !== undefined) {
 			await this.sessionManager.assertSessionIdAvailable(options.sessionId, options.sessionDir);
@@ -17473,7 +16955,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 				}
 				this.agent.reset();
-				this.#invalidateTaskGoalEvidence();
 				this.#prunedTerminalFailure = undefined;
 				this.tokenRate.reset();
 				await this.sessionManager.newSession({
@@ -17491,7 +16972,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#advisors.clearCost();
 				this.#recovery.clearActiveUsageFallback();
 				sessionTransitioned = true;
-				this.clearTaskGoal();
+				this.#invalidateGoalQueue();
 			} finally {
 				await this.#finishBashTransition(bashTransition, sessionTransitioned);
 			}
@@ -17695,9 +17176,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#bash.finishSessionTransition(bashTransition, false);
 				return false;
 			}
-			this.clearTaskGoal();
-			const history = this.#filterTaskGoalSets(this.agent.state.messages);
-			if (history) this.agent.replaceMessages(history);
+			this.#invalidateGoalQueue();
 			this.#bash.markSessionTransition(bashTransition);
 			await this.#finishBashTransition(bashTransition, true);
 			// The fork clones the transcript and keeps this recovery state running
@@ -18493,8 +17972,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!checkpointState) {
 			return;
 		}
-		this.#taskGoalPrimaryEndPending = false;
-		this.#taskGoal?.onRewindAbort();
 		const keepEvictions = this.#sentImages?.holdEvictions();
 		this.#bash.withBranchTransition(() => {
 			try {
@@ -18508,7 +17985,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.sessionManager.branchWithSummary(null, report, { startedAt: checkpointState.startedAt });
 			}
 		});
-		this.#invalidateTaskGoalEvidence();
 		this.#maintenance.clearCompactionFailure();
 		// The cut branch may hold the live preset's entry: record it where the session now continues.
 		this.#recordModelPreset();
@@ -18565,7 +18041,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			activeMessages.splice(0, activeMessages.length, ...sessionContext.messages);
 		}
 		this.replaceMessagesFromSessionContext(activeMessages ?? sessionContext.messages);
-		this.clearTaskGoal();
+		this.#invalidateGoalQueue();
 		this.#advisors.resetSessionState({ preserveCost: true });
 		this.#todo.syncFromBranch();
 		this.#syncBranchRegistries();
@@ -18919,12 +18395,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Cancel an in-progress retry. With the retried request already in flight, the
 	 * retry is that turn: stop it too, so one cancel ends both.
 	 */
-	abortRetry(options?: { userInitiated?: boolean }): void {
+	abortRetry(): void {
 		const retriedRequestInFlight = this.isRetryRequestInFlight;
-		if (options?.userInitiated && this.isRetrying) this.pauseTaskGoal();
 		this.#recovery.abortRetry();
 		if (retriedRequestInFlight) {
-			void this.abort({ reason: USER_INTERRUPT_LABEL, pauseTaskGoal: false });
+			void this.abort({ reason: USER_INTERRUPT_LABEL });
 		}
 	}
 
@@ -19987,7 +19462,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (explicitModel && !this.#modelRegistry.hasConfiguredAuth(explicitModel)) {
 			throw new Error(`No API key for ${explicitModel.provider}/${explicitModel.id}`);
 		}
-		using _transition = this.#beginSessionTransition({ preserveTaskGoal: true });
+		using _transition = this.#beginSessionTransition();
 		const previousSessionFile = this.sessionManager.getSessionFile();
 		const switchingToDifferentSession = previousSessionFile
 			? path.resolve(previousSessionFile) !== path.resolve(sessionPath)
@@ -20408,7 +19883,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#maintenance.cancelSpeculation();
 		this.#maintenance.resetColdCompactionState();
-		this.clearTaskGoal();
+		this.#invalidateGoalQueue();
 		this.#beginSessionUiTeardown().commit();
 		this.#releaseTtsrReservations(previousSteeringMessages);
 		this.#releaseTtsrReservations(previousFollowUpMessages);
@@ -20607,7 +20082,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							this.sessionManager.getHeader() ?? undefined,
 						),
 					});
-					this.#invalidateTaskGoalEvidence();
 					this.#restoreSamplingOverrides();
 					if (title) await this.sessionManager.setSessionName(title, titleSource);
 				} else {
@@ -20625,7 +20099,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						skipArtifacts,
 						subagentTree,
 					});
-					this.#invalidateTaskGoalEvidence();
 					if (options.copyArtifacts) this.#carrySubagentTree(previousSessionId);
 				}
 				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
@@ -20671,7 +20144,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} else {
 				this.#recovery.limit?.clearHistory();
 			}
-			this.clearTaskGoal();
+			this.#invalidateGoalQueue();
 
 			this.#advisors.reattachRecorderFeeds();
 			advisorRecordersDetached = false;
@@ -20765,7 +20238,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#promptGeneration++;
 				// No artifacts are copied, so no subagent spend is carried into the branch.
 				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
-				this.#invalidateTaskGoalEvidence();
 				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
@@ -20806,7 +20278,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			this.replaceMessagesFromSessionContext(sessionContext.messages);
 			this.#restartHeads();
-			this.clearTaskGoal();
+			this.#invalidateGoalQueue();
 			this.#advisors.resetSessionState();
 			this.#closeCodexProviderSessionsForHistoryRewrite();
 			advisorRecordersDetached = false;
@@ -21068,7 +20540,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// All cancellation/no-op exits are behind us. Invalidate prompt setup
 		// admitted on the abandoned branch before committing any tree changes.
-		let transcriptSynced = false;
 		this.#promptGeneration++;
 		this.#maintenance.cancelSpeculation();
 		this.#maintenance.resetColdCompactionState();
@@ -21127,52 +20598,46 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Switch leaf (with or without summary)
 		// Summary is attached at the navigation target position (newLeafId), not the old branch
 		let summaryEntry: BranchSummaryEntry | undefined;
-		let stateContext!: SessionContext;
+		const bashTransition = this.#bash.beginSessionTransition();
+		let branchTransitioned = false;
 		try {
-			const bashTransition = this.#bash.beginSessionTransition();
-			let branchTransitioned = false;
-			try {
-				if (summaryText) {
-					// Create summary at target position (can be null for root)
-					const summaryId = this.sessionManager.branchWithSummary(
-						newLeafId,
-						summaryText,
-						summaryDetails,
-						fromExtension,
-					);
-					summaryEntry = this.sessionManager.getEntry(summaryId) as BranchSummaryEntry;
-				} else if (newLeafId === null) {
-					this.sessionManager.resetLeaf();
-				} else {
-					this.sessionManager.branch(newLeafId);
-				}
-				this.#committedTranscriptGeneration++;
-				this.#bash.markSessionTransition(bashTransition);
-				branchTransitioned = true;
-				this.#prunedTerminalFailure = undefined;
-			} finally {
-				this.#bash.finishSessionTransition(bashTransition, branchTransitioned);
+			if (summaryText) {
+				// Create summary at target position (can be null for root)
+				const summaryId = this.sessionManager.branchWithSummary(
+					newLeafId,
+					summaryText,
+					summaryDetails,
+					fromExtension,
+				);
+				summaryEntry = this.sessionManager.getEntry(summaryId) as BranchSummaryEntry;
+			} else if (newLeafId === null) {
+				this.sessionManager.resetLeaf();
+			} else {
+				this.sessionManager.branch(newLeafId);
 			}
-
-			this.#recordModelPreset();
-
-			// Update agent state — build display context to populate agent messages.
-			stateContext = this.sessionManager.buildSessionContext({
-				maxFrameDataBytes: frameDataBytesBudget(this.model),
-				model: this.model,
-				retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
-			});
-			await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
-			const displayContext = this.#withEvalStateContext(stateContext);
-			// Derive mount announcements from the retained branch; pending Eval guides still belong to their calls.
-			this.#tools.resetAnnouncedMounts();
-			this.replaceMessagesFromSessionContext(displayContext.messages);
-			this.#restartHeads();
-			transcriptSynced = true;
+			this.#committedTranscriptGeneration++;
+			this.#bash.markSessionTransition(bashTransition);
+			branchTransitioned = true;
+			this.#prunedTerminalFailure = undefined;
 		} finally {
-			if (!transcriptSynced && this.sessionManager.getLeafId() !== oldLeafId) this.#invalidateTaskGoalEvidence();
+			this.#bash.finishSessionTransition(bashTransition, branchTransitioned);
 		}
-		if (this.sessionManager.getLeafId() !== oldLeafId) this.clearTaskGoal();
+
+		this.#recordModelPreset();
+
+		// Update agent state — build display context to populate agent messages.
+		const stateContext = this.sessionManager.buildSessionContext({
+			maxFrameDataBytes: frameDataBytesBudget(this.model),
+			model: this.model,
+			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
+		});
+		await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
+		const displayContext = this.#withEvalStateContext(stateContext);
+		// Derive mount announcements from the retained branch; pending Eval guides still belong to their calls.
+		this.#tools.resetAnnouncedMounts();
+		this.replaceMessagesFromSessionContext(displayContext.messages);
+		this.#restartHeads();
+		if (this.sessionManager.getLeafId() !== oldLeafId) this.#invalidateGoalQueue();
 		this.#rehydrateCheckpointRewindState();
 		this.#advisors.resetSessionState({ preserveCost: true });
 		this.#todo.syncFromBranch();

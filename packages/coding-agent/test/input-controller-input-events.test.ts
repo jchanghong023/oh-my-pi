@@ -450,7 +450,6 @@ describe("interactive native input ingress", () => {
 		["omfg", "handleOmfgCommand", undefined],
 		["handoff", "handleCompactCommand", undefined],
 		["cleanse", "handleCleanseCommand", undefined],
-		["loopn", "handleLoopNCommand", undefined],
 		["tan", "handleTanCommand", { collabGuest: {} }],
 	] as const)(
 		"Enter /%s with an image it cannot take keeps the draft and does not run",

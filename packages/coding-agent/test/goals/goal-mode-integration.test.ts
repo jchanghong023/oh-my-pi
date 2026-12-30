@@ -18,7 +18,6 @@ import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
-import { cfgSecretsEnabled } from "@oh-my-pi/pi-coding-agent/secrets/settings";
 import { messageFace, type MessageFaceEnv } from "../../src/modes/interactive/messages";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -630,37 +629,6 @@ describe("InteractiveMode goal mode integration", () => {
 		submitInput("cleanup");
 		await fourth.done;
 	});
-
-	it.each(["quoted prompts", "a later secret-only prompt"])(
-		"keeps the protected credential in its LoopN item with %s",
-		async variant => {
-			cfgSecretsEnabled.override(session.settings, "auto");
-			await initMode();
-			vi.spyOn(session, "prewarmModelConnection").mockImplementation(() => {});
-			const { id, n, placeholder } = await session.registerNamedSecret("e-loop-test", "synthetic-loop-credential", {
-				ephemeral: true,
-			});
-			const atom = { type: "secret", id, n, ephemeral: true } as const;
-			const started = mode.getUserInput();
-			const quoted = variant === "quoted prompts";
-			mode.composer.setRichText(
-				quoted ? ['/loopn "Start using ', atom, '" "Continue using ', atom, '"'] : ["/loopn Start ", atom],
-			);
-			mode.composer.submit();
-			const first = await started;
-			try {
-				expect(first.richText).toEqual(quoted ? ["Start using ", atom] : ["Start"]);
-				mode.finishPendingSubmission(first);
-				const next = await fireContinuation();
-				expect(next.input()?.text).toBe(quoted ? `Continue using ${placeholder}` : placeholder);
-				const second = next.input();
-				if (second) mode.finishPendingSubmission(second);
-			} finally {
-				mode.disableLoopMode();
-				submitInput("cleanup");
-			}
-		},
-	);
 
 	describe("queued goal handoff", () => {
 		const first = "Inspect the importer";

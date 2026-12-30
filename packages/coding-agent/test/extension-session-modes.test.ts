@@ -14,11 +14,9 @@ import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession, type CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import * as taskGoalReview from "@oh-my-pi/pi-coding-agent/session/task-goal-review";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { initTheme } from "../src/ui/theme/service";
@@ -646,88 +644,6 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		await waitUntil(() => session.getGoalModeState() === undefined);
 		expect(session.getGoalModeState()).toBeUndefined();
 		expect(askPresent()).toBe(true);
-	});
-
-	it("keeps an explicitly selected ask hidden from the main model while viewing a worker", async () => {
-		vi.spyOn(taskGoalReview, "reviewTaskGoal").mockResolvedValue(undefined);
-		const { session, provider, mode } = await tui(undefined, {}, undefined, { hasUI: true });
-		await mode.handleVibeModeCommand(undefined, undefined, "team");
-		const cwd = session.sessionManager.getCwd();
-		const { session: worker } = await createAgentSession({
-			...bareSessionOptions(),
-			cwd,
-			agentDir: cwd,
-			model: session.model,
-			modelRegistry: registry,
-			sessionManager: SessionManager.inMemory(cwd),
-			settings: Settings.isolated({}),
-			hasUI: true,
-			cacheWarming: "off",
-		});
-		cleanups.push(() => worker.dispose());
-		const workerId = "task-goal-test-worker";
-		AgentRegistry.global().register({
-			id: workerId,
-			displayName: workerId,
-			kind: "sub",
-			parentId: "Main",
-			session: worker,
-			status: "running",
-		});
-		cleanups.push(() => {
-			AgentRegistry.global().unregister(workerId);
-		});
-		await session.setActiveToolsByName([...session.getEnabledToolNames(), "ask"]);
-		const started = Promise.withResolvers<void>();
-		const resume = Promise.withResolvers<void>();
-		provider.push(async () => {
-			started.resolve();
-			await resume.promise;
-			return { content: [{ type: "toolCall", name: "read", arguments: { path: "nonexistent.txt" } }] };
-		});
-
-		const setting = executeBuiltinSlashCommand("/task-goal set Ship via Team", { ctx: mode });
-		try {
-			await started.promise;
-			expect(session.taskGoalState?.phase).toBe("executing");
-			await mode.focusAgentSession(workerId);
-			expect(mode.viewSession).toBe(worker);
-			expect(session.isRunActive).toBe(true);
-			await executeBuiltinSlashCommand("/task-goal set Do not replace", { ctx: mode });
-		} finally {
-			resume.resolve();
-			await setting;
-			await mode.unfocusSession();
-		}
-		await session.waitForIdle();
-		expect(provider.calls).toHaveLength(2);
-		for (const call of provider.calls) expect(call.context.tools?.map(tool => tool.name)).not.toContain("ask");
-		expect(worker.getActiveToolNames()).toContain("ask");
-		expect(session.taskGoalState?.objective).toBe("Ship via Team");
-	});
-
-	it("clearing a task goal keeps Vibe's tool selection and exiting clears the next goal", async () => {
-		vi.spyOn(taskGoalReview, "reviewTaskGoal").mockImplementation(async (_session, _objective, _reply, signal) => {
-			const { promise, resolve } = Promise.withResolvers<{ kind: "pass" }>();
-			signal?.addEventListener("abort", () => resolve({ kind: "pass" }), { once: true });
-			return await promise;
-		});
-		const { session, mode } = await tui(undefined, {}, undefined, { hasUI: true });
-		const askPresent = () => session.getActiveToolNames().includes("ask");
-		expect(askPresent()).toBe(true);
-		await mode.handleVibeModeCommand();
-		await executeBuiltinSlashCommand("/task-goal set First Vibe goal", { ctx: mode });
-		await executeBuiltinSlashCommand("/task-goal clear", { ctx: mode });
-		await session.reconcileBuiltinTools();
-		expect(session.taskGoalState).toBeUndefined();
-		expect(askPresent()).toBe(false);
-
-		await executeBuiltinSlashCommand("/task-goal set Second Vibe goal", { ctx: mode });
-		expect(session.taskGoalState?.objective).toBe("Second Vibe goal");
-		await mode.handleVibeModeCommand();
-		expect(askPresent()).toBe(true);
-		await mode.handleVibeModeCommand();
-		expect(session.taskGoalState).toBeUndefined();
 	});
 
 	it("masks an extension ask during autopilot and preserves the user's later disablement", async () => {

@@ -62,14 +62,13 @@ export class YellowCommands {
 				const withdrewSteer = session.withdrawUndeliveredSteering("yellow-welink");
 				const loopPaused = mode.pauseLoop();
 				if (loopPaused) mode.cancelPendingSubmission();
-				const goalPaused = session.pauseTaskGoal();
-				const paused = (loopPaused ? "\n已暂停循环" : "") + (goalPaused ? "\n目标已暂停" : "");
+				const paused = loopPaused ? "\n已暂停循环" : "";
 				if (mode.eventController.isAwaitingAsyncWork()) {
 					const stopped = await mode.eventController.stopAwaitingAsyncWork();
 					return (stopped ? "已停止等待，后台任务继续运行" : "未能停止等待，请重试或查看本机状态") + paused;
 				}
 				if (session.isRunActive || session.isStreaming) {
-					await session.abort({ reason: USER_INTERRUPT_LABEL, pauseTaskGoal: false });
+					await session.abort({ reason: USER_INTERRUPT_LABEL });
 				} else if (session.isCompacting) {
 					session.abortCompaction();
 					return "已请求停止前台压缩" + paused;

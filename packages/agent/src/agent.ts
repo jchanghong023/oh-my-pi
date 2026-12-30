@@ -439,6 +439,12 @@ interface QueuedMessageClaim {
 	controller: AbortController;
 }
 
+type BeforeModelCallHook = (
+	signal: AbortSignal | undefined,
+	context: AgentContext,
+	inputs: readonly AgentMessage[],
+) => Promise<void> | void;
+
 export class Agent {
 	#state: AgentState = {
 		systemPrompt: [],
@@ -556,13 +562,12 @@ export class Agent {
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
 	#onModelCallDispatch?: () => void;
 	#onInputMessagesDispatched?: (messages: readonly AgentMessage[]) => void;
-	#getRequestToolExclusions?: (inputs: readonly AgentMessage[]) => readonly string[] | undefined;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
 	#telemetry?: AgentLoopConfig["telemetry"];
 	#beforeQueuedMessageDequeueHooks = new Set<(signal?: AbortSignal) => Promise<void> | void>();
-	#beforeModelCallHooks = new Set<(signal: AbortSignal | undefined, context: AgentContext) => Promise<void> | void>();
+	#beforeModelCallHooks = new Set<BeforeModelCallHook>();
 
 	/**
 	 * Tool calls a dispatched request carried without a result; each encoder
@@ -1323,16 +1328,18 @@ export class Agent {
 
 	/** Register an independently removable hook that runs immediately before each model call, with the
 	 *  loop's live context (mutating `context.messages` changes what this and later calls send). */
-	addBeforeModelCallHook(
-		hook: (signal: AbortSignal | undefined, context: AgentContext) => Promise<void> | void,
-	): () => void {
-		const registration = (signal: AbortSignal | undefined, context: AgentContext) => hook(signal, context);
+	addBeforeModelCallHook(hook: BeforeModelCallHook): () => void {
+		const registration: BeforeModelCallHook = (signal, context, inputs) => hook(signal, context, inputs);
 		this.#beforeModelCallHooks.add(registration);
 		return () => this.#beforeModelCallHooks.delete(registration);
 	}
 
-	async #runBeforeModelCallHooks(signal: AbortSignal | undefined, context: AgentContext): Promise<void> {
-		for (const hook of this.#beforeModelCallHooks) await hook(signal, context);
+	async #runBeforeModelCallHooks(
+		signal: AbortSignal | undefined,
+		context: AgentContext,
+		inputs: readonly AgentMessage[],
+	): Promise<void> {
+		for (const hook of this.#beforeModelCallHooks) await hook(signal, context, inputs);
 	}
 
 	async #runBeforeQueuedMessageDequeueHooks(signal?: AbortSignal): Promise<void> {
@@ -1730,13 +1737,6 @@ export class Agent {
 	/** Called for new inputs at the request dispatch checkpoint or live steering acknowledgement. */
 	setOnInputMessagesDispatched(fn: ((messages: readonly AgentMessage[]) => void) | undefined): void {
 		this.#onInputMessagesDispatched = fn;
-	}
-
-	/** Preview tool exclusions for a request's pending inputs without committing their delivery. */
-	setRequestToolExclusions(
-		fn: ((inputs: readonly AgentMessage[]) => readonly string[] | undefined) | undefined,
-	): void {
-		this.#getRequestToolExclusions = fn;
 	}
 
 	/**
@@ -2546,12 +2546,12 @@ export class Agent {
 		};
 
 		let claimedToolChoice: ToolChoice | undefined;
-		const getToolChoice = (tools = this.#state.tools): ToolChoiceDirective | undefined => {
+		const getToolChoice = (): ToolChoiceDirective | undefined => {
 			claimedToolChoice = undefined;
 			const deferred = this.#deferredToolChoice;
 			if (deferred !== undefined) {
 				this.#deferredToolChoice = undefined;
-				const active = refreshToolChoiceForActiveTools(deferred, tools);
+				const active = refreshToolChoiceForActiveTools(deferred, this.#state.tools);
 				if (active !== undefined) {
 					claimedToolChoice = deferred;
 					return active;
@@ -2562,14 +2562,14 @@ export class Agent {
 			const queued = this.#getToolChoice?.();
 			if (queued !== undefined) {
 				if (isSoftToolRequirement(queued)) {
-					return tools.some(tool => tool.name === queued.toolName) ? queued : undefined;
+					return this.#state.tools.some(tool => tool.name === queued.toolName) ? queued : undefined;
 				}
-				const active = refreshToolChoiceForActiveTools(queued, tools);
+				const active = refreshToolChoiceForActiveTools(queued, this.#state.tools);
 				if (active !== undefined) claimedToolChoice = queued;
 				else this.#onToolChoiceUnavailable?.();
 				return active;
 			}
-			return refreshToolChoiceForActiveTools(options?.toolChoice, tools);
+			return refreshToolChoiceForActiveTools(options?.toolChoice, this.#state.tools);
 		};
 
 		let requestModel: Model | undefined;
@@ -2606,9 +2606,8 @@ export class Agent {
 			onSseEvent: this.#onSseEvent,
 			getApiKey: this.getApiKey,
 			getToolContext: this.#getToolContext,
-			getRequestToolExclusions: this.#getRequestToolExclusions,
-			syncContextBeforeModelCall: async (context, signal) => {
-				await this.#runBeforeModelCallHooks(signal, context);
+			syncContextBeforeModelCall: async (context, signal, inputs) => {
+				await this.#runBeforeModelCallHooks(signal, context, inputs);
 				if (this.#listeners.size > 0) {
 					await Bun.sleep(0);
 				}

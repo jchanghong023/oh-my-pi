@@ -5,7 +5,6 @@ import type { FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { REQUEST_BODY_LIMIT, REQUEST_SIZE_EXCEEDED, type RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import {
 	isHttpSizeRefusal,
-	type RequestCompressionDiagnostics,
 	resetRequestCompressionForTesting,
 	wrapFetchForRequestCompression,
 } from "@oh-my-pi/pi-ai/utils/request-compression";
@@ -152,13 +151,11 @@ describe("bounded HTTP transport", () => {
 	it("checks compressed upload bytes and refuses oversized raw fallback before dispatch", async () => {
 		const { calls, fetch } = captureFetch([Response.json({}), anthropicRejection()]);
 		const budget: RequestBudget = { httpOnly: false };
-		const diagnostics: RequestCompressionDiagnostics = {};
 		const bounded = transportFetch(anthropic, fetch, undefined, undefined, budget);
-		const wrapped = wrapFetchForRequestCompression(bounded, anthropic, diagnostics);
+		const wrapped = wrapFetchForRequestCompression(bounded, anthropic);
 		const request = { ...post({ "Content-Length": String(Buffer.byteLength(large)) }), body: large };
 		expect((await wrapped(ANTHROPIC_URL, request)).ok).toBe(true);
-		expect(diagnostics.compression?.level).toBe(9);
-		expect(diagnostics.compression?.compressedBytes).toBeLessThanOrEqual(REQUEST_BODY_LIMIT);
+		expect((calls[0].body as Uint8Array).byteLength).toBeLessThanOrEqual(REQUEST_BODY_LIMIT);
 		expect(new Headers(calls[0].headers as Record<string, string>).has("content-length")).toBe(false);
 		await expect(wrapped(ANTHROPIC_URL, request)).rejects.toThrow(REQUEST_SIZE_EXCEEDED);
 		expect(calls.map(encoding)).toEqual(["gzip", "gzip"]);

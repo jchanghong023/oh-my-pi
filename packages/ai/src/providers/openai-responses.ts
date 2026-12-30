@@ -1004,7 +1004,7 @@ const streamOpenAIResponsesOnce = (
 					requestBudget,
 					beforePromptDispatch: options?.beforePromptDispatch,
 					supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
-					onSseEvent: onSseEvent ? event => onSseEvent(event, model) : undefined,
+					onSseEvent: rawSseObserver,
 					// A successful full replay establishes a new anchor even after repeated stale IDs.
 					onChainResult: requestBudget ? undefined : accepted => lease.recordChainResult(accepted),
 					onSend: input => {
@@ -1114,12 +1114,6 @@ const streamOpenAIResponsesOnce = (
 							copilotCacheKey,
 							copilotCacheSnapshot,
 						),
-						onFailedResponse: options?.onResponse
-							? async (response, requestId) => {
-									clearTimeout(requestTimeout);
-									await notifyProviderResponse(options, response, model, requestId);
-								}
-							: undefined,
 						shouldRetryResponse: (response, bodyText) =>
 							!AIError.isRequestBodyReadTimeout(response.status, bodyText) ||
 							lastSubmittedRequestWasFullReplay !== true,
