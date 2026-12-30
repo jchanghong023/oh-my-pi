@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { Api, Context, completeSimple, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import type { ModelSpec, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
-import { REQUEST_BODY_LIMIT, REQUEST_SIZE_EXCEEDED } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -130,83 +129,52 @@ describe("describeAttachedImagesForTextModel", () => {
 		expect(await savedImage(block!.text)).toBe(TINY_PNG_BASE64);
 	});
 
-	it.each(["local", "remote"])("fits an image after a %s size refusal and retains the original", async refusal => {
-		const remote = refusal === "remote";
-		const side = remote ? 140 : 200;
-		const limit = remote ? 60_000 : REQUEST_BODY_LIMIT;
-		const original = image(encodeRawPng(new Uint8Array(side * side * 3), side, side, 3, 0).toBase64());
+	it.each([140, 200])("uses only local OCR for a bounded %i px attachment and retains the original", async side => {
+		const data = encodeRawPng(new Uint8Array(side * side * 3), side, side, 3, 0).toBase64();
+		const original = image(data);
 		const settings = Settings.isolated();
 		settings.maxContext = 30_000;
-		const calls: { data: string; bytes: number; httpOnly?: boolean; maxTokens?: number }[] = [];
-		const complete = (async (_model, context, options) => {
-			const message = context.messages[0];
-			const input = message && Array.isArray(message.content) ? message.content[0] : undefined;
-			if (input?.type !== "image") throw new Error("expected an image in the vision request");
-			const bytes = Buffer.byteLength(JSON.stringify(context));
-			calls.push({
-				data: input.data,
-				bytes,
-				httpOnly: options?.requestBudget?.httpOnly,
-				maxTokens: options?.maxTokens,
-			});
-			if (bytes > limit && options?.requestBudget) {
-				options.requestBudget.httpOnly = true;
-				options.requestBudget.rejected = { bytes, incremental: false, remote };
-				return assistantMessage([], { stopReason: "error", errorMessage: REQUEST_SIZE_EXCEEDED });
-			}
-			return assistantMessage([{ type: "text", text: "A black square." }]);
-		}) satisfies typeof completeSimple;
-
+		const vision = makeCompleteStub("A black square.");
 		const [block] = await describeAttachedImagesForTextModel(
 			[original],
-			makeDeps([textModel, { ...visionModel, maxTokens: 81_920 }], complete, settings),
+			makeDeps([textModel, visionModel], vision.fn, settings),
 		);
-		expect(calls).toHaveLength(2);
-		for (const call of calls) {
-			expect(call.maxTokens).toBeGreaterThan(0);
-			expect(call.maxTokens).toBeLessThan(30_000);
-		}
-		expect(calls[0]!.data).toBe(original.data);
-		expect(calls[1]!.httpOnly).toBe(true);
-		if (remote) expect(calls[0]!.bytes).toBeLessThan(REQUEST_BODY_LIMIT);
-		expect(calls[1]!.bytes).toBeLessThanOrEqual(limit);
-		expect((await new Bun.Image(Buffer.from(calls[1]!.data, "base64")).metadata()).width).toBe(side);
-		expect(block!.text).toContain("A black square.");
-		expect(await savedImage(block!.text)).toBe(original.data);
+		expect(vision.calls).toHaveLength(0);
+		expect(block!.text).toMatch(/未识别到文字|图片文字识别失败/);
+		expect(block!.text).not.toContain(data);
+		expect(block!.text).not.toContain("local://");
+		expect(original).toEqual(image(data));
 	});
 
-	it("does not request or cache a description when the rejected payload cannot retain the image", async () => {
+	it("does not cache a bounded OCR status as a vision description for an ordinary session", async () => {
 		const settings = Settings.isolated();
 		settings.maxContext = 30_000;
-		const complete = (async (_model, _context, options) => {
-			const budget = options!.requestBudget!;
-			budget.rejected = { bytes: REQUEST_BODY_LIMIT * 2, incremental: false };
-			return assistantMessage([], { stopReason: "error", errorMessage: REQUEST_SIZE_EXCEEDED });
-		}) satisfies typeof completeSimple;
-		const sent = vi.fn(complete);
-		const deps = makeDeps([textModel, visionModel], sent, settings);
-		const [block] = await describeAttachedImagesForTextModel([TINY], deps);
-
-		expect(sent).toHaveBeenCalledTimes(1);
-		expect(block!.text).toContain("Image description unavailable");
-		expect(await savedImage(block!.text)).toBe(TINY_PNG_BASE64);
-
-		const later = makeCompleteStub("A fresh description.");
-		const [retry] = await describeAttachedImagesForTextModel([TINY], makeDeps([textModel, visionModel], later.fn));
+		const vision = makeCompleteStub("A fresh description.");
+		const [block] = await describeAttachedImagesForTextModel(
+			[TINY],
+			makeDeps([textModel, visionModel], vision.fn, settings),
+		);
+		expect(vision.calls).toHaveLength(0);
+		expect(block!.text).toMatch(/未识别到文字|图片文字识别失败/);
+		const [retry] = await describeAttachedImagesForTextModel([TINY], makeDeps([textModel, visionModel], vision.fn));
 		expect(retry!.text).toContain("A fresh description.");
-		expect(later.calls).toHaveLength(1);
+		expect(vision.calls).toHaveLength(1);
+		expect(await savedImage(retry!.text)).toBe(TINY_PNG_BASE64);
 	});
 
-	it("does not resend a bounded image on an authentication failure and keeps the original available", async () => {
+	it("keeps a failed bounded attachment local and preserves ordinary vision authentication errors", async () => {
 		const settings = Settings.isolated();
 		settings.maxContext = 30_000;
 		const complete = vi.fn(async () =>
 			assistantMessage([], { stopReason: "error", errorMessage: "401 Unauthorized" }),
 		);
-		const [block] = await describeAttachedImagesForTextModel(
-			[TINY],
+		const [failed] = await describeAttachedImagesForTextModel(
+			images(1),
 			makeDeps([textModel, visionModel], complete, settings),
 		);
+		expect(complete).not.toHaveBeenCalled();
+		expect(failed!.text).toContain("图片文字识别失败");
+		const [block] = await describeAttachedImagesForTextModel([TINY], makeDeps([textModel, visionModel], complete));
 		expect(complete).toHaveBeenCalledTimes(1);
 		expect(block!.text).toContain("Image description unavailable");
 		expect(await savedImage(block!.text)).toBe(TINY_PNG_BASE64);

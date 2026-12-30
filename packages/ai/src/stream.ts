@@ -2128,7 +2128,6 @@ function mapOptionsForApi<TApi extends Api>(
 				preferWebsockets: options?.preferWebsockets,
 				codexCompaction: options?.codexCompaction,
 				callerOwnsRetries: options?.callerOwnsRetries,
-				codexSocketErrorFallback: options?.codexSocketErrorFallback,
 				codexAccessPrograms: options?.codexAccessPrograms,
 				reasoningSummary,
 				textVerbosity: options?.textVerbosity,

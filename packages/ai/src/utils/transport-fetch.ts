@@ -20,7 +20,13 @@ const lazyCoworkFetch: FetchImpl = async (input, init) => {
 import type { Api, FetchImpl, Model } from "../types";
 import { requestBodySizes } from "./provider-response";
 import { getProxyForProvider, type SystemProxyRequestInit, withProxyInit } from "./proxy";
-import { dispatchBudgetedPrompt, rejectOversize, REQUEST_BODY_LIMIT, type RequestBudget } from "./request-budget";
+import {
+	checkUploadHandoff,
+	dispatchBudgetedPrompt,
+	rejectOversize,
+	REQUEST_BODY_LIMIT,
+	type RequestBudget,
+} from "./request-budget";
 import { hasContentEncoding, wrapFetchForRequestCompression } from "./request-compression";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
 import type * as TunnelFetchModule from "./tunnel-fetch";
@@ -117,13 +123,12 @@ function limitHttpBody(send: FetchImpl, budget: RequestBudget): FetchImpl {
 			const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
 			const data = await readBoundedBody(request, REQUEST_BODY_LIMIT, { signal: request.signal });
 			if (data?.truncated) rejectOversize(budget, REQUEST_BODY_LIMIT + 1, false);
-			return send(request, {
-				...init,
-				headers: request.headers,
-				body: data?.bytes as Uint8Array<ArrayBuffer> | undefined,
-			});
+			input = request;
+			init = { ...init, headers: request.headers, body: data?.bytes as Uint8Array<ArrayBuffer> | undefined };
+			bytes = data?.bytes.byteLength ?? 0;
 		} else return send(input, init);
 		if (bytes > REQUEST_BODY_LIMIT) rejectOversize(budget, bytes, false);
+		checkUploadHandoff(budget, bytes);
 		return send(input, init);
 	};
 	if (send.preconnect) bounded.preconnect = send.preconnect;
@@ -253,9 +258,8 @@ export function transportFetch(
 		return result;
 	};
 	if (direct.preconnect) fetch.preconnect = direct.preconnect;
-	const result: TransportFetch = budget
-		? wrapFetchForRequestCompression(limitHttpBody(fetch, budget), model, undefined, budget)
-		: fetch;
+	const send = budget && !budget.independentGateway ? limitHttpBody(fetch, budget) : fetch;
+	const result: TransportFetch = budget ? wrapFetchForRequestCompression(send, model, undefined, budget) : fetch;
 	const stamp: NonNullable<TransportFetch[typeof TRANSPORT_FETCH]> = {
 		source: fetchImpl,
 		beforeDispatch,

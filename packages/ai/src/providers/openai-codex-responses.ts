@@ -1,5 +1,4 @@
 import { scheduler } from "node:timers/promises";
-import { constants as zlibConstants, deflateRawSync } from "node:zlib";
 import { type } from "@oh-my-pi/omptype";
 import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
@@ -80,7 +79,6 @@ import {
 } from "../utils/idle-iterator";
 import { getProxyForUrl } from "../utils/proxy";
 import { notifyProviderResponse, requestBodySizes } from "../utils/provider-response";
-import { rejectOversize, REQUEST_BODY_LIMIT } from "../utils/request-budget";
 import { type RequestCompressionDiagnostics, wrapFetchForRequestCompression } from "../utils/request-compression";
 import { getHeadersFromError, getRetryAfterMsFromHeaders, type HeadersLike } from "../utils/retry-after";
 import { adaptSchemaForStrict, NO_STRICT, sanitizeSchemaForOpenAIResponses, toolWireSchema } from "../utils/schema";
@@ -197,8 +195,6 @@ import {
 	isResponsesWebSocketProgressEvent,
 	ResponsesWebSocketConnection,
 	ResponsesWebSocketTransportError,
-	type SerializedResponsesRequest,
-	serializeResponsesRequest,
 } from "./responses-websocket-connection";
 import { normalizeToolCallId, redactSensitiveInObject, transformMessages } from "./transform-messages";
 
@@ -863,7 +859,6 @@ class CodexStreamRuntime {
 	websocketStreamRetries = 0;
 	providerRetryAttempt = 0;
 	sawTerminalEvent = false;
-	sentText = false;
 	canSafelyReplayWebsocketOverSse = true;
 	toolInputGuard?: CodexToolInputGuard;
 	degenerateToolCallRetries = 0;
@@ -1095,9 +1090,8 @@ interface CodexStreamCompletion {
 	firstTokenTime?: number;
 }
 
-function isCodexWebSocketRetryableStreamError(error: unknown, socketErrorFallback = false): boolean {
+function isCodexWebSocketRetryableStreamError(error: unknown): boolean {
 	if (!(error instanceof CodexWebSocketTransportError)) return false;
-	if (socketErrorFallback) return true;
 	const message = error.message.toLowerCase();
 	return (
 		message.includes("websocket closed (") ||
@@ -1331,18 +1325,15 @@ function createRequestSetup(options: OpenAICodexResponsesOptions | undefined): C
 		: requestAbortController.signal;
 	const idleTimeoutMs = options?.streamIdleTimeoutMs ?? getOpenAIStreamIdleTimeoutMs();
 	const websocketIdleTimeoutMs = options?.streamIdleTimeoutMs ?? CODEX_WEBSOCKET_IDLE_TIMEOUT_MS;
-	// HTTP must tolerate slow upstreams within its existing retry budget.
-	const firstEventTimeoutMs = options?.streamFirstEventTimeoutMs ?? getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs);
-	const previousAttempts = options?.callerOwnsRetries ? (options.requestBudget?.attempt ?? 0) : 0;
-	const websocketFirstEventTimeoutMs = (attempt: number) =>
+	const gradedTimeout = (attempt: number) =>
+		getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs, undefined, attempt, options?.streamIdleTimeoutMs !== undefined);
+	const firstEventTimeoutMs =
 		options?.streamFirstEventTimeoutMs ??
-		CODEX_WEBSOCKET_FIRST_EVENT_TIMEOUT_MS ??
-		getOpenAIStreamFirstEventTimeoutMs(
-			idleTimeoutMs,
-			undefined,
-			previousAttempts + attempt,
-			options?.streamIdleTimeoutMs !== undefined,
-		);
+		(options?.requestBudget
+			? gradedTimeout(options.requestBudget.attempt ?? 0)
+			: getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs));
+	const websocketFirstEventTimeoutMs = (attempt: number) =>
+		options?.streamFirstEventTimeoutMs ?? CODEX_WEBSOCKET_FIRST_EVENT_TIMEOUT_MS ?? gradedTimeout(attempt);
 	const wrapCodexSseStream = (
 		source: AsyncGenerator<Record<string, unknown>>,
 	): AsyncGenerator<Record<string, unknown>> =>
@@ -1711,15 +1702,12 @@ async function openInitialCodexEventStream(
 	transport: CodexTransport;
 }> {
 	const { transformedBody, websocketState } = requestContext;
-	// Temporary HTTP fallback must not prevent the next turn from establishing a new chain.
-	if (options?.codexSocketErrorFallback && websocketState) websocketState.disableWebsocket = false;
 	if (
+		!options?.requestBudget &&
 		websocketState &&
-		!options?.requestBudget?.httpOnly &&
-		!options?.requestBudget?.retryOverHttp &&
 		shouldUseCodexWebSocket(model, websocketState, options?.preferWebsockets)
 	) {
-		const websocketRetryBudget = options?.codexSocketErrorFallback ? 0 : CODEX_WEBSOCKET_RETRY_BUDGET;
+		const websocketRetryBudget = CODEX_WEBSOCKET_RETRY_BUDGET;
 		let websocketRetries = 0;
 		while (true) {
 			try {
@@ -1733,7 +1721,8 @@ async function openInitialCodexEventStream(
 				);
 			} catch (error) {
 				if (!(error instanceof CodexWebSocketTransportError)) throw error;
-				if (options?.codexSocketErrorFallback && requestSetup.requestSignal.aborted) throw error;
+				// Another request owns the shared socket: send this one over SSE and
+				// leave the socket and session state to that request.
 				if (error instanceof CodexWebSocketBusyError) break;
 				const fatalWebSocketMessage = error.message.toLowerCase();
 				const isFatal = CODEX_WEBSOCKET_FATAL_PATTERNS.some(pattern =>
@@ -1952,7 +1941,6 @@ async function openCodexWebSocketTransport(
 	requestBodyForState: RequestBody;
 	transport: CodexTransport;
 }> {
-	const requestBudget = options?.requestBudget;
 	const onSseEvent = codexRawEventObserver(options, model);
 	let canAppendBeforeRequest = websocketState.canAppend === true;
 	let chainedBody = buildCodexChainedRequestBody(requestContext.transformedBody, websocketState);
@@ -1989,11 +1977,7 @@ async function openCodexWebSocketTransport(
 			toWebSocketUrl(requestContext.url),
 			websocketHeaders,
 			model.provider,
-			{
-				signal: requestSetup.requestSignal,
-				captureResponseHeaders: options?.onResponse !== undefined,
-				trackUpgradePongs: !!requestBudget,
-			},
+			{ signal: requestSetup.requestSignal, captureResponseHeaders: options?.onResponse !== undefined },
 		);
 	let websocketConnection = await connect();
 	let releaseReservation = websocketConnection.reserveForRequest();
@@ -2019,12 +2003,10 @@ async function openCodexWebSocketTransport(
 		const steers = steered?.connection === websocketConnection ? steered.steers : [];
 		const liveSteers = steers.filter(steer => !websocketConnection.hasFailedSteer([steer.id]));
 		if (liveSteers.length > 0) {
-			const plan = requestBudget
-				? { kind: "discard" as const }
-				: planSteeredRequest(
-						chainedBody.previous_response_id ? chainedBody.input : undefined,
-						liveSteers.flatMap(steer => steer.items),
-					);
+			const plan = planSteeredRequest(
+				chainedBody.previous_response_id ? chainedBody.input : undefined,
+				liveSteers.flatMap(steer => steer.items),
+			);
 			if (plan.kind === "attach") {
 				const notification = websocketConnection.notifyHandshake(options?.onResponse, model);
 				if (notification) await notification;
@@ -2074,20 +2056,6 @@ async function openCodexWebSocketTransport(
 				? requestContext.transformedBody.input
 				: [...chainCarriedInput, ...(websocketRequest.input ?? [])];
 		}
-		const frame = withCodexRoutingFieldsFirst(websocketRequest);
-		const serialized = requestBudget && serializeResponsesRequest(frame, requestBudget);
-		if (
-			serialized &&
-			serialized.bytes > REQUEST_BODY_LIMIT &&
-			!websocketConnection.fitsCompressed(serialized.payload)
-		) {
-			// Only a genuine append must preserve the prefix; a full replay can reduce old turns too.
-			rejectOversize(
-				serialized.budget,
-				serialized.bytes,
-				Boolean(chainedBody.previous_response_id && websocketRequest.previous_response_id),
-			);
-		}
 		requestContext.recordSentLivePrefix?.(websocketRequest);
 		const diagnostics = recordCodexTurnRequestDiagnostics(
 			websocketState,
@@ -2127,8 +2095,7 @@ async function openCodexWebSocketTransport(
 		if (notification) await notification;
 		const eventStream = websocketConnection.streamRequest(
 			{
-				send: frame,
-				serialized,
+				send: withCodexRoutingFieldsFirst(websocketRequest),
 				diagnostics,
 				beforePromptDispatch: options?.beforePromptDispatch,
 			},
@@ -2228,6 +2195,10 @@ async function openCodexSseTransport(
 	if (replacementWireBody !== undefined) {
 		wireBody = replacementWireBody as RequestBody;
 	}
+	if (options?.requestBudget && "previous_response_id" in wireBody) {
+		wireBody = { ...wireBody };
+		delete wireBody.previous_response_id;
+	}
 	requestContext.recordSentLivePrefix?.(wireBody);
 	const diagnostics = recordCodexTurnRequestDiagnostics(state, wireBody, "sse", canAppendBeforeRequest);
 	// SSE turns never chain, so later reads need only the per-turn knobs (summary
@@ -2298,11 +2269,7 @@ function shouldPreserveCodexWebSocketAppendState(context: CodexStreamFailureCont
 
 async function handleCodexStreamFailure(context: CodexStreamFailureContext, error: unknown): Promise<AssistantMessage> {
 	const { output } = context;
-	if (
-		context.requestContext.websocketState &&
-		!context.options?.requestBudget?.rejected?.incremental &&
-		!shouldPreserveCodexWebSocketAppendState(context, error)
-	) {
+	if (context.requestContext.websocketState && !shouldPreserveCodexWebSocketAppendState(context, error)) {
 		resetCodexWebSocketAppendState(context.requestContext.websocketState);
 		context.requestContext.websocketState.modelsEtag = undefined;
 	}
@@ -2553,18 +2520,15 @@ class CodexStreamProcessor {
 		if (eventType === "response.output_text.delta" || eventType === "response.refusal.delta") {
 			const entry = this.runtime.openItemForEvent(rawEvent);
 			if (entry?.item.type === "message" && entry.block?.type === "text") {
-				// appendMessageTextDelta validates the wire value before emitting it.
-				const { delta } = rawEvent as { delta?: string };
 				appendMessageTextDelta(
 					entry.item,
 					entry.block,
-					delta || "",
+					(rawEvent as { delta?: string }).delta || "",
 					stream,
 					output,
 					entry.contentIndex,
 					eventType === "response.refusal.delta" ? "refusal" : "output_text",
 				);
-				if (entry.block.text) this.runtime.sentText = true;
 			}
 			return firstTokenTime;
 		}
@@ -2645,10 +2609,8 @@ class CodexStreamProcessor {
 		const state = this.runtime.websocketState;
 		const connection = state?.connection;
 		const responseId = asRecord(rawEvent.response)?.id;
-		// Bounded sessions leave steering queued for the next size-checked turn.
 		if (
 			!source ||
-			this.options?.requestBudget ||
 			!connection ||
 			state?.steeringUnsupported ||
 			this.#steerPump ||
@@ -2768,7 +2730,6 @@ class CodexStreamProcessor {
 			block.text = finalizeMessageText(item, block.text);
 			const phase = parseAssistantMessagePhase(item.phase);
 			block.textSignature = encodeTextSignatureV1(item.id, phase);
-			if (block.text) runtime.sentText = true;
 			stream.push({
 				type: "text_end",
 				contentIndex,
@@ -3018,10 +2979,6 @@ class CodexStreamProcessor {
 	}
 
 	async #recoverStreamError(error: unknown): Promise<boolean> {
-		if (this.runtime.transport === "websocket" && this.options?.requestBudget && this.runtime.sentText) {
-			if (error instanceof CodexDegenerateToolCallError) this.#dropTrailingDegenerateToolCall();
-			return false;
-		}
 		if (
 			error instanceof CodexSteerCommitError &&
 			this.runtime.websocketState &&
@@ -3157,10 +3114,7 @@ class CodexStreamProcessor {
 			return false;
 		}
 
-		if (this.options?.callerOwnsRetries) {
-			if (this.options.requestBudget) this.options.requestBudget.retryOverHttp = true;
-			return false;
-		}
+		if (this.options?.callerOwnsRetries) return false;
 
 		CODEX_DEBUG &&
 			logger.debug("[codex] codex websocket connection limit reached, reconnecting", {
@@ -3168,7 +3122,7 @@ class CodexStreamProcessor {
 				retry: this.runtime.websocketStreamRetries,
 			});
 
-		if (this.output.content.length > 0 || this.options?.codexSocketErrorFallback) {
+		if (this.output.content.length > 0) {
 			// Reset and replay over SSE rather than continuing partial output on a new socket.
 			this.runtime.resetAccumulators();
 			resetOutputState(this.output);
@@ -3314,7 +3268,7 @@ class CodexStreamProcessor {
 		const canReplay =
 			this.runtime.transport === "websocket" &&
 			websocketState &&
-			isCodexWebSocketRetryableStreamError(error, this.options?.codexSocketErrorFallback) &&
+			isCodexWebSocketRetryableStreamError(error) &&
 			this.runtime.canSafelyReplayWebsocketOverSse &&
 			!this.runtime.sawTerminalEvent &&
 			!this.options?.signal?.aborted;
@@ -3337,20 +3291,12 @@ class CodexStreamProcessor {
 		const isFatal = CODEX_WEBSOCKET_FATAL_PATTERNS.some(pattern =>
 			fatalWebSocketMessage.includes(pattern.toLowerCase()),
 		);
-		const attempt = this.options?.callerOwnsRetries
-			? (this.options.requestBudget?.attempt ?? 0)
-			: this.runtime.websocketStreamRetries;
-		const activateFallback = this.options?.codexSocketErrorFallback
-			? attempt > 0
-			: replayingBufferedOutputOverSse ||
-				isFatal ||
-				this.runtime.websocketStreamRetries >= CODEX_WEBSOCKET_RETRY_BUDGET;
+		const activateFallback =
+			replayingBufferedOutputOverSse ||
+			isFatal ||
+			this.runtime.websocketStreamRetries >= CODEX_WEBSOCKET_RETRY_BUDGET;
 		recordCodexWebSocketFailure(state, activateFallback);
-		if (this.options?.callerOwnsRetries) {
-			// The owner spends its existing retry on a fresh socket, not an extra transport retry.
-			if (activateFallback && this.options.requestBudget) this.options.requestBudget.retryOverHttp = true;
-			return false;
-		}
+		if (this.options?.callerOwnsRetries) return false;
 		CODEX_DEBUG &&
 			logger.debug("[codex] codex websocket stream fallback", {
 				error: streamError.message,
@@ -3468,7 +3414,7 @@ class CodexStreamProcessor {
 			signal: this.requestSetup.requestSignal,
 		});
 
-		if (this.runtime.transport === "websocket" && websocketState && !this.options?.codexSocketErrorFallback) {
+		if (this.runtime.transport === "websocket" && websocketState) {
 			await this.#reopenWebSocketStream(websocketState);
 			return true;
 		}
@@ -3668,7 +3614,7 @@ export async function prewarmOpenAICodexResponses(
 		captureResponseHeaders?: boolean;
 	},
 ): Promise<void> {
-	if (options?.requestBudget?.httpOnly || options?.requestBudget?.retryOverHttp) return;
+	if (options?.requestBudget) return;
 	const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
 	if (!apiKey) return;
 	const accountId = getCodexAccountId(apiKey);
@@ -3739,11 +3685,7 @@ export async function prewarmOpenAICodexResponses(
 			toWebSocketUrl(url),
 			headers,
 			model.provider,
-			{
-				signal: options?.signal,
-				captureResponseHeaders: options?.captureResponseHeaders,
-				trackUpgradePongs: !!options?.requestBudget,
-			},
+			{ signal: options?.signal, captureResponseHeaders: options?.captureResponseHeaders },
 		);
 	} catch (error) {
 		if (error instanceof CodexWebSocketBusyError) return;
@@ -4145,7 +4087,6 @@ interface CodexWebSocketRequestTimeouts {
 type CodexWebSocketExchange =
 	| {
 			send: Record<string, unknown>;
-			serialized?: SerializedResponsesRequest;
 			beforePromptDispatch?: () => void;
 			diagnostics?: OpenAICodexTurnRequestDiagnostics;
 	  }
@@ -4160,7 +4101,6 @@ interface CodexSteerWaiter {
 
 interface CodexWebSocketConnectionOptions {
 	captureResponseHeaders?: boolean;
-	trackUpgradePongs?: boolean;
 	onHandshakeHeaders?: (headers: Headers) => void;
 	proxy?: string;
 }
@@ -4188,7 +4128,6 @@ class CodexWebSocketConnection {
 			heartbeat: {
 				intervalMs: CODEX_WEBSOCKET_PING_INTERVAL_MS,
 				pongTimeoutMs: CODEX_WEBSOCKET_PONG_TIMEOUT_MS,
-				trackUpgradePongs: options.trackUpgradePongs,
 			},
 			inspectUpgradeResponse: options.captureResponseHeaders,
 			onHandshakeHeaders: options.onHandshakeHeaders,
@@ -4224,37 +4163,6 @@ class CodexWebSocketConnection {
 
 	get compression(): WebSocketRequestInfo["compression"] {
 		return this.#channel.compression;
-	}
-
-	/** Only for an oversized bounded response.create. Never feed trial bytes or history into the live deflater. */
-	fitsCompressed(payload: string): boolean {
-		if (this.compression !== "permessage-deflate") return false;
-		const extension = this.#channel.negotiatedExtensions
-			?.split(",")
-			.find(value => /^\s*permessage-deflate\s*(?:;|$)/i.test(value));
-		if (!extension) return false;
-		let windowBits: number | undefined;
-		for (const param of extension.split(";").slice(1)) {
-			if (!/^\s*client_max_window_bits\b/i.test(param)) continue;
-			const match = /^\s*client_max_window_bits\s*=\s*(9|1[0-5])\s*$/i.exec(param);
-			if (!match || windowBits !== undefined) return false;
-			windowBits = Number(match[1]);
-		}
-		let bytes: number;
-		try {
-			bytes = deflateRawSync(payload, {
-				level: 5,
-				windowBits: windowBits ?? 15,
-				finishFlush: zlibConstants.Z_SYNC_FLUSH,
-			}).byteLength;
-		} catch {
-			// An unavailable estimate leaves the raw-size gate in force.
-			return false;
-		}
-		// RFC 7692 omits the sync-flush trailer. Near the cutoff the masked frame header is 14 bytes.
-		const compressed = bytes - 4;
-		const header = compressed <= 125 ? 6 : compressed <= 65_535 ? 8 : 14;
-		return compressed + header <= REQUEST_BODY_LIMIT - 5_000;
 	}
 
 	isOpen(): boolean {
@@ -4467,7 +4375,7 @@ async function getOrCreateCodexWebSocketConnection(
 	url: string,
 	headers: Headers,
 	provider: string,
-	options: { signal?: AbortSignal; captureResponseHeaders?: boolean; trackUpgradePongs?: boolean },
+	options: { signal?: AbortSignal; captureResponseHeaders?: boolean },
 ): Promise<CodexWebSocketConnection> {
 	const proxy = getProxyForUrl(provider, new URL(url));
 	const headerRecord = headersToRecord(headers);
@@ -4520,7 +4428,6 @@ async function getOrCreateCodexWebSocketConnection(
 			updateCodexSessionMetadataFromHeaders(turnState, state, handshakeHeaders);
 		},
 		captureResponseHeaders: options.captureResponseHeaders,
-		trackUpgradePongs: options.trackUpgradePongs,
 		proxy,
 	});
 	await state.connection.connect(options.signal);

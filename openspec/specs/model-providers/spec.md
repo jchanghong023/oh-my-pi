@@ -8,14 +8,14 @@
 
 ### Requirement: 首响应分级等待
 
-普通启动和指定 `--max-context` 时，支持逐次调整首响应等待时间的通道（包括 Anthropic 直连和 Codex WebSocket）MUST 对同一次请求按尝试次数分级等待。默认前 3 次各等 60 秒，第 4–5 次各等 120 秒，第 6–9 次各等 300 秒，第 10 次起各等 900 秒。等待时间表不额外授予重试次数。显式首响应超时优先；显式流空闲超时是分级默认值的下限。
+支持逐次调整首响应等待时间的通道（包括 Anthropic 直连、普通模式的 Codex WebSocket 和指定 `--max-context` 时的 Codex HTTP 流式请求）MUST 对同一次请求按尝试次数分级等待。默认前 3 次各等 60 秒，第 4–5 次各等 120 秒，第 6–9 次各等 300 秒，第 10 次起各等 900 秒。等待时间表不额外授予重试次数。显式首响应超时优先；显式流空闲超时是分级默认值的下限。
 
 #### Scenario: 暂时没有首个有效响应
 - **WHEN** Anthropic 直连使用默认超时和重试设置，请求未收到有效响应或只收到保活消息
 - **THEN** 首次等待 60 秒后可重试，连续首响应超时最多尝试 10 次，耗尽后向调用方报告错误。用户主动取消不触发超时重试。
 
 #### Scenario: Codex 在指定窗口下持续恢复
-- **WHEN** 启用 `--max-context`，主代理或子代理通过 Codex WebSocket 重试尚未完成的对话
+- **WHEN** 启用 `--max-context`，主代理或子代理通过 Codex HTTP 流式请求重试尚未完成的对话
 - **THEN** 遵循 `bounded-context-recovery`：首次超时只原样重试一次，仍失败则先缩减再续办。首响应的分级等待按同一次未完成请求的累计尝试次数计算，临时缩减或重新连接不得重置等待级别。本地预检不计次数。成功后下一次请求从首级开始，显式超时仍优先。
 
 #### Scenario: 单独指定等待时间
@@ -45,7 +45,7 @@
 
 ### Requirement: CodeAgent 工号登录
 
-普通模式 MUST 支持通过 `/login` 选择 CodeAgent 并输入工号，使用内置 `codeagent/deepseek-v4.1-flash-1017`。不得读取 Windows 注册表凭据，包括未登录或认证被拒绝时。
+普通模式 MUST 支持通过 `/login` 选择 CodeAgent 并输入工号，从共享中心动态获取可选型号。不得读取 Windows 注册表凭据，包括未登录或认证被拒绝时。
 
 #### Scenario: 保存工号
 - **WHEN** 用户在 `/login` 中选择 CodeAgent 并输入工号
@@ -56,8 +56,12 @@
 - **THEN** CodeAgent 工号 MUST 可按通用账号共享和迁移规则使用，不限定在保存工号的设备上。同一公司网关的其他 CodeAgent 型号 MUST 可复用已保存的工号，无需逐个登录。
 - **AND** 改用其他网关地址时 MUST NOT 自动提供本机或共享的工号，即使型号与内置型号同名。用户为该地址单独提供的凭据仍可使用。
 
+#### Scenario: 同步 CodeAgent 型号
+- **WHEN** 已登录，OMP 在线刷新 CodeAgent 模型目录
+- **THEN** 通过共享中心的 `GET /v1/models` 获取模型 ID。成功后以中心返回的型号为准，新增型号可选、下架型号不再列出，无需逐台配置。只采用型号 ID，不改变上下文、输出上限、思考模式、工具支持、认证或调用方式。
+
 #### Scenario: 按公司网关协议调用 CodeAgent
-- **WHEN** 用户选择内置 `deepseek-v4.1-flash-1017`
+- **WHEN** 用户选择共享中心提供的 CodeAgent 型号
 - **THEN** 使用网关声明的 409600 token 总上下文。OMP 通过 `max_tokens` 发送 49152 token（48K）的默认输出上限，并允许调用方设置更小的限额。若网关按请求的输出上限预留空间，默认值对应 360448 token 的输入预算。
 - **AND** 使用工号作为 Bearer 凭据，不发送 `X-Auth-Token` 或 `tool_stream`。用户选择关闭思考时发送 `thinking.type: "disabled"`。
 - **AND** 用量优先采用 `completion_tokens_details.reasoning_tokens`，缺失时读取 `output_tokens_details.reasoning_tokens`。思考 token 只记明细，计入网关已报告的输出用量，不重复累加。

@@ -89,6 +89,63 @@ test("CodeAgent scopes the saved employee ID to the gateway, not the model ID", 
 	}
 });
 
+test("CodeAgent refresh replaces IDs without importing gateway capabilities or following another endpoint", async () => {
+	using dir = TempDir.createSync("codeagent-refresh-");
+	const auth = await AuthStorage.create(":memory:");
+	try {
+		const file = dir.join("models.yml");
+		const template = getBundledModel(PROVIDER, MODEL_ID);
+		const requests: string[] = [];
+		let ids = [MODEL_ID, "fixture-new"];
+		const registry = new ModelRegistry(auth, file, {
+			settings: Settings.isolated(),
+			cacheDbPath: dir.join("models.db"),
+			fetch: async (input, init) => {
+				requests.push(String(input));
+				expect(init).toMatchObject({ redirect: "error", proxy: false });
+				expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${ACCOUNT}`);
+				return Response.json({ data: ids.map(id => ({ id, name: "ignored", reasoning: false, max_tokens: 1 })) });
+			},
+		});
+		await registry.refreshProvider(PROVIDER, "online");
+		expect(requests).toEqual([]);
+		await auth.credentials.set(PROVIDER, { type: "api_key", key: ACCOUNT, source: "login" });
+		await registry.refreshProvider(PROVIDER, "online");
+		if (isCompanyOffline()) {
+			expect(requests).toEqual([]);
+			return;
+		}
+		const providers = new Set([PROVIDER]);
+		expect(
+			registry
+				.getAvailableForProviders(providers)
+				.map(model => model.id)
+				.sort(),
+		).toEqual([MODEL_ID, "fixture-new"]);
+		const discovered = registry.find(PROVIDER, "fixture-new")!;
+		expect(discovered).toMatchObject({
+			name: "fixture-new",
+			api: template.api,
+			baseUrl: template.baseUrl,
+			reasoning: template.reasoning,
+			thinking: template.thinking,
+			supportsTools: template.supportsTools,
+			input: template.input,
+			contextWindow: template.contextWindow,
+			maxTokens: template.maxTokens,
+		});
+		expect(await registry.getApiKey(discovered)).toBe(ACCOUNT);
+		ids = ["replacement"];
+		await registry.refreshProvider(PROVIDER, "online");
+		expect(registry.getAvailableForProviders(providers).map(model => model.id)).toEqual(["replacement"]);
+		await Bun.write(file, JSON.stringify({ providers: { codeagent: { baseUrl: "https://other.invalid/v1" } } }));
+		await registry.refreshProvider(PROVIDER, "online");
+		expect(requests).toEqual([`${template.baseUrl}/models`, `${template.baseUrl}/models`]);
+	} finally {
+		auth.close();
+	}
+});
+
 test("configured CodeAgent discovery sends the employee ID only to the company gateway", async () => {
 	using dir = TempDir.createSync("codeagent-discovery-");
 	const auth = await AuthStorage.create(":memory:");

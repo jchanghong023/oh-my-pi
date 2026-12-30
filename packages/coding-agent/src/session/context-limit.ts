@@ -9,7 +9,6 @@ import { collapsedExchangeNote, collapsedToolCall } from "@oh-my-pi/pi-agent-cor
 import type { Context, Message, Model, SimpleStreamOptions, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import reminder from "../prompts/system/context-limit.md" with { type: "text" };
 import { assistantTurnProducedOutput } from "./messages";
-import { boundedImageBytes } from "./provider-image-budget";
 import { textContent } from "./transcript/transcript-entry";
 
 export const NO_CONTEXT_ROOM = "--max-context: not enough room for instructions, tools and a reply";
@@ -46,8 +45,10 @@ function withoutExpiredBoundedAnswerReminder(messages: Message[]): Message[] {
 export class ContextLimit {
 	failures = 0;
 	summaryAttempted = false;
+	handoffAttempted = false;
 	incremental = false;
-	retryOverHttp = false;
+	/** The original output cap, before fitting the history a handoff may replace. */
+	handoff?: { due: boolean; maxTokens?: number };
 	compactionFailed = false;
 	#accepted?: ReducedHistory;
 	#pending?: ReducedHistory;
@@ -55,8 +56,10 @@ export class ContextLimit {
 	constructor(readonly ceiling: number) {}
 
 	clearHistory(): void {
-		this.retryOverHttp = this.incremental = this.summaryAttempted = false;
+		this.incremental = this.summaryAttempted = false;
 		this.#accepted = this.#pending = undefined;
+		this.handoff = undefined;
+		this.handoffAttempted = false;
 	}
 
 	/** Keep the accepted reduction when its temporary continuation instruction expires. */
@@ -86,8 +89,10 @@ export class ContextLimit {
 
 	reset(): void {
 		this.#pending = undefined;
+		this.handoff = undefined;
+		this.handoffAttempted = false;
 		this.failures = 0;
-		this.retryOverHttp = this.incremental = this.summaryAttempted = false;
+		this.incremental = this.summaryAttempted = false;
 		this.compactionFailed = false;
 	}
 
@@ -97,12 +102,14 @@ export class ContextLimit {
 		options: SimpleStreamOptions,
 		tokenizer: Tokenizer,
 		mode: "main" | "side" | "handoff",
+		handoffPercent?: number,
 	): Context {
 		const main = mode === "main";
 		const window = Math.min(this.ceiling, model.contextWindow || this.ceiling);
 		// Local counts don't include every provider's chat template or tokenizer differences.
 		const headway = Math.max(OUTPUT_FIT_HEADWAY_TOKENS, Math.ceil(window * 0.05));
-		const room = window - countFramingTokens(context, tokenizer) - headway;
+		const framing = countFramingTokens(context, tokenizer);
+		const room = window - framing - headway;
 		const requested = Math.min(options.maxTokens ?? Infinity, model.maxTokens || window);
 		const reserve = Math.min(requested, MIN_FITTED_OUTPUT_TOKENS);
 		const source = withoutExpiredBoundedAnswerReminder(context.messages);
@@ -111,10 +118,7 @@ export class ContextLimit {
 		if (main) {
 			// An unchanged retry needs the exact projection that failed, even before
 			// an assistant response has committed it for subsequent turns.
-			if (!this.failures) {
-				this.#pending = undefined;
-				this.retryOverHttp = false;
-			}
+			if (!this.failures) this.#pending = undefined;
 			const prior = this.#pending ?? this.#accepted;
 			if (prior) {
 				// Only append to an unchanged source. Never replay stale content after a rewrite.
@@ -139,16 +143,18 @@ export class ContextLimit {
 			messages = messages.filter((message, i) => i === latestReminder || !(kStreamResumeReminder in message));
 		}
 		const size = tokenizer.countMessages(messages) + messages.length * MESSAGE_FRAMING_TOKENS;
+		if (main) {
+			this.handoff =
+				handoffPercent !== undefined && !this.failures && !this.summaryAttempted
+					? { due: size + framing >= (window * handoffPercent) / 100, maxTokens: options.maxTokens }
+					: undefined;
+		}
 		// The first retry is unchanged. On the second failure the sender gets
 		// the intact history for summarization before any lossy local projection.
 		const level = main ? Math.max(this.failures - 1, Number(this.compactionFailed)) : 0;
 		const divisor = 2 ** Math.min(level, 16);
 		let budget = room - reserve;
-		// Let the sender try another image encoding before a soft recovery target drops pictures.
-		if (
-			level &&
-			(!this.failures || (this.failures > 2 && !this.incremental && !boundedImageBytes({ messages }, model)))
-		) {
+		if (level && (!this.failures || (this.failures > 2 && !this.incremental))) {
 			const fixed = fixedCost(messages, tokenizer);
 			const history = Math.min(size, budget) - fixed;
 			budget = Math.min(budget, fixed + Math.max(MIN_RECOVERY_HISTORY, Math.floor(history / divisor)));

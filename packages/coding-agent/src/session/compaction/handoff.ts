@@ -25,11 +25,14 @@ import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import type { RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { assignedHandoffSession } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { logger, ptree, Snowflake } from "@oh-my-pi/pi-utils";
+import { logger, prompt, ptree, Snowflake } from "@oh-my-pi/pi-utils";
+import { contextHasImages, inlineContextImages } from "../../blob-broker/context-images";
 import type { ModelRegistry } from "../../config/model-registry";
 import type { Settings } from "../../config/settings";
+import fastHandoffPrompt from "../../prompts/session/fast-handoff.md" with { type: "text" };
 import { obfuscateProviderContext } from "../../secrets/message-transform";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
+import { COMPRESS_OUTPUT_TOKENS } from "../compress-role";
 import { NO_CONTEXT_ROOM } from "../context-limit";
 import { cfgCompactionHandoffSaveToDisk, cfgCompactionHandoffTimeoutSeconds } from "../context-settings";
 import { journalCompletion } from "../model-usage-journal";
@@ -65,6 +68,7 @@ export interface HandoffGenerationOptions {
 	signal: AbortSignal;
 	messages?: readonly AgentMessage[];
 	autoTriggered?: boolean;
+	fastHandoff?: boolean;
 	/**
 	 * The conversation sits between turns and waits for this pass, so a model whose `handoff-session` is
 	 * "live" may take the handoff on the conversation's own provider session.
@@ -80,7 +84,7 @@ export interface SessionHandoffHost {
 	sessionManager: SessionManager;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
-	sideStreamFn: StreamFn;
+	sideStreamFn(fastHandoff: boolean): StreamFn;
 	obfuscator(): SecretObfuscator | undefined;
 	thinkingLevel(): ThinkingLevel | undefined;
 	sessionId(): string;
@@ -121,21 +125,32 @@ export class SessionHandoff {
 	 */
 	async generateDocument(
 		customInstructions: string | undefined,
-		{ model, signal: cancelSignal, messages, autoTriggered, betweenTurns, onAttempt }: HandoffGenerationOptions,
+		{
+			model,
+			signal: cancelSignal,
+			messages,
+			autoTriggered,
+			betweenTurns,
+			onAttempt,
+			fastHandoff = false,
+		}: HandoffGenerationOptions,
 	): Promise<string | undefined> {
 		const timeoutSeconds = cfgCompactionHandoffTimeoutSeconds.get(this.#host.settings);
 		const deadline = timeoutSeconds > 0 ? AbortSignal.timeout(timeoutSeconds * 1000) : undefined;
 		const signal = ptree.combineSignals(cancelSignal, deadline) ?? cancelSignal;
 		// Focused handoffs must not silently proceed with history missing from the model's input.
 		const requestBudget: RequestBudget | undefined =
-			this.#host.settings.maxContext && !autoTriggered && customInstructions?.trim()
+			this.#host.settings.maxContext && !fastHandoff && !autoTriggered && customInstructions?.trim()
 				? { httpOnly: true }
 				: undefined;
 		try {
 			throwIfHandoffAborted(cancelSignal);
 
 			const cacheSessionId = this.#host.sessionId();
-			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
+			const additionalFocus = this.#host.obfuscateTextForProvider(customInstructions);
+			const handoffPromptText = fastHandoff
+				? prompt.render(fastHandoffPrompt, { additionalFocus })
+				: renderHandoffPrompt(additionalFocus);
 			const handoffPrompt: AgentMessage = {
 				role: "user",
 				content: [{ type: "text", text: handoffPromptText }],
@@ -160,9 +175,13 @@ export class SessionHandoff {
 					? this.#host.agent.sessionId
 					: undefined;
 			const requestSessionId = liveSessionId ?? `${cacheSessionId}:side:${Snowflake.next()}`;
+			let context = await this.#host.agent.buildSideRequestContext(handoffLlmMessages, undefined, signal, model);
+			if (fastHandoff && !this.#host.settings.maxContext && contextHasImages(context)) {
+				context = await inlineContextImages(context, async () => null);
+			}
 			const handoffRequest = this.#host.prepareConversationRequest(
 				model,
-				await this.#host.agent.buildSideRequestContext(handoffLlmMessages, undefined, signal, model),
+				context,
 				this.#host.sideRequestOptions(model, requestSessionId, {
 					// Never a main turn, even on the live session: it must not advance the conversation's controls.
 					cursorRole: "fork",
@@ -181,7 +200,16 @@ export class SessionHandoff {
 					{
 						streamOptions: handoffRequest.options,
 						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
+							if (fastHandoff)
+								requestOptions.maxTokens = Math.min(
+									COMPRESS_OUTPUT_TOKENS,
+									requestModel.maxTokens || COMPRESS_OUTPUT_TOKENS,
+								);
+							const stream = await this.#host.sideStreamFn(fastHandoff)(
+								requestModel,
+								requestContext,
+								requestOptions,
+							);
 							const message = await stream.result();
 							journal?.(message);
 							onAttempt?.(message);
@@ -217,6 +245,9 @@ export class SessionHandoff {
 				throw new Error(`Handoff generation produced ${failure}`);
 			}
 
+			if (fastHandoff && !this.#host.agent.tokenizer.checkTokenBudget(handoffText, COMPRESS_OUTPUT_TOKENS).fits) {
+				throw new Error(`Fast handoff summary must fit ${COMPRESS_OUTPUT_TOKENS} tokens`);
+			}
 			if (autoTriggered && cfgCompactionHandoffSaveToDisk.get(this.#host.settings)) {
 				const artifactsDir = this.#host.sessionManager.getArtifactsDir();
 				if (artifactsDir) {

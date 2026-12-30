@@ -9,7 +9,7 @@
 
 - On Windows, use `/login` → **Ascend** to save your API key. `ASCEND_API_KEY` is no longer read. The model picker follows your account’s catalog and supports images on all Qwen models. Sign-in distinguishes a rejected key from a catalog refresh failure and tells you when the key was saved.
 - Same-name skills now have one entry: bundled skills win, then project `.omp`, active profile, Codex, and other sources. Source-prefixed aliases are no longer created.
-- CodeAgent uses `/login` → **CodeAgent** with your employee ID, not Windows registry credentials. If you used `codeagent-local`, sign in again and select `codeagent/deepseek-v4.1-flash-1017`.
+- CodeAgent uses `/login` → **CodeAgent** with your employee ID, not Windows registry credentials. If you used `codeagent-local`, sign in again and select a model from the shared gateway in `/model`.
 - Runtime logs now use fixed level files such as `error_omp.log` and are written by the connected daemon. Startup errors no longer require a log file: recoverable errors appear in the UI or on stderr, and fatal errors restore the terminal and print redacted diagnostics on stderr. Logs are not buffered for later delivery while disconnected.
 - Removed `/restart` and its extra Windows process. To resume a saved session, quit and run `omp --resume`.
 - WeLink transfers now use a separate ZIP per batch. Drain pending transfers before upgrading both ends together. The receiver ignores legacy `omp_welink.zip` files.
@@ -29,14 +29,16 @@
 ### Added
 
 - 输入“需求复述”或调用 `/skill:jch-fushu` 可逐轮核对需求、合并更正，确认后不会自动开始实施。
-- 用 `/fasthandleoff [压缩重点]` 在原会话中只带精简摘要继续，支持从本地记录和图像归档恢复已压缩的历史；未节省上下文时保持原状，原有 `/handoff` 不变。
+- 可随时用 `/fasthandleoff [压缩重点]` 快速交接。沿用原生交接的主模型、提示缓存和文件记录，正文最多 4096 token。另附最近五条用户摘录，工具只保留最后一轮已处理调用的名称和参数，不带输出。原有 `/handoff` 和 `/compact` 不变。
 - `/review` 新增全仓库审查：即使工作区没有改动，也能检查现存代码，包括未被忽略的新文件。
 - `/review` 新增 Fork 净差异审查：比较本地 `upstream` 分支和当前工作区，只报告引入或加重的功能缺陷，不自动拉取上游。
 - 用 `/skill:jch-review-decide` 整理本次或前文的审查意见。即使需求没提到某项现有功能，也会先问你是否停用，最后只列待改项，不修改代码。
 - 在 `/model` 选用 `opencode-go/free`，按发布日期从新到旧尝试明确免费且不消耗套餐额度的 Go 聊天模型。全部失败后，OMP 仍可按原有设置切换到付费备用模型。
 - 普通会话和 `/team` 均可委派内置 `tester` 编写、优化和审查单元测试。Team 仍由独立验收者统一运行测试。
-- 使用 `--max-context` 时，主、子会话的图文共享 100,000 字节请求预算。Codex 通过 WebSocket 发送大段日志或源码时，预计无损压缩后能放下就保留原文，不再仅因原文过大调用摘要模型；通道不可用时临时回退 HTTP，恢复后重新使用 WebSocket。
-- 在 `/models` 为 `@compress` 选择独立的摘要模型，用于处理超大的新增内容、HTTP 上传超限或原生上下文压缩失败。未配置或不可用时仍可本地缩减，原始记录不变。
+- 使用 `--max-context` 时，Codex 主、子会话从首轮起只走 HTTP 流式传输，不连接 WebSocket。单次上传上限为 100,000 字节，支持 Zstd 时按等级 22 无损压缩后的实际大小计算。普通模式仍按原配置选择通道，HTTP 使用 Zstd 时为等级 3。
+- 使用 `--max-context` 时，所有主、子会话都用本机 `jchocr` 识别图片，聊天记录保留原图。对话和摘要模型只收到识别文字或状态；识别失败时提示原因，不回退上传图片。快速交接按识别后的文字用量判断是否触发和是否节省上下文。
+- 单次上传达到 95,000 字节或上下文达到压缩点（默认 80%）时，受限 Codex 会话优先自动快速交接已处理的历史，保留新输入和未完成工作。交接未生效但请求仍放得下时照常发送。
+- `/models` 中的 `@compress` 只用于提炼受限请求的发送内容，不负责快速交接。交接后仍超限、单次新增内容过大或原生压缩失败时，可用它提炼；未配置或提炼无效时在本地缩减，原始记录不变。
 - `/session` 显示最近一次模型 HTTP 请求的原始正文大小和上传正文大小，或 WebSocket 协商的压缩方式和压缩前的全量或增量消息大小。无法确认 WebSocket 压缩方式时显示 `unknown`。
 - `--max-context 30k` 为本次主、子会话按 30000 token 分配上下文，提醒模型分批读取文件。Codex 和 Cursor 不接受指定输出上限。自动压缩或交接后优先保留本轮用户要求；可单独使用或与 `--pi` 组合。
 - 使用 `--max-context` 缩减历史并恢复成功后，后续请求沿用缩减后的历史并追加新消息，避免立即重发之前舍弃的大段内容。本地聊天记录不变。
@@ -81,8 +83,8 @@
 
 ### Changed
 
-- 使用 `--max-context` 时，Codex 对话请求出错只原样重试一次，再失败就缩图或用 `@compress` 提炼。同一段历史只尝试提炼一次，仍失败则按配置尝试备用模型或逐步缩小并间隔重试，可随时停止。
-- 使用 `--max-context` 时，Codex 大增量只提炼新增内容；断线后全量上传超限时合并提炼旧工作，保留最近证据，减少重复阅读。
+- 使用 `--max-context` 时，Codex 对话请求出错只原样重试一次，再失败就用 `@compress` 提炼或在本地缩减。同一段历史只尝试提炼一次，仍失败则按配置尝试备用模型或逐步缩小并间隔重试，可随时停止。
+- 受限 Codex 会话每次发送完整有效上下文，复用交接摘要和已确认的进度；单次新输入本身放不下时只提炼必要的新增内容。
 - `/goal-autopilot` now asks the main agent to check its work against the original goal once before marking it complete. Regular `/goal` is unchanged.
 - `/review` keeps diff text and previews out of the main model’s request. Reviewers read their assigned changes directly.
 - `jch-web-api` 盘点网站接口时默认列出 JSON 和 JSONP 接口，并区分触发操作、已确认用途和抓包未覆盖的范围。
@@ -158,6 +160,8 @@
 - 内网传统提交说明使用提交角色；离线补全使用当前环境的模型文件，后台推迟升级时仍能补全普通词语。
 - `--max-context` 也限制录音转写。连续重试保留已执行操作，上传超限时先舍弃无关旧回复再裁剪用户历史，并能处理大量短工具结果；费用触顶时打印模式返回退出码 3。
 - `omp -p` 显式指定的 `/fasthandleoff` 会执行快速交接，不再发起普通对话。
+- 手动快速交接保留尚未处理的工具结果；自动交接失败且请求超限时，先移除旧推理记录，避免裁掉刚读到的源码。
+- `--max-context` 下用 `@文件名` 引用图片时，按识别文字计算上下文用量，避免因原图过大而提前交接。
 - 需求和方案编辑拒绝跨编号重定向，短路径恢复后也会按实际写入位置请求批准。
 - 自动创建工作树遇到同名分支时另选名称；清理时保留仍有共享标记但缺少 Git `HEAD` 的工作树。
 - 清理托管工作树后仍能从原项目恢复在其中新建的会话；Windows 删除单个会话不再扩大到同目录的其他记录。

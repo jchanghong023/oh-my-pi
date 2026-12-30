@@ -5615,9 +5615,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// whose blocks would otherwise be normalized and published for nothing.
 		// Read both dynamically so a `/model` switch or setting change takes
 		// effect on the next turn.
+		const notifyOcr = (reason: string) => session?.emitNotice("warning", reason, "image-ocr");
 		const convertToLlmWithBlockImages = (messages: AgentMessage[], reader: Model | undefined): Message[] => {
 			const replay = options.piMode ? messages.filter(keepPiReplayMessage) : messages;
 			const converted = convertToLlm(replay, reader, secrets.obfuscator);
+			if (settings.maxContext) return converted;
 			if (cfgImagesBlockImages.get(settings)) {
 				return replaceLlmImagesWithText(converted, "Image reading is disabled.");
 			}
@@ -5704,6 +5706,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		});
 		// Shared by every conversation, so an image is described once for the session.
 		const imageDescriptions = new ImageDescriptions(() => ({
+			notifyOcr,
 			sentFormEpoch,
 			modelRegistry,
 			settings,
@@ -5728,48 +5731,60 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const systemPrompt = providerSystemPrompt(transformed.systemPrompt, settings.maxContext !== undefined);
 				if (systemPrompt !== transformed.systemPrompt) transformed = { ...transformed, systemPrompt };
 				transformed = obfuscateProviderContext(secrets.obfuscator, transformed);
-				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
-				const archived = countImageBlocks(transformed, true) > 0;
-				transformed = capArchiveFrameBytes(transformed, transformModel);
-				const archiveFrames = archived ? countImageBlocks(transformed, true) : 0;
-				transformed = await snapcompactInline.transform(transformed, transformModel, sent);
-				const images = archived ? countImageBlocks(transformed) : 0;
-				const evictedImages = sent.evictedFor(transformModel);
-				transformed = clampProviderContextImages(
-					transformed,
-					transformModel,
-					cfgImagesEvictionStep.get(settings),
-					evictedImages,
-				);
-				transformed = await normalizeProviderContextImagesForModel(
-					transformed,
-					transformModel,
-					!cfgImagesNoAutoResize.get(settings),
-				);
-				transformed = await loadProviderMedia(
-					transformed,
-					transformModel,
-					cfgImagesEvictionStep.get(settings),
-					sessionManager,
-					signal,
-				);
-				// After the model-specific normalizers: they carry better wording for the
-				// cases they own (STB WebP), so this stays the backstop for everything
-				// else, and it runs before the blob broker uploads any of these bytes.
-				transformed = await dropUnreadableContextImages(transformed, transformModel);
-				// Switching kept-inline images to references over the byte budget is a sanctioned prefix move.
-				transformed = await blobBroker.decorateContext(transformed, transformModel, sent);
-				// Byte budget after decoration: URL/file-referenced images carry no inline bytes.
-				transformed = clampProviderContextImageBytes(
-					transformed,
-					transformModel,
-					cfgImagesEvictionStep.get(settings),
-					evictedImages,
-				);
-				// At least this many: every image the limits above left out is taken to be a frame.
-				sent.archiveFrames = archived
-					? Math.max(0, archiveFrames - Math.max(0, images - countImageBlocks(transformed)))
-					: undefined;
+				// OCR has already consumed the images. Never generate new inline frames or upload to the broker.
+				if (settings.maxContext) {
+					sent.archiveFrames = undefined;
+					transformed = await loadProviderMedia(
+						transformed,
+						transformModel,
+						cfgImagesEvictionStep.get(settings),
+						sessionManager,
+						signal,
+					);
+				} else {
+					// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
+					const archived = countImageBlocks(transformed, true) > 0;
+					transformed = capArchiveFrameBytes(transformed, transformModel);
+					const archiveFrames = archived ? countImageBlocks(transformed, true) : 0;
+					transformed = await snapcompactInline.transform(transformed, transformModel, sent);
+					const images = archived ? countImageBlocks(transformed) : 0;
+					const evictedImages = sent.evictedFor(transformModel);
+					transformed = clampProviderContextImages(
+						transformed,
+						transformModel,
+						cfgImagesEvictionStep.get(settings),
+						evictedImages,
+					);
+					transformed = await normalizeProviderContextImagesForModel(
+						transformed,
+						transformModel,
+						!cfgImagesNoAutoResize.get(settings),
+					);
+					transformed = await loadProviderMedia(
+						transformed,
+						transformModel,
+						cfgImagesEvictionStep.get(settings),
+						sessionManager,
+						signal,
+					);
+					// After the model-specific normalizers: they carry better wording for the
+					// cases they own (STB WebP), so this stays the backstop for everything
+					// else, and it runs before the blob broker uploads any of these bytes.
+					transformed = await dropUnreadableContextImages(transformed, transformModel);
+					// Switching kept-inline images to references over the byte budget is a sanctioned prefix move.
+					transformed = await blobBroker.decorateContext(transformed, transformModel, sent);
+					// Byte budget after decoration: URL/file-referenced images carry no inline bytes.
+					transformed = clampProviderContextImageBytes(
+						transformed,
+						transformModel,
+						cfgImagesEvictionStep.get(settings),
+						evictedImages,
+					);
+					// At least this many: every image the limits above left out is taken to be a frame.
+					sent.archiveFrames = archived
+						? Math.max(0, archiveFrames - Math.max(0, images - countImageBlocks(transformed)))
+						: undefined;
+				}
 				// Keep per-request volatility out of the system prompt: the date/cwd
 				// reminder rides on the first user turn so open-weight providers keep
 				// their tool-schema prefix cache (#7404).
@@ -5848,6 +5863,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				settings,
 				guardStreamFn(
 					createSettingsAwareStreamFn(settings, undefined, {
+						notifyOcr,
 						canAutoAccept: streamModel =>
 							anthropicSlowModeHasNoSiblingHeadroom(modelRegistry.authStorage, streamModel, session?.sessionId),
 						notify: (level, message) => session?.emitNotice(level, message, "anthropic-slow-mode"),
@@ -7421,7 +7437,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		const prewarmModel = session.model;
-		if (prewarmModel?.api === "openai-codex-responses") {
+		if (!settings.maxContext && prewarmModel?.api === "openai-codex-responses") {
 			// `.api` equality doesn't narrow the generic; the guard makes this cast sound.
 			const codexModel = prewarmModel as Model<"openai-codex-responses">;
 			if (isOpenAICodexWebSocketPreferred(codexModel, { preferWebsockets: session.preferWebsockets })) {

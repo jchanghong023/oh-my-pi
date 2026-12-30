@@ -844,6 +844,7 @@ import {
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
 	cfgCompactionSnapcompactReminder,
+	cfgCompactionThresholdPercent,
 	cfgCompactionV2RetainedMessageBudget,
 	cfgExtendedContext,
 	cfgWorkspaceAdditionalDirectories,
@@ -1926,6 +1927,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#anthropicWrapUpHinted: string | undefined;
 
 	#transformContext: (messages: AgentMessage[], signal?: AbortSignal) => AgentMessage[] | Promise<AgentMessage[]>;
+	readonly #transformProviderContext: AgentSessionConfig["transformProviderContext"];
+	#boundedActiveMessages?: AgentMessage[];
+	#boundedTurnInputs?: readonly AgentMessage[];
 	#onPayload: SimpleStreamOptions["onPayload"] | undefined;
 	#onResponse: SimpleStreamOptions["onResponse"] | undefined;
 	/**
@@ -3827,7 +3831,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#agentKind = config.agentKind ?? "main";
 		if (this.#agentKind === "main") {
 			this.agent.setOnInputMessagesDispatched(messages => this.#onInputMessagesDispatched(messages));
+		}
+		if (this.#agentKind === "main" || this.#recovery.limit) {
 			this.agent.setRequestToolExclusions(inputs => {
+				// The roster preview receives the loop's actual turn batch before dispatch.
+				// Later previews for live steering do not belong to this request.
+				if (this.#boundedActiveMessages) this.#boundedTurnInputs ??= inputs;
+				if (this.#agentKind !== "main") return undefined;
 				const phase = this.#taskGoal?.state?.phase;
 				if (phase === undefined || phase === "complete") return undefined;
 				if (phase !== "paused") return TASK_GOAL_EXCLUDED_TOOLS;
@@ -4023,6 +4033,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.#sentImages = config.sentImages;
 		const sharedTransformProviderContext = config.transformProviderContext;
+		this.#transformProviderContext = sharedTransformProviderContext;
 		this.#advisors = new SessionAdvisors(advisorsHost, {
 			enabled: cfgAdvisorEnabled.get(this.settings),
 			tools: config.advisorTools,
@@ -4225,16 +4236,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			dropImages: () => this.dropImages(),
 			generateHandoffDocument: (customInstructions, options) => {
 				const history = this.#filterTaskGoalSets(options.messages ?? this.agent.state.messages);
-				if (options.fastHandoff) {
-					const messages = history ?? options.messages ?? this.agent.state.messages;
-					return compressMessages(
-						this,
-						convertToLlm(messages, options.model),
-						options.signal,
-						customInstructions,
-						true,
-					);
-				}
 				return this.#handoff.generateDocument(
 					customInstructions,
 					history ? { ...options, messages: history } : options,
@@ -4256,9 +4257,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.#maintenance = new SessionMaintenance(maintenanceHost);
 		this.addDisposer(
-			this.agent.addBeforeModelCallHook((_signal, context) =>
-				this.#maintenance.renderArchiveForModel(context.messages),
-			),
+			this.agent.addBeforeModelCallHook((_signal, context) => {
+				if (contextLimit) {
+					this.#boundedActiveMessages = context.messages;
+					this.#boundedTurnInputs = undefined;
+				}
+				return this.#maintenance.renderArchiveForModel(context.messages);
+			}),
 		);
 		// Goal transitions enqueue a tool reconcile from the event handler; await that one here,
 		// in the pre-snapshot hooks, so the coming request never assembles with a stale tool set.
@@ -4300,24 +4305,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
-			sideStreamFn: contextLimit
-				? (model, context, options) => {
-						const fitted = { ...options };
-						// Handoff generation sets its own output cap; fit the final request before sending it.
-						context = contextLimit.fit(model, context, fitted, this.agent.tokenizer, "side");
-						// A focused handoff brings its own budget so a refusal can't trigger a lossy retry.
-						if (fitted.requestBudget) return this.#sideStreamFn(model, context, fitted);
-						return streamBoundedRequest(
-							this,
-							contextLimit,
-							model,
-							undefined,
-							context,
-							fitted,
-							this.#sideStreamFn,
-						);
-					}
-				: this.#sideStreamFn,
+			sideStreamFn: fastHandoff =>
+				contextLimit
+					? (model, context, options) => {
+							const fitted = { ...options };
+							// Handoff generation sets its own output cap; fit the final request before sending it.
+							context = contextLimit.fit(model, context, fitted, this.agent.tokenizer, "side");
+							// A focused handoff brings its own budget so a refusal can't trigger a lossy retry.
+							if (fitted.requestBudget) return this.#sideStreamFn(model, context, fitted);
+							return streamBoundedRequest(
+								this,
+								contextLimit,
+								model,
+								undefined,
+								context,
+								fitted,
+								this.#sideStreamFn,
+								fastHandoff,
+							);
+						}
+					: this.#sideStreamFn,
 			obfuscator: () => this.#obfuscator,
 			thinkingLevel: () => this.thinkingLevel,
 			sessionId: () => this.sessionId,
@@ -5942,7 +5949,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (event.type === "auto_compaction_end" && !event.aborted && this.#recovery.limit) {
 			// A later method can succeed in the same pass. Only clear the summary failure, not dispatch backoff.
 			if (event.result) this.#recovery.limit.compactionFailed = false;
-			else if (event.errorMessage) this.#recovery.limit.compactionFailed = true;
+			else if (
+				event.errorMessage &&
+				(this.model?.api !== "openai-codex-responses" || !this.#maintenance.boundedHandoffAttempted)
+			)
+				this.#recovery.limit.compactionFailed = true;
 		}
 		if (event.type === "tool_execution_update") {
 			// Returned background calls have no later tool result to persist their
@@ -6157,6 +6168,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return processing;
 		}
+		this.#boundedActiveMessages = undefined;
+		this.#boundedTurnInputs = undefined;
 		const loopEpoch = this.#runEpoch;
 		const generation = this.#promptGeneration;
 		const { promise, resolve } = Promise.withResolvers<void>();
@@ -7700,6 +7713,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const queued = !queuedOnly ? [] : steering.length > 0 ? steering : this.agent.peekFollowUpQueue();
 				const submission = queuedSubmissionQuery(queued);
 				await this.#maintenance.runPrePromptCompactionIfNeeded([...queued], {
+					signal,
 					followupQuery: submission,
 					isUserTurn: submission !== undefined,
 				});
@@ -10906,6 +10920,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	prewarmModelConnection(): void {
 		const model = this.model;
 		if (!model || this.#isDisposed || this.isStreaming) return;
+		if (this.#recovery.limit && model.api === "openai-codex-responses") return;
 		// The user is active: a live cache-keepalive record keeps renewing.
 		const sessionId = this.agent.sessionId;
 		if (sessionId) noteClaudeCacheActivity(sessionId);
@@ -14097,6 +14112,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			await logger.time("prompt:prePromptCompaction", () =>
 				this.#maintenance.runPrePromptCompactionIfNeeded(maintenanceMessages, {
+					signal: setupAbort.signal,
 					followupQuery: isUserTurn ? expandedText : undefined,
 					isUserTurn: isUserTurn && (message.role !== "user" || message.attribution !== "agent"),
 				}),
@@ -19266,6 +19282,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#irc.emitRelayObservation(record);
 	}
 
+	/** Reproject the live loop, not the preflight copy whose history has just been replaced. */
+	async handoffForUpload(
+		model: Model,
+		context: Context,
+		signal?: AbortSignal,
+		options?: SimpleStreamOptions,
+	): Promise<Context | undefined> {
+		const active = this.#boundedActiveMessages;
+		const limit = this.#recovery.limit;
+		if (!active || !limit || model.api !== "openai-codex-responses") return;
+		// Let already emitted messages (including tool results) reach the branch before choosing the cut.
+		await this.#messageEndPersistenceTail;
+		signal?.throwIfAborted();
+		if (active !== this.#boundedActiveMessages) return;
+		const pending = this.#boundedTurnInputs;
+		const committed = await this.#maintenance.runBoundedHandoff(active, signal);
+		signal?.throwIfAborted();
+		limit.handoffAttempted = committed || this.#maintenance.boundedHandoffAttempted;
+		if (!committed) return;
+		// Only the loop needs its deferred inputs back. At dispatch, message_end appends each
+		// occurrence to agent.state and the journal; a retry continues from that committed state.
+		if (pending) for (const message of pending) active.push(message);
+		this.#prefixEpochGuard.reset();
+		const messages = await this.convertMessagesToLlm(active, signal, model);
+		let rebuilt = { ...context, messages };
+		if (this.#transformProviderContext) rebuilt = await this.#transformProviderContext(rebuilt, model, signal);
+		if (this.#persistentThinking && options)
+			rebuilt = this.#persistentThinking.transform(rebuilt, model, options, this.#runStartedAt);
+		return rebuilt;
+	}
+
 	/**
 	 * Shape a request that sends this conversation's prefix: every main-loop turn, and every side
 	 * request replaying it (ephemeral turns, handoff, auto-learn capture). Conversation-level request
@@ -19305,13 +19352,35 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: persistent.replaySideTurn(context, context.messages.findIndex(isSideRequestStart), model, parent);
 		}
 		if (this.#recovery.limit) {
-			const fitted = this.#recovery.limit.fit(
+			const limit = this.#recovery.limit;
+			const active = isMain && model.api === "openai-codex-responses" ? this.#boundedActiveMessages : undefined;
+			const attempted = active && this.#maintenance.boundedHandoffAttempted;
+			let handoffPercent: number | undefined;
+			if (active && !attempted && !limit.failures) {
+				// An outstanding tool batch is still unread; only an earlier answer is processed history.
+				let pendingTools = false;
+				for (let i = active.length - 1; i >= 0; i--) {
+					const message = active[i]!;
+					if (message.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted")
+						continue;
+					if (!pendingTools && message.content.some(block => block.type === "toolCall")) {
+						pendingTools = true;
+						continue;
+					}
+					const percent = cfgCompactionThresholdPercent.get(this.settings);
+					handoffPercent = percent > 0 ? percent : 80;
+					break;
+				}
+			}
+			const fitted = limit.fit(
 				model,
 				context,
 				prepared,
 				this.agent.tokenizer,
 				isMain ? "main" : handoff ? "handoff" : "side",
+				handoffPercent,
 			);
+			if (isMain) limit.handoffAttempted = !!attempted;
 			if (isMain && fitted !== context) this.#prefixEpochGuard.reset();
 			if (isMain)
 				return { context: fitted, options: prepared, limit: this.#recovery.limit, source: context.messages };

@@ -169,7 +169,7 @@ omp --version
 omp
 ```
 
-**登录模型服务**。使用 Ascend 时，输入 `/login`，选择 **Ascend** 并输入 API Key，再用 `/model` 选择 Ascend 型号。使用 CodeAgent 时，在 `/login` 里选择 **CodeAgent**，输入工号并确认，再用 `/model` 选择 `codeagent/deepseek-v4.1-flash-1017`。
+**登录模型服务**。使用 Ascend 时，输入 `/login`，选择 **Ascend** 并输入 API Key，再用 `/model` 选择 Ascend 型号。使用 CodeAgent 时，在 `/login` 里选择 **CodeAgent**，输入工号并确认，再用 `/model` 选择共享中心提供的型号。中心更换型号后，可在终端运行 `omp models refresh codeagent` 更新列表。
 
 同一公司网关下的其他 CodeAgent 型号也能使用这个工号。换成其他网关地址后，OMP 不会自动发送已保存的工号。如果你使用账号共享服务，工号也能通过该服务在其他设备上使用。
 

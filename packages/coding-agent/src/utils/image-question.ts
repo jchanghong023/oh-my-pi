@@ -1,5 +1,6 @@
 import { instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import { resolvedApiKeyBearer, seedApiKeyResolver } from "@oh-my-pi/pi-ai/auth-retry";
+import { emptyUsage } from "@oh-my-pi/pi-ai/images/shared";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import {
 	type Api,
@@ -23,8 +24,9 @@ import {
 	resolveRoleChain,
 } from "../config/model-resolver";
 import imageQuestionSystemPromptTemplate from "../prompts/tools/image-question-system.md" with { type: "text" };
+import { ocrImage } from "../session/image-ocr";
 import { journalCompletion } from "../session/model-usage-journal";
-import { completeBoundedMediaRequest } from "../session/provider-image-budget";
+import { completeBoundedAudioRequest } from "../session/provider-image-budget";
 import { concreteThinkingLevel, resolveThinkingLevelForModel, toReasoningEffort } from "../thinking/levels";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
@@ -176,7 +178,7 @@ export function resolveMediaModel(session: ToolSession, kind: MediaRequestKind):
 	return { model, selectedPattern };
 }
 
-/** Ask the resolved vision model a question about an already-loaded image. */
+/** In bounded sessions supply only recognized text, not a model-generated visual description. */
 export async function askImageQuestion(
 	session: ToolSession,
 	resolved: ResolvedMediaModel,
@@ -185,6 +187,14 @@ export async function askImageQuestion(
 	signal: AbortSignal | undefined,
 	completeImpl: typeof completeSimple = completeSimple,
 ): Promise<ImageQuestionResult> {
+	if (session.settings.maxContext) {
+		const text = await ocrImage(
+			{ type: "image", data: image.data, mimeType: image.mimeType },
+			session.settings,
+			signal,
+		);
+		return { text, model: "jchocr", usage: emptyUsage() };
+	}
 	if (cfgImagesBlockImages.get(session.settings)) {
 		throw new ToolError(
 			"Image submission is disabled by settings (images.blockImages=true). Disable it to ask about images.",
@@ -235,6 +245,11 @@ export async function completeMediaRequest(
 	completeImpl: typeof completeSimple,
 ): Promise<AssistantMessage> {
 	const { label, capable } = request.kind;
+	if (session.settings.maxContext && request.media.type === "image") {
+		throw new ToolError(
+			"With --max-context, return the image as a tool result for local OCR instead of asking a vision model.",
+		);
+	}
 	const useSessionKey = cfgImagesQuestionRouting.get(session.settings) === "active" && session.getApiKey;
 	if (!useSessionKey && !session.modelRegistry) {
 		throw new ToolError(`Model registry is unavailable for ${label.toLowerCase()}s.`);
@@ -298,9 +313,7 @@ export async function completeMediaRequest(
 				{ telemetry, oneshotKind: request.oneshotKind, completeImpl },
 			);
 		const maxContext = session.settings.maxContext;
-		response = await (maxContext
-			? completeBoundedMediaRequest(model, context, maxContext, request.media.type, send)
-			: send(context));
+		response = await (maxContext ? completeBoundedAudioRequest(model, context, maxContext, send) : send(context));
 		session.costGate?.record(response.usage.cost.total);
 		journal?.(response, request.journal.prompt);
 	} catch (error) {

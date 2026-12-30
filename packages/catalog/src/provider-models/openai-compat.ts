@@ -801,6 +801,23 @@ function createOpenAICompatibleModelManagerOptions<TApi extends Api>({
 	};
 }
 
+/** The shared gateway owns the ids only. Keep the bundled CodeAgent deployment's capabilities. */
+export function codeAgentModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const template = seedModels<"openai-completions">("codeagent")[0]!;
+	return createOpenAICompatibleModelManagerOptions({
+		api: template.api,
+		providerId: "codeagent",
+		config,
+		defaultBaseUrl: template.baseUrl,
+		requireApiKey: true,
+		discovery: { throwOnError: true },
+		dynamicModelsAuthoritative: true,
+		withoutBundledReferences: true,
+		skipPublishedEffortLadders: true,
+		mapModel: (_, { id }) => ({ ...template, id, name: id === template.id ? template.name : id }),
+	});
+}
+
 /** Ascend publishes the account's complete roster, with no bundled fallback. */
 export function ascendModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	const baseUrl = config?.baseUrl ?? providerBaseUrl("ascend");

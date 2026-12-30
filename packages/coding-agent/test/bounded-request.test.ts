@@ -9,8 +9,7 @@ import { ContextLimit, kBoundedAnswerReminder } from "@oh-my-pi/pi-coding-agent/
 import { CostCapError, guardStreamFn } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { textContent } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
-import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
-import { endpoint, send, textEvents } from "../../ai/test/fixtures/openai-responses-server";
+import { endpoint } from "../../ai/test/fixtures/openai-responses-server";
 import {
 	captureFetch,
 	type CapturingFetch,
@@ -225,20 +224,14 @@ describe("bounded conversation transport", () => {
 	});
 
 	test.each([false, true])(
-		"progressively shrinks rejected Codex images without a size hint (append: %s)",
-		async incremental => {
+		"retries a bounded Codex image as text only (WebSocket preference: %s)",
+		async preferWebsockets => {
 			await using kit = new LeanSessionKit();
 			const { session, limit, send } = await boundedSession(kit);
 			using socket = wsSession("image-retry");
 			const codex = createCodexTestModel(CHATGPT_BACKEND, { input: ["text", "image"] });
-			const pixels = new Uint8Array(128 * 128 * 3);
-			let seed = 7;
-			for (let i = 0; i < pixels.length; i++) {
-				seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-				pixels[i] = seed >>> 24;
-			}
-			const data = encodeRawPng(pixels, 128, 128, 3, 0).toBase64();
-			const text = "Identify the color in the center.";
+			const data = Buffer.from("corrupt image").toString("base64");
+			const text = "Read the ticket number.";
 			const context: Context = {
 				messages: [
 					...prompt("Keep the earlier comparison").messages,
@@ -256,30 +249,41 @@ describe("bounded conversation transport", () => {
 			const original = structuredClone(context);
 			const fetch = captureFetch(() => new Response("Unavailable", { status: 503 }));
 			const summarize = vi.spyOn(compressor, "compressMessages").mockResolvedValue(undefined);
-			let previous = data.length;
-			for (limit.failures = 2; limit.failures <= 3; limit.failures++) {
-				limit.incremental = incremental;
-				const options = { apiKey: socket.apiKey, fetch, preferWebsockets: false };
+			const ws = installScriptedWebSocket();
+			for (limit.failures = 0; limit.failures < 2; limit.failures++) {
+				const options = { apiKey: socket.apiKey, fetch, preferWebsockets };
 				const fitted = limit.fit(codex, context, options, session.agent.tokenizer, "main");
-				await streamBoundedRequest(session, limit, codex, context.messages, fitted, options, send).result();
-				const input = JSON.stringify(fetch.requests.at(-1)!.body.input);
-				expect(input).toContain(text);
-				const encoded = /base64,([^"]+)/.exec(input)![1]!;
-				expect(encoded.length).toBeLessThan(previous);
-				expect((await new Bun.Image(Buffer.from(encoded, "base64")).metadata()).width).toBeGreaterThan(0);
-				previous = encoded.length;
+				const reply = await streamBoundedRequest(
+					session,
+					limit,
+					codex,
+					context.messages,
+					fitted,
+					options,
+					send,
+				).result();
+				expect(reply.stopReason).toBe("error");
 			}
+			expect(ws.sockets).toHaveLength(0);
+			expect(fetch.requests).toHaveLength(2);
+			const first = fetch.requests[0]!.body.input;
+			expect(fetch.requests[1]!.body.input).toEqual(first);
+			const input = JSON.stringify(first);
+			expect(input).toContain(text);
+			expect(input).toContain("图片文字识别失败");
+			expect(input).not.toContain(data);
+			expect(input).not.toContain("input_image");
 			expect(summarize).not.toHaveBeenCalled();
 			expect(context).toEqual(original);
 		},
 	);
 
 	test.each([false, true])(
-		"fits locally when a smaller Codex digest costs more tokens (append: %s)",
-		async incremental => {
+		"fits locally when a smaller Codex digest costs more tokens (stateful: %s)",
+		async stateful => {
 			await using kit = new LeanSessionKit();
 			using socket = wsSession("dense-digest");
-			const { session, limit, turn, fetch } = await httpReplay(kit, socket, "dense");
+			const { session, limit, turn, fetch } = await httpReplay(kit, socket, "dense", { stateful });
 			// Bun tests normally estimate by bytes/4, which cannot distinguish a
 			// smaller, token-denser response. Count the actual Codex text instead.
 			const tokenizer = session.agent.tokenizer;
@@ -294,7 +298,6 @@ describe("bounded conversation transport", () => {
 			const dense = "A4-f9:73!".repeat(1600);
 			const summarize = vi.spyOn(compressor, "compressMessages").mockResolvedValue(dense);
 			limit.failures = 2;
-			limit.incremental = incremental;
 			expect((await turn(context, "main")).stopReason).toBe("stop");
 			const body = singleBoundedBody(fetch);
 			expect(body).toContain("Inspect");
@@ -305,94 +308,65 @@ describe("bounded conversation transport", () => {
 		},
 	);
 
-	test("reduces only an oversized append, keeps its socket, and reuses that exact prefix", async () => {
+	test("reuses the reduced history in each full HTTP request without a socket prefix", async () => {
 		await using kit = new LeanSessionKit();
-		const { session, limit, send } = await boundedSession(kit);
-		const ws = installScriptedWebSocket(undefined, {
-			onConnect(connection) {
-				connection.handshakeHeaders = { "sec-websocket-extensions": "" };
-			},
+		using socket = wsSession("bounded-full-history");
+		const ws = installScriptedWebSocket();
+		const { turn, fetch, limit } = await httpReplay(kit, socket, "history", {
+			stateful: true,
+			preferWebsockets: true,
 		});
-		using socket = wsSession("bounded-append");
-		const { apiKey, sessionId, providerSessionState, fetch } = socket;
-		const options = { apiKey, sessionId, providerSessionState, fetch };
-		const turn = async (context: Context) => {
-			const fitted = limit.fit(model, context, {}, session.agent.tokenizer, "main");
-			const result = await streamBoundedRequest(
-				session,
-				limit,
-				model,
-				context.messages,
-				fitted,
-				options,
-				send,
-			).result();
-			expect(result.stopReason).toBe("stop");
-			limit.accept();
-			return result;
-		};
 		const first = prompt("First question");
-		const second = nextTurn(first, await turn(first), `Start ${large} End`);
-		await turn(nextTurn(second, await turn(second), "Continue"));
-		expect(ws.sockets).toHaveLength(1);
-		expect(ws.requests.map(r => r.previous_response_id)).toEqual([undefined, "resp_1", "resp_2"]);
-		expect(JSON.stringify(ws.requests[1])).toContain("Start");
-		expect(JSON.stringify(ws.requests[1])).toContain("End");
-		const append = JSON.stringify(ws.requests[2]);
-		expect(append).toContain("Continue");
-		expect(append).not.toContain("evidence");
-		for (const request of ws.requests)
-			expect(Buffer.byteLength(JSON.stringify(request))).toBeLessThanOrEqual(100_000);
-	});
-
-	test("summarizes only the oversized increment before dispatch on a compressed socket", async () => {
-		await using kit = new LeanSessionKit();
-		const { session, limit, send } = await boundedSession(kit, 98_000);
-		using socket = wsSession("large-increment");
-		const ws = installScriptedWebSocket(undefined, {
-			onConnect(connection) {
-				connection.handshakeHeaders = { "sec-websocket-extensions": "permessage-deflate" };
-			},
-		});
-		const fetch = captureFetch();
-		const summarize = vi.spyOn(compressor, "compressMessages").mockResolvedValue("Rollout code is SAGE-411.");
-		let context = prompt("Review the data.");
-		const { apiKey, sessionId, providerSessionState } = socket;
-		const turn = async (next: string) => {
-			const options = { apiKey, sessionId, providerSessionState, fetch };
-			const fitted = limit.fit(model, context, options, session.agent.tokenizer, "main");
-			const result = await streamBoundedRequest(
-				session,
-				limit,
-				model,
-				context.messages,
-				fitted,
-				options,
-				send,
-			).result();
-			expect(result.stopReason).toBe("stop");
-			limit.accept();
-			context = nextTurn(context, result, next);
-		};
-		await turn(`${denseText(96_000)} SAGE-411`);
-		expect(summarize).not.toHaveBeenCalled();
-		const appended = context.messages.slice(-1);
-		await turn("Continue");
-		await turn("Done");
-		expect(summarize).toHaveBeenCalledTimes(1);
-		expect(summarize.mock.calls[0]![1]).toEqual(appended);
-		expect(ws.sockets).toHaveLength(1);
-		expect(fetch.requests).toHaveLength(0);
-		expect(ws.requests).toHaveLength(3);
-		for (const [index, frame] of ws.requests.entries()) {
-			expect(Buffer.byteLength(JSON.stringify(frame))).toBeLessThanOrEqual(100_000);
-			if (index) expect(frame.previous_response_id).toBe(`resp_${index}`);
+		const second = nextTurn(first, await turn(first, "main"), `Start ${large} End`);
+		limit.accept();
+		const third = nextTurn(second, await turn(second, "main"), "Continue");
+		limit.accept();
+		expect((await turn(third, "main")).stopReason).toBe("stop");
+		expect(ws.sockets).toHaveLength(0);
+		expect(fetch.requests).toHaveLength(3);
+		for (const { body } of fetch.requests) {
+			expect(body).not.toHaveProperty("previous_response_id");
+			expect(Buffer.byteLength(JSON.stringify(body))).toBeLessThanOrEqual(100_000);
+			expect(JSON.stringify(body.input)).toContain("First question");
 		}
-		expect(JSON.stringify(ws.requests.at(-2))).toContain("Rollout code is SAGE-411.");
-		expect(JSON.stringify(ws.requests.at(-1))).not.toContain("SAGE-411");
+		const reduced = fetch.requests[1]!.body.input as unknown[];
+		expect(JSON.stringify(reduced)).toContain("Start");
+		expect(JSON.stringify(reduced)).toContain("End");
+		expect(JSON.stringify(reduced)).not.toContain(large);
+		const replay = fetch.requests[2]!.body.input as unknown[];
+		expect(replay.slice(0, reduced.length)).toEqual(reduced);
+		expect(JSON.stringify(replay)).toContain("Continue");
 	});
 
-	test("uses WebSocket immediately after summarizing an oversized tool result, keeping the smaller result", async () => {
+	test("summarizes an oversized first input once and resends its digest in full over HTTP", async () => {
+		await using kit = new LeanSessionKit();
+		using socket = wsSession("large-input");
+		const ws = installScriptedWebSocket();
+		const { turn, fetch, limit } = await httpReplay(kit, socket, "large-input", {
+			maxContext: 98_000,
+			stateful: true,
+			preferWebsockets: true,
+		});
+		const summarize = vi.spyOn(compressor, "compressMessages").mockResolvedValue("Rollout code is SAGE-411.");
+		const data = denseText(96_000);
+		const first = prompt(`Review the data. ${data} SAGE-411`);
+		const second = nextTurn(first, await turn(first, "main"), "Continue");
+		limit.accept();
+		expect((await turn(second, "main")).stopReason).toBe("stop");
+		expect(summarize).toHaveBeenCalledTimes(1);
+		expect(summarize.mock.calls[0]![1]).toEqual(first.messages);
+		expect(ws.sockets).toHaveLength(0);
+		expect(fetch.requests).toHaveLength(2);
+		for (const { body } of fetch.requests) {
+			expect(Buffer.byteLength(JSON.stringify(body))).toBeLessThanOrEqual(100_000);
+			expect(body).not.toHaveProperty("previous_response_id");
+			expect(JSON.stringify(body.input)).toContain("Rollout code is SAGE-411.");
+			expect(JSON.stringify(body.input)).not.toContain(data);
+		}
+		expect(JSON.stringify(fetch.requests[1]!.body.input)).toContain("Continue");
+	});
+
+	test("keeps the smaller tool result alongside a summarized log in the full HTTP request", async () => {
 		await using kit = new LeanSessionKit();
 		using socket = wsSession("two-results");
 		const ws = installScriptedWebSocket();
@@ -413,10 +387,8 @@ describe("bounded conversation transport", () => {
 
 		expect(result.stopReason).toBe("stop");
 		expect(summarize).toHaveBeenCalledTimes(1);
-		expect(fetch.requests).toHaveLength(0);
-		expect(ws.requests).toHaveLength(1);
-		const body = JSON.stringify(ws.requests[0]);
-		expect(Buffer.byteLength(body)).toBeLessThanOrEqual(100_000);
+		expect(ws.sockets).toHaveLength(0);
+		const body = singleBoundedBody(fetch);
 		expect(body).toContain(small);
 		expect(body).toContain(findings);
 		expect(body).not.toContain(large);
@@ -647,10 +619,9 @@ describe("bounded conversation transport", () => {
 		},
 	);
 
-	test("a second Codex disconnect after reconnecting falls back to HTTP with the reduced request", async () => {
-		const remote = endpoint((socket, _body, index) => {
-			if (index <= 2) socket.terminate();
-			else send(socket, textEvents("Unexpected replay", `resp_${index}`));
+	test("retries the full HTTP request once, then reduces it without opening a socket", async () => {
+		const remote = endpoint(undefined, {
+			httpResponse: (_body, index) => (index <= 2 ? new Response("Unavailable", { status: 503 }) : undefined),
 		});
 		await using server = remote.server;
 		await using kit = new LeanSessionKit();
@@ -674,18 +645,17 @@ describe("bounded conversation transport", () => {
 		const log = " report evidence".repeat(1_500);
 		await session.prompt(`Review the report. ${log} Give the verdict.`);
 		await session.waitForIdle();
-		expect(remote.requests).toHaveLength(2);
-		const [first, retry] = remote.requests;
-		expect(retry.connection).not.toBe(first.connection);
-		expect(JSON.stringify(first.body.input)).toContain(log);
-		expect(retry.body.input).toEqual(first.body.input);
-		expect(remote.httpRequests).toHaveLength(1);
-		const reduced = JSON.stringify(remote.httpRequests[0].input);
+		expect(remote.upgrades).toHaveLength(0);
+		expect(remote.httpRequests).toHaveLength(3);
+		const [first, retry, last] = remote.httpRequests;
+		expect(JSON.stringify(first.input)).toContain(log);
+		expect(retry.input).toEqual(first.input);
+		const reduced = JSON.stringify(last.input);
 		expect(reduced).not.toContain(log);
 		expect(reduced).toContain("Give the verdict.");
 		expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
 	});
-	test("fits oversized full requests on WebSocket and never dispatches an irreducible frame", async () => {
+	test("sends compressible full HTTP requests losslessly and never dispatches an irreducible body", async () => {
 		await using kit = new LeanSessionKit();
 		const { session, limit, send } = await boundedSession(kit);
 		const ws = installScriptedWebSocket();
@@ -697,8 +667,8 @@ describe("bounded conversation transport", () => {
 		const turn = (context: Context) =>
 			streamBoundedRequest(session, limit, model, context.messages, context, options, send).result();
 		expect((await turn(prompt(large))).stopReason).toBe("stop");
-		expect(Buffer.byteLength(JSON.stringify(ws.requests[0]))).toBeLessThanOrEqual(100_000);
-		expect(JSON.stringify(ws.requests[0].input)).toContain("evidence");
+		expect(fetch.requests[0]!.headers.get("content-encoding")).toBe("zstd");
+		expect(JSON.stringify(fetch.requests[0]!.body.input)).toContain(large);
 		expect((await turn(prompt("Shorter request"))).stopReason).toBe("stop");
 		limit.clearHistory();
 		expect((await turn(prompt("Shorter branch"))).stopReason).toBe("stop");
@@ -707,7 +677,9 @@ describe("bounded conversation transport", () => {
 		const rejected = await turn({ ...prompt("Question"), systemPrompt: [denseText(140_000)] });
 		expect(rejected.errorMessage).toContain("100000");
 		expect(beforePromptDispatch).toHaveBeenCalledTimes(4);
-		expect(fetch.requests).toHaveLength(0);
-		expect(ws.requests).toHaveLength(4);
+		expect(fetch.requests).toHaveLength(4);
+		expect(ws.sockets).toHaveLength(0);
+		for (const { body } of fetch.requests) expect(body).not.toHaveProperty("previous_response_id");
+		expect(JSON.stringify(fetch.requests[3]!.body.input)).toContain(large);
 	});
 });

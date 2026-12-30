@@ -2,7 +2,6 @@ import { countContextOverrun, fitOutputTokensToContextWindow, Tokenizer } from "
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import {
 	type Context,
-	type ImageContent,
 	type Message,
 	type Model,
 	type SimpleStreamOptions,
@@ -13,7 +12,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { BOUNDED_ATTEMPT, type RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { clampThinkingLevelForModel, getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
-import { logger, prompt, stringifyJson } from "@oh-my-pi/pi-utils";
+import { logger, stringifyJson } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
 import { getRoleInfo } from "../config/model-roles";
@@ -22,21 +21,21 @@ import { obfuscateMessages } from "../secrets/message-transform";
 import { concreteThinkingLevel, shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import type { AgentSession } from "./agent-session";
 import { ContextLimit, NO_CONTEXT_ROOM } from "./context-limit";
+import { ocrContext } from "./image-ocr";
 import { journalCompletion } from "./model-usage-journal";
 import { cfgProvidersMaxInFlightRequests, validateProviderMaxInFlightRequests } from "./settings";
 
 const ROLE = "compress";
 export const COMPRESS_OUTPUT_TOKENS = 4096;
-const SYSTEM_PROMPT = [prompt.render(compressPrompt, { fastHandoff: false }).trim()];
-const FAST_HANDOFF_PROMPT = [prompt.render(compressPrompt, { fastHandoff: true }).trim()];
+const SYSTEM_PROMPT = [compressPrompt.trim()];
 const SPLIT_INPUT = Symbol("split compression input");
 
 interface TranscriptPart {
 	source: string;
-	data: string | ImageContent;
+	data: string;
 }
 
-function transcriptParts(messages: Message[], vision: boolean): TranscriptPart[] {
+function transcriptParts(messages: Message[]): TranscriptPart[] {
 	const parts: TranscriptPart[] = [];
 	for (const message of messages) {
 		const source =
@@ -59,16 +58,9 @@ function transcriptParts(messages: Message[], vision: boolean): TranscriptPart[]
 					});
 					break;
 				case "image":
-				case "video": {
-					const image = block.type === "image" ? block : block.preview;
-					if (vision && image?.data) {
-						// Use inline source bytes, never another conversation's remote image or upload reference.
-						parts.push({ source, data: { type: "image", data: image.data, mimeType: image.mimeType } });
-					} else parts.push({ source, data: `[${block.type} unavailable to summarizer]` });
-					break;
-				}
+				case "video":
 				case "audio":
-					parts.push({ source, data: "[audio unavailable to summarizer]" });
+					parts.push({ source, data: `[${block.type} unavailable to summarizer]` });
 					break;
 			}
 		}
@@ -76,24 +68,15 @@ function transcriptParts(messages: Message[], vision: boolean): TranscriptPart[]
 	return parts;
 }
 
-function compressionContext(
-	parts: TranscriptPart[],
-	previous: string | undefined,
-	focus: string | undefined,
-	systemPrompt: string[],
-): Context {
+function compressionContext(parts: TranscriptPart[], previous: string | undefined, focus: string | undefined): Context {
 	const content: UserContentBlock[] = [];
-	function append(source: string, data: TranscriptPart["data"]): void {
-		content.push({
-			type: "text",
-			text: JSON.stringify({ source, data: typeof data === "string" ? data : "[image follows]" }),
-		});
-		if (typeof data !== "string") content.push(data);
+	function append(source: string, data: string): void {
+		content.push({ type: "text", text: JSON.stringify({ source, data }) });
 	}
 	if (focus) append("summary focus", focus);
 	if (previous) append("prior summary", previous);
 	for (const { source, data } of parts) append(source, data);
-	return { systemPrompt, messages: [{ role: "user", content, timestamp: Date.now() }] };
+	return { systemPrompt: SYSTEM_PROMPT, messages: [{ role: "user", content, timestamp: Date.now() }] };
 }
 
 /** Split only what did not fit, preserving source labels and the order of the transcript. */
@@ -103,7 +86,7 @@ function splitParts(parts: TranscriptPart[]): [TranscriptPart[], TranscriptPart[
 		return [parts.slice(0, middle), parts.slice(middle)];
 	}
 	const [part] = parts;
-	if (!part || typeof part.data !== "string") return undefined;
+	if (!part) return undefined;
 	const text = part.data;
 	let middle = text.length >>> 1;
 	const code = text.charCodeAt(middle);
@@ -118,61 +101,61 @@ export async function compressMessages(
 	messages: Message[],
 	signal?: AbortSignal,
 	focus?: string,
-	fastHandoff = false,
 ): Promise<string | undefined> {
 	signal?.throwIfAborted();
 	const { settings, modelRegistry, model: activeModel } = session;
 	const selection = settings.getModelRole(ROLE);
-	if (!fastHandoff && (!settings.maxContext || !selection)) return undefined;
-	if (!activeModel || messages.length === 0) return undefined;
+	const maxContext = settings.maxContext;
+	if (!maxContext || !selection || !activeModel || messages.length === 0) return undefined;
 	try {
-		let model = activeModel;
 		let selectedLevel: ThinkingLevel | undefined;
-		if (selection) {
-			const activeLocal = activeModel.api === "local-inference";
-			const pool =
-				activeLocal || cfgOffline.get(settings)
-					? modelRegistry.getAvailableForProviders(new Set([activeModel.provider]), "all")
-					: modelRegistry.getAvailable("all");
-			const accepts = getRoleInfo(ROLE, settings).accepts;
-			const resolved = resolveModelRoleValue(selection, pool.filter(accepts), {
-				settings,
-				matchPreferences: getModelMatchPreferences(settings),
+		const activeLocal = activeModel.api === "local-inference";
+		const pool =
+			activeLocal || cfgOffline.get(settings)
+				? modelRegistry.getAvailableForProviders(new Set([activeModel.provider]), "all")
+				: modelRegistry.getAvailable("all");
+		const accepts = getRoleInfo(ROLE, settings).accepts;
+		const resolved = resolveModelRoleValue(selection, pool.filter(accepts), {
+			settings,
+			matchPreferences: getModelMatchPreferences(settings),
+		});
+		if (!resolved.model || (activeLocal && resolved.model.api !== "local-inference")) {
+			logger.debug("Context compressor unavailable", {
+				reason: "No role model within the session's provider policy",
 			});
-			if (!resolved.model || (activeLocal && resolved.model.api !== "local-inference")) {
-				logger.debug("Context compressor unavailable", {
-					reason: "No role model within the session's provider policy",
-				});
-				return undefined;
-			}
-			model = resolved.model;
-			if (resolved.explicitThinkingLevel) selectedLevel = concreteThinkingLevel(resolved.thinkingLevel);
+			return undefined;
 		}
+		const model = resolved.model;
+		if (resolved.explicitThinkingLevel) selectedLevel = concreteThinkingLevel(resolved.thinkingLevel);
 		const authSession = session.sessionId;
 		if (!(await modelRegistry.getApiKey(model, authSession, { signal }))) {
 			logger.debug("Context compressor unavailable", { reason: "No usable credential", provider: model.provider });
 			return undefined;
 		}
 
+		const projected = await ocrContext({ messages }, settings, signal, reason =>
+			session.emitNotice("warning", reason, "image-ocr"),
+		);
+		messages = projected.messages;
 		const obfuscator = session.obfuscator;
 		const source = obfuscator?.obfuscates() ? obfuscateMessages(obfuscator, messages) : messages;
-		const parts = transcriptParts(source, model.input.includes("image"));
+		const parts = transcriptParts(source);
 		if (!parts.length) return undefined;
-		const systemPrompt = fastHandoff ? FAST_HANDOFF_PROMPT : SYSTEM_PROMPT;
-		if (fastHandoff && focus && obfuscator?.obfuscates()) focus = obfuscator.obfuscate(focus);
 		const options: SimpleStreamOptions = {
 			signal,
 			cacheRetention: "none",
 			preferWebsockets: false,
 			deltaTunnel: false,
-			...(settings.maxContext && BOUNDED_ATTEMPT),
+			...BOUNDED_ATTEMPT,
 			maxInFlightRequests: validateProviderMaxInFlightRequests(cfgProvidersMaxInFlightRequests.get(settings)),
 			fallbacks: [],
 		};
 		const activeOrigin = URL.parse(activeModel.baseUrl)?.origin;
 		const sharedGateway =
 			activeOrigin !== undefined && activeOrigin !== "null" && activeOrigin === URL.parse(model.baseUrl)?.origin;
-		const limit = sharedGateway && settings.maxContext ? new ContextLimit(settings.maxContext) : undefined;
+		const limit = sharedGateway ? new ContextLimit(maxContext) : undefined;
+		const independentCodex =
+			!sharedGateway && activeModel.api === "openai-codex-responses" && model.api === "openai-codex-responses";
 		const tokenizer = new Tokenizer(model);
 		let summary: string | undefined;
 		let rejectedEncodings: RequestBudget["rejectedEncodings"];
@@ -181,7 +164,7 @@ export async function compressMessages(
 		while (pending.length > 0) {
 			signal?.throwIfAborted();
 			const current = pending.pop()!;
-			const result = await summarize(model, compressionContext(current, summary, focus, systemPrompt));
+			const result = await summarize(model, compressionContext(current, summary, focus));
 			if (result === SPLIT_INPUT) {
 				const split = splitParts(current);
 				if (split) {
@@ -200,12 +183,16 @@ export async function compressMessages(
 			summary = obfuscator?.obfuscates() ? obfuscator.obfuscate(result) : result;
 		}
 		logger.debug("Context compressor completed", { provider: model.provider, model: model.id, chunks });
-		return fastHandoff && summary && obfuscator?.obfuscates() ? obfuscator.deobfuscate(summary) : summary;
+		return summary;
 
 		async function summarize(model: Model, context: Context): Promise<string | typeof SPLIT_INPUT | undefined> {
 			signal?.throwIfAborted();
 			const output = Math.min(COMPRESS_OUTPUT_TOKENS, model.maxTokens || COMPRESS_OUTPUT_TOKENS);
-			const requestBudget: RequestBudget | undefined = limit ? { httpOnly: true, rejectedEncodings } : undefined;
+			const requestBudget: RequestBudget | undefined = limit
+				? { httpOnly: true, rejectedEncodings }
+				: independentCodex
+					? { httpOnly: true, independentGateway: true, rejectedEncodings }
+					: undefined;
 			const fitted: SimpleStreamOptions = { ...options, maxTokens: output, requestBudget };
 			if (limit) {
 				try {

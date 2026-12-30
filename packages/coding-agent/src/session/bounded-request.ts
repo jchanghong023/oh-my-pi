@@ -20,7 +20,6 @@ import type { AgentSession } from "./agent-session";
 import { compressMessages } from "./compress-role";
 import { clipUserText, completeExchange, type ContextLimit, expendableReply, projectReplay } from "./context-limit";
 import { CostCapError } from "./cost-gate";
-import { boundedImageBytes, fitBoundedContextImages, shrinkBoundedContextImages } from "./provider-image-budget";
 import { textContent } from "./transcript/transcript-entry";
 
 type Summarize = (messages: Message[]) => Promise<string | undefined>;
@@ -28,6 +27,7 @@ type ReductionReason = { bytes?: number; incremental: boolean; remote?: boolean 
 
 const MIN_CLIP_BYTES = 256;
 const FULL_REPLAY_TARGET = 60_000;
+const HANDOFF_BYTES = 95_000;
 
 /** A full replay can elide large inputs to completed calls, never the evidence that they ran. */
 async function reduceCompletedInputs(
@@ -111,20 +111,9 @@ async function reduceRequest(
 	preserveLastUser: boolean,
 ): Promise<Context | undefined> {
 	const start = incremental ? context.messages.findLastIndex(m => m.role === "assistant") + 1 : 0;
-	const part = start ? { ...context, messages: context.messages.slice(start) } : context;
-	const { messages } = part;
+	const messages = start ? context.messages.slice(start) : context.messages;
 	// A refused upload may already measure below the nominal limit. Its actual margin is unknown.
 	const excess = bytes === undefined ? 0 : remote ? Math.ceil(bytes / 4) : bytes - REQUEST_BODY_LIMIT;
-	const imageBytes = boundedImageBytes(part, model);
-	if (imageBytes > excess) {
-		const fitted =
-			bytes === undefined
-				? await shrinkBoundedContextImages(part, model)
-				: await fitBoundedContextImages(part, model, imageBytes - excess);
-		if (boundedImageBytes(fitted, model) < imageBytes) {
-			return start ? { ...context, messages: context.messages.slice(0, start).concat(fitted.messages) } : fitted;
-		}
-	}
 
 	// A full replay can replace whole exchanges. An append must still answer each outstanding call by ID.
 	const lastUser = messages.findLastIndex(m => m.role === "user");
@@ -141,7 +130,7 @@ async function reduceRequest(
 			}
 		}
 	}
-	// A lost socket can bring back opaque replay items that dwarf the visible tool output.
+	// Opaque replay items can dwarf the visible tool output.
 	// Replace completed turns as a group before clipping any individual result.
 	const fullReplay =
 		!incremental && !remote && bytes !== undefined && !preserveLastUser && model.api === "openai-codex-responses";
@@ -181,7 +170,7 @@ async function reduceRequest(
 					Buffer.byteLength(textContent(next.content)) >= MIN_CLIP_BYTES
 				);
 			};
-			if ((bytes !== undefined || imageBytes > 0) && messages.some(discard))
+			if (bytes !== undefined && messages.some(discard))
 				return { ...context, messages: messages.filter((m, i) => !discard(m, i)) };
 		}
 		for (const [index, message] of messages.entries()) {
@@ -220,7 +209,7 @@ async function reduceRequest(
 			}
 		}
 	}
-	if (bytes === undefined && !summary && !incremental && !imageBytes) {
+	if (bytes === undefined && !summary && !incremental) {
 		const replay = projectReplay(messages, session.agent.tokenizer, undefined, false);
 		return replay && { ...context, messages: replay };
 	}
@@ -264,25 +253,68 @@ export function streamBoundedRequest(
 	initial: Context,
 	options: SimpleStreamOptions,
 	dispatch: StreamFn,
+	fastHandoff = false,
 ): AssistantMessageEventStream {
 	const output = new AssistantMessageEventStream();
 	async function run(): Promise<void> {
 		let context = initial;
+		const codex = model.api === "openai-codex-responses";
+		let handoff = codex && source && !limit.failures ? limit.handoff : undefined;
 		let lastOriginalBytes = Infinity;
 		let incremental: boolean | undefined;
 		let rejectedEncodings: RequestBudget["rejectedEncodings"];
-		// Image-only fitting does not consume the chance to summarize text. Never send a failed
-		// projection back to the same compressor on each local fitting pass.
+		// Never send a failed projection back to the same compressor on each local fitting pass.
 		let triedSummary = source ? limit.summaryAttempted : false;
 		let recoveredRemote = false;
+		async function tryHandoff(): Promise<void> {
+			if (!handoff) return;
+			const { maxTokens } = handoff;
+			handoff = undefined;
+			const rebuilt = await output.trackLocalWork(session.handoffForUpload(model, context, options.signal, options));
+			if (!rebuilt) return;
+			source = rebuilt.messages;
+			options.maxTokens = maxTokens;
+			context = limit.fit(model, rebuilt, options, session.agent.tokenizer, "main");
+			limit.stageRequest(source, context.messages, options.maxTokens);
+		}
+		if (handoff?.due) await tryHandoff();
 		async function summarize(messages: Message[]) {
-			if (triedSummary) return undefined;
+			if (fastHandoff || triedSummary) return undefined;
+			if (source && limit.handoffAttempted) {
+				// A handoff already covered the history. Only a still-oversize, unread input
+				// can need its own digest; do not summarize the brief or retry the old work.
+				const input = messages[0];
+				if (
+					messages.length !== 1 ||
+					!input ||
+					(input.role !== "toolResult" && !(input.role === "user" && input.attribution === "user")) ||
+					source.indexOf(input) <= source.findLastIndex(message => message.role === "assistant")
+				)
+					return undefined;
+			}
 			triedSummary = true;
 			if (source) limit.summaryAttempted = true;
 			return compressMessages(session, messages, options.signal);
 		}
 		async function reduce(reason: ReductionReason) {
 			const tokenizer = session.agent.tokenizer;
+			// Only after a measured refusal, drop opaque replay before sacrificing visible evidence.
+			if (fastHandoff || (source && codex && limit.handoffAttempted && reason.bytes !== undefined)) {
+				// A failed handoff leaves the original history in the main request. Keep the
+				// outstanding tool batch intact; only earlier turns have been acted on.
+				const last = fastHandoff ? -1 : context.messages.findLastIndex(m => m.role === "assistant");
+				let messages: Message[] | undefined;
+				for (const [i, message] of context.messages.entries()) {
+					if (message.role !== "assistant") continue;
+					if (i === last && message.content.some(block => block.type === "toolCall")) break;
+					const content = stripThinking(message.content);
+					if (content.length !== message.content.length || (fastHandoff && message.providerPayload)) {
+						messages ??= context.messages.slice();
+						messages[i] = { ...message, content, providerPayload: undefined };
+					}
+				}
+				if (messages) return { ...context, messages };
+			}
 			for (;;) {
 				const alreadyTried = triedSummary;
 				const reduced = await reduceRequest(session, model, context, reason, summarize, !source);
@@ -293,23 +325,21 @@ export function streamBoundedRequest(
 				if (alreadyTried || !triedSummary) return;
 			}
 		}
-		if (
-			source &&
-			(limit.failures === 2 || (limit.failures > 2 && (limit.incremental || boundedImageBytes(context, model))))
-		) {
-			const reduced = await output.trackLocalWork(reduce({ incremental: limit.incremental }));
+		if (source && (limit.failures === 2 || (limit.failures > 2 && !codex && limit.incremental))) {
+			const reduced = await output.trackLocalWork(reduce({ incremental: !codex && limit.incremental }));
 			if (reduced) {
 				context = reduced;
 				limit.stageRequest(source, context.messages, options.maxTokens);
 			}
 		}
-		const httpOnly = !source || (limit.failures > 0 && limit.retryOverHttp);
+		const httpOnly = codex || !source;
 		// Removing repetitive history can increase compressed size. Measure progress on the
 		// original body, but keep using upload bytes for admission and the reduction target.
 		for (;;) {
 			options.signal?.throwIfAborted();
 			const requestBudget: RequestBudget = {
 				httpOnly,
+				handoffAt: handoff ? HANDOFF_BYTES : undefined,
 				attempt: source ? limit.failures : undefined,
 				rejectedEncodings,
 			};
@@ -320,6 +350,7 @@ export function streamBoundedRequest(
 				const stream = await dispatch(model, context, {
 					...options,
 					...(source && BOUNDED_ATTEMPT),
+					...(codex && { preferWebsockets: false }),
 					requestBudget,
 				});
 				output.forwardLocalWorkFrom(stream);
@@ -350,14 +381,17 @@ export function streamBoundedRequest(
 				if (requestBudget.rejected.remote)
 					failure = { type: "error", reason: "error", error: createProviderErrorMessage(model, error) };
 			} finally {
-				if (source) {
-					limit.incremental = requestBudget.incremental === true;
-					limit.retryOverHttp = requestBudget.retryOverHttp === true;
-				}
+				if (source) limit.incremental = !codex && requestBudget.incremental === true;
 			}
 			const rejection = requestBudget.rejected;
 			options.signal?.throwIfAborted();
 			rejectedEncodings = requestBudget.rejectedEncodings;
+			if (handoff && !rejection.remote && rejection.bytes >= HANDOFF_BYTES) {
+				// A local preflight did not consume a service attempt. Remeasure even on a no-op:
+				// this time only the hard limit applies, including after an encoding downgrade.
+				await tryHandoff();
+				continue;
+			}
 			if (incremental !== rejection.incremental) {
 				lastOriginalBytes = Infinity;
 				if (!source) triedSummary = false;

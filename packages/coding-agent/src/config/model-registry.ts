@@ -4373,18 +4373,18 @@ export class ModelRegistry {
 	 * Fetch for one provider's discovery requests: honors `PI_PROXY_<PROVIDER>` (then
 	 * `PI_PROXY`) the same way the provider's inference transport does.
 	 */
-	#discoveryFetch(provider: string): FetchImpl {
+	#discoveryFetch(provider: string, baseUrl?: string): FetchImpl {
+		// Pin employee-ID discovery to the same direct transport as inference.
+		if (provider === "codeagent" && allowsLoginAt(provider, baseUrl)) {
+			return transportFetch(getBundledModelSlice(provider)[0]!, this.#fetch);
+		}
 		return wrapFetchForProxy(this.#fetch, provider);
 	}
 
 	#discoveryContext(provider: string, baseUrl?: string): DiscoveryContext {
-		// Caller has checked the gateway. Pin discovery to the same direct transport as inference.
 		const options = authPolicyFor(provider)?.endpointBoundLogin ? { baseUrl } : undefined;
 		return {
-			fetch:
-				provider === "codeagent"
-					? transportFetch(getBundledModelSlice(provider)[0]!, this.#fetch)
-					: this.#discoveryFetch(provider),
+			fetch: this.#discoveryFetch(provider, baseUrl),
 			getBearerApiKeyResolver: async provider => {
 				const apiKey = await this.getApiKeyForProvider(provider, undefined, options);
 				if (!isDiscoveryBearerApiKey(apiKey)) {
@@ -4656,7 +4656,7 @@ export class ModelRegistry {
 		const discoveryConfig = {
 			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
 			baseUrl: scopedBaseUrl ?? this.#descriptorBaseUrl(descriptor.providerId),
-			fetch: this.#discoveryFetch(descriptor.providerId),
+			fetch: this.#discoveryFetch(descriptor.providerId, scopedBaseUrl),
 			// The models.dev catalog is shared across providers: one provider's proxy must not carry it.
 			catalogFetch: this.#fetch,
 		};
@@ -4842,6 +4842,15 @@ export class ModelRegistry {
 		};
 		const standardOptions = async (descriptor: ProviderDescriptor) => {
 			if (descriptor.providerId === ASCEND_PROVIDER_ID) return this.#ascendManagerOptions(descriptor, strategy);
+			if (this.#needsModelAuthCheck(descriptor.providerId)) {
+				const provider = descriptor.providerId;
+				const baseUrl = this.#descriptorBaseUrl(provider) ?? providerBaseUrl(provider);
+				if (!allowsLoginAt(provider, baseUrl)) return undefined;
+				const key = await this.#peekApiKeyForProvider(provider, { baseUrl });
+				return isDiscoveryBearerApiKey(key)
+					? this.#createDescriptorModelManagerOptions(descriptor, key, baseUrl)
+					: undefined;
+			}
 			const cacheProviderId = isCredentialScopedModelCacheProvider(descriptor.providerId)
 				? undefined
 				: this.#resolveStartupModelCacheProviderId(descriptor.providerId);
@@ -6132,14 +6141,13 @@ export class ModelRegistry {
 		for (const provider of this.#runtimeModelManagers.keys()) {
 			if (provider.toLowerCase() === normalized) return provider;
 		}
-		if (normalized !== ASCEND_PROVIDER_ID || !this.#includesAscend()) return undefined;
-		const url = this.#descriptorBaseUrl(ASCEND_PROVIDER_ID)?.replace(/\/+$/, "");
+		if (!this.#needsModelAuthCheck(normalized) || this.#staticCatalogOnly) return undefined;
+		if (normalized === ASCEND_PROVIDER_ID && !this.#includesAscend()) return undefined;
+		const url = this.#descriptorBaseUrl(normalized) ?? providerBaseUrl(normalized);
 		const transport =
-			this.#runtimeProviderOverrides.get(ASCEND_PROVIDER_ID)?.transport ??
-			this.#providerOverrides.get(ASCEND_PROVIDER_ID)?.transport;
-		return transport === undefined && (url === undefined || url === providerBaseUrl(ASCEND_PROVIDER_ID))
-			? ASCEND_PROVIDER_ID
-			: undefined;
+			this.#runtimeProviderOverrides.get(normalized)?.transport ??
+			this.#providerOverrides.get(normalized)?.transport;
+		return transport === undefined && allowsLoginAt(normalized, url) ? normalized : undefined;
 	}
 
 	/**

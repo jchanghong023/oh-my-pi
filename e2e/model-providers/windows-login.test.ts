@@ -31,6 +31,7 @@ export default [
 	test("在原始流窗口查看 CodeAgent 的思考与回复", async (t: Context) => {
 		const prompt = "Explain the difference between merge and rebase.";
 		const server = service(t, wire => {
+			if (wire.path === "/codeagent/v1/models") return Response.json({ data: [{ id: codeModel }] });
 			if (wire.path !== "/codeagent/v1/chat/completions") return new Response(null, { status: 404 });
 			const userTurn = (wire.body.messages as Record<string, unknown>[]).some(
 				m => m.role === "user" && JSON.stringify(m.content).includes(prompt),
@@ -71,6 +72,11 @@ export default [
 		"CodeAgent 登录后重启对话，查看用量与请求转储",
 		async (t: Context) => {
 			const server = service(t, request => {
+				if (request.path === "/codeagent/v1/models") {
+					return Response.json({
+						data: [{ id: "fixture-new-codeagent", context_length: 1024, reasoning: false }],
+					});
+				}
 				if (request.path !== "/codeagent/v1/chat/completions") return new Response(null, { status: 404 });
 				return stream(
 					request.body.model,
@@ -103,11 +109,18 @@ export default [
 				server.requests.filter(r => r.path.startsWith("/codeagent/")),
 				[],
 			);
+			t.step("从共享中心同步新型号，重启后使用缓存的型号对话");
+			const refresh = await t.cli(["models", "refresh", "codeagent", "--json", "--no-extensions"], { env });
+			t.check(refresh.code === 0, "成功刷新 CodeAgent 目录", refresh);
+			t.equal(
+				server.requests.filter(r => r.path.startsWith("/codeagent/")).map(r => [r.method, r.path, r.auth]),
+				[["GET", "/codeagent/v1/models", `Bearer ${employee}`]],
+			);
 			const ok = await t.cli(
 				[
 					...modelArgs,
 					"--model",
-					`codeagent/${codeModel}`,
+					"codeagent/fixture-new-codeagent",
 					"--thinking",
 					"off",
 					"--mode",
@@ -127,7 +140,11 @@ export default [
 			t.equal(usage?.output, 10);
 			t.equal(usage?.totalTokens, 30);
 			t.equal(usage?.reasoningTokens, 3);
-			const submitted = server.requests.filter(r => r.path.startsWith("/codeagent/"));
+			const submitted = server.requests.filter(r => r.path.startsWith("/codeagent/") && r.method === "POST");
+			t.equal(
+				submitted.map(r => r.body.model),
+				["fixture-new-codeagent"],
+			);
 			t.equal(
 				submitted.map(r => [
 					r.method,
@@ -168,11 +185,10 @@ export default [
 			const catalog = jsonl(listing.stdout).find(row => Array.isArray(row.models))?.models as
 				| Record<string, unknown>[]
 				| undefined;
-			const model = catalog?.find(row => row.id === codeModel);
-			t.check(
-				listing.code === 0 && model?.contextWindow === 409600 && model.maxTokens === 49152,
-				"内置模型目录公开实际上下文和输出上限",
-				{ listing, model },
+			t.check(listing.code === 0, "重启后读取 CodeAgent 目录", listing);
+			t.equal(
+				catalog?.filter(row => row.provider === "codeagent").map(row => [row.id, row.contextWindow, row.maxTokens]),
+				[["fixture-new-codeagent", 409600, 49152]],
 			);
 			t.check(!(await Bun.file(registryAttempts).exists()), "使用工号登录和对话无需读取注册表", registryAttempts);
 		},

@@ -7,6 +7,7 @@
 - 内网 DeepSeek 4.1 Flash、GLM-5.3、Qwen3.8-27B 和两款 Qwen3.6 改用 Chat Completions，按各模型支持的档位选择推理强度。Qwen3.8 仅提供 `low`、`medium`、`xhigh`。
 - CodeAgent now uses the provider ID `codeagent` and offers a 409600-token context window, up to 49152 output tokens, and `low`, `high`, and `max` thinking. Its thinking-token breakdown includes usage from the gateway's alternate field without double-counting output tokens.
 - CodeAgent accounts can be shared through the auth broker and reused across models at the original gateway.
+- CodeAgent now gets model IDs from the shared gateway on catalog refresh, keeping the existing context, output, tools and thinking settings.
 
 ### Fixed
 

@@ -213,24 +213,34 @@ async function steeredTurn(prompt: string, steerText: string) {
 }
 
 describe("codex live steering", () => {
-	it("leaves bounded live steering for the next size-checked create", async () => {
+	it("leaves bounded live steering for the next full HTTP request", async () => {
 		installSocket((frame, socket) => {
-			if (frame.type === "response.create") answerNext(socket, "OK", true);
+			if (frame.type === "response.create") answerNext(socket, "OK");
 		});
 		const state: State = new Map();
 		try {
 			const hello = user("Draft a plan");
 			const steering = oneShotSteering("use tabs");
-			const first = await heldTurn(state, [hello], {
+			const fetch = captureFetch();
+			const first = await turn(state, [hello], {
+				fetch,
 				liveSteering: steering.source,
-				requestBudget: { httpOnly: false },
+				requestBudget: { httpOnly: true },
 			});
 			expect(first.stopReason).toBe("stop");
 			expect(steering.settled()).toBeUndefined();
-			expect(steers()).toHaveLength(0);
-			const second = await heldTurn(state, [hello, first, user("use tabs")], { requestBudget: { httpOnly: false } });
+			const second = await turn(state, [hello, first, user("use tabs")], {
+				fetch,
+				requestBudget: { httpOnly: true },
+			});
 			expect(second.stopReason).toBe("stop");
-			expectCreate(1, "resp_1", [steerInput("use tabs")]);
+			expect(sockets).toHaveLength(0);
+			expect(fetch.requests).toHaveLength(2);
+			expect(fetch.requests[0]!.body.input).not.toContainEqual(steerInput("use tabs"));
+			expect(fetch.requests[1]!.body.input).toEqual(
+				expect.arrayContaining([steerInput("Draft a plan"), steerInput("use tabs")]),
+			);
+			expect(fetch.requests[1]!.body.previous_response_id).toBeUndefined();
 		} finally {
 			for (const session of state.values()) session.close();
 		}

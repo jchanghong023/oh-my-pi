@@ -20,6 +20,7 @@ import {
 	type NonMessageTokenSource,
 } from "./context-usage";
 import type { ContextUsageBreakdown, SessionStats } from "./agent-session-types";
+import { countContextMessages } from "./image-ocr";
 import { getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
@@ -197,7 +198,7 @@ export class SessionStatsTracker {
 					anchor.toolSchemaTokens;
 		return (
 			Math.max(0, base + nonMessageDelta) +
-			tokenizer.countMessages(activeMessages.slice(tailFromIndex)) +
+			countContextMessages(tokenizer, activeMessages.slice(tailFromIndex), this.#host.session.settings) +
 			pendingTokens
 		);
 	}
@@ -345,8 +346,9 @@ export class SessionStatsTracker {
 		let usedTokens = 0;
 		let anchored = false;
 		let anchor: AssistantMessage | undefined;
-		const pendingTokens =
-			pendingMessages && pendingMessages.length > 0 ? tokenizer.countMessages(pendingMessages) : 0;
+		const pendingTokens = pendingMessages
+			? countContextMessages(tokenizer, pendingMessages, this.#host.session.settings)
+			: 0;
 		const pending = this.#pendingContextSnapshot;
 
 		let anchorEntry: SessionMessageEntry | undefined;
@@ -422,7 +424,10 @@ export class SessionStatsTracker {
 			}
 		}
 		if (!anchored) {
-			usedTokens = current.nonMessageTokens + tokenizer.countMessages(activeMessages) + pendingTokens;
+			usedTokens =
+				current.nonMessageTokens +
+				countContextMessages(tokenizer, activeMessages, this.#host.session.settings) +
+				pendingTokens;
 		}
 		return { usedTokens, anchored, anchor };
 	}
@@ -619,7 +624,7 @@ export class SessionStatsTracker {
 		const nonMessageTokens = this.#currentNonMessageTokens(tokenizer);
 		const messages = this.#host.agent.state.messages;
 		this.setPendingSnapshot({
-			promptTokens: nonMessageTokens + tokenizer.countMessages(messages),
+			promptTokens: nonMessageTokens + countContextMessages(tokenizer, messages, this.#host.session.settings),
 			nonMessageTokens,
 			cutoffCount: messages.length,
 		});

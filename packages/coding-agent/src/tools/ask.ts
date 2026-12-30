@@ -537,6 +537,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		let descriptions: TextContent[] | undefined;
 		const model = this.session.getActiveModel?.();
 		const modelRegistry = this.session.modelRegistry;
+		// Bounded sessions keep the attachment intact and OCR it with the other tool images at dispatch.
 		if (modelRegistry && shouldDescribeImagesForTextModel(model, this.session.settings)) {
 			try {
 				descriptions = await describeAttachedImagesForTextModel(

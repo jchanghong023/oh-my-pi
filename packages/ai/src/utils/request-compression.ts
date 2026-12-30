@@ -8,7 +8,13 @@ import {
 import { $flag, logger } from "@oh-my-pi/pi-utils";
 import type { FetchImpl, Model } from "../types";
 import { requestBodySizes } from "./provider-response";
-import { recordSizeRefusal, rejectOversize, REQUEST_BODY_LIMIT, type RequestBudget } from "./request-budget";
+import {
+	checkUploadHandoff,
+	recordSizeRefusal,
+	rejectOversize,
+	REQUEST_BODY_LIMIT,
+	type RequestBudget,
+} from "./request-budget";
 
 // Lazy loader: keeps node:zlib off CLI startup until a request body is actually gzip-compressed.
 let gzipFn: ((buf: Zlib.InputType, options?: Zlib.ZlibOptions) => Promise<Buffer>) | undefined;
@@ -279,6 +285,7 @@ export function wrapFetchForRequestCompression(
 		boundedCompressionFetches.add(observed);
 		return observed;
 	}
+	const uploadBudget = budget?.independentGateway ? undefined : budget;
 	const wrapped: FetchImpl = async (input, init?: CompressionInit) => {
 		if (init?.[COMPRESSION_HANDLED]) return base(input, init);
 		const observation = init?.[COMPRESSION_DIAGNOSTICS] ?? diagnostics;
@@ -324,12 +331,16 @@ export function wrapFetchForRequestCompression(
 				if (budget) continue;
 				return sendPlain(base, input, init, observation);
 			}
-			if (budget && compressed.byteLength > REQUEST_BODY_LIMIT) {
+			if (uploadBudget && compressed.byteLength > REQUEST_BODY_LIMIT) {
 				smallestOversizedBody = Math.min(smallestOversizedBody, compressed.byteLength);
 				continue;
 			}
 
 			originalBytes ??= typeof body === "string" ? Buffer.byteLength(body) : body.byteLength;
+			if (uploadBudget?.handoffAt !== undefined) {
+				init?.signal?.throwIfAborted();
+				checkUploadHandoff(uploadBudget, compressed.byteLength, originalBytes);
+			}
 			const headers = withContentEncoding(init?.headers, encoding, budget !== undefined);
 			if (observation) {
 				observation.compression = { encoding, level, originalBytes, compressedBytes: compressed.byteLength };
@@ -356,7 +367,7 @@ export function wrapFetchForRequestCompression(
 			// Even a locally fitting plain fallback can hit a tighter remote limit.
 			if (budget) (budget.rejectedEncodings ??= new Set()).add(key);
 			// A fitting alternate encoding can rescue a body that cannot be resent plain.
-			if (budget && originalBytes > REQUEST_BODY_LIMIT) {
+			if (uploadBudget && originalBytes > REQUEST_BODY_LIMIT) {
 				rejected ??= { encoding, status: response.status };
 				continue;
 			}
@@ -371,11 +382,11 @@ export function wrapFetchForRequestCompression(
 			}
 			return plain;
 		}
-		if (budget && (originalBytes !== undefined || smallestOversizedBody < Infinity)) {
+		if (uploadBudget && (originalBytes !== undefined || smallestOversizedBody < Infinity)) {
 			originalBytes ??= typeof body === "string" ? Buffer.byteLength(body) : body.byteLength;
 			if (originalBytes > REQUEST_BODY_LIMIT) {
 				init?.signal?.throwIfAborted();
-				rejectOversize(budget, Math.min(originalBytes, smallestOversizedBody), false, originalBytes);
+				rejectOversize(uploadBudget, Math.min(originalBytes, smallestOversizedBody), false, originalBytes);
 			}
 		}
 		return sendPlain(base, input, init, observation, budget);

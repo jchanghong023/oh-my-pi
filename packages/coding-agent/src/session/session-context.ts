@@ -898,9 +898,7 @@ export function buildBranchContext(
 		}
 		// Agent context (non-transcript): summary first so the LLM sees the
 		// compacted context before recent messages.
-		if (!options?.transcript) {
-			pushMessage(compactionSummaryMsg);
-		}
+		if (!options?.transcript) pushMessage(compactionSummaryMsg);
 
 		// A notebook does not summarize the discarded prefix of the current
 		// request. Retain the initiating request and the newest interjections

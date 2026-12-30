@@ -31,6 +31,8 @@ function model(provider: string, api: Api, baseUrl: string): Model {
 }
 
 const anthropic = model("anthropic", "anthropic-messages", "https://api.anthropic.com");
+const codex = model("openai-codex", "openai-codex-responses", "https://chatgpt.com/backend-api");
+const codexUrl = `${codex.baseUrl}/codex/responses`;
 const copilot = model("github-copilot", "openai-completions", "https://api.individual.githubcopilot.com");
 
 interface Captured {
@@ -111,6 +113,40 @@ describe("bounded HTTP transport", () => {
 		await bounded(goUrl, { method: "POST", body: "retry" });
 		expect(events).toEqual(["commit", "upload", "upload"]);
 		expect(sent).toEqual([body, "retry"]);
+	});
+
+	it("sends 94,999 UTF-8 bytes but pauses 95,000 until handoff has been considered", async () => {
+		const { calls, fetch } = captureFetch([]);
+		const budget: RequestBudget = { httpOnly: true, handoffAt: 95_000 };
+		const bounded = transportFetch(go, fetch, undefined, undefined, budget);
+		const below = "中".repeat(31_666) + "a";
+		const request = { ...post(), body: `${below}b` };
+
+		await bounded(goUrl, { ...post(), body: below });
+		await expect(bounded(goUrl, request)).rejects.toThrow(/handoff/);
+		expect(budget.rejected).toEqual({ bytes: 95_000, incremental: false });
+		expect(calls.map(call => call.body)).toEqual([below]);
+
+		delete budget.handoffAt;
+		await bounded(goUrl, request);
+		expect(calls.map(call => call.body)).toEqual([below, request.body]);
+	});
+
+	it("pauses a fitting 96,000-byte plain fallback after Codex rejects the smaller Zstd upload", async () => {
+		const { calls, fetch } = captureFetch([proxyPage(415)]);
+		const budget: RequestBudget = { httpOnly: true, handoffAt: 95_000 };
+		const bounded = transportFetch(codex, fetch, undefined, undefined, budget);
+		const request = { ...post(), body: "中".repeat(32_000) };
+
+		await expect(bounded(codexUrl, request)).rejects.toThrow(/handoff/);
+		expect(budget.rejected).toEqual({ bytes: 96_000, incremental: false });
+		expect(calls.map(encoding)).toEqual(["zstd"]);
+		expect(decode(calls[0].body, Bun.zstdDecompressSync)).toBe(request.body);
+
+		delete budget.handoffAt;
+		await bounded(codexUrl, request);
+		expect(calls.map(encoding)).toEqual(["zstd", null]);
+		expect(calls[1].body).toBe(request.body);
 	});
 
 	it("checks compressed upload bytes and refuses oversized raw fallback before dispatch", async () => {
@@ -488,14 +524,10 @@ describe("wrapFetchForRequestCompression", () => {
 	});
 
 	it("surfaces a host's own JSON 403 once, even where every 400/415 is re-checked", async () => {
-		const codex = model("openai-codex", "openai-codex-responses", "https://chatgpt.com/backend-api");
 		const error = '{"error":{"message":"Your workspace does not have access to this model."}}';
 		const { calls, fetch } = captureFetch([new Response(error, { status: 403 })]);
 
-		const response = await wrapFetchForRequestCompression(fetch, codex)(
-			"https://chatgpt.com/backend-api/codex/responses",
-			post(),
-		);
+		const response = await wrapFetchForRequestCompression(fetch, codex)(codexUrl, post());
 
 		expect(calls.map(call => call.headers["Content-Encoding"])).toEqual(["zstd"]);
 		expect(await response.text()).toBe(error);

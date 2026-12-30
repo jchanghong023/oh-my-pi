@@ -2212,7 +2212,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	}): Promise<{ content: Array<TextContent | ImageContent>; details: ReadToolDetails; sourcePath: string }> {
 		const { readPath, absolutePath, mimeType, imageMetadata, fileSize, imageKind, question, questionPath, signal } =
 			options;
-		if (!question && !(this.session.getActiveModel?.()?.input.includes("image") ?? true)) {
+		const localText = this.session.settings.maxContext;
+		if (!localText && !question && !(this.session.getActiveModel?.()?.input.includes("image") ?? true)) {
 			const outputMime = imageMetadata?.mimeType ?? mimeType;
 			const imageQuestionPath = questionPath ?? formatPathRelativeToCwd(absolutePath, this.session.cwd);
 			const metadataLines = [
@@ -2244,7 +2245,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			throw new ToolError(`Image file too large: ${sizeStr} exceeds ${maxStr} limit.`);
 		}
 		try {
-			const resolved = question ? resolveImageQuestionModel(this.session) : undefined;
+			const resolved = question && !localText ? resolveImageQuestionModel(this.session) : undefined;
 			const imageLoadOptions = {
 				path: readPath,
 				cwd: this.session.cwd,
@@ -2285,7 +2286,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			}
 			return {
 				content: [
-					{ type: "text", text: imageInput.textNote },
+					{ type: "text", text: question ? `${imageInput.textNote}\n${question}` : imageInput.textNote },
 					{ type: "image", data: imageInput.data, mimeType: imageInput.mimeType },
 				],
 				details: {},

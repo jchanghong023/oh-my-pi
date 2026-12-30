@@ -25,6 +25,7 @@ import { serverSideFallbackModels } from "@oh-my-pi/pi-catalog/compat/server-sid
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import { type AnthropicSlowModeLanes, anthropicSlowModeLanes } from "./anthropic-slow-mode";
+import { ocrContext } from "./image-ocr";
 
 import {
 	cfgModelLoopGuardCheckAssistantContent,
@@ -75,6 +76,7 @@ export function resolveWebsocketPreference(
 		);
 	}
 	if (model?.api !== "openai-codex-responses") return requestPreference;
+	if (settings.maxContext) return false;
 	const setting = cfgProvidersOpenaiWebsockets.get(settings);
 	return requestPreference ?? (setting === "on" ? true : setting === "off" ? false : undefined);
 }
@@ -93,6 +95,8 @@ export interface SettingsStreamSlowModeContext {
 	canAutoAccept?: (model: Model) => boolean | Promise<boolean>;
 	/** Route slow-mode notices to the requesting session. */
 	notify?: (level: "info" | "warning" | "error", message: string) => void;
+	/** Side requests can bypass the conversation's image transform. */
+	notifyOcr?: (reason: string) => void;
 	/** Record which account lane served the session's latest Anthropic request. */
 	onLane?: (lane: string) => void;
 	/** Never inject the opt-in server-side fallback chain (per-call `model` workers never switch models). */
@@ -149,6 +153,19 @@ export function createSettingsAwareStreamFn(
 		// Fit the original prompt and output budget against each actual target, not the picker row.
 		if (model.resolveRequestModels)
 			return streamRequestModels(model.resolveRequestModels(), context, streamOptions, send);
+		if (
+			settings.maxContext &&
+			context.messages.some(
+				message => Array.isArray(message.content) && message.content.some(part => part.type === "image"),
+			)
+		) {
+			return ocrContext(context, settings, streamOptions?.signal, slowModeContext?.notifyOcr).then(projected =>
+				sendPrepared(model, projected, streamOptions),
+			);
+		}
+		return sendPrepared(model, context, streamOptions);
+	};
+	const sendPrepared: StreamFn = (model, context, streamOptions) => {
 		const openrouterRoutingPreset = cfgProvidersOpenrouterVariant.get(settings);
 		const openrouterVariant =
 			openrouterRoutingPreset && openrouterRoutingPreset !== "default" ? openrouterRoutingPreset : undefined;
@@ -225,6 +242,9 @@ export function createSettingsAwareStreamFn(
 			tokenizer,
 			settings.maxContext !== undefined,
 		);
+		const requestBudget = streamOptions?.requestBudget ?? (settings.maxContext ? { httpOnly: false } : undefined);
+		// Keep the caller's mutable rejection channel intact.
+		if (requestBudget && settings.maxContext && model.api === "openai-codex-responses") requestBudget.httpOnly = true;
 		const merged: SimpleStreamOptions = {
 			...streamOptions,
 			maxTokens,
@@ -232,10 +252,7 @@ export function createSettingsAwareStreamFn(
 			// Turn recovery owns Stencil retries and fallback. Never start a fresh transport retry loop per turn retry.
 			maxHttpAttempts: streamOptions?.maxHttpAttempts ?? (model.provider === "stencil" ? 1 : undefined),
 			preferWebsockets: resolveWebsocketPreference(settings, model, streamOptions?.preferWebsockets),
-			...(settings.maxContext && {
-				codexSocketErrorFallback: true,
-				requestBudget: streamOptions?.requestBudget ?? { httpOnly: false },
-			}),
+			...(requestBudget && { requestBudget }),
 			deltaTunnel: streamOptions?.deltaTunnel ?? cfgProvidersDeltaTunnel.get(settings),
 			openrouterVariant: streamOptions?.openrouterVariant ?? openrouterVariant,
 			textVerbosity: streamOptions?.textVerbosity ?? textVerbosity,

@@ -16,6 +16,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { streamBoundedRequest } from "@oh-my-pi/pi-coding-agent/session/bounded-request";
 import { ContextLimit } from "@oh-my-pi/pi-coding-agent/session/context-limit";
+import { ocrContext } from "@oh-my-pi/pi-coding-agent/session/image-ocr";
 import {
 	boundedImageBytes,
 	dropUnreadableContextImages,
@@ -30,7 +31,6 @@ import {
 	installCodexTestHooks,
 	installScriptedWebSocket,
 	nextTurn,
-	replyWithAnswer,
 	wsSession,
 } from "../../ai/test/helpers/tai5";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -100,30 +100,14 @@ function denseImage(width: number, height: number): ImageContent {
 describe("--max-context image requests", () => {
 	installCodexTestHooks();
 
-	test("bounded requests keep images across failed WebSocket reconnects, HTTP fallback and recovery", async () => {
-		const large = denseImage(130, 110);
+	test("keeps ordinary WebSocket images local to that turn and replays only text over bounded HTTP", async () => {
+		const large = { ...inline, data: encodeRawPng(new Uint8Array(130 * 110 * 3), 130, 110, 3, 0).toBase64() };
 		const context = { messages: [user([plain, large, inline])] };
 		const codex = createCodexTestModel(CHATGPT_BACKEND, { input: ["text", "image"] });
 		const fetch = captureFetch();
-		let rejectReconnect = false;
-		let rejectedUpgrades = 0;
-		const ws = installScriptedWebSocket(
-			(socket, request, index) => {
-				if (fetch.requests.length === 2) return replyWithAnswer(socket, request, index);
-				// The first request is unbounded and must not reconnect.
-				rejectReconnect = index > 0;
-				socket.emit("error", new ErrorEvent("error", { message: "Invalid WebSocket frame: FIN must be set" }));
-			},
-			{
-				onConnect(socket) {
-					if (!rejectReconnect) return;
-					rejectReconnect = false;
-					rejectedUpgrades++;
-					queueMicrotask(() => socket.emit("error", new ErrorEvent("error", { message: "Upgrade rejected" })));
-					return false;
-				},
-			},
-		);
+		const ws = installScriptedWebSocket(socket => {
+			socket.emit("error", new ErrorEvent("error", { message: "Invalid WebSocket frame: FIN must be set" }));
+		});
 		const settings = Settings.isolated({ "images.noAutoResize": true });
 		const send = createSettingsAwareStreamFn(settings);
 		using ordinary = wsSession("ordinary");
@@ -153,26 +137,34 @@ describe("--max-context image requests", () => {
 			turn = nextTurn(turn, reply, `Continue ${i + 1}`);
 		}
 		const recovered = await (await send(codex, turn, options)).result();
-		expect(recovered.content).toContainEqual(expect.objectContaining({ type: "text", text: "Answer 4" }));
-		expect(ws.requests).toHaveLength(4);
-		expect(rejectedUpgrades).toBe(2);
-		expect(fetch.requests).toHaveLength(2);
-		expect(JSON.stringify(ws.requests[3]?.input)).toContain("Continue 1");
-		for (const body of [...ws.requests.slice(1), ...fetch.requests.map(request => request.body)]) {
-			const urls = JSON.stringify(body).match(/data:image\/[^"]+/g);
-			expect(urls).toEqual([`data:image/png;base64,${large.data}`, `data:image/png;base64,${png}`]);
+		expect(recovered.content).toContainEqual(expect.objectContaining({ type: "text", text: "Hello" }));
+		expect(ws.sockets).toHaveLength(1);
+		expect(ws.requests).toHaveLength(1);
+		expect(fetch.requests).toHaveLength(3);
+		for (const { body } of fetch.requests) {
+			expect(body).not.toHaveProperty("previous_response_id");
+			const input = JSON.stringify(body.input);
+			expect(input).toContain(plain.text);
+			expect(input).not.toContain("input_image");
+			expect(input).not.toContain("data:image/");
+			expect(input).not.toContain(large.data);
+			expect(input).not.toContain(png);
+			expect(input.match(/未识别到文字|图片文字识别失败/g)).toHaveLength(2);
 		}
+		const history = JSON.stringify(fetch.requests[2]!.body.input);
+		expect(history).toContain("Continue 1");
+		expect(history).toContain("Continue 2");
 		expect(context.messages[0]?.content).toEqual([plain, large, inline]);
 	});
 
-	test("shrinks an image when only the compressed body is near the upload budget", async () => {
+	test("keeps Anthropic gzip transport and full instructions after replacing a large image with OCR text", async () => {
 		await using kit = new LeanSessionKit();
 		const settings = Settings.isolated();
 		settings.maxContext = 200_000;
 		const session = await kit.start({ settings });
 		const limit = new ContextLimit(settings.maxContext);
 		const claude = getBundledModel("anthropic", "claude-sonnet-4-6");
-		const image = denseImage(190, 177);
+		const image = { ...inline, data: encodeRawPng(new Uint8Array(190 * 177 * 3), 190, 177, 3, 0).toBase64() };
 		const question = user([plain, image]);
 		const context = { systemPrompt: ["Stable instructions. ".repeat(7_000)], messages: [question] };
 		const uploads: Uint8Array<ArrayBuffer>[] = [];
@@ -186,7 +178,7 @@ describe("--max-context image requests", () => {
 			limit,
 			claude,
 			context.messages,
-			context,
+			await ocrContext(context, settings),
 			{},
 			async (model, outgoing, options) => {
 				const send = transportFetch(model, fetch, undefined, undefined, options?.requestBudget);
@@ -201,7 +193,9 @@ describe("--max-context image requests", () => {
 		expect(uploads[0]!.byteLength).toBeLessThanOrEqual(100_000);
 		const sent = new TextDecoder().decode(Bun.gunzipSync(uploads[0]!));
 		expect(sent).toContain(context.systemPrompt[0]!);
-		expect(sent).toContain('"type":"image"');
+		expect(sent).toContain(plain.text);
+		expect(sent).toMatch(/未识别到文字|图片文字识别失败/);
+		expect(sent).not.toContain('"type":"image"');
 		expect(sent).not.toContain(image.data);
 		expect(question.content).toEqual([plain, image]);
 	});

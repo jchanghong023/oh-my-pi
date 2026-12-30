@@ -435,25 +435,76 @@ describe("SDK session context and dispatch", () => {
 			expect(summary).toBeUndefined();
 		});
 
-		it("passes only inline image bytes to a vision summarizer, never the chat's signed URL or file handle", async () => {
-			const compressor = createMockModel({ id: "summary", handler: { content: ["Red marker."] } });
+		it("keeps signed references private and replaces inline images only for bounded summaries", async () => {
+			const compressor = createMockModel({ id: "summary", handler: { content: ["Checked the attachment."] } });
 			compressor.input.push("image");
-			const session = await start(compressor);
+			const model = createMockModel({ id: "main", handler: { content: ["## Goal\nHanded off the attachment."] } });
+			model.input.push("image");
+			vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue([model, compressor]);
+			const options = quietOptions({ modelRoles: { compress: `mock/${compressor.id}` } });
 			const image = {
 				...IMAGE_ONE,
 				url: "https://chat.invalid/private?signature=secret",
 				providerFile: { provider: "openai" as const, id: "chat-upload" },
 			};
-			expect(await compressMessages(session, [{ role: "user", content: [image], timestamp: 1 }])).toBe(
-				"Red marker.",
-			);
-			const sent = compressor.calls[0]!.context.messages;
+			const sessionManager = SessionManager.inMemory(kit.dir.path());
+			sessionManager.appendMessage({ role: "user", content: [image], timestamp: 1 });
+			sessionManager.appendMessage(createAssistantMessage("Attachment inspected."));
+			const ordinary = await kit.start({ ...options, model, sessionManager });
+			const handoff = await ordinary.compact(undefined, { mode: "handoff", fastHandoff: {} });
+			expect(handoff.summary).toContain("Handed off the attachment.");
+			expect(compressor.calls).toHaveLength(0);
+			const sent = model.calls[0]!.context.messages;
 			const images = sent.flatMap(m =>
 				typeof m.content === "string" ? [] : m.content.filter(p => p.type === "image"),
 			);
 			expect(images).toEqual([IMAGE_ONE]);
-			expect(JSON.stringify(sent)).not.toContain("chat-upload");
-			expect(JSON.stringify(sent)).not.toContain("signature=secret");
+
+			const bounded = quietOptions({ modelRoles: { compress: `mock/${compressor.id}` } });
+			bounded.settings.maxContext = 32_000;
+			const session = await kit.start({ ...bounded, model });
+			const broken = { ...image, data: Buffer.from("broken screenshot").toString("base64") };
+			expect(await compressMessages(session, [{ role: "user", content: [broken], timestamp: 1 }])).toBe(
+				"Checked the attachment.",
+			);
+			expect(compressor.calls).toHaveLength(1);
+			const projected = JSON.stringify(compressor.calls[0]!.context.messages);
+			expect(projected).toContain("图片文字识别失败");
+			expect(projected).not.toContain('"type":"image"');
+			expect(projected).not.toContain(broken.data);
+			for (const payload of [JSON.stringify(sent), projected]) {
+				expect(payload).not.toContain("chat-upload");
+				expect(payload).not.toContain("signature=secret");
+			}
+		});
+
+		it("applies a valid manual handoff even when the document is longer than the OCR exchange", async () => {
+			const compressor = createMockModel({ id: "summary" });
+			const model = createMockModel({
+				id: "main",
+				handler: {
+					content: [
+						"## Goal\nThe user supplied two ticket screenshots and asked whether the numbers match. Neither image provided readable text. No comparison could be made. The user needs to send both numbers as text or provide new screenshots.",
+					],
+				},
+			});
+			vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue([model, compressor]);
+			const options = quietOptions({ modelRoles: { compress: `mock/${compressor.id}` } });
+			options.settings.maxContext = 98_000;
+			const sessionManager = SessionManager.inMemory(kit.dir.path());
+			const missing = { ...IMAGE_ONE, data: "" };
+			sessionManager.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: "Compare the tickets." }, missing, missing],
+				timestamp: 1,
+			});
+			sessionManager.appendMessage(createAssistantMessage("Neither number was readable."));
+			const session = await kit.start({ ...options, model, sessionManager });
+			await session.compact(undefined, { mode: "handoff", fastHandoff: {} });
+			expect(model.calls).toHaveLength(1);
+			expect(compressor.calls).toHaveLength(0);
+			expect(sessionManager.getLatestCompaction()?.summary).toContain("No comparison could be made.");
+			expect(JSON.stringify(model.calls[0]!.context.messages)).not.toContain('"type":"image"');
 		});
 
 		it("does not send history to another provider when the session switches to offline models", async () => {
@@ -795,7 +846,10 @@ describe("SDK session context and dispatch", () => {
 		async ({ errors, summary }) => {
 			const model = createSseTestModel("https://gateway.invalid/v1");
 			const compressor = { ...createSseTestModel("https://summary.invalid/v1"), id: "retry-summary" };
-			const log = " service log".repeat(summary === "preflight" ? 10_000 : 3_000);
+			// The pending input pushes the request beyond 100 KB; the original prefix fits with the handoff prompt.
+			const log = " service log".repeat(summary === "preflight" ? 7_000 : 3_000);
+			const question = "Explain the result.";
+			const pending = summary === "preflight" ? `${question}\n${" pending evidence".repeat(800)}` : question;
 			const requests: string[] = [];
 			const summaries: string[] = [];
 			vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue([model, compressor]);
@@ -803,13 +857,17 @@ describe("SDK session context and dispatch", () => {
 			vi.spyOn(globalThis, "fetch").mockImplementation(
 				asGlobalFetch((input, init) => {
 					const url = input instanceof Request ? input.url : String(input);
-					if (url.startsWith(compressor.baseUrl)) {
+					const handoff =
+						summary === "preflight" && url.startsWith(model.baseUrl) && !String(init?.body).includes(question);
+					if (handoff || url.startsWith(compressor.baseUrl)) {
 						summaries.push(String(init?.body));
 						if (summary === "failed")
 							return Response.json({ error: { message: "Unavailable" } }, { status: 503 });
 						return sseResponse(
 							createCompletedCodexSse(
-								summary === "too large" ? log.repeat(2) : "The deployment failed on port 8123.",
+								summary === "too large"
+									? log.repeat(2)
+									: `${handoff ? "## Goal\n" : ""}The deployment failed on port 8123.`,
 							),
 						);
 					}
@@ -817,7 +875,10 @@ describe("SDK session context and dispatch", () => {
 					const body = JSON.parse(String(init?.body)) as { input: unknown };
 					requests.push(JSON.stringify(body.input));
 					const status = errors[requests.length - 1];
-					if (status === undefined) return sseResponse(createCompletedCodexSse("Report complete."));
+					if (status === undefined) {
+						const reply = requests.length === errors.length + 1 ? "Report complete." : "Second report complete.";
+						return sseResponse(createCompletedCodexSse(reply));
+					}
 					if (!status) throw new DOMException("Timed out before first response", "TimeoutError");
 					return Response.json({ error: { message: "Unavailable" } }, { status });
 				}),
@@ -838,13 +899,13 @@ describe("SDK session context and dispatch", () => {
 				model,
 				sessionManager,
 				toolNames: [],
-				customSystemPrompt: "Report the cause.",
+				customSystemPrompt: summary === "preflight" ? "Report the cause. ".repeat(300) : "Report the cause.",
 			});
 			const attempts: number[] = [];
 			session.subscribe(event => {
 				if (event.type === "auto_retry_start") attempts.push(event.attempt);
 			});
-			await session.prompt("Explain the result.");
+			await session.prompt(pending);
 			await session.waitForIdle();
 			expect(attempts).toEqual(errors.map((_, index) => index + 1));
 			expect(requests).toHaveLength(errors.length + 1);
@@ -855,14 +916,45 @@ describe("SDK session context and dispatch", () => {
 				expect(summaries[0]).toContain(log);
 				for (const body of requests.slice(2)) {
 					expect(body).not.toContain(log);
-					expect(body).toContain("Explain the result.");
+					expect(body).toContain(question);
 				}
 				if (summary === "success") expect(requests[2]).toContain("port 8123");
 			}
 			expect(session.getLastAssistantMessage()?.content).toContainEqual(
 				expect.objectContaining({ text: "Report complete." }),
 			);
-			expect(session.messages.some(m => m.role === "assistant" && textOf(m) === log)).toBe(true);
+			expect(
+				sessionManager
+					.getEntries()
+					.some(
+						entry =>
+							entry.type === "message" && entry.message.role === "assistant" && textOf(entry.message) === log,
+					),
+			).toBe(true);
+			if (summary === "preflight") {
+				expect(JSON.parse(summaries[0]!).model).toBe(model.id);
+				expect(session.messages.some(m => m.role === "assistant" && textOf(m) === log)).toBe(false);
+				expect(sessionManager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(1);
+				// Handoff and the first retry preserve the whole pending input. Repeated
+				// service failures then trigger ordinary bounded recovery, not another handoff.
+				expect(requests[0]).toContain(" pending evidence".repeat(800));
+				for (const body of requests) expect(body.match(/Explain the result\./g)).toEqual([question]);
+				expect(requests.at(-1)!.match(/pending evidence/g)!.length).toBeLessThan(800);
+
+				await session.prompt(question);
+				await session.waitForIdle();
+				expect(requests).toHaveLength(errors.length + 2);
+				expect(requests.at(-1)?.match(/Explain the result\.|Report complete\./g)).toEqual([
+					question,
+					"Report complete.",
+					question,
+				]);
+				expect(session.getLastAssistantMessage()?.content).toContainEqual(
+					expect.objectContaining({ text: "Second report complete." }),
+				);
+			} else {
+				expect(session.messages.some(m => m.role === "assistant" && textOf(m) === log)).toBe(true);
+			}
 		},
 	);
 

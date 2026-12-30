@@ -30,7 +30,7 @@ import { resolveInlineImageByteBudget, resolveRequestBodyByteLimit } from "@oh-m
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { isUnresolvedBlobRef } from "@oh-my-pi/pi-ai/utils/blob-ref";
-import { REQUEST_BODY_LIMIT, type RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
+import type { RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { capFrameDataBytes, frameDataBytesBudget, providerImageBudget } from "@oh-my-pi/snapcompact";
 import { supportsRemoteImageUrls } from "../blob-broker/context-images";
 import { declaredTools } from "../utils/tool-declarations";
@@ -773,7 +773,7 @@ interface BoundedImageFit {
  * is nothing local to decode. An `https:` URL or a `file_id` is a reference the
  * provider resolves itself — the same rule as {@link sendsInlineImageBytes}.
  */
-function inlineImageFromDataUri(imageUrl: unknown): ImageContent | undefined {
+export function inlineImageFromDataUri(imageUrl: unknown): ImageContent | undefined {
 	if (typeof imageUrl !== "string") return undefined;
 	try {
 		const decoded = decodeDataUri(imageUrl);
@@ -833,21 +833,30 @@ async function prepareImageBlock(image: ImageContent, model: Model, fit?: Bounde
 		: { type: "text", text: `[image omitted: undecodable ${image.mimeType ?? "image"} data (${reason})]` };
 }
 
+type ImageReader = (image: ImageContent) => Promise<string>;
+
+function screenshotImage(url: unknown): ImageContent {
+	return inlineImageFromDataUri(url) ?? { type: "image", data: "", mimeType: "application/octet-stream" };
+}
+
 async function prepareImageContent(
 	content: readonly UserContentBlock[],
-	model: Model,
+	model: Model | ImageReader,
 	fit?: BoundedImageFit,
 ): Promise<UserContentBlock[] | undefined> {
 	let replaced: UserContentBlock[] | undefined;
 	for (let index = 0; index < content.length; index++) {
 		const part = content[index];
-		if (part.type === "video" && fit && part.preview) {
+		if (part.type === "video" && fit && part.preview && typeof model !== "function") {
 			const preview = await prepareImageBlock(part.preview, model, fit);
 			if (preview === part.preview) continue;
 			replaced ??= [...content];
 			replaced[index] = { ...part, preview: preview.type === "image" ? preview : undefined };
 		} else if (part.type === "image") {
-			const image = await prepareImageBlock(part, model, fit);
+			const image: UserContentBlock =
+				typeof model === "function"
+					? { type: "text", text: await model(part) }
+					: await prepareImageBlock(part, model, fit);
 			if (image === part) continue;
 			replaced ??= [...content];
 			replaced[index] = image;
@@ -862,7 +871,14 @@ async function prepareImageContent(
  * same position, so the surrounding item keeps its shape, its ids, and its
  * ordering.
  */
-async function prepareNativePart(part: unknown, fit?: BoundedImageFit): Promise<Record<string, unknown> | undefined> {
+async function prepareNativePart(
+	part: unknown,
+	fit?: BoundedImageFit | ImageReader,
+): Promise<Record<string, unknown> | undefined> {
+	if (typeof fit === "function") {
+		if (!isRecord(part) || part.type !== "input_image") return undefined;
+		return { type: "input_text", text: await fit(screenshotImage(part.image_url)) };
+	}
 	const imageUrl = nativeImageUrl(part);
 	if (!isRecord(part) || imageUrl === undefined) return undefined;
 	const url = await prepareImageUrl(imageUrl, fit);
@@ -873,20 +889,30 @@ async function prepareNativePart(part: unknown, fit?: BoundedImageFit): Promise<
 /** `undefined` when the item needs no rewrite. */
 async function prepareNativeItem(
 	item: Record<string, unknown>,
-	fit?: BoundedImageFit,
+	fit?: BoundedImageFit | ImageReader,
 ): Promise<Record<string, unknown> | undefined> {
 	const rewrittenItem = await prepareNativePart(item, fit);
 	if (rewrittenItem) return rewrittenItem;
-	if (!Array.isArray(item.content)) return undefined;
+	if (typeof fit === "function" && item.type === "image_generation_call" && typeof item.result === "string") {
+		const text = await fit({ type: "image", data: item.result, mimeType: `image/${item.output_format ?? "png"}` });
+		return { type: "message", role: "assistant", content: text };
+	}
+	if (typeof fit === "function" && item.type === "computer_call_output" && isRecord(item.output)) {
+		const text = await fit(screenshotImage(item.output.image_url));
+		return { type: "message", role: "assistant", content: `Computer result (${item.call_id}): ${text}` };
+	}
+	const field = typeof fit === "function" && Array.isArray(item.output) ? "output" : "content";
+	const parts = item[field];
+	if (!Array.isArray(parts)) return undefined;
 
 	let content: unknown[] | undefined;
-	for (let index = 0; index < item.content.length; index++) {
-		const rewritten = await prepareNativePart(item.content[index], fit);
+	for (let index = 0; index < parts.length; index++) {
+		const rewritten = await prepareNativePart(parts[index], fit);
 		if (!rewritten) continue;
-		content ??= [...item.content];
+		content ??= [...parts];
 		content[index] = rewritten;
 	}
-	return content ? { ...item, content } : undefined;
+	return content ? { ...item, [field]: content } : undefined;
 }
 
 /**
@@ -906,7 +932,7 @@ async function prepareNativeItem(
  */
 async function prepareNativePayload(
 	payload: ProviderPayload | undefined,
-	fit?: BoundedImageFit,
+	fit?: BoundedImageFit | ImageReader,
 ): Promise<ProviderPayload | undefined> {
 	if (payload?.type !== "openaiResponsesHistory" || !Array.isArray(payload.items)) return undefined;
 	let items: Array<Record<string, unknown>> | undefined;
@@ -965,7 +991,7 @@ async function fitVideoReadFrames(
 /** `undefined` when the message needs no rewrite. */
 async function prepareImageMessage(
 	message: Message,
-	model: Model,
+	model: Model | ImageReader,
 	fit?: BoundedImageFit,
 ): Promise<Message | undefined> {
 	switch (message.role) {
@@ -976,13 +1002,24 @@ async function prepareImageMessage(
 			const content = Array.isArray(message.content)
 				? await prepareImageContent(message.content, model, fit)
 				: undefined;
-			const providerPayload = await prepareNativePayload(message.providerPayload, fit);
+			const providerPayload = await prepareNativePayload(
+				message.providerPayload,
+				typeof model === "function" ? model : fit,
+			);
 			if (!content && !providerPayload) return undefined;
 			return { ...message, ...(content ? { content } : {}), ...(providerPayload ? { providerPayload } : {}) };
 		}
 		case "toolResult": {
 			const content = await prepareImageContent(message.content, model, fit);
 			const metadata = message.providerMetadata;
+			if (typeof model === "function" && metadata?.type === "computer") {
+				// The generic screenshot and computer output are alternative views of the same result.
+				const blocks = content ?? [
+					...message.content,
+					{ type: "text" as const, text: await model(screenshotImage(metadata.screenshot.image_url)) },
+				];
+				return { ...message, content: blocks, providerMetadata: undefined };
+			}
 			const providerMetadata =
 				fit && metadata?.type === "video_read"
 					? await fitVideoReadFrames(metadata, fit)
@@ -999,10 +1036,22 @@ async function prepareImageMessage(
 				...(providerMetadata === message.providerMetadata ? {} : { providerMetadata }),
 			};
 		}
-		case "assistant":
-			// Assistant payloads replay model OUTPUT items (reasoning, tool calls,
-			// output text); input images never live there.
-			return undefined;
+		case "assistant": {
+			if (typeof model !== "function") return undefined;
+			let content: AssistantMessage["content"] | undefined;
+			for (const [index, part] of message.content.entries()) {
+				if (part.type !== "image") continue;
+				content ??= [...message.content];
+				content[index] = { type: "text", text: await model(part) };
+			}
+			const providerPayload = await prepareNativePayload(message.providerPayload, model);
+			if (!content && !providerPayload) return undefined;
+			return {
+				...message,
+				content: content ?? message.content,
+				providerPayload: providerPayload ?? message.providerPayload,
+			};
+		}
 	}
 }
 
@@ -1034,54 +1083,40 @@ export function fitBoundedContextImages(context: Context, model: Model, totalByt
 	return prepareContextImages(context, model, { model, ratio: Math.max(0, totalBytes) / used });
 }
 
-/** One-shot calls have no recovery loop. Refit images once, but never silently trim audio. */
-export async function completeBoundedMediaRequest(
+/** Audio transcription has no recovery loop. Never silently trim a clip. */
+export async function completeBoundedAudioRequest(
 	model: Model,
 	context: Context,
 	maxContext: number,
-	media: "image" | "audio",
 	send: (context: Context, options?: SimpleStreamOptions) => Promise<AssistantMessage>,
 ): Promise<AssistantMessage> {
 	const contextWindow = limitContextWindow(model.contextWindow, maxContext) ?? maxContext;
-	const clipHint = media === "audio" ? " Read a shorter clip with :<start>-<end>:transcript." : "";
+	const clipHint = " Read a shorter clip with :<start>-<end>:transcript.";
 	const tokenizer = new Tokenizer(model);
-	const request = (outgoing: Context, requestBudget: RequestBudget) => {
-		const input = countFramingTokens(outgoing, tokenizer) + tokenizer.countMessages(outgoing.messages);
-		const estimatedPromptTokens = Math.ceil(input * 1.1) + outgoing.messages.length * MESSAGE_FRAMING_TOKENS;
-		const room = contextWindow - estimatedPromptTokens - OUTPUT_FIT_HEADWAY_TOKENS;
-		if (room <= 0) {
-			const label = media === "audio" ? "Audio" : "Image";
-			throw new Error(`${label} request does not fit the ${contextWindow}-token context window.${clipHint}`);
-		}
-		return send(outgoing, {
-			maxTokens: Math.min(model.maxTokens || room, room),
-			estimatedPromptTokens,
-			requestBudget,
-			codexSocketErrorFallback: true,
-		});
-	};
-	const budget: RequestBudget = { httpOnly: false };
-	const response = await request(context, budget);
-	if (response.stopReason !== "error" || !budget.rejected) return response;
-	if (media === "audio") {
-		return {
-			...response,
-			errorMessage: `${response.errorMessage ?? "Audio upload exceeds the request budget."}${clipHint}`,
-		};
+	const input = countFramingTokens(context, tokenizer) + tokenizer.countMessages(context.messages);
+	const estimatedPromptTokens = Math.ceil(input * 1.1) + context.messages.length * MESSAGE_FRAMING_TOKENS;
+	const room = contextWindow - estimatedPromptTokens - OUTPUT_FIT_HEADWAY_TOKENS;
+	if (room <= 0) {
+		throw new Error(`Audio request does not fit the ${contextWindow}-token context window.${clipHint}`);
 	}
-	const imageBytes = boundedImageBytes(context, model);
-	const { bytes, remote } = budget.rejected;
-	// The gateway can reject requests below our local upload cap.
-	const excess = remote ? Math.ceil(bytes / 4) : bytes - REQUEST_BODY_LIMIT;
-	if (imageBytes === 0 || excess <= 0) return response;
-	const fitted = await fitBoundedContextImages(context, model, imageBytes - excess);
-	const fittedImageBytes = boundedImageBytes(fitted, model);
-	// The caller is asking about the image, so the upload error is more useful than a text-only answer.
-	if (fittedImageBytes === 0 || fittedImageBytes >= imageBytes) return response;
-	return request(fitted, { httpOnly: budget.httpOnly });
+	const requestBudget: RequestBudget = { httpOnly: model.api === "openai-codex-responses" };
+	const response = await send(context, {
+		maxTokens: Math.min(model.maxTokens || room, room),
+		estimatedPromptTokens,
+		requestBudget,
+	});
+	if (response.stopReason !== "error" || !requestBudget.rejected) return response;
+	return {
+		...response,
+		errorMessage: `${response.errorMessage ?? "Audio upload exceeds the request budget."}${clipHint}`,
+	};
 }
 
-async function prepareContextImages(context: Context, model: Model, fit?: BoundedImageFit): Promise<Context> {
+export async function prepareContextImages(
+	context: Context,
+	model: Model | ImageReader,
+	fit?: BoundedImageFit,
+): Promise<Context> {
 	let messages: Message[] | undefined;
 	for (let index = 0; index < context.messages.length; index++) {
 		const rewritten = await prepareImageMessage(context.messages[index], model, fit);

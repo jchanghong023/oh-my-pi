@@ -112,18 +112,21 @@ describe("askImageQuestion", () => {
 		return askImageQuestion(session, resolved, image, "what?", undefined, completeImpl);
 	}
 
-	it("reserves room for the image and question within the one-run context limit", async () => {
+	it("answers locally under the one-run limit without sending a question to the vision model", async () => {
 		const settings = Settings.isolated();
 		settings.maxContext = 5_000;
-		let maxTokens: number | undefined;
-		const reply = assistantMessage([{ type: "text", text: "A cat." }]);
-		const complete: typeof completeSimple = async (_model, _context, options) => {
-			maxTokens = options?.maxTokens;
-			return reply;
+		let calls = 0;
+		const complete: typeof completeSimple = async () => {
+			calls++;
+			return assistantMessage([{ type: "text", text: "A cat." }]);
 		};
-		expect((await ask({ settings }, complete)).text).toBe("A cat.");
-		expect(maxTokens).toBeGreaterThan(0);
-		expect(maxTokens).toBeLessThan(5_000);
+		const bounded = await ask({ settings }, complete);
+		expect(calls).toBe(0);
+		expect(bounded.text).toMatch(/未识别到文字|图片文字识别失败/);
+		expect(bounded.text).not.toContain(png);
+		expect(image.data).toBe(png);
+		expect((await ask({}, complete)).text).toBe("A cat.");
+		expect(calls).toBe(1);
 	});
 
 	it("sends no image question once the session is at its cost cap", async () => {

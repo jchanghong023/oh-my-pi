@@ -21,16 +21,7 @@ import {
 	resolveTelemetry,
 } from "@oh-my-pi/pi-agent-core";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
-import type {
-	Api,
-	Context,
-	completeSimple,
-	ImageContent,
-	Message,
-	Model,
-	SimpleStreamOptions,
-	TextContent,
-} from "@oh-my-pi/pi-ai";
+import type { Api, Context, completeSimple, ImageContent, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
 import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { isEnoent, logger, prompt, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
@@ -47,8 +38,8 @@ import type { Settings } from "../config/settings";
 import { type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls";
 import { cfgImagesBlockImages } from "../modes/settings";
 import type { CostGateApi } from "../session/cost-gate";
+import { ocrContext, ocrImage, withCachedOcr } from "../session/image-ocr";
 import { journalCompletion, type ModelUsageLedger } from "../session/model-usage-journal";
-import { completeBoundedMediaRequest } from "../session/provider-image-budget";
 import { cfgImagesDescribeForTextModels } from "../session/settings";
 import describeUserPrompt from "../prompts/tools/image-attachment-describe.md" with { type: "text" };
 import describeSystemPrompt from "../prompts/tools/image-attachment-describe-system.md" with { type: "text" };
@@ -77,6 +68,7 @@ export function shouldDescribeImagesForTextModel(
 ): model is Model<Api> {
 	return (
 		!!model &&
+		!settings.maxContext &&
 		!sendsImageInputOnWire(model) &&
 		!cfgImagesBlockImages.get(settings) &&
 		cfgImagesDescribeForTextModels.get(settings)
@@ -204,20 +196,12 @@ async function describeImage(
 				},
 			],
 		};
-		const send = (outgoing: Context, options?: SimpleStreamOptions) =>
-			instrumentedCompleteSimple(
-				visionModel,
-				outgoing,
-				{
-					apiKey: deps.modelRegistry.resolver(visionModel, deps.sessionId),
-					signal,
-					...options,
-				},
-				{ telemetry, oneshotKind: ONESHOT_KIND, completeImpl: deps.completeImpl },
-			);
-		const response = await (deps.settings.maxContext
-			? completeBoundedMediaRequest(visionModel, context, deps.settings.maxContext, "image", send)
-			: send(context));
+		const response = await instrumentedCompleteSimple(
+			visionModel,
+			context,
+			{ apiKey: deps.modelRegistry.resolver(visionModel, deps.sessionId), signal },
+			{ telemetry, oneshotKind: ONESHOT_KIND, completeImpl: deps.completeImpl },
+		);
 		deps.costGate?.record(response.usage.cost.total);
 		journal?.(response);
 		if (response.stopReason === "error" || response.stopReason === "aborted") {
@@ -303,6 +287,11 @@ export async function describeAttachedImagesForTextModel(
 	deps: DescribeAttachedImagesDeps,
 	signal?: AbortSignal,
 ): Promise<TextContent[]> {
+	if (deps.settings.maxContext) {
+		const blocks: TextContent[] = [];
+		for (const image of images) blocks.push({ type: "text", text: await ocrImage(image, deps.settings, signal) });
+		return blocks;
+	}
 	const describer = await createImageDescriber(deps);
 	return Promise.all(
 		images.map(async (image): Promise<TextContent> => ({
@@ -335,6 +324,7 @@ interface SentImageForm {
 
 /** What {@link ImageDescriptions} reads per use; the model the images go to is given each time. */
 export type ImageDescriptionDeps = Omit<DescribeAttachedImagesDeps, "activeModel" | "activeModelString"> & {
+	notifyOcr?: (reason: string) => void;
 	/** Test seam: overrides {@link IMAGE_DESCRIPTION_TIMEOUT_MS}. */
 	timeoutMs?: number;
 	/**
@@ -416,14 +406,19 @@ export class ImageDescriptions {
 		return shouldDescribeImagesForTextModel(model, this.#getDeps().settings);
 	}
 
-	/** The first of `models` that cannot see images, which a description must therefore be made for. */
+	/** A reader requiring text in place of images, including OCR-only sessions. */
 	textOnlyModel(...models: (Model<Api> | undefined)[]): Model<Api> | undefined {
+		if (this.#getDeps().settings.maxContext) return models.find(model => model !== undefined);
 		return models.find(model => this.describesFor(model));
 	}
 
 	/** Provider-context transform: describes a text-only request's input images. */
 	readonly transform = async (context: Context, model: Model<Api>, signal?: AbortSignal): Promise<Context> => {
-		if (!this.describesFor(model)) return context;
+		const { settings, notifyOcr } = this.#getDeps();
+		if (settings.maxContext) {
+			return ocrContext(context, settings, signal, notifyOcr);
+		}
+		if (!shouldDescribeImagesForTextModel(model, settings)) return context;
 		const images = describableImages(context.messages);
 		if (images.length === 0) return context;
 		await this.#prepareImages(images, model, signal);
@@ -440,7 +435,19 @@ export class ImageDescriptions {
 		model: Model<Api> | undefined,
 		signal?: AbortSignal,
 	): Promise<void> {
-		if (this.describesFor(model)) await this.#prepareImages(describableImages(messages), model, signal);
+		const { settings, notifyOcr } = this.#getDeps();
+		if (settings.maxContext) {
+			for (const message of messages) {
+				if (!("content" in message) || !Array.isArray(message.content)) continue;
+				for (const part of message.content) {
+					if (part.type === "image") await ocrImage(part, settings, signal, notifyOcr);
+				}
+			}
+			return;
+		}
+		if (shouldDescribeImagesForTextModel(model, settings)) {
+			await this.#prepareImages(describableImages(messages), model, signal);
+		}
 	}
 
 	async #prepareImages(images: readonly ImageContent[], model: Model<Api>, signal?: AbortSignal): Promise<void> {
@@ -583,9 +590,12 @@ export class ImageDescriptions {
 	 * sent to that model in its {@link ImageDescriptionDeps.sentFormEpoch}; one-off requests take the newest form.
 	 */
 	withDescriptions<M extends Message | AgentMessage>(message: M, frozenFor?: Model<Api>): M {
-		const content = describableContent(message);
-		if (!content?.some(block => block.type === "image")) return message;
+		if (!("content" in message) || !Array.isArray(message.content)) return message;
+		if (!message.content.some(part => part.type === "image")) return message;
 		const deps = this.#getDeps();
+		if (deps.settings.maxContext) return withCachedOcr(message, deps.settings);
+		const content = describableContent(message);
+		if (!content) return message;
 		const localRoot = resolveLocalRoot(deps.localProtocolOptions);
 		const epoch = frozenFor ? (deps.sentFormEpoch?.(frozenFor) ?? 0) : 0;
 		const sentPrefix = frozenFor ? sentFormPrefix(frozenFor) : "";

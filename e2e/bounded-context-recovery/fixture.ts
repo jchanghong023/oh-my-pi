@@ -83,8 +83,8 @@ export async function configure(
 	t: Context,
 	url: string,
 	settings: ObjectFrame = {},
-	codexSummaryUrl?: string,
-	codexProvider = "socket",
+	summaryUrl?: string,
+	codexProvider?: string,
 ) {
 	const model = (id: string, contextWindow: number, reasoning = false) => ({
 		id,
@@ -109,11 +109,11 @@ export async function configure(
 		apiKey: "fixture-codex-key",
 		models: [entry],
 	});
-	const selected = codexSummaryUrl ? `${codexProvider}/e2e-main` : mainModel;
-	const providers = codexSummaryUrl
+	const selected = codexProvider ? `${codexProvider}/e2e-main` : mainModel;
+	const digest = { ...model("digest", 480_000, true), preferWebsockets: false };
+	const providers: Record<string, ObjectFrame> = codexProvider
 		? {
-				[codexProvider]: codex(url, model("e2e-main", 480_000)),
-				"e2e-summary": codex(codexSummaryUrl, { ...model("digest", 480_000, true), preferWebsockets: false }),
+				[codexProvider]: codex(url, { ...model("e2e-main", 480_000), input: ["text", "image"] }),
 			}
 		: {
 				openai: endpoint(url, [
@@ -123,6 +123,9 @@ export async function configure(
 					{ ...model("e2e-vision", 480_000), input: ["text", "image"] },
 				]),
 			};
+	if (summaryUrl) {
+		providers["e2e-summary"] = codexProvider ? codex(summaryUrl, digest) : endpoint(summaryUrl, [digest]);
+	}
 	const agent = path.join(t.env.OMP_CONFIG_ROOT!, "profiles", t.profile, "agent");
 	await Bun.write(path.join(agent, "models.yml"), JSON.stringify({ providers }));
 	await Bun.write(
@@ -133,7 +136,7 @@ export async function configure(
 				smol: selected,
 				slow: selected,
 				task: selected,
-				...(codexSummaryUrl ? { compress: "e2e-summary/digest" } : {}),
+				...(summaryUrl ? { compress: "e2e-summary/digest" } : {}),
 			},
 			defaultThinkingLevel: "off",
 			providers: { openaiResponsesWebsockets: false, cacheWarming: "off" },
@@ -184,6 +187,41 @@ export function content(message: ObjectFrame): string {
 					.map(block => block.text)
 					.join("")
 			: "";
+}
+
+export function checkHandoff(
+	t: Context,
+	request: RequestFrame,
+	summary: string,
+	excerpt: readonly string[],
+	...questions: string[]
+) {
+	const input = request.body.input as ObjectFrame[];
+	const users = input.filter(item => item.role === "user").map(content);
+	t.equal(users.length, 1 + questions.length);
+	const document = users[0]!;
+	t.check(
+		document.includes(`<handoff>\n${summary}`) && document.includes("</handoff>"),
+		"已处理的历史按原生交接文档恢复",
+		document.slice(-500),
+	);
+	const text = input.map(content).join("\n");
+	let previous = -1;
+	for (const [index, part] of [summary, ...excerpt, ...questions].entries()) {
+		const position = text.indexOf(part);
+		const user = index <= excerpt.length ? document : users[index - excerpt.length]!;
+		t.check(
+			user.includes(part) && position > previous && position === text.lastIndexOf(part),
+			"摘要和摘录同属一份交接文档，之后仅有按顺序提交的真实追问",
+			{
+				part,
+				previous,
+				position,
+			},
+		);
+		previous = position;
+	}
+	return text;
 }
 
 export async function replies(t: Context, client: Client): Promise<string[]> {

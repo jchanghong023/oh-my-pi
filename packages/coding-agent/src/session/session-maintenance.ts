@@ -13,6 +13,7 @@ import {
 	Tokenizer,
 } from "@oh-my-pi/pi-agent-core";
 import {
+	addSummaryFileOps,
 	AGGRESSIVE_SHAKE_CONFIG,
 	AUTO_HANDOFF_THRESHOLD_FOCUS,
 	CompactionCancelledError,
@@ -149,7 +150,8 @@ import {
 } from "./compaction";
 import type { IdleCompactionMarkerInfo, IdleCompactionTrigger } from "./compaction/labels";
 import { setCompactionPresentation } from "./compaction/presentation";
-import { COMPRESS_OUTPUT_TOKENS } from "./compress-role";
+import { appendRecentHistory } from "./fast-handoff";
+import { countContextMessages, hasOcrImages } from "./image-ocr";
 import { createCompactionMarker } from "./transcript/idle-compaction-marker";
 import {
 	assistantTurnDelivered,
@@ -200,6 +202,7 @@ import {
 	cfgCompactionAutoContinue,
 	cfgCompactionEnabled,
 	cfgCompactionMethodOrder,
+	cfgCompactionThresholdPercent,
 	cfgCompactionV2RetainedMessageBudget,
 	cfgContextPromotionEnabled,
 	cfgSnapcompactShape,
@@ -737,7 +740,7 @@ export interface SessionMaintenanceHost {
 	dropImages(): Promise<{ removed: number; tokensFreed: number }>;
 	generateHandoffDocument(
 		customInstructions: string | undefined,
-		options: HandoffGenerationOptions & { fastHandoff?: boolean; messages?: AgentMessage[] },
+		options: HandoffGenerationOptions & { messages?: AgentMessage[] },
 	): Promise<string | undefined>;
 	removeAssistantMessageFromActiveContext(message: AssistantMessage): void;
 	dropPersistedAssistantTurn(message: AssistantMessage): Promise<string | undefined>;
@@ -1723,17 +1726,21 @@ export class SessionMaintenance {
 	 * background modes prepare against a snapshot and apply at a safe boundary.
 	 * @param customInstructions Optional instructions for the compaction summary
 	 * @param options Optional callbacks for completion/error handling
-	 * @param onCommitted Internal: nested fallback frames report their commit to
-	 * the owning frame the moment the entry lands, so a late rejection (a
-	 * `session_compact` hook or `onComplete` throwing after the append) still
-	 * resumes the interrupted turn exactly as the direct path does.
 	 */
-	async compact(
+	async compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
+		return this.#compact(customInstructions, options);
+	}
+
+	// Nested fallback frames notify the owning pass as soon as the entry lands,
+	// even if post-commit hooks later fail. Bounded callers already own a safe
+	// request boundary and the automatic lifecycle, not a manual turn interruption.
+	async #compact(
 		customInstructions?: string,
 		options?: CompactOptions,
 		methodOffset = 0,
 		retryController?: AbortController,
 		onCommitted?: () => void,
+		bounded?: { entries: SessionEntry[]; messages: AgentMessage[]; activeMessages?: AgentMessage[] },
 	): Promise<CompactionResult> {
 		const ownsCompactionController = retryController === undefined;
 		const compactMode = options?.mode ? findCompactMode(options.mode) : undefined;
@@ -1741,7 +1748,8 @@ export class SessionMaintenance {
 		const fastHandoff = compactMode?.name === "handoff" ? options?.fastHandoff : undefined;
 		if (
 			(this.#compactionAbortController && this.#compactionAbortController !== retryController) ||
-			(background && (this.isCompacting || this.#idleCompactionCleanup))
+			(!bounded && this.#boundedRun) ||
+			(background && !bounded && (this.isCompacting || this.#idleCompactionCleanup))
 		) {
 			throw new Error("Compaction already in progress");
 		}
@@ -1763,19 +1771,28 @@ export class SessionMaintenance {
 		const manager = this.#host.sessionManager;
 		const snapshot = background
 			? {
-					entries: manager.getModelBranch(),
+					entries: bounded?.entries ?? manager.getModelBranch(),
 					sessionId: manager.getSessionId(),
 					generation: this.#host.promptGeneration(),
-					messages: this.#host.messages().slice(),
+					messages: bounded?.messages ?? this.#host.messages().slice(),
 				}
 			: undefined;
 		if (fastHandoff && snapshot) {
-			// Keep a pending tool exchange together, including results arriving during generation.
-			const pending = findPendingToolCall(snapshot.messages, message => message);
-			if (pending >= 0) {
-				const entry = findPendingToolCall(snapshot.entries, e => (e.type === "message" ? e.message : undefined));
-				if (entry >= 0) snapshot.entries.length = entry;
-				snapshot.messages.length = pending;
+			if (!bounded) {
+				// A returned tool result is still unread until the next successful reply.
+				// Keep the submission that started an outstanding batch with it.
+				let end = this.#handoffWork(snapshot.entries)?.end ?? 0;
+				for (let i = end - 1; i >= 0; i--) {
+					const entry = snapshot.entries[i];
+					if (entry.type === "reset_boundary" || entry.type === "compaction") break;
+					if (entry.type !== "message") continue;
+					if (entry.message.role === "assistant" || entry.message.role === "toolResult") break;
+					if (entry.message.role === "user") end = i;
+				}
+				if (end < snapshot.entries.length) {
+					snapshot.entries.length = end;
+					snapshot.messages = buildBranchContext(snapshot.entries, this.#contextBuildOptions).messages;
+				}
 			}
 			customInstructions = fastHandoff.focus;
 		}
@@ -1853,7 +1870,13 @@ export class SessionMaintenance {
 					cfgCompactionAutoContinue.get(this.#host.settings) !== false;
 				interruptedTurnGeneration = this.#host.promptGeneration();
 			}
-			if (ownsCompactionController) {
+			if (bounded) {
+				await this.#autoCompactionEmitter("handoff")(
+					{ type: "auto_compaction_start", action: "handoff", reason: "threshold" },
+					true,
+				);
+				compactionSignal.throwIfAborted();
+			} else if (ownsCompactionController) {
 				manualCompactionStarted = true;
 				await this.#emitLifecycleEvent(
 					{ type: "manual_compaction_start", ...(compactMode ? { mode: compactMode.name } : {}) },
@@ -1962,7 +1985,7 @@ export class SessionMaintenance {
 				if (selectedMethod === "spotlight" && result.usedSpotlight === false) {
 					if (!explicitSpotlight && fallbackMethodIndex !== -1) {
 						return finish(
-							await this.compact(
+							await this.#compact(
 								customInstructions,
 								options,
 								fallbackMethodIndex,
@@ -2065,7 +2088,7 @@ export class SessionMaintenance {
 				// The nested call runs on this controller, so it never owns the resume;
 				// it reports its commit back here instead.
 				return finish(
-					await this.compact(
+					await this.#compact(
 						customInstructions,
 						options,
 						fallbackMethodIndex,
@@ -2075,10 +2098,9 @@ export class SessionMaintenance {
 				);
 			}
 			const pathEntries = snapshot?.entries ?? manager.getModelBranch();
-			if (fastHandoff && snapshot) snapshot.messages = this.#fastHandoffHistory(pathEntries, snapshot.messages);
 			const preparation =
 				fastHandoff && snapshot
-					? this.#prepareFastHandoff(snapshot.messages, effectiveSettings)
+					? this.#prepareFastHandoff(snapshot.messages, pathEntries, effectiveSettings)
 					: prepareCompaction(pathEntries, effectiveSettings, activeModel, this.#tokenizer);
 			if (!preparation) {
 				// Check why we can't compact
@@ -2244,18 +2266,11 @@ export class SessionMaintenance {
 					model: activeModel,
 					messages: snapshot?.messages,
 					signal: compactionSignal,
-					...(fastHandoff && { fastHandoff: true }),
+					...(fastHandoff && { fastHandoff: true, autoTriggered: !!bounded }),
 				});
-				if (fastHandoff) {
-					if (compactionSignal.aborted)
-						throw new CompactionCancelledError(undefined, { cause: compactionSignal.reason });
-					if (!document) throw new Error("Fast handoff failed to produce a complete summary");
-					summary = document;
-					details = snapcompact.computeFileLists(preparation.fileOps);
-				} else {
-					if (document === undefined) throw new Error("Handoff generation returned no document");
-					({ summary, details } = handoffSummaryFromDocument(document, preparation));
-				}
+				if (document === undefined) throw new Error("Handoff generation returned no document");
+				({ summary, details } = handoffSummaryFromDocument(document, preparation));
+				if (fastHandoff && snapshot) summary = appendRecentHistory(summary, snapshot.entries);
 				shortSummary = undefined;
 				firstKeptEntryId = preparation.firstKeptEntryId;
 				tokensBefore = preparation.tokensBefore;
@@ -2314,6 +2329,10 @@ export class SessionMaintenance {
 			}
 
 			const commit = async (activeMessages?: AgentMessage[]): Promise<void> => {
+				// The retained tail may include a new screenshot not seen by the summarizer.
+				if (fastHandoff && this.#host.settings.maxContext && this.#host.messages().some(hasOcrImages)) {
+					await this.#host.prepareImageDescriptions(this.#host.messages(), activeModel, compactionSignal);
+				}
 				if (compactionSignal.aborted) {
 					throw new CompactionCancelledError(undefined, { cause: compactionSignal.reason });
 				}
@@ -2325,7 +2344,9 @@ export class SessionMaintenance {
 					if (
 						this.#host.isDisposed() ||
 						this.#host.isSessionTransitioning() ||
-						this.isCompacting ||
+						(bounded ? this.#autoCompactionAbortController !== compactionAbortController : this.isCompacting) ||
+						(fastHandoff &&
+							(this.#model?.id !== activeModel.id || this.#model.provider !== activeModel.provider)) ||
 						snapshot.sessionId !== manager.getSessionId() ||
 						snapshot.generation !== this.#host.promptGeneration() ||
 						last < 0 ||
@@ -2334,21 +2355,24 @@ export class SessionMaintenance {
 						throw new Error("Conversation changed while compacting; discarded the summary");
 					}
 					if (fastHandoff) {
-						const budget = this.#tokenizer.checkTokenBudget(summary, COMPRESS_OUTPUT_TOKENS);
-						if (!budget.fits) {
-							throw new ManualCompactionNoOpError(
-								budget.exact
-									? `Fast handoff summary exceeds ${COMPRESS_OUTPUT_TOKENS} tokens`
-									: `Cannot verify that the fast handoff summary fits ${COMPRESS_OUTPUT_TOKENS} tokens`,
-							);
-						}
 						firstKeptEntryId = branch[firstKept]?.id ?? "";
 						tokensBefore = this.#projectCurrentBranchContextTokens();
 					}
 				}
 				await this.#commitCompactionEntry({
 					beforeCommit: tokensAfter => {
-						if (fastHandoff && tokensAfter >= tokensBefore) {
+						if (
+							bounded &&
+							!this.#compactionReducesContext(
+								preparation,
+								manager.getBranch(),
+								tokensBefore,
+								firstKeptEntryId,
+								tokensAfter,
+								preparation.tokensBefore || tokensBefore,
+								selectedMethod,
+							)
+						) {
 							throw new ManualCompactionNoOpError("Fast handoff would not reduce context");
 						}
 						markCommitted();
@@ -2364,11 +2388,12 @@ export class SessionMaintenance {
 					codexCompaction,
 					providerReplayThroughEntryId,
 					advisorResetReason: "compact",
-					detachExtensionEmit: activeMessages !== undefined,
+					detachExtensionEmit: bounded !== undefined || activeMessages !== undefined,
 				});
 				if (activeMessages) this.#replaceActiveMessages(activeMessages);
 			};
-			if (background) await this.#waitForCompactionBoundary(commit, compactionSignal);
+			if (bounded) await commit(bounded.activeMessages);
+			else if (background) await this.#waitForCompactionBoundary(commit, compactionSignal);
 			else await commit();
 
 			const compactionResult: CompactionResult = {
@@ -2406,7 +2431,7 @@ export class SessionMaintenance {
 				);
 				try {
 					return finish(
-						await this.compact(
+						await this.#compact(
 							customInstructions,
 							options,
 							fallbackMethodIndex,
@@ -2467,48 +2492,154 @@ export class SessionMaintenance {
 		}
 	}
 
-	/** The isolated summarizer reads text, not a provider's replay payload or a frame's pixels. */
-	#fastHandoffHistory(entries: SessionEntry[], messages: AgentMessage[]): AgentMessage[] {
-		const head = messages.find(message => message.role === "compactionSummary");
-		if (!head || (head.providerPayload?.type !== "openaiResponsesHistory" && !mayHoldArchive(head))) return messages;
-
-		// Rebuild only the summary input. Skip opaque boundaries back to the last usable
-		// summary; the branch builder still applies /clear and retains its ordered tail.
-		let firstOpaque = entries.length;
-		let textEntry: CompactionEntry | undefined;
-		let missingSource = false;
-		for (let i = entries.length - 1; i >= 0; i--) {
-			const entry = entries[i];
-			if (entry.type === "reset_boundary") break;
-			if (entry.type !== "compaction") {
-				if (isTranscriptEntry(entry) || entry.type === "branch_summary") missingSource = false;
-				continue;
-			}
-			const archive = snapcompact.getPreservedArchive(entry.preserveData);
-			if (getOpenAiRemoteCompactionPayload(entry) || (archive?.frames.length && !archive.text)) {
-				firstOpaque = i;
-				missingSource = true;
-				continue;
-			}
-			missingSource = false;
-			if (archive?.frames.length) {
-				const view = snapcompact.viewWithoutFrames(entry.summary, archive, { includeThinking: false });
-				textEntry = {
-					...entry,
-					summary: view.summary,
-					preserveData: { ...entry.preserveData, [snapcompact.PRESERVE_KEY]: view.archive },
-				};
-			}
-			break;
-		}
-		if (missingSource) throw new ManualCompactionNoOpError("Fast handoff needs the original local history");
-		if (!textEntry && firstOpaque === entries.length) return messages;
-		const branch = entries.filter((entry, i) => i < firstOpaque || entry.type !== "compaction");
-		if (textEntry) branch[branch.findLastIndex(entry => entry.type === "compaction")] = textEntry;
-		return buildBranchContext(branch, this.#contextBuildOptions).messages;
+	get #boundedWindow(): number | undefined {
+		const limit = this.#host.settings.maxContext;
+		if (!limit) return undefined;
+		const model = this.#model;
+		if (model?.api !== "openai-codex-responses") return undefined;
+		return Math.min(limit, model.contextWindow || limit);
 	}
 
-	#prepareFastHandoff(messages: AgentMessage[], settings: EngineCompactionSettings): CompactionPreparation {
+	#boundedThresholdReached(tokens: number, window: number): boolean {
+		const percent = cfgCompactionThresholdPercent.get(this.#host.settings);
+		return tokens >= (window * (percent > 0 ? percent : 80)) / 100;
+	}
+
+	#boundedAttempt?: { sessionId: string; entryId: string };
+	#boundedRun?: { sessionId: string; generation: number; result: Promise<boolean> };
+
+	// A new successful assistant response is evidence that the previous tool
+	// exchange has been read. New user messages and retries are not.
+	#handoffWork(branch: readonly SessionEntry[]): { assistantId: string; end: number } | undefined {
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i];
+			if (entry.type === "reset_boundary" || entry.type === "compaction") return undefined;
+			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+			const message = entry.message;
+			if (message.stopReason === "error" || message.stopReason === "aborted") continue;
+			return { assistantId: entry.id, end: message.content.some(block => block.type === "toolCall") ? i : i + 1 };
+		}
+		return undefined;
+	}
+
+	get boundedHandoffAttempted(): boolean {
+		const manager = this.#host.sessionManager;
+		if (!this.#boundedAttempt || this.#boundedAttempt.sessionId !== manager.getSessionId()) return false;
+		const work = this.#handoffWork(manager.getModelBranchView());
+		if (work) return work.assistantId === this.#boundedAttempt.entryId;
+		const boundary = manager
+			.getModelBranchView()
+			.findLast(entry => entry.type === "compaction" || entry.type === "reset_boundary");
+		return boundary?.id === this.#boundedAttempt.entryId;
+	}
+
+	/** Commit at the current request boundary. Waiting for another turn here would deadlock the live loop. */
+	async runBoundedHandoff(activeMessages?: AgentMessage[], signal?: AbortSignal): Promise<boolean> {
+		if (!this.#boundedWindow || signal?.aborted || this.#host.isDisposed() || this.#host.isSessionTransitioning()) {
+			return false;
+		}
+		const sessionId = this.#host.sessionManager.getSessionId();
+		const generation = this.#host.promptGeneration();
+		const pending = this.#boundedRun;
+		if (pending) {
+			if (pending.sessionId !== sessionId || pending.generation !== generation || !(await pending.result))
+				return false;
+			if (
+				signal?.aborted ||
+				this.#host.isDisposed() ||
+				this.#host.isSessionTransitioning() ||
+				this.#host.sessionManager.getSessionId() !== sessionId ||
+				this.#host.promptGeneration() !== generation
+			)
+				return false;
+			if (activeMessages) this.#replaceActiveMessages(activeMessages);
+			return true;
+		}
+		const result = this.#runBoundedHandoff(activeMessages, signal);
+		this.#boundedRun = { sessionId, generation, result };
+		try {
+			return await result;
+		} finally {
+			this.#boundedRun = undefined;
+		}
+	}
+
+	async #runBoundedHandoff(activeMessages?: AgentMessage[], signal?: AbortSignal): Promise<boolean> {
+		if (this.isCompacting || this.isBackgroundCompacting || this.#idleCompactionCleanup) return false;
+
+		const manager = this.#host.sessionManager;
+		const branch = manager.getModelBranchView();
+		const work = this.#handoffWork(branch);
+		if (
+			!work ||
+			(this.#boundedAttempt?.entryId === work.assistantId &&
+				this.#boundedAttempt.sessionId === manager.getSessionId())
+		) {
+			return false;
+		}
+		const entries = branch.slice(0, work.end);
+		// A first, unread tool exchange alone leaves only its user request.
+		// A retained exchange from before the last handoff, however, can now
+		// be summarized together with that brief.
+		const messages = buildBranchContext(entries, this.#contextBuildOptions).messages;
+		if (
+			!messages.some(
+				message =>
+					message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted",
+			)
+		) {
+			return false;
+		}
+
+		const sessionId = manager.getSessionId();
+		this.#boundedAttempt = { sessionId, entryId: work.assistantId };
+		const controller = new AbortController();
+		this.#autoCompactionAbortController = controller;
+		const emit = this.#autoCompactionEmitter("handoff");
+		let result: CompactionResult | undefined;
+		let failure: unknown;
+		try {
+			result = await this.#compact(
+				undefined,
+				{ mode: "handoff", fastHandoff: {}, signal },
+				0,
+				controller,
+				undefined,
+				{
+					entries,
+					messages,
+					activeMessages,
+				},
+			);
+			const committed = manager.getLatestCompaction();
+			if (committed) this.#boundedAttempt = { sessionId, entryId: committed.id };
+		} catch (error) {
+			failure = error;
+		} finally {
+			if (this.#autoCompactionAbortController === controller) this.#autoCompactionAbortController = undefined;
+		}
+		const aborted =
+			!result && (controller.signal.aborted || !!signal?.aborted || failure instanceof CompactionCancelledError);
+		await emit(
+			{
+				type: "auto_compaction_end",
+				action: "handoff",
+				result,
+				aborted,
+				willRetry: false,
+				skipped: failure instanceof ManualCompactionNoOpError,
+				errorMessage: failure && !aborted ? toError(failure).message : undefined,
+			},
+			true,
+		);
+		return result !== undefined;
+	}
+
+	#prepareFastHandoff(
+		messages: AgentMessage[],
+		entries: SessionEntry[],
+		settings: EngineCompactionSettings,
+	): CompactionPreparation {
 		if (
 			!messages.some(
 				message => message.role === "user" || message.role === "assistant" || message.role === "compactionSummary",
@@ -2517,9 +2648,15 @@ export class SessionMaintenance {
 			throw new ManualCompactionNoOpError("Nothing to hand off");
 		}
 		const fileOps = snapcompact.createFileOps();
+		const previous = messages.some(message => message.role === "compactionSummary")
+			? getReadableCompactionEntry(entries, this.#model)
+			: undefined;
+		if (previous?.details && !previous.fromExtension)
+			addSummaryFileOps(fileOps, previous.details as CompactionDetails);
 		const results = collectToolResultsByCallId(messages);
 		for (const message of messages) extractFileOpsFromMessage(message, fileOps, results);
 		return {
+			previousSummary: previous?.summary,
 			messagesToSummarize: messages,
 			firstKeptEntryId: "",
 			recentMessages: [],
@@ -3146,6 +3283,7 @@ export class SessionMaintenance {
 	 * {@link deferThresholdCompactionToSpeculation}'s grace band instead.
 	 */
 	maybeStartSpeculativeCompaction(contextTokens: number, contextWindow: number): void {
+		if (this.#boundedWindow) return;
 		if (contextWindow <= 0 || this.#host.isDisposed()) return;
 		const settings = this.#compactionSettings;
 		if (this.#compactionFailed()) {
@@ -3247,6 +3385,7 @@ export class SessionMaintenance {
 	 * blocking semantics.
 	 */
 	#bridgeMethod(): "remote" | "handoff" | undefined {
+		if (this.#boundedWindow) return undefined;
 		if (this.#host.isDisposed() || this.#usesExperimentalContextManagement()) return undefined;
 		const settings = this.#compactionSettings;
 		if (!settings.enabled || settings.asyncEnabled === false || settings.midTurnEnabled === false) return undefined;
@@ -3334,6 +3473,7 @@ export class SessionMaintenance {
 	 * extension must keep exact blocking semantics.
 	 */
 	deferThresholdCompactionToSpeculation(contextTokens: number, contextWindow: number): boolean {
+		if (this.#boundedWindow) return false;
 		if (contextWindow <= 0 || this.#host.isDisposed()) return false;
 		const settings = this.#compactionSettings;
 		if (this.#usesExperimentalContextManagement()) return false;
@@ -3850,8 +3990,8 @@ export class SessionMaintenance {
 		const opts = { excludeEncryptedReasoning: true } as const;
 		return (
 			computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
-			tokenizer.countMessages(messages, opts) +
-			tokenizer.countMessages(pendingMessages, opts)
+			countContextMessages(tokenizer, messages, this.#host.settings, opts) +
+			countContextMessages(tokenizer, pendingMessages, this.#host.settings, opts)
 		);
 	}
 
@@ -4141,6 +4281,7 @@ export class SessionMaintenance {
 
 	/** Preview the deferred cold-resume or model-switch compaction queued for the next user turn, if any. */
 	getPendingColdCompaction(): PendingColdCompaction | undefined {
+		if (this.#boundedWindow) return undefined;
 		const model = this.#model;
 		if (!model) return undefined;
 		const contextWindow = model.contextWindow ?? 0;
@@ -4180,9 +4321,22 @@ export class SessionMaintenance {
 	 */
 	async runPrePromptCompactionIfNeeded(
 		messages: AgentMessage[],
-		options?: { followupQuery?: string; isUserTurn?: boolean },
+		options?: { followupQuery?: string; isUserTurn?: boolean; signal?: AbortSignal },
 	): Promise<void> {
 		const model = this.#model;
+		const boundedWindow = this.#boundedWindow;
+		if (boundedWindow && model) {
+			// On resume the stored images may not have been recognized in this session yet.
+			const history = this.#host.messages();
+			if (history.some(hasOcrImages)) await this.#host.prepareImageDescriptions(history, model, options?.signal);
+			if (messages.some(hasOcrImages)) await this.#host.prepareImageDescriptions(messages, model, options?.signal);
+			if (
+				this.#boundedThresholdReached(this.#estimatePrePromptContextTokens(messages, boundedWindow), boundedWindow)
+			) {
+				await this.runBoundedHandoff(undefined, options?.signal);
+			}
+			return;
+		}
 		const cold = options?.isUserTurn ? this.#takeColdCompactionState(model) : undefined;
 		if (!model) return;
 		const contextWindow = model.contextWindow ?? 0;
@@ -4361,6 +4515,21 @@ export class SessionMaintenance {
 		// prompt gets before its request: the pass its composer chip previews, then the threshold check.
 		const submission = this.#queuedSubmissionQuery(context);
 		if ((!context?.willContinue && submission === undefined) || signal?.aborted) return;
+
+		const boundedWindow = this.#boundedWindow;
+		if (boundedWindow) {
+			// Even a below-threshold turn can cross the upload limit once encoded.
+			// Journal its pending exchange before the request hook takes a snapshot.
+			if (!(await this.#host.persistTurnMessagesForMidRunCompaction(context))) return;
+			const last = activeMessages.findLast(message => message.role === "assistant");
+			if (
+				last?.role === "assistant" &&
+				this.#boundedThresholdReached(calculateContextTokens(last.usage), boundedWindow)
+			) {
+				await this.runBoundedHandoff(activeMessages, signal);
+			}
+			return;
+		}
 
 		const model = this.#model;
 		const contextWindow = model?.contextWindow ?? 0;
@@ -5054,6 +5223,18 @@ export class SessionMaintenance {
 			logger.warn("response.incomplete with no recovery path (promotion + compaction both unavailable)", {
 				model: `${assistantMessage.provider}/${assistantMessage.model}`,
 			});
+			return COMPACTION_CHECK_NONE;
+		}
+
+		const boundedWindow = this.#boundedWindow;
+		if (boundedWindow) {
+			if (
+				!errorIsFromBeforeCompaction &&
+				assistantMessage.stopReason !== "error" &&
+				this.#boundedThresholdReached(calculateContextTokens(assistantMessage.usage), boundedWindow)
+			) {
+				await this.runBoundedHandoff();
+			}
 			return COMPACTION_CHECK_NONE;
 		}
 
@@ -5980,7 +6161,7 @@ export class SessionMaintenance {
 		return (
 			nativeHistoryTokens +
 			this.#tokenizer.countMessages(archives, options) +
-			this.#tokenizer.countMessages(convertToLlm(rest, this.#model), options)
+			countContextMessages(this.#tokenizer, convertToLlm(rest, this.#model), this.#host.settings, options)
 		);
 	}
 
@@ -7279,6 +7460,10 @@ export class SessionMaintenance {
 			fallbackFromMethod?: CompactionMethod;
 		} = {},
 	): Promise<CompactionCheckResult> {
+		if (this.#boundedWindow && (reason === "threshold" || reason === "idle")) {
+			if (reason === "threshold") await this.runBoundedHandoff();
+			return COMPACTION_CHECK_NONE;
+		}
 		const compactionSettings = this.#compactionSettings;
 		const bounded = this.#host.settings.maxContext !== undefined;
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;

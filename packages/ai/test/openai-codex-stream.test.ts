@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
-import { constants as zlibConstants, deflateRawSync } from "node:zlib";
 import { type } from "@oh-my-pi/omptype";
 import { completeSimple, getProviderDetails, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -2716,7 +2715,7 @@ describe("openai-codex streaming", () => {
 		[3, 150_000, { streamIdleTimeoutMs: 150_000 }],
 		[9, 500, { streamFirstEventTimeoutMs: 500, streamIdleTimeoutMs: 150_000 }],
 	] as const)(
-		"bounded Codex websocket attempt %i waits %i ms for its first event",
+		"bounded Codex HTTP attempt %i waits %i ms for its first response",
 		async (attempt, deadline, overrides) => {
 			await withEnv(
 				{
@@ -2728,27 +2727,17 @@ describe("openai-codex streaming", () => {
 				async () => {
 					vi.useFakeTimers();
 					for (const delay of [deadline - 1, deadline]) {
-						const ws = installScriptedWebSocket(
-							(socket, request, index) => {
-								queueMicrotask(() => {
-									vi.advanceTimersByTime(delay);
-									queueMicrotask(() => replyWithAnswer(socket, request, index));
-								});
-							},
-							{
-								onConnect(socket) {
-									queueMicrotask(() => {
-										socket.readyState = MockWebSocket.OPEN;
-										socket.emit("open", new Event("open"));
-									});
-									return false;
-								},
-							},
-						);
+						const ws = installScriptedWebSocket();
+						const fetchMock = captureFetch(request => {
+							const { promise, resolve } = Promise.withResolvers<Response>();
+							setTimeout(() => resolve(sseResponse(createCompletedCodexSse("Answer"))), delay);
+							queueMicrotask(() => vi.advanceTimersByTime(delay));
+							return Promise.race([pendingUntilAbort(request.signal), promise]);
+						});
 						using options = wsSession(`bounded-wait-${delay}`, {
 							...overrides,
+							fetch: fetchMock,
 							callerOwnsRetries: true,
-							codexSocketErrorFallback: true,
 							requestBudget: { httpOnly: false, attempt },
 						});
 						const result = await runCodex(
@@ -2757,9 +2746,8 @@ describe("openai-codex streaming", () => {
 							options,
 						);
 						expect(result.stopReason).toBe(delay < deadline ? "stop" : "error");
-						if (delay === deadline)
-							expect(result.errorMessage).toContain("timeout waiting for first websocket event");
-						expect(ws.requests).toHaveLength(1);
+						expect(fetchMock.requests).toHaveLength(1);
+						expect(ws.sockets).toHaveLength(0);
 					}
 				},
 			);
@@ -3401,368 +3389,66 @@ describe("openai-codex streaming", () => {
 		]);
 	});
 
-	it("refuses an oversized uncompressed delta without losing the Codex response anchor", async () => {
-		const ws = installScriptedWebSocket(undefined, {
-			onConnect: socket => {
-				socket.handshakeHeaders = { "x-request-id": "plain" };
-			},
-		});
+	it("refuses an oversized full HTTP turn locally without losing the prior conversation", async () => {
+		const ws = installScriptedWebSocket();
 		const model = createCodexTestModel(CHATGPT_BACKEND);
-		using options = wsSession("bounded-delta");
-		const context = createCodexTestContext();
-		const first = await runCodex(model, context, { ...options, requestBudget: { httpOnly: false } });
+		const fetchMock = captureFetch(() => sseResponse(createCompletedCodexSse("HTTP answer")));
+		using options = wsSession("bounded-full", { fetch: fetchMock });
 		const requestBudget: RequestBudget = { httpOnly: false };
-		const failed = await runCodex(model, nextTurn(context, first, "界".repeat(34_000)), {
-			...options,
-			requestBudget,
-		});
+		const bounded = withTransportFetch(model, { ...options, requestBudget });
+		await prewarmOpenAICodexResponses(model, bounded);
+		const context = createCodexTestContext("Original question");
+		const first = await runCodex(model, context, bounded);
+		expect(first.stopReason).toBe("stop");
+		const data = Array.from({ length: 16_000 }, (_, i) => Bun.hash(String(i)).toString(16)).join("");
+		const failed = await runCodex(model, nextTurn(context, first, data), bounded);
 		expect(failed).toMatchObject({
 			stopReason: "error",
 			errorMessage: expect.stringContaining(REQUEST_SIZE_EXCEEDED),
 		});
-		expect(requestBudget).toMatchObject({ httpOnly: false, rejected: { incremental: true } });
-		expect(requestBudget.rejected?.bytes).toBeGreaterThan(REQUEST_BODY_LIMIT);
-		expect(ws.requests).toHaveLength(1);
-		const retried = await runCodex(model, nextTurn(context, first, "Shortened suffix"), {
-			...options,
-			requestBudget: { httpOnly: false },
-		});
-		expect(retried.stopReason).toBe("stop");
-		expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1"]);
-		expect(ws.sockets).toHaveLength(1);
-	});
-
-	it.each(["reconnect", "rejected upgrade", "payload hook"] as const)(
-		"fits oversized full Codex frames locally unless the socket is unavailable after %s",
-		async cause => {
-			const ws = installScriptedWebSocket(undefined, {
-				onConnect: (socket, index) => {
-					if (cause === "rejected upgrade" && index > 0) {
-						queueMicrotask(() => socket.emit("error", new ErrorEvent("error", { message: "Upgrade rejected" })));
-						return false;
-					}
-					// A reconnect must not reuse the previous socket's negotiated compression.
-					socket.handshakeHeaders = {
-						"sec-websocket-extensions": index === 0 && cause !== "payload hook" ? "permessage-deflate" : "",
-					};
-				},
-			});
-			const model = createCodexTestModel(CHATGPT_BACKEND);
-			const fetchMock = captureFetch(() => sseResponse(createCompletedCodexSse("HTTP")));
-			using options = wsSession("bounded-full", { fetch: fetchMock, codexSocketErrorFallback: true });
-			const context = createCodexTestContext("界".repeat(20_000));
-			const first = await runCodex(model, context, { ...options, requestBudget: { httpOnly: false } });
-			expect(first.stopReason).toBe("stop");
-			if (cause !== "payload hook") ws.sockets[0]!.close();
-			const requestBudget: RequestBudget = { httpOnly: false };
-			const continued = await runCodex(model, nextTurn(context, first, "字".repeat(20_000)), {
-				...options,
-				requestBudget,
-				onPayload: payload => {
-					if (cause !== "payload hook") return undefined;
-					const { previous_response_id: _dropped, ...full } = requireRecord(payload, "payload");
-					return full;
-				},
-			});
-			expect(requestBudget.httpOnly).toBe(false);
-			expect(ws.requests).toHaveLength(1);
-			if (cause === "rejected upgrade") {
-				expect(continued).toMatchObject({
-					stopReason: "stop",
-					content: [expect.objectContaining({ text: "HTTP" })],
-				});
-				expect(fetchMock.requests).toHaveLength(1);
-				return;
-			}
-			expect(continued.stopReason).toBe("error");
-			expect(requestBudget.rejected?.incremental).toBe(false);
-			expect(requestBudget.rejected?.bytes).toBeGreaterThan(REQUEST_BODY_LIMIT);
-			const fitted = await runCodex(model, createCodexTestContext("Shortened history"), {
-				...options,
-				requestBudget: { httpOnly: false },
-			});
-			expect(fitted.stopReason).toBe("stop");
-			expect(fetchMock.requests).toHaveLength(0);
-			expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, undefined]);
-			expect(ws.sockets).toHaveLength(cause === "payload hook" ? 1 : 2);
-		},
-	);
-
-	it.each([
-		["permessage-deflate", 95_000, true],
-		["permessage-deflate", 95_001, false],
-		["permessage-deflate; client_max_window_bits=12", 95_000, false],
-	] as const)("preflights the final frame with %s at %i estimated bytes", async (extensions, target, fits) => {
-		const ws = installScriptedWebSocket(undefined, {
-			onConnect(socket) {
-				socket.handshakeHeaders = { "sec-websocket-extensions": extensions };
-			},
-		});
-		// Repeat a block beyond the 4 KiB window but within 32 KiB; then tune the incompressible tail.
-		const data = Array.from({ length: 14_000 }, (_, i) => Bun.hash(String(i)).toString(16)).join("");
-		const prefix = data.slice(0, 16_000).repeat(3);
-		const frame = { type: "response.create", input: [{ role: "user", content: "" }] };
-		let end = 162_000;
-		let size = 0;
-		for (let i = 0; i < 32 && size !== target; i++) {
-			frame.input[0].content = prefix + data.slice(16_000, end);
-			const flushed = deflateRawSync(JSON.stringify(frame), { level: 5, finishFlush: zlibConstants.Z_SYNC_FLUSH });
-			size = flushed.length - 4 + 14;
-			end += target - size;
-		}
-		expect(size).toBe(target);
-		using options = wsSession("bounded-compressed-frame");
-		const budget: RequestBudget = { httpOnly: false };
-		const result = await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), {
-			...options,
-			requestBudget: budget,
-			onPayload: () => frame,
-		});
-		expect(result.stopReason).toBe(fits ? "stop" : "error");
-		expect(ws.requests).toHaveLength(fits ? 1 : 0);
-		if (fits) expect(ws.requests[0].input).toEqual(frame.input);
-		else expect(budget.rejected?.bytes).toBe(Buffer.byteLength(JSON.stringify(frame)));
-	});
-
-	it("refuses the oversized full replay after reconnecting from a small failed append", async () => {
-		const ws = installScriptedWebSocket((socket, request, index) => {
-			if (index !== 2) return replyWithAnswer(socket, request, index);
-			socket.close();
-			socket.emit("close", new CloseEvent("close", { code: 1011 }));
-		});
-		const model = createCodexTestModel(CHATGPT_BACKEND);
-		const fetchMock = captureFetch(() => sseResponse(createCompletedCodexSse("HTTP")));
-		using options = wsSession("bounded-stream-replay", { fetch: fetchMock, codexSocketErrorFallback: true });
-		const requestBudget: RequestBudget = { httpOnly: false };
-		const streamOptions = withTransportFetch(model, { ...options, requestBudget });
-		const initial = createCodexTestContext("界".repeat(20_000));
-		const first = await runCodex(model, initial, streamOptions);
-		const history = nextTurn(initial, first, "字".repeat(20_000));
-		const second = await runCodex(model, history, streamOptions);
-		expect(first.stopReason).toBe("stop");
-		expect(second.stopReason).toBe("stop");
-
-		const third = await runCodex(model, nextTurn(history, second, "Small suffix"), streamOptions);
-		expect(third.stopReason).toBe("error");
-		expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1", "resp_2"]);
-		expect(Buffer.byteLength(JSON.stringify(ws.requests[2]))).toBeLessThan(REQUEST_BODY_LIMIT);
 		expect(requestBudget.rejected?.incremental).toBe(false);
 		expect(requestBudget.rejected?.bytes).toBeGreaterThan(REQUEST_BODY_LIMIT);
-		expect(fetchMock.requests).toHaveLength(0);
-		expect(ws.sockets).toHaveLength(2);
-	});
-
-	it.each([
-		"",
-		"permessage-deflate; client_max_window_bits=8",
-		"permessage-deflate; client_max_window_bits",
-		undefined,
-	])("keeps the raw Codex append boundary without a usable compression window (%s)", async extensions => {
-		const compression = extensions === undefined ? "unknown" : extensions ? "permessage-deflate" : "none";
-		const ws = installScriptedWebSocket(undefined, {
-			onConnect: socket => {
-				if (extensions !== undefined) socket.handshakeHeaders = { "sec-websocket-extensions": extensions };
-			},
-		});
-		const model = createCodexTestModel(CHATGPT_BACKEND);
-		using options = wsSession("bounded-oversized-delta");
-		const context = createCodexTestContext();
-		const requestBudget: RequestBudget = { httpOnly: false };
-		const first = await runCodex(model, context, { ...options, requestBudget });
-		const onSseEvent = vi.fn();
-		const append = (bytes: number, budget: RequestBudget) =>
-			runCodex(model, nextTurn(context, first, "界".repeat(30_000)), {
-				...options,
-				requestBudget: budget,
-				onSseEvent,
-				onPayload(payload) {
-					const frame = requireRecord(payload, "frame");
-					const metadata = requireRecord(frame.client_metadata, "client metadata");
-					metadata.padding = "";
-					metadata.padding = "a".repeat(bytes - Buffer.byteLength(JSON.stringify(frame)));
-				},
-			});
-		expect((await append(REQUEST_BODY_LIMIT + 1, requestBudget)).stopReason).toBe("error");
-		expect(requestBudget.rejected).toEqual({ bytes: REQUEST_BODY_LIMIT + 1, incremental: true });
-		expect(ws.requests).toHaveLength(1);
-		expect((await append(REQUEST_BODY_LIMIT, { httpOnly: false })).stopReason).toBe("stop");
-		expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1"]);
-		expect(ws.sockets).toHaveLength(1);
-		expect(onSseEvent).toHaveBeenCalledWith(
-			expect.objectContaining({
-				webSocketRequest: { bytes: REQUEST_BODY_LIMIT, compression, incremental: true },
-			}),
+		expect(fetchMock.requests).toHaveLength(1);
+		const retry = await runCodex(
 			model,
+			nextTurn(context, first, "Small suffix"),
+			withTransportFetch(model, { ...options, requestBudget: { httpOnly: false } }),
 		);
+		expect(retry.stopReason).toBe("stop");
+		expect(ws.sockets).toHaveLength(0);
+		expect(fetchMock.requests).toHaveLength(2);
+		const { body } = fetchMock.requests[1]!;
+		expect(body.previous_response_id).toBeUndefined();
+		const input = JSON.stringify(body.input);
+		expect(input).toContain("Original question");
+		expect(input).toContain("HTTP answer");
+		expect(input).toContain("Small suffix");
 	});
-
-	it.each([
-		"1009",
-		"1009 after created",
-		"no close code",
-		"no close code after created",
-		"413",
-		"413 after created",
-		"413 after usage",
-		"size-related 403",
-		"auth 403",
-		"rate limit",
-		"abort",
-		"after output",
-	] as const)("does not silently replay a dispatched bounded Codex append over SSE on %s", async mode => {
-		const controller = new AbortController();
-		const ws = installScriptedWebSocket(
-			(socket, request, index) => {
-				if (index !== 1) return replyWithAnswer(socket, request, index);
-				if (mode === "abort") {
-					controller.abort();
-					return;
-				}
-				if (mode === "after output") {
-					for (const event of codexResponseEvents({ text: "PARTIAL", responseId: "resp_partial" }).slice(0, 4)) {
-						socket.sendJson(event);
-					}
-				}
-				if (mode.endsWith("after created") || mode === "413 after usage") {
-					socket.sendJson({
-						type: "response.created",
-						response: { id: "rejected", usage: mode === "413 after usage" ? DEFAULT_USAGE : undefined },
-					});
-				}
-				const unexplainedClose = mode === "no close code" || mode === "no close code after created";
-				if (mode === "1009" || mode === "1009 after created" || unexplainedClose || mode === "after output") {
-					socket.close();
-					socket.emit("close", new CloseEvent("close", { code: unexplainedClose ? 1006 : 1009 }));
-					return;
-				}
-				if (mode === "413" || mode === "413 after created" || mode === "413 after usage") {
-					socket.sendJson({
-						type: "error",
-						status: "413",
-						code: "payload_too_large",
-						message: "Request body too large",
-					});
-					return;
-				}
-				const error = {
-					"size-related 403": { status: "403", code: "request_body_too_large", message: "Rejected by proxy" },
-					"auth 403": { status: "403", code: "forbidden", message: "Access denied" },
-					"rate limit": { status: "429", code: "rate_limit_exceeded", message: "Slow down" },
-				}[mode];
-				socket.sendJson({ type: "error", ...error });
-			},
-			{
-				onConnect: socket => {
-					if (mode !== "no close code" && mode !== "1009 after created") {
-						socket.handshakeHeaders = { "sec-websocket-extensions": "permessage-deflate" };
-					}
-				},
-			},
-		);
-		const fetchMock = captureFetch(() => sseResponse(createCompletedCodexSse("HTTP")));
-		const model = createCodexTestModel(CHATGPT_BACKEND);
-		using options = wsSession(`bounded-compressed-${mode}`, {
-			fetch: fetchMock,
-			codexSocketErrorFallback: true,
-			callerOwnsRetries: true,
-		});
-		const context = createCodexTestContext();
-		const first = await runCodex(model, context, { ...options, requestBudget: { httpOnly: false } });
-		const requestBudget: RequestBudget = { httpOnly: false };
-		const result = await runCodex(model, nextTurn(context, first, "界".repeat(30_000)), {
-			...options,
-			requestBudget,
-			signal: controller.signal,
-		});
-		expect(result.stopReason).toBe(mode === "abort" ? "aborted" : "error");
-		if (mode === "after output") expect(JSON.stringify(result.content)).toContain("PARTIAL");
-		expect(requestBudget.rejected).toBeUndefined();
-		expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1"]);
-		expect(fetchMock.requests).toHaveLength(0);
-	});
-
-	it.each(["server_error", "frame fault", "connection limit", "degenerate tool", "stale anchor"] as const)(
-		"bounded Codex leaves websocket %s recovery to the caller",
-		async mode => {
-			vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
-			const ws = installScriptedWebSocket((socket, request, index) => {
-				if (index !== 1) return replyWithAnswer(socket, request, index);
-				if (mode === "frame fault") {
-					socket.emit("error", new ErrorEvent("error", { message: "Invalid WebSocket frame: FIN must be set" }));
-				} else if (mode === "degenerate tool") {
-					socket.sendJson(itemAdded(stalledCall("ws_whitespace")));
-					sendWhitespaceFlood(socket, "fc_ws_whitespace");
-				} else if (mode === "stale anchor") {
-					socket.sendJson({
-						type: "error",
-						code: "previous_response_not_found",
-						message: "Previous response not found",
-					});
-				} else if (mode === "connection limit") {
-					socket.sendJson({
-						type: "error",
-						code: "websocket_connection_limit_reached",
-						message: "Connection limit",
-					});
-				} else {
-					socket.sendJson({ type: "error", code: "server_error", message: "Internal server error" });
-				}
-			});
-			const model = createCodexTestModel(CHATGPT_BACKEND);
-			const fetchMock = captureFetch(() => sseResponse(createCompletedCodexSse("HTTP")));
-			using options = wsSession(`bounded-${mode}`, {
-				fetch: fetchMock,
-				callerOwnsRetries: true,
-				codexSocketErrorFallback: true,
-			});
-			const initial = createCodexTestContext("First question");
-			const first = await runCodex(model, initial, options);
-			const history = nextTurn(initial, first, "Second question");
-			const requestBudget: RequestBudget = { httpOnly: false };
-			const failed = await runCodex(model, history, { ...options, requestBudget });
-			expect(failed.stopReason).toBe("error");
-			expect(ws.requests.map(frame => frame.previous_response_id)).toEqual([undefined, "resp_1"]);
-			expect(fetchMock.requests).toHaveLength(0);
-			if (mode === "degenerate tool") expect(failed.content).toEqual([]);
-
-			const http = mode === "connection limit";
-			expect(Boolean(requestBudget.retryOverHttp)).toBe(http);
-			const recovered = await runCodex(model, history, {
-				...options,
-				requestBudget: { ...requestBudget, attempt: 1 },
-			});
-			expect(recovered.stopReason).toBe("stop");
-			expect(fetchMock.requests).toHaveLength(http ? 1 : 0);
-			expect(ws.requests).toHaveLength(http ? 2 : 3);
-			if (mode === "stale anchor" || mode === "frame fault") {
-				expect(ws.requests[2]?.previous_response_id).toBeUndefined();
-				expect(JSON.stringify(ws.requests[2]?.input)).toContain("First question");
-			}
-		},
-	);
 
 	it.each(["closed", "cleared text then closed", "degenerate tool"] as const)(
 		"does not replay a bounded Codex response after streaming text: %s",
 		async mode => {
-			const ws = installScriptedWebSocket(socket => {
-				for (const event of codexResponseEvents({ text: "partial", responseId: "resp_partial" }).slice(0, 4)) {
-					socket.sendJson(event);
+			const ws = installScriptedWebSocket();
+			const events: Json[] = codexResponseEvents({ text: "partial", responseId: "resp_partial" }).slice(0, 4);
+			if (mode === "degenerate tool") {
+				events.push(itemAdded(stalledCall("sse_whitespace")));
+				for (let sequence = 1; sequence <= 300; sequence++) {
+					events.push({
+						type: "response.function_call_arguments.delta",
+						delta: sequence % 2 === 0 ? " ".repeat(64) : "\t",
+						item_id: "fc_sse_whitespace",
+						output_index: 0,
+						sequence_number: sequence,
+					});
 				}
-				if (mode === "degenerate tool") {
-					socket.sendJson(itemAdded(stalledCall("ws_whitespace")));
-					sendWhitespaceFlood(socket, "fc_ws_whitespace");
-					return;
-				}
-				if (mode === "cleared text then closed") {
-					socket.sendJson(itemDone(message("msg_resp_partial", "completed", [{ type: "output_text", text: "" }])));
-				}
-				socket.close();
-				socket.emit("close", new CloseEvent("close", { code: 1006 }));
-			});
-			const fetchMock = captureFetch(() => sseResponse(createCompletedCodexSse("replacement")));
-			using options = wsSession("bounded-interrupted-answer", { fetch: fetchMock, codexSocketErrorFallback: true });
+			} else if (mode === "cleared text then closed") {
+				events.push(itemDone(message("msg_resp_partial", "completed", [{ type: "output_text", text: "" }])));
+			}
+			const fetchMock = captureFetch(() => sseResponse(toSse(events)));
+			using options = wsSession("bounded-interrupted-answer", { fetch: fetchMock });
 			const stream = streamOpenAICodexResponses(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), {
 				...options,
+				callerOwnsRetries: true,
 				requestBudget: { httpOnly: false },
 			});
 			const deltas: string[] = [];
@@ -3779,8 +3465,8 @@ describe("openai-codex streaming", () => {
 				expect(result.errorMessage).toContain("whitespace-only tool-call");
 				expect(result.content).toEqual([expect.objectContaining({ type: "text", text: "partial" })]);
 			}
-			expect(ws.requests).toHaveLength(1);
-			expect(fetchMock.requests).toHaveLength(0);
+			expect(ws.sockets).toHaveLength(0);
+			expect(fetchMock.requests).toHaveLength(1);
 		},
 	);
 
