@@ -3469,8 +3469,10 @@ export class SessionMaintenance {
 	 * of headroom below the window. A provider overflow inside the band is
 	 * recovered by the existing overflow path (compact + retry). Never defers
 	 * for local-first method orders (shake/snapcompact are instant), when
-	 * async compaction is disabled, or when a `session_before_compact`
-	 * extension must keep exact blocking semantics.
+	 * async compaction is disabled, when a `session_before_compact`
+	 * extension must keep exact blocking semantics, or while a threshold pass
+	 * has failed: each turn end then owes the configured pass again, and
+	 * automatic follow-up turns stay blocked until one gets under the trigger.
 	 */
 	deferThresholdCompactionToSpeculation(contextTokens: number, contextWindow: number): boolean {
 		if (this.#boundedWindow) return false;
@@ -3481,6 +3483,7 @@ export class SessionMaintenance {
 			return false;
 		if (this.isCompacting || this.isBackgroundCompacting) return false;
 		if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) return false;
+		if (this.#compactionFailed()) return false;
 		const model = this.#model;
 		if (!model) return false;
 		const method = resolveSpeculationMethod(model, settings, {

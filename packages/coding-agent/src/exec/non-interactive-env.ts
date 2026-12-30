@@ -70,11 +70,11 @@ const AGENT_LOCALE_ENV: Readonly<Record<string, string>> = {
 
 /**
  * Keep C semantics outside character handling when a host has UTF-8 locales
- * but no C.UTF-8. An empty LC_ALL clears any inherited category override.
+ * but no C.UTF-8. An empty LC_ALL makes ICU resolve `und`, so only mask an
+ * inherited override when necessary.
  */
 const C_CATEGORY_ENV: Readonly<Record<string, string>> = {
 	LANG: "C",
-	LC_ALL: "",
 	LC_COLLATE: "C",
 	LC_MESSAGES: "C",
 	LC_MONETARY: "C",
@@ -205,6 +205,7 @@ export function buildNonInteractiveEnv(
 		} else {
 			Object.assign(env, platform === "darwin" ? DARWIN_AGENT_LOCALE_ENV : AGENT_LOCALE_ENV);
 		}
+		if (env.LC_CTYPE && baseEnv.LC_ALL) env.LC_ALL = "";
 	}
 
 	if (

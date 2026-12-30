@@ -1195,6 +1195,11 @@ export interface CreateAgentSessionOptions {
 	 * (`ToolSession.getRootSessionId`). Undefined for a main session, and for a subagent spawned under none.
 	 */
 	rootSessionId?: string;
+	/**
+	 * `instanceKey` of the top-level session this subagent and its own spawns end with. Undefined for a top-level
+	 * session, which owns what it spawns.
+	 */
+	ownerKey?: string;
 
 	/** Session manager. Default: session stored under the configured agentDir sessions root */
 	sessionManager?: SessionManager;
@@ -2290,6 +2295,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				cacheDbPath: getModelDbPath(agentDir),
 			},
 		);
+	const ownedRegistry = options.modelRegistry ? undefined : modelRegistry;
+	if (ownedRegistry) startupCleanup.defer(() => ownedRegistry.dispose());
 	let prewalk = options.piMode ? undefined : options.prewalk;
 	let deferredPrewalk = options.piMode ? undefined : options.deferredPrewalk;
 	// Track whether we internally created the authStorage so we can close it
@@ -3198,6 +3205,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				session ? session.trackEvalExecution(execution, abortController) : execution,
 			getSessionId: () => sessionManager.getSessionId?.() ?? null,
 			getRootSessionId: () => options.rootSessionId,
+			getOwnerKey: () => options.ownerKey ?? (isSubagentSession ? undefined : session?.instanceKey),
 			isDisposed: () => session?.isDisposed ?? false,
 			getHindsightSessionState: () => session?.getHindsightSessionState(),
 			getMnemopiSessionState: () => session?.getMnemopiSessionState(),
@@ -5508,6 +5516,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			kind: agentKind,
 			parentId: options.parentAgentId,
 			parentSessionKey: options.parentSessionKey,
+			ownerKey: options.ownerKey,
 			history: options.rootSessionId === undefined ? undefined : { rootSessionId: options.rootSessionId },
 			session: null,
 			sessionFile: sessionManager.getSessionFile() ?? null,
@@ -7395,11 +7404,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							getActiveModelString,
 						};
 						await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
-						if (lifecycle instanceof AgentLifecycleManager) {
-							await lifecycle.releaseRootRuntime(session.instanceKey);
-						} else if (lifecycle && !bindsProcessState) {
-							await lifecycle.releaseDescendants(resolvedAgentId);
-						}
+						await lifecycle?.releaseOwned(session.instanceKey);
 					}
 					await originalDispose(disposeOptions);
 				} finally {
@@ -7418,6 +7423,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					unregisterUnlessParked();
 					unsubscribeCredentialDisabled();
 					unsubscribeMediaCredentials?.();
+					ownedRegistry?.dispose();
 					unbindSessionEffects?.();
 					restoreProviderToggles?.();
 					unsubscribeMcpNotifications?.();

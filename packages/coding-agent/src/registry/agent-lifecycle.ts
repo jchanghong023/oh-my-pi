@@ -202,8 +202,11 @@ export interface AgentLifecycleApi {
 	ensureLive(id: string): Promise<AgentSessionHandle>;
 	/** Dispose if live and drop timers; `tombstone` keeps a terminal `aborted` row. */
 	release(id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions): Promise<boolean>;
-	/** Release the adopted agents under `rootId`, for a helper session that ends before its host. */
-	releaseDescendants(rootId: string): Promise<void>;
+	/**
+	 * End the spawn tree of a helper session that ends before its host: release the adopted agents with this
+	 * {@link AgentRef.ownerKey}, drop its killed ones, and from now on release any other as soon as it is adopted.
+	 */
+	releaseOwned(ownerKey: string): Promise<void>;
 	/** Tear down every adopted agent. */
 	dispose(deadlineAt?: number): Promise<void>;
 }
@@ -280,6 +283,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	readonly #revivals = new Map<string, RevivingAgent>();
 	/** In-flight reopens of killed refs, bound to the killed ref, so concurrent {@link ensureLive} calls coalesce. */
 	readonly #reopens = new Map<string, ReopeningAgent>();
+	/** Owners ended by {@link releaseOwned}: an agent of theirs that finishes later is released, not kept. */
+	readonly #endedOwners = new Set<string>();
 	/** Releases can overlap; keep the exact ref fenced until the last one finishes. */
 	readonly #releasing = new Map<AgentRef, ReleaseFence>();
 	#unsubscribe: (() => void) | undefined;
@@ -350,6 +355,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		dropReviver(existing);
 		if (!this.#workerOwners.has(ref)) this.#claimWorker(ref);
 		this.#adopted.set(id, adopted);
+		if (ref.ownerKey !== undefined && this.#endedOwners.has(ref.ownerKey)) {
+			void this.#releaseForShutdown(Date.now() + AGENT_RELEASE_GRACE_MS, candidate => candidate === ref);
+			return;
+		}
 		if (opts.maxIdleAgents !== undefined) this.#maxIdleAgents = opts.maxIdleAgents;
 		this.#armTimer(id, adopted);
 		this.#enforceIdleCap();
@@ -909,18 +918,17 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		if (owner !== undefined) this.#workerOwners.set(ref, owner);
 	}
 
-	async releaseDescendants(rootId: string): Promise<void> {
-		await this.#releaseForShutdown(Date.now() + AGENT_RELEASE_GRACE_MS, ref => {
-			let parent = ref.parentId;
-			while (parent !== undefined && parent !== rootId) parent = this.#registry.get(parent)?.parentId;
-			return parent === rootId;
-		});
-	}
-
-	async releaseRootRuntime(instanceKey: string): Promise<void> {
+	async releaseOwned(ownerKey: string): Promise<void> {
+		this.#endedOwners.add(ownerKey);
+		// A killed agent is no longer adopted, but could be reopened.
+		for (const ref of this.#registry.list()) {
+			if (ref.ownerKey === ownerKey && ref.status === "aborted" && !ref.session)
+				this.#registry.unregister(ref.id, ref);
+		}
+		// Restored workers may have no explicit owner key. Use their pinned runtime in that case.
 		await this.#releaseForShutdown(
 			Date.now() + AGENT_RELEASE_GRACE_MS,
-			ref => this.#workerOwners.get(ref) === instanceKey,
+			ref => (ref.ownerKey ?? this.#workerOwners.get(ref)) === ownerKey,
 		);
 	}
 

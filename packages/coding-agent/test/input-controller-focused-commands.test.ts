@@ -76,6 +76,25 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
+it("names the unset quick-cycle roles and tells the user where to assign them", async () => {
+	const t = createInputContext({
+		session: { settings: Settings.isolated(), cycleRoleModels: async () => undefined },
+	});
+	const settingsState = beginSettingsTest();
+	try {
+		await Settings.init({ inMemory: true });
+		await new InputController(t.ctx).cycleRoleModel();
+	} finally {
+		restoreSettingsTestState(settingsState);
+	}
+	const message = t.fn.showStatus.mock.calls.at(-1)?.[0];
+	expect(message).toContain("smol");
+	expect(message).toContain("slow");
+	expect(message).not.toContain("default");
+	expect(message).toContain("/model");
+	expect(message).toContain("Roles");
+});
+
 describe("focused subagent view slash commands", () => {
 	it("switches display locally without prompting the focused worker or leaving the command in the draft", async () => {
 		const setToolActivity = vi.fn();

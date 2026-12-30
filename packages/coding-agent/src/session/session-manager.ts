@@ -1494,6 +1494,8 @@ export class SessionManager {
 	 * in a terminal never picks its sessions.
 	 */
 	readonly #origin: SessionOrigin | undefined;
+	/** Stamped as header `threadId` on every session this manager starts; see {@link joinThread}. */
+	#threadId: string | undefined;
 	/**
 	 * The last breadcrumb this manager wrote marked a lazy fresh session whose
 	 * JSONL is not yet on disk. Cleared (and the crumb re-stamped non-fresh) once
@@ -1893,6 +1895,7 @@ export class SessionManager {
 			timestamp: _timestamp,
 			parentSession: _parent,
 			continuationOf: _of,
+			threadId: _thread,
 			...carried
 		} = this.#header;
 		this.#header = {
@@ -1901,6 +1904,7 @@ export class SessionManager {
 			timestamp,
 			parentSession: previousSessionId,
 			continuationOf: previousSessionId,
+			threadId: this.#threadId,
 			...carried,
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
 		};
@@ -2816,6 +2820,7 @@ export class SessionManager {
 			cwd: this.#cwd,
 			worktreeOwner: this.#persist ? sessionWorktreeOwner(this.#cwd) : undefined,
 			origin: this.#origin,
+			threadId: this.#threadId,
 			parentSession: options?.parentSession,
 			forkTrigger: options?.parentSession === undefined ? undefined : (options.forkTrigger ?? "linked"),
 			...origin,
@@ -3020,7 +3025,8 @@ export class SessionManager {
 		}
 	}
 
-	static #cleanTitle(raw: string): string {
+	/** `raw` as {@link SessionManager.setSessionName} stores it; empty when it would be refused. */
+	static normalizeSessionTitle(raw: string): string {
 		return raw
 			.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
 			.replace(/ +/g, " ")
@@ -3534,6 +3540,7 @@ export class SessionManager {
 			cwd: this.#cwd,
 			worktreeOwner: this.#persist ? sessionWorktreeOwner(this.#cwd) : undefined,
 			origin: this.#origin,
+			threadId: this.#threadId,
 			additionalDirectories: this.#additionalDirectories.length > 0 ? [...this.#additionalDirectories] : undefined,
 			parentSession: parentSessionId,
 			forkTrigger: "fork",
@@ -4612,6 +4619,14 @@ export class SessionManager {
 		return ++this.#titleRevision;
 	}
 
+	/**
+	 * Make every session this manager starts from now on part of the client thread `threadId`.
+	 * The open session, and any stored one it switches to, keep the thread they were started in.
+	 */
+	joinThread(threadId: string): void {
+		this.#threadId = threadId;
+	}
+
 	getSessionName(): string | undefined {
 		return this.#sessionName;
 	}
@@ -4673,7 +4688,7 @@ export class SessionManager {
 		if (this.#released) return false;
 		if (this.#titleSource === "user" && source === "auto") return false;
 
-		const title = SessionManager.#cleanTitle(name);
+		const title = SessionManager.normalizeSessionTitle(name);
 		if (!title) return false;
 
 		const previousTitle = this.#sessionName;
@@ -5601,6 +5616,7 @@ export class SessionManager {
 			cwd: this.#cwd,
 			worktreeOwner: this.#persist ? sessionWorktreeOwner(this.#cwd) : undefined,
 			origin: this.#origin,
+			threadId: this.#threadId,
 			title: this.#sessionName,
 			titleSource: this.#titleSource,
 			parentSession: this.#persist ? sourceSessionFile : undefined,

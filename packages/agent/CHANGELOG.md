@@ -6,6 +6,7 @@
 
 - `/force` 指定的工具在请求发送前被禁用时，不再导致下一轮无法使用其他工具。
 - 受限会话回退到独立摘要时保留扩展提供的压缩重点和上下文；普通会话接近窗口上限时沿用原有输出额度。
+- Remote compaction no longer splits an emoji or other supplementary character when shortening a kept user message, which made every later request fail with HTTP 400 ([#24857](https://github.com/can1357/oh-my-pi/issues/24857)).
 
 ## [19.8.16] - 2026-12-29
 

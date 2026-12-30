@@ -2,15 +2,17 @@
 
 ## [Unreleased]
 
-### Added
-
-- Added `OMP_CONFIG_ROOT` for persistent configuration and session data; Linux company intranet sessions keep caches, non-error runtime logs, and statistics in private shared memory.
-- Company intranet logging defaults to warnings and errors; `OMP_LOG_LEVEL` changes the level.
-
 ### Breaking Changes
 
 - The daemon now writes runtime logs to eight fixed files per log directory, one for each level and service (`omp` and `daemon`). Each file holds up to 20 MiB; when the next append would exceed that limit, the daemon retains the latest complete records within the last 10 MiB before appending. On upgrade, inactive legacy logs move to a sibling `logs-legacy/` directory without overwriting existing archives.
 - With `OMP_OFFLINE=1`, error logs follow the saved chat's actual persistent filesystem, including when the chat is on another volume or the usual log directory is unavailable. On Linux, other levels still prefer private shared memory and fall back to `OMP_CONFIG_ROOT` if writing fails.
+
+### Added
+
+- Added `OMP_CONFIG_ROOT` for persistent configuration and session data; Linux company intranet sessions keep caches, non-error runtime logs, and statistics in private shared memory.
+- Company intranet logging defaults to warnings and errors; `OMP_LOG_LEVEL` changes the level.
+- ACP clients can rename sessions with `ClientSideConnection.setSessionTitle` and its request and response types ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-)).
+- ACP agents can report an unknown session with `RequestError.sessionNotFound`, which carries the `sessionId` the protocol recommends ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-)).
 
 ### Fixed
 
@@ -22,6 +24,7 @@
 - `--` 后的 `--help` 和 `-h` 保留为正文，不会抢先显示帮助或掩盖错误参数。
 - Linux 内网模式自动将本人旧版 0750、0755 缓存目录安全收紧至 0700。
 - Runtime logging preserves warning and error delivery when lower-priority messages back up. Rotation keeps the latest complete records and safely reclaims abandoned temporary files from exited local writers.
+- Fixed `ssh://` host listings rejecting read selectors such as `ssh://:raw` or `ssh://:1-10` ([#24969](https://github.com/can1357/oh-my-pi/pull/24969) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.16] - 2026-12-29
 
