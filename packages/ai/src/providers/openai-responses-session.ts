@@ -112,7 +112,12 @@ export class StandardResponsesWebSocketSession {
 		incremental: boolean,
 	): SerializedResponsesRequest | undefined {
 		if (!budget) return undefined;
-		const serialized = serializeBoundedResponsesRequest(frame, budget, incremental, this.connection.compression);
+		const serialized = serializeBoundedResponsesRequest(
+			frame,
+			budget,
+			incremental,
+			this.connection.compression !== "none",
+		);
 		if (serialized === undefined) throw new ResponsesWebSocketFullRequestTooLarge();
 		return serialized;
 	}

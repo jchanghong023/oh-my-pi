@@ -19,7 +19,9 @@ import * as piUtils from "@oh-my-pi/pi-utils";
 export const TEST_INSTALLATION_ID = "00000000-0000-4000-8000-000000000001";
 export const CHATGPT_BACKEND = "https://chatgpt.com/backend-api";
 
-const PROXY_ENV_KEYS = [
+const ISOLATED_ENV_KEYS = [
+	"OMP_CODEX_SHARED_CACHE",
+	"PI_CACHE_RETENTION",
 	"PI_PROXY",
 	"PI_PROXY_CODEX_PROXY_TEST",
 	"HTTPS_PROXY",
@@ -31,16 +33,16 @@ const PROXY_ENV_KEYS = [
 ];
 
 /**
- * Pins the install id, isolates the agent dir in a temp dir, clears proxy env,
+ * Pins the install id, isolates the agent dir in a temp dir, clears proxy and cache overrides,
  * and restores `WebSocket`, timers, env, and spies after each test.
  */
 export function installCodexTestHooks(): void {
 	const originalAgentDir = piUtils.getAgentDir();
 	const originalWebSocket = globalThis.WebSocket;
-	const originalEnv = Object.fromEntries(PROXY_ENV_KEYS.map(key => [key, Bun.env[key]]));
+	const originalEnv = Object.fromEntries(ISOLATED_ENV_KEYS.map(key => [key, Bun.env[key]]));
 	let tempDir: piUtils.TempDir | undefined;
 	beforeEach(() => {
-		for (const key of PROXY_ENV_KEYS) delete Bun.env[key];
+		for (const key of ISOLATED_ENV_KEYS) delete Bun.env[key];
 		__resetProxyCache();
 		tempDir = piUtils.TempDir.createSync("pi-codex-stream-");
 		piUtils.setAgentDir(tempDir.path());
@@ -51,7 +53,7 @@ export function installCodexTestHooks(): void {
 		piUtils.setAgentDir(originalAgentDir);
 		tempDir?.removeSync();
 		vi.useRealTimers();
-		for (const key of PROXY_ENV_KEYS) {
+		for (const key of ISOLATED_ENV_KEYS) {
 			const value = originalEnv[key];
 			if (value === undefined) delete Bun.env[key];
 			else Bun.env[key] = value;

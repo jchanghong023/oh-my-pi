@@ -1854,6 +1854,26 @@ describe("openai-codex streaming", () => {
 		]);
 	});
 
+	it("uses the shared Codex HTTP route only for requests with caching enabled", async () => {
+		const fetch = captureFetch();
+		const model = createSseTestModel();
+		const options = { fetch, sessionId: "child", parentSessionId: "parent", promptCacheKey: "explicit-cache" };
+		await withEnv({ OMP_CODEX_SHARED_CACHE: "1" }, async () => {
+			await runCodex(model, createCodexTestContext(), options);
+			await runCodex(model, createCodexTestContext(), { ...options, cacheRetention: "none" });
+		});
+
+		const [shared, uncached] = fetch.requests;
+		expect(shared.headers.get("session-id")).toBe(TEST_INSTALLATION_ID);
+		expect(shared.body.prompt_cache_key).toBe(TEST_INSTALLATION_ID);
+		expect(uncached.headers.get("session-id")).toBe("child");
+		expect(uncached.body.prompt_cache_key).toBeUndefined();
+		for (const { headers, body } of fetch.requests) {
+			expect(headers.get("x-client-request-id")).toBe("child");
+			expect(requireRecord(body.client_metadata, "client_metadata").session_id).toBe("child");
+		}
+	});
+
 	it("routes a side request with its parent's cache affinity while keeping its own identity", async () => {
 		// The backend derives prompt-cache affinity from the session headers.
 		const fetchMock = captureFetch();
@@ -3484,7 +3504,7 @@ describe("openai-codex streaming", () => {
 	});
 
 	it.each(["permessage-deflate", "unknown"] as const)(
-		"accepts an oversized Codex append with %s compression and reports raw bytes",
+		"checks the final Codex append at the byte boundary before sending with %s compression",
 		async compression => {
 			const ws = installScriptedWebSocket(undefined, {
 				onConnect: socket => {
@@ -3499,21 +3519,30 @@ describe("openai-codex streaming", () => {
 			const requestBudget: RequestBudget = { httpOnly: false };
 			const first = await runCodex(model, context, { ...options, requestBudget });
 			const onSseEvent = vi.fn();
-			const second = await runCodex(model, nextTurn(context, first, "界".repeat(34_000)), {
-				...options,
-				requestBudget,
-				onSseEvent,
-			});
-			expect(second.stopReason).toBe("stop");
+			const append = (bytes: number, budget: RequestBudget) =>
+				runCodex(model, nextTurn(context, first, "界".repeat(30_000)), {
+					...options,
+					requestBudget: budget,
+					onSseEvent,
+					onPayload(payload) {
+						const frame = requireRecord(payload, "frame");
+						const metadata = requireRecord(frame.client_metadata, "client metadata");
+						metadata.padding = "";
+						metadata.padding = "a".repeat(bytes - Buffer.byteLength(JSON.stringify(frame)));
+					},
+				});
+			expect((await append(REQUEST_BODY_LIMIT + 1, requestBudget)).stopReason).toBe("error");
+			expect(requestBudget.rejected).toEqual({ bytes: REQUEST_BODY_LIMIT + 1, incremental: true });
+			expect(ws.requests).toHaveLength(1);
+			expect((await append(REQUEST_BODY_LIMIT, { httpOnly: false })).stopReason).toBe("stop");
 			expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1"]);
 			expect(ws.sockets).toHaveLength(1);
-			const bytes = Buffer.byteLength(JSON.stringify(ws.requests[1]));
-			expect(bytes).toBeGreaterThan(REQUEST_BODY_LIMIT);
 			expect(onSseEvent).toHaveBeenCalledWith(
-				expect.objectContaining({ webSocketRequest: { bytes, compression, incremental: true } }),
+				expect.objectContaining({
+					webSocketRequest: { bytes: REQUEST_BODY_LIMIT, compression, incremental: true },
+				}),
 				model,
 			);
-			expect(requestBudget.rejected).toBeUndefined();
 		},
 	);
 
@@ -3530,7 +3559,7 @@ describe("openai-codex streaming", () => {
 		"rate limit",
 		"abort",
 		"after output",
-	] as const)("does not silently replay an oversized Codex append over SSE on %s", async mode => {
+	] as const)("does not silently replay a dispatched bounded Codex append over SSE on %s", async mode => {
 		const controller = new AbortController();
 		const ws = installScriptedWebSocket(
 			(socket, request, index) => {
@@ -3582,38 +3611,24 @@ describe("openai-codex streaming", () => {
 		);
 		const fetchMock = captureFetch(() => sseResponse(createCompletedCodexSse("HTTP")));
 		const model = createCodexTestModel(CHATGPT_BACKEND);
-		using options = wsSession(`bounded-compressed-${mode}`, { fetch: fetchMock, codexSocketErrorFallback: true });
+		using options = wsSession(`bounded-compressed-${mode}`, {
+			fetch: fetchMock,
+			codexSocketErrorFallback: true,
+			callerOwnsRetries: true,
+		});
 		const context = createCodexTestContext();
 		const first = await runCodex(model, context, { ...options, requestBudget: { httpOnly: false } });
 		const requestBudget: RequestBudget = { httpOnly: false };
-		const result = await runCodex(model, nextTurn(context, first, "界".repeat(34_000)), {
+		const result = await runCodex(model, nextTurn(context, first, "界".repeat(30_000)), {
 			...options,
 			requestBudget,
 			signal: controller.signal,
 		});
 		expect(result.stopReason).toBe(mode === "abort" ? "aborted" : "error");
 		if (mode === "after output") expect(JSON.stringify(result.content)).toContain("PARTIAL");
-		const bytes = Buffer.byteLength(JSON.stringify(ws.requests[1]));
-		const remote =
-			mode === "1009" ||
-			mode === "1009 after created" ||
-			mode === "no close code" ||
-			mode === "413" ||
-			mode === "413 after created" ||
-			mode === "size-related 403";
-		expect(requestBudget.rejected).toEqual(remote ? { bytes, incremental: true, remote: true } : undefined);
+		expect(requestBudget.rejected).toBeUndefined();
 		expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1"]);
 		expect(fetchMock.requests).toHaveLength(0);
-		if (mode === "413" || mode === "413 after created") {
-			const next = await runCodex(model, nextTurn(context, first, "Shorter"), {
-				...options,
-				requestBudget: { httpOnly: false },
-			});
-			expect(next.stopReason).toBe("stop");
-			expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1", "resp_1"]);
-			expect(ws.sockets).toHaveLength(1);
-			expect(fetchMock.requests).toHaveLength(0);
-		}
 	});
 
 	it.each(["server_error", "frame fault", "connection limit", "degenerate tool", "stale anchor"] as const)(

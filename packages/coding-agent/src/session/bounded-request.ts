@@ -27,6 +27,7 @@ type Summarize = (messages: Message[]) => Promise<string | undefined>;
 type ReductionReason = { bytes?: number; incremental: boolean; remote?: boolean };
 
 const MIN_CLIP_BYTES = 256;
+const FULL_REPLAY_TARGET = 60_000;
 
 /** A full replay can elide large inputs to completed calls, never the evidence that they ran. */
 async function reduceCompletedInputs(
@@ -78,6 +79,7 @@ async function summarizeExchanges(
 	messages: Message[],
 	start: number,
 	summarize: Summarize,
+	multipleOnly = false,
 ): Promise<Message[] | undefined> {
 	while (start < messages.length && messages[start]?.role !== "assistant") start++;
 	let end = start;
@@ -90,7 +92,7 @@ async function summarizeExchanges(
 	}
 	// A single parallel batch can itself exceed the upload limit.
 	if (previous > start) end = previous;
-	else if (end - start <= 2) return;
+	else if (multipleOnly || end - start <= 2) return;
 	const digest = await summarize(messages.slice(start, end));
 	if (digest) return messages.toSpliced(start, end - start, summaryMessage(messages[start]!, digest));
 }
@@ -138,6 +140,14 @@ async function reduceRequest(
 					return { ...context, messages: reduced };
 			}
 		}
+	}
+	// A lost socket can bring back opaque replay items that dwarf the visible tool output.
+	// Replace completed turns as a group before clipping any individual result.
+	const fullReplay =
+		!incremental && !remote && bytes !== undefined && !preserveLastUser && model.api === "openai-codex-responses";
+	if (fullReplay) {
+		const reduced = await summarizeExchanges(messages, lastUser + 1, summarize, true);
+		if (reduced) return { ...context, messages: reduced };
 	}
 	if (!incremental) {
 		const reduced = await reduceCompletedInputs(messages, excess, summarize);
@@ -218,7 +228,12 @@ async function reduceRequest(
 	let saved = 0;
 	for (const { index, message, text, size } of candidates) {
 		if (!summary && size < MIN_CLIP_BYTES) continue;
-		const fraction = bytes === undefined ? 0.5 : Math.max(0.01, Math.min(0.75, 1 - (excess - saved) / size));
+		// Spend the soft margin only on old tool output, never on the latest evidence or instructions.
+		const target =
+			fullReplay && message.role === "toolResult" && index + 1 < messages.length
+				? bytes - FULL_REPLAY_TARGET
+				: excess;
+		const fraction = bytes === undefined ? 0.5 : Math.max(0.01, Math.min(0.75, 1 - (target - saved) / size));
 		const replacement = summary ?? clipUserText(text, Math.floor(text.length * fraction));
 		summary = undefined;
 		const block = { type: "text" as const, text: replacement };

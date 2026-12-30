@@ -79,9 +79,13 @@ export function refusal(status: number, message: string): Response {
 
 export const mainModel = "openai/e2e-main";
 
-const codexModel = "socket/e2e-main";
-
-export async function configure(t: Context, url: string, settings: ObjectFrame = {}, codexSummaryUrl?: string) {
+export async function configure(
+	t: Context,
+	url: string,
+	settings: ObjectFrame = {},
+	codexSummaryUrl?: string,
+	codexProvider = "socket",
+) {
 	const model = (id: string, contextWindow: number, reasoning = false) => ({
 		id,
 		name: id,
@@ -105,10 +109,10 @@ export async function configure(t: Context, url: string, settings: ObjectFrame =
 		apiKey: "fixture-codex-key",
 		models: [entry],
 	});
-	const selected = codexSummaryUrl ? codexModel : mainModel;
+	const selected = codexSummaryUrl ? `${codexProvider}/e2e-main` : mainModel;
 	const providers = codexSummaryUrl
 		? {
-				socket: codex(url, model("e2e-main", 480_000)),
+				[codexProvider]: codex(url, model("e2e-main", 480_000)),
 				"e2e-summary": codex(codexSummaryUrl, { ...model("digest", 480_000, true), preferWebsockets: false }),
 			}
 		: {
@@ -143,7 +147,6 @@ export async function configure(t: Context, url: string, settings: ObjectFrame =
 
 const startupFlags = ["--no-title", "--no-lsp", "--no-context-files"];
 export const startup = ["--model", mainModel, ...startupFlags];
-export const codexStartup = ["--model", codexModel, ...startupFlags];
 export const lean = ["--no-extensions", "--no-tools"];
 
 export async function command(t: Context, client: Client, args: ObjectFrame): Promise<ObjectFrame> {

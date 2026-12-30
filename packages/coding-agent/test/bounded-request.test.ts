@@ -338,56 +338,52 @@ describe("bounded conversation transport", () => {
 			expect(Buffer.byteLength(JSON.stringify(request))).toBeLessThanOrEqual(100_000);
 	});
 
-	test.each(["accepted", "refused", "refused after creation"])(
-		"a large compressed append only delegates new evidence on refusal (%s)",
-		async outcome => {
-			const refused = outcome !== "accepted";
-			await using kit = new LeanSessionKit();
-			const { session, limit, send } = await boundedSession(kit);
-			const fetch = captureFetch();
-			using socket = wsSession("refused-compressed-append");
-			const { apiKey, sessionId, providerSessionState } = socket;
+	test("summarizes only the oversized increment before dispatch on a compressed socket", async () => {
+		await using kit = new LeanSessionKit();
+		const { session, limit, send } = await boundedSession(kit, 98_000);
+		using socket = wsSession("large-increment");
+		const ws = installScriptedWebSocket(undefined, {
+			onConnect(connection) {
+				connection.handshakeHeaders = { "sec-websocket-extensions": "permessage-deflate" };
+			},
+		});
+		const fetch = captureFetch();
+		const summarize = vi.spyOn(compressor, "compressMessages").mockResolvedValue("Rollout code is SAGE-411.");
+		let context = prompt("Review the data.");
+		const { apiKey, sessionId, providerSessionState } = socket;
+		const turn = async (next: string) => {
 			const options = { apiKey, sessionId, providerSessionState, fetch };
-			const ws = installScriptedWebSocket(
-				(connection, request, index) => {
-					if (!refused || index !== 1) return replyWithAnswer(connection, request, index);
-					if (outcome === "refused after creation") {
-						connection.sendJson({ type: "response.created", response: { id: "resp_2" } });
-					}
-					connection.emit("close", new CloseEvent("close", { code: 1009 }));
-				},
-				{
-					onConnect(connection) {
-						connection.handshakeHeaders = { "sec-websocket-extensions": "permessage-deflate" };
-					},
-				},
-			);
-			const summarize = vi.spyOn(compressor, "compressMessages").mockResolvedValue("Rollout code is SAGE-411.");
-			const turn = (context: Context) =>
-				streamBoundedRequest(session, limit, model, context.messages, context, options, send).result();
-			const first = prompt("Existing history, not part of the delta");
-			const second = nextTurn(first, await turn(first), `${large} SAGE-411 ${large}`);
-			// This append is the unchanged retry. The transport must surface a refusal
-			// to the turn owner before any summary or further network request.
-			limit.failures = 1;
-			const result = await turn(second);
-			expect(result.stopReason).toBe(refused ? "error" : "stop");
-			expect(summarize).not.toHaveBeenCalled();
-			expect(ws.requests).toHaveLength(2);
-			expect(fetch.requests).toHaveLength(0);
-			expect(ws.requests[1]?.previous_response_id).toBe("resp_1");
-			expect(Buffer.byteLength(JSON.stringify(ws.requests[1]))).toBeGreaterThan(100_000);
-			if (!refused) return;
-			limit.failures++;
-			expect((await turn(second)).stopReason).toBe("stop");
-			expect(summarize).toHaveBeenCalledTimes(1);
-			expect(summarize.mock.calls[0]![1]).toEqual(second.messages.slice(-1));
-			const retry = JSON.stringify([...ws.requests.slice(2), ...fetch.requests.map(request => request.body)]);
-			expect(retry).toContain("Rollout code is SAGE-411.");
-			expect(retry).not.toContain(large);
-			expect(ws.requests.length + fetch.requests.length).toBe(3);
-		},
-	);
+			const fitted = limit.fit(model, context, options, session.agent.tokenizer, "main");
+			const result = await streamBoundedRequest(
+				session,
+				limit,
+				model,
+				context.messages,
+				fitted,
+				options,
+				send,
+			).result();
+			expect(result.stopReason).toBe("stop");
+			limit.accept();
+			context = nextTurn(context, result, next);
+		};
+		await turn(`${large} SAGE-411`);
+		expect(summarize).not.toHaveBeenCalled();
+		const appended = context.messages.slice(-1);
+		await turn("Continue");
+		await turn("Done");
+		expect(summarize).toHaveBeenCalledTimes(1);
+		expect(summarize.mock.calls[0]![1]).toEqual(appended);
+		expect(ws.sockets).toHaveLength(1);
+		expect(fetch.requests).toHaveLength(0);
+		expect(ws.requests).toHaveLength(3);
+		for (const [index, frame] of ws.requests.entries()) {
+			expect(Buffer.byteLength(JSON.stringify(frame))).toBeLessThanOrEqual(100_000);
+			if (index) expect(frame.previous_response_id).toBe(`resp_${index}`);
+		}
+		expect(JSON.stringify(ws.requests.at(-2))).toContain("Rollout code is SAGE-411.");
+		expect(JSON.stringify(ws.requests.at(-1))).not.toContain("SAGE-411");
+	});
 
 	test("uses WebSocket immediately after summarizing an oversized tool result, keeping the smaller result", async () => {
 		await using kit = new LeanSessionKit();

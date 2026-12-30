@@ -82,6 +82,7 @@
 ### Changed
 
 - 使用 `--max-context` 时，Codex 对话请求出错只原样重试一次，再失败就缩图或用 `@compress` 提炼。同一段历史只尝试提炼一次，仍失败则按配置尝试备用模型或逐步缩小并间隔重试，可随时停止。
+- 使用 `--max-context` 时，Codex 大增量只提炼新增内容；断线后全量上传超限时合并提炼旧工作，保留最近证据，减少重复阅读。
 - `/goal-autopilot` now asks the main agent to check its work against the original goal once before marking it complete. Regular `/goal` is unchanged.
 - `/review` keeps diff text and previews out of the main model’s request. Reviewers read their assigned changes directly.
 - `jch-web-api` 盘点网站接口时默认列出 JSON 和 JSONP 接口，并区分触发操作、已确认用途和抓包未覆盖的范围。

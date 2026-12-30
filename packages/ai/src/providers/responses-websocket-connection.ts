@@ -118,14 +118,13 @@ export function serializeBoundedResponsesRequest(
 	frame: Record<string, unknown>,
 	budget: RequestBudget,
 	incremental: boolean,
-	compression: WebSocketRequestInfo["compression"],
+	allowOversizedAppend = false,
 ): SerializedResponsesRequest | undefined {
 	const payload = JSON.stringify(frame);
 	const bytes = Buffer.byteLength(payload);
 	if (bytes <= REQUEST_BODY_LIMIT) return { payload, bytes, budget };
 	if (incremental) {
-		// A compressed frame has no exact preflight size; let the peer accept or refuse it.
-		if (compression !== "none") return { payload, bytes, budget, oversizedAppendBudget: budget };
+		if (allowOversizedAppend) return { payload, bytes, budget, oversizedAppendBudget: budget };
 		rejectOversize(budget, bytes, true);
 	}
 	budget.httpOnly = true;

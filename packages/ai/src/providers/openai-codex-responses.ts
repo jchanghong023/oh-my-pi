@@ -1710,8 +1710,7 @@ async function openInitialCodexEventStream(
 	transport: CodexTransport;
 }> {
 	const { transformedBody, websocketState } = requestContext;
-	// Ordinary socket failures are per-request in bounded mode; a full
-	// oversized replay separately locks the session to HTTP.
+	// A socket fault or oversized full replay only selects HTTP for this request.
 	if (options?.codexSocketErrorFallback && websocketState) websocketState.disableWebsocket = false;
 	if (
 		websocketState &&
@@ -1864,7 +1863,6 @@ async function* streamCodexCompactionEvents(
 			} catch (error) {
 				if (
 					options.signal?.aborted ||
-					options.requestBudget?.rejected?.remote ||
 					!(error instanceof CodexWebSocketTransportError) ||
 					options.allowPostSendSseReplay === false
 				) {
@@ -1959,7 +1957,6 @@ function lockCodexHttpForOversizedReplay(requestContext: CodexRequestContext, bu
 		makeCodexWebSocketFrame(requestContext, requestContext.transformedBody),
 		budget,
 		false,
-		"unknown",
 	);
 }
 
@@ -2124,7 +2121,6 @@ async function openCodexWebSocketTransport(
 				frame,
 				requestBudget,
 				Boolean(chainedBody.previous_response_id && websocketRequest.previous_response_id),
-				websocketConnection.compression,
 			);
 			if (serialized === undefined) {
 				releaseReservation();
@@ -3062,12 +3058,6 @@ class CodexStreamProcessor {
 	}
 
 	async #recoverStreamError(error: unknown): Promise<boolean> {
-		if (
-			this.runtime.transport === "websocket" &&
-			(this.options?.requestBudget?.rejected?.remote || error instanceof ResponsesWebSocketTransportError)
-		) {
-			return false;
-		}
 		if (this.runtime.transport === "websocket" && this.options?.requestBudget && this.runtime.sentText) {
 			if (error instanceof CodexDegenerateToolCallError) this.#dropTrailingDegenerateToolCall();
 			return false;
@@ -4381,10 +4371,8 @@ class CodexWebSocketConnection {
 	): AsyncGenerator<Record<string, unknown>> {
 		releaseReservation?.();
 		let owned = false;
-		let sawResponseFrame = false;
-		const oversizedAppend = "send" in exchange && exchange.serialized?.oversizedAppendBudget !== undefined;
 		try {
-			const events = this.#channel.streamRequest(
+			yield* this.#channel.streamRequest(
 				"send" in exchange ? exchange : { receive: true },
 				timeouts,
 				signal,
@@ -4400,18 +4388,7 @@ class CodexWebSocketConnection {
 					}
 				},
 			);
-			if (oversizedAppend) {
-				for await (const event of events) {
-					sawResponseFrame = true;
-					yield event;
-				}
-			} else {
-				yield* events;
-			}
 		} catch (error) {
-			// Do not replay an uncertain append after any response frame. The
-			// shared channel separately reports definite pre-generation size refusals.
-			if (sawResponseFrame && error instanceof ResponsesWebSocketTransportError) throw error;
 			CODEX_DEBUG &&
 				logger.debug("[codex] codex websocket transport failure", {
 					error: error instanceof Error ? error.message : String(error),
