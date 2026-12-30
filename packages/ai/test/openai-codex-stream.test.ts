@@ -3432,7 +3432,7 @@ describe("openai-codex streaming", () => {
 	});
 
 	it.each(["reconnect", "rejected upgrade", "payload hook"] as const)(
-		"falls back to SSE when an append becomes an oversized full Codex frame after %s",
+		"fits oversized full Codex frames locally unless the socket is unavailable after %s",
 		async cause => {
 			const ws = installScriptedWebSocket(undefined, {
 				onConnect: (socket, index) => {
@@ -3460,17 +3460,31 @@ describe("openai-codex streaming", () => {
 					return full;
 				},
 			});
-			expect(continued).toMatchObject({ stopReason: "stop", content: [expect.objectContaining({ text: "HTTP" })] });
-			expect(requestBudget.httpOnly).toBe(true);
-			const sticky = await runCodex(model, createCodexTestContext("Small request"), { ...options, requestBudget });
-			expect(sticky.stopReason).toBe("stop");
-			expect(fetchMock.requests).toHaveLength(2);
+			expect(requestBudget.httpOnly).toBe(false);
 			expect(ws.requests).toHaveLength(1);
+			if (cause === "rejected upgrade") {
+				expect(continued).toMatchObject({
+					stopReason: "stop",
+					content: [expect.objectContaining({ text: "HTTP" })],
+				});
+				expect(fetchMock.requests).toHaveLength(1);
+				return;
+			}
+			expect(continued.stopReason).toBe("error");
+			expect(requestBudget.rejected?.incremental).toBe(false);
+			expect(requestBudget.rejected?.bytes).toBeGreaterThan(REQUEST_BODY_LIMIT);
+			const fitted = await runCodex(model, createCodexTestContext("Shortened history"), {
+				...options,
+				requestBudget: { httpOnly: false },
+			});
+			expect(fitted.stopReason).toBe("stop");
+			expect(fetchMock.requests).toHaveLength(0);
+			expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, undefined]);
 			expect(ws.sockets).toHaveLength(cause === "payload hook" ? 1 : 2);
 		},
 	);
 
-	it("keeps bounded Codex on HTTP after replaying an oversized history from a small failed append", async () => {
+	it("refuses the oversized full replay after reconnecting from a small failed append", async () => {
 		const ws = installScriptedWebSocket((socket, request, index) => {
 			if (index !== 2) return replyWithAnswer(socket, request, index);
 			socket.close();
@@ -3489,18 +3503,13 @@ describe("openai-codex streaming", () => {
 		expect(second.stopReason).toBe("stop");
 
 		const third = await runCodex(model, nextTurn(history, second, "Small suffix"), streamOptions);
-		expect(third).toMatchObject({ stopReason: "stop", content: [expect.objectContaining({ text: "HTTP" })] });
+		expect(third.stopReason).toBe("error");
 		expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1", "resp_2"]);
 		expect(Buffer.byteLength(JSON.stringify(ws.requests[2]))).toBeLessThan(REQUEST_BODY_LIMIT);
-		expect(fetchMock.requests).toHaveLength(1);
-		expect(fetchMock.requests[0]?.body.previous_response_id).toBeUndefined();
-		expect(Buffer.byteLength(JSON.stringify(fetchMock.requests[0]?.body))).toBeGreaterThan(REQUEST_BODY_LIMIT);
-		expect(requestBudget.httpOnly).toBe(true);
-
-		const sticky = await runCodex(model, createCodexTestContext("Small request"), streamOptions);
-		expect(sticky).toMatchObject({ stopReason: "stop", content: [expect.objectContaining({ text: "HTTP" })] });
-		expect(fetchMock.requests).toHaveLength(2);
-		expect(ws.sockets).toHaveLength(1);
+		expect(requestBudget.rejected?.incremental).toBe(false);
+		expect(requestBudget.rejected?.bytes).toBeGreaterThan(REQUEST_BODY_LIMIT);
+		expect(fetchMock.requests).toHaveLength(0);
+		expect(ws.sockets).toHaveLength(2);
 	});
 
 	it.each(["permessage-deflate", "unknown"] as const)(
@@ -3675,7 +3684,7 @@ describe("openai-codex streaming", () => {
 			expect(fetchMock.requests).toHaveLength(0);
 			if (mode === "degenerate tool") expect(failed.content).toEqual([]);
 
-			const http = mode === "frame fault" || mode === "connection limit";
+			const http = mode === "connection limit";
 			expect(Boolean(requestBudget.retryOverHttp)).toBe(http);
 			const recovered = await runCodex(model, history, {
 				...options,
@@ -3684,7 +3693,7 @@ describe("openai-codex streaming", () => {
 			expect(recovered.stopReason).toBe("stop");
 			expect(fetchMock.requests).toHaveLength(http ? 1 : 0);
 			expect(ws.requests).toHaveLength(http ? 2 : 3);
-			if (mode === "stale anchor") {
+			if (mode === "stale anchor" || mode === "frame fault") {
 				expect(ws.requests[2]?.previous_response_id).toBeUndefined();
 				expect(JSON.stringify(ws.requests[2]?.input)).toContain("First question");
 			}

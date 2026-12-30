@@ -100,15 +100,30 @@ function denseImage(width: number, height: number): ImageContent {
 describe("--max-context image requests", () => {
 	installCodexTestHooks();
 
-	test("bounded requests keep images that fit, replay frame errors over HTTP and return to WebSocket", async () => {
+	test("bounded requests keep images across failed WebSocket reconnects, HTTP fallback and recovery", async () => {
 		const large = denseImage(130, 110);
 		const context = { messages: [user([plain, large, inline])] };
 		const codex = createCodexTestModel(CHATGPT_BACKEND, { input: ["text", "image"] });
 		const fetch = captureFetch();
-		const ws = installScriptedWebSocket((socket, request, index) => {
-			if (fetch.requests.length === 2) return replyWithAnswer(socket, request, index);
-			socket.emit("error", new ErrorEvent("error", { message: "Invalid WebSocket frame: FIN must be set" }));
-		});
+		let rejectReconnect = false;
+		let rejectedUpgrades = 0;
+		const ws = installScriptedWebSocket(
+			(socket, request, index) => {
+				if (fetch.requests.length === 2) return replyWithAnswer(socket, request, index);
+				// The first request is unbounded and must not reconnect.
+				rejectReconnect = index > 0;
+				socket.emit("error", new ErrorEvent("error", { message: "Invalid WebSocket frame: FIN must be set" }));
+			},
+			{
+				onConnect(socket) {
+					if (!rejectReconnect) return;
+					rejectReconnect = false;
+					rejectedUpgrades++;
+					queueMicrotask(() => socket.emit("error", new ErrorEvent("error", { message: "Upgrade rejected" })));
+					return false;
+				},
+			},
+		);
 		const settings = Settings.isolated({ "images.noAutoResize": true });
 		const send = createSettingsAwareStreamFn(settings);
 		using ordinary = wsSession("ordinary");
@@ -140,6 +155,7 @@ describe("--max-context image requests", () => {
 		const recovered = await (await send(codex, turn, options)).result();
 		expect(recovered.content).toContainEqual(expect.objectContaining({ type: "text", text: "Answer 4" }));
 		expect(ws.requests).toHaveLength(4);
+		expect(rejectedUpgrades).toBe(2);
 		expect(fetch.requests).toHaveLength(2);
 		expect(JSON.stringify(ws.requests[3]?.input)).toContain("Continue 1");
 		for (const body of [...ws.requests.slice(1), ...fetch.requests.map(request => request.body)]) {

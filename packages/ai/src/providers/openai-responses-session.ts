@@ -1,7 +1,7 @@
 import { cloneJsonTree, extractHttpStatusFromError } from "@oh-my-pi/pi-utils";
 import type { RawSseEvent } from "../types";
 import { sanitizeOpenAIResponsesAssistantHistoryItemsForReplay } from "../utils";
-import type { RequestBudget } from "../utils/request-budget";
+import { rejectOversize, REQUEST_BODY_LIMIT, type RequestBudget } from "../utils/request-budget";
 import { toWebSocketUrl } from "../utils/websocket";
 import { hasOpenAIResponsesGenerationEvidence, readOpenAIResponsesRequestRejection } from "./openai-request-error";
 import type {
@@ -14,7 +14,7 @@ import { buildResponsesDeltaInput, isOpenAIResponsesStalePreviousResponseError }
 import {
 	ResponsesWebSocketConnection,
 	ResponsesWebSocketTransportError,
-	serializeBoundedResponsesRequest,
+	serializeResponsesRequest,
 	type SerializedResponsesRequest,
 } from "./responses-websocket-connection";
 import type { OpenAICursorRole, OpenAIWireTransport } from "./openai-wire-prefix";
@@ -112,13 +112,14 @@ export class StandardResponsesWebSocketSession {
 		incremental: boolean,
 	): SerializedResponsesRequest | undefined {
 		if (!budget) return undefined;
-		const serialized = serializeBoundedResponsesRequest(
-			frame,
-			budget,
-			incremental,
-			this.connection.compression !== "none",
-		);
-		if (serialized === undefined) throw new ResponsesWebSocketFullRequestTooLarge();
+		const serialized = serializeResponsesRequest(frame, budget);
+		if (serialized.bytes <= REQUEST_BODY_LIMIT) return serialized;
+		if (!incremental) {
+			budget.httpOnly = true;
+			throw new ResponsesWebSocketFullRequestTooLarge();
+		}
+		if (this.connection.compression === "none") rejectOversize(budget, serialized.bytes, true);
+		serialized.oversizedAppendBudget = budget;
 		return serialized;
 	}
 

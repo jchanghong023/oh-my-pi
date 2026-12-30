@@ -1,13 +1,7 @@
 import type { IncomingMessage } from "node:http";
 import { extractHttpStatusFromError, isRecord } from "@oh-my-pi/pi-utils";
 import type { RawSseEvent, WebSocketRequestInfo } from "../types";
-import {
-	dispatchBudgetedPrompt,
-	recordSizeRefusal,
-	rejectOversize,
-	REQUEST_BODY_LIMIT,
-	type RequestBudget,
-} from "../utils/request-budget";
+import { dispatchBudgetedPrompt, recordSizeRefusal, type RequestBudget } from "../utils/request-budget";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
 import { notifyRawSseEvent } from "../utils/sse-debug";
 import {
@@ -113,22 +107,13 @@ export interface ResponsesWebSocketConnectionOptions {
 	codec?: ResponsesWebSocketFrameCodec;
 }
 
-/** Returns no frame when the full transcript must use the HTTP transport instead. */
-export function serializeBoundedResponsesRequest(
+/** Measure the exact frame once. Each provider decides how to handle an oversized request. */
+export function serializeResponsesRequest(
 	frame: Record<string, unknown>,
 	budget: RequestBudget,
-	incremental: boolean,
-	allowOversizedAppend = false,
-): SerializedResponsesRequest | undefined {
+): SerializedResponsesRequest {
 	const payload = JSON.stringify(frame);
-	const bytes = Buffer.byteLength(payload);
-	if (bytes <= REQUEST_BODY_LIMIT) return { payload, bytes, budget };
-	if (incremental) {
-		if (allowOversizedAppend) return { payload, bytes, budget, oversizedAppendBudget: budget };
-		rejectOversize(budget, bytes, true);
-	}
-	budget.httpOnly = true;
-	return undefined;
+	return { payload, bytes: Buffer.byteLength(payload), budget };
 }
 
 const SIZE_REFUSAL_CODE = /^(?:payload|(?:request_|message_)?body|message|request_entity|request)_too_large$/i;

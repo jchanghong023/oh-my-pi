@@ -75,8 +75,8 @@ v19.8.16（`83588ff44170f7d425c20e3d09a708fb8ee18a76`）复核：逐条对照上
 - 基线：`197d70f47b60a47df7190c43e7ed01b5d1c1247e`。
 - 症状：请求发出后遇到 `Invalid WebSocket frame: FIN must be set`，可安全重发的请求仍报错，后续重试可能反复使用故障通道。
 - 根因：流式错误筛选未放行已有的连接故障类别，无法进入立即切换备用通道的分支。
-- 本地修复：仅 `--max-context` 启用 `packages/ai/src/providers/openai-codex-responses.ts` 的流式连接错误降级，沿用取消、终态和已交付工具调用的重放限制。
-- 验证：`provider-image-integrity.test.ts` 模拟连接建立后收到上述帧错误，普通模式保留报错，`--max-context` 下当前请求及下一轮均通过 HTTP 流式传输完成，故障通道仅尝试一次。
+- 本地修复：仅 `--max-context` 启用流式连接错误恢复，按 `bounded-context-recovery` 优先重连 WebSocket，通道不可用时临时回退 HTTP，沿用取消、终态和已交付工具调用的重放限制。
+- 验证：模拟连接建立后收到上述帧错误，普通模式保留报错，`--max-context` 下可安全重发的请求先重连，重连不可用时通过 HTTP 流式传输完成，后续请求重新优先使用 WebSocket。
 - 上游状态：未提交。
 - 移除条件：上游在连接建立后也能对这类错误安全切换通道，且上述回归用例通过。
 

@@ -18,6 +18,161 @@ function opaqueBytes(length: number, seed: number) {
 	return bytes.toBase64();
 }
 
+// Keep the real Codex compression policy, redirect only the final network calls to local servers.
+async function codexLoopback(t: Context, socket: string, http: string, summary: string): Promise<Context> {
+	const origin = "https://chatgpt.com";
+	const digest = new URL(summary).origin;
+	await configure(t, `${origin}/backend-api`, { providers: { cacheWarming: "off" } }, summary, "openai-codex");
+	return {
+		...t,
+		env: {
+			...t.env,
+			OMP_E2E_NETWORK_ORIGINS: JSON.stringify({ [origin]: new URL(http).origin, [digest]: digest }),
+			OMP_E2E_CODEX_SOCKET: socket,
+		},
+		cliArgs(args) {
+			const [bun, ...cli] = t.cliArgs(args);
+			return [bun!, "--preload", path.join(import.meta.dir, "codex-loopback.ts"), ...cli];
+		},
+	};
+}
+
+async function pasteReport(t: Context) {
+	const marker = "FAILED order R-731";
+	const rows = Array.from({ length: 1100 }, (_, i) =>
+		`2026-10-12 10:30:00 checkout ${i === 550 ? marker : `OK order R-${i}`} payment status checked`.padEnd(99, "."),
+	);
+	const report = `${rows.join("\n")}\n`;
+	const question = "找出支付记录中失败的订单号";
+	const digest = "唯一失败订单是 R-731";
+	const prepare = "准备帮我核对支付记录。";
+	const recover = "请核对刚才的失败订单。";
+	const followup = "请再报一次订单号。";
+	// A title request can carry the whole conversation and tool definitions on a separate socket.
+	function reportTurn(body: ObjectFrame) {
+		const last = (body.input as ObjectFrame[]).findLast(item => item.role === "user");
+		const text = content(last ?? {});
+		return (
+			Array.isArray(body.tools) &&
+			body.tools.length &&
+			body.tool_choice !== "none" &&
+			[prepare, question, recover, followup].some(message => text.includes(message))
+		);
+	}
+	const summaries = provider(t, {
+		path: "/v1/codex/responses",
+		http({ body }, index) {
+			return answer(JSON.stringify(body.input).includes(marker) ? digest : "缺少记录", index);
+		},
+	});
+	const sent: { raw: number; wire?: number; encoding?: string }[] = [];
+	const http = provider(t, {
+		path: "/backend-api/codex/responses",
+		http({ body, encoding, bodyBytes, wireBytes }, index) {
+			if (!reportTurn(body)) return answer("支付记录", index);
+			sent.push({ raw: bodyBytes, wire: wireBytes, encoding });
+			return answer(JSON.stringify(body.input).includes(marker) ? "原文核对成功 R-731" : "缺少原文", index);
+		},
+	});
+	let offline = false;
+	const main: { connection: number; body: ObjectFrame; id: string }[] = [];
+	const remote = endpoint(
+		(socket, body, index) => {
+			const id = `resp_ws_${index}`;
+			if (!reportTurn(body)) {
+				send(socket, textEvents("支付记录", id));
+				return;
+			}
+			const input = JSON.stringify(body.input);
+			const previous = main.at(-1);
+			main.push({ connection: socket.data.id, body, id });
+			const verified =
+				input.includes(digest) ||
+				(previous &&
+					body.previous_response_id === previous.id &&
+					JSON.stringify(previous.body.input).includes(digest));
+			const reply = verified
+				? input.includes(followup)
+					? "复核完成 R-731"
+					: "摘要核对成功 R-731"
+				: input.includes(question)
+					? "缺少摘要"
+					: "请提供支付记录";
+			send(socket, textEvents(reply, id));
+		},
+		{
+			perMessageDeflate: true,
+			rejectUpgrade: () => (offline ? new Response(null, { status: 503 }) : undefined),
+		},
+	);
+	t.defer(() => {
+		t.capture(
+			"手动上传字节数",
+			JSON.stringify({
+				text: Buffer.byteLength(report),
+				sent,
+				requests: remote.requests.map(({ connection, body }) => ({
+					connection,
+					previous: body.previous_response_id,
+					main: reportTurn(body),
+					tail: JSON.stringify(body.input).slice(-180),
+				})),
+			}),
+		);
+		remote.server.stop(true);
+	});
+	const context = await codexLoopback(t, remote.server.url.origin, http.url, summaries.url);
+	for (const mode of ["首条", "追加", "临时回退"] as const) {
+		t.step(`${mode}粘贴 110 KB 文本，WebSocket 可用时提炼后续接`);
+		offline = mode === "临时回退";
+		const before = summaries.requests.length;
+		const start = main.length;
+		const ui = await terminal(context, launch, { env: { PI_CODEX_WEBSOCKET: "1" } });
+		await ui.wait("e2e-main", 10_000);
+		if (mode === "追加") {
+			await submit(ui, prepare);
+			await ui.wait("请提供支付记录");
+		}
+		await ui.type(question);
+		await ui.paste(report);
+		await ui.wait("Attach as a wrapped block");
+		await ui.keys("enter");
+		await ui.keys("enter");
+		const expected = offline ? "原文核对成功 R-731" : "摘要核对成功 R-731";
+		const screen = await ui.wait(/核对成功 R-731|缺少原文|缺少摘要/, 10_000);
+		t.check(screen.includes(expected), expected, screen);
+		if (offline) {
+			t.equal(summaries.requests.length, before);
+			t.equal(main.length, start);
+			t.equal(sent.length, 1);
+			t.equal(sent[0].encoding, "zstd");
+			t.check(sent[0].raw > 100_000 && sent[0].wire! <= 100_000, "握手失败后 HTTP 无损压缩上传", sent);
+			offline = false;
+			await submit(ui, recover);
+			await ui.wait("摘要核对成功 R-731");
+		}
+		await submit(ui, followup);
+		await ui.wait("复核完成 R-731");
+		await ui.close();
+		t.equal(sent.length, mode === "临时回退" ? 1 : 0);
+		t.equal(summaries.requests.length, before + 1);
+		const source = JSON.stringify(summaries.requests[before].body.input);
+		t.check(
+			source.includes(rows[0]) && source.includes(rows.at(-1)!) && !source.includes("准备帮我核对"),
+			"摘要收到整份记录，不带无关历史",
+			{ head: source.slice(0, 200), tail: source.slice(-200) },
+		);
+		const turns = main.slice(start);
+		t.equal(turns.length, mode === "追加" ? 3 : 2);
+		for (const [i, turn] of turns.entries()) {
+			t.equal(turn.connection, turns[0].connection);
+			t.equal(turn.body.previous_response_id, turns[i - 1]?.id);
+			t.check(Buffer.byteLength(JSON.stringify(turn.body)) <= 100_000, "仅发送合格的 WebSocket 消息", i);
+		}
+		t.check(!JSON.stringify(turns.at(-1)!.body.input).includes(digest), "追问不重发摘要", mode);
+	}
+}
+
 async function reviewAfterDisconnect(t: Context, compressed: boolean) {
 	t.step(
 		compressed
@@ -115,7 +270,7 @@ async function reviewAfterDisconnect(t: Context, compressed: boolean) {
 		// The compressed run has only one fault. Every later upload is accepted by the gateway.
 		const checkpoint = interruptions[recovered.length];
 		if (awaitingReplay) {
-			if (ws || previous || !checkpoint || (!compressed && !target.startsWith(checkpoint)))
+			if (ws === compressed || previous || !checkpoint || !target.startsWith(checkpoint))
 				return textEvents("审查进度丢失", id);
 			recovered.push(checkpoint);
 			awaitingReplay = false;
@@ -157,7 +312,10 @@ async function reviewAfterDisconnect(t: Context, compressed: boolean) {
 			if (events) send(socket, events);
 			else socket.terminate();
 		},
-		{ httpResponse: (body, index) => sse(respond(body, `resp_http_${index}`, false)!) },
+		{
+			rejectUpgrade: () => (compressed && awaitingReplay ? new Response(null, { status: 503 }) : undefined),
+			httpResponse: (body, index) => sse(respond(body, `resp_http_${index}`, false)!),
+		},
 	);
 	t.defer(() => {
 		t.capture(
@@ -176,21 +334,7 @@ async function reviewAfterDisconnect(t: Context, compressed: boolean) {
 				return sse(respond(body, `resp_http_${index}`, false, { encoding, wireBytes, bodyBytes })!);
 			},
 		});
-		const origin = "https://chatgpt.com";
-		const digest = new URL(summaries.url).origin;
-		await configure(t, `${origin}/backend-api`, settings, summaries.url, "openai-codex");
-		context = {
-			...t,
-			env: {
-				...t.env,
-				OMP_E2E_NETWORK_ORIGINS: JSON.stringify({ [origin]: new URL(http.url).origin, [digest]: digest }),
-				OMP_E2E_CODEX_SOCKET: remote.server.url.origin,
-			},
-			cliArgs(args) {
-				const [bun, ...cli] = t.cliArgs(args);
-				return [bun!, "--preload", path.join(import.meta.dir, "codex-loopback.ts"), ...cli];
-			},
-		};
+		context = await codexLoopback(t, remote.server.url.origin, http.url, summaries.url);
 		t.defer(async () => {
 			t.capture("HTTP 上传", JSON.stringify(uploads));
 			const dir = path.join(t.env.OMP_CONFIG_ROOT!, "profiles", t.profile, "logs");
@@ -225,6 +369,9 @@ async function reviewAfterDisconnect(t: Context, compressed: boolean) {
 		);
 	}
 	t.equal(recovered, interruptions);
+	t.equal(trace.filter(row => row.transport === "http").length, compressed ? 1 : 0);
+	t.equal(trace.at(-1)?.transport, "ws");
+	t.check(!!trace.at(-1)?.previous, "重新建立增量连接", trace);
 	t.equal(
 		requested,
 		reads.map(read => read.target),
@@ -268,9 +415,12 @@ export default [
 		// Compare the conversation Codex sees, even if a rejected append is retried as a full replay.
 		const accepted = new Map<string, string>();
 		function respond(body: ObjectFrame, id: string) {
+			const input = (body.input as ObjectFrame[]).map(item => `${item.role}:${content(item)}`).join("\n");
+			// Native compaction can include the lunch question, but is not another conversation attempt.
+			if (!Array.isArray(body.tools) || !body.tools.length || body.tool_choice === "none")
+				return textEvents(input.includes(goal) ? digest : "未找到目的地。", id);
 			order.push("对话");
 			const prefix = body.previous_response_id ? accepted.get(String(body.previous_response_id)) : "";
-			const input = (body.input as ObjectFrame[]).map(item => `${item.role}:${content(item)}`).join("\n");
 			const text = prefix ? `${prefix}\n${input}` : input;
 			if (text.includes(recall)) {
 				accepted.set(id, text);
@@ -449,5 +599,6 @@ export default [
 		await client.close();
 		await reviewAfterDisconnect(t, false);
 		await reviewAfterDisconnect(t, true);
+		await pasteReport(t);
 	}),
 ];

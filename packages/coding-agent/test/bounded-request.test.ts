@@ -10,22 +10,19 @@ import { CostCapError, guardStreamFn } from "@oh-my-pi/pi-coding-agent/session/c
 import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { textContent } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
+import { endpoint, send, textEvents } from "../../ai/test/fixtures/openai-responses-server";
 import {
 	captureFetch,
 	type CapturingFetch,
 	CHATGPT_BACKEND,
 	createCodexTestModel,
 	createCodexTestToken,
-	createCompletedCodexSse,
 	installCodexTestHooks,
 	installScriptedWebSocket,
 	nextTurn,
-	replyWithAnswer,
-	sseResponse,
 	wsSession,
 } from "../../ai/test/helpers/tai5";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
-import { asGlobalFetch } from "./helpers/fetch-mock";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 import { toolCall, toolResult } from "./helpers/tcodingagen25";
 
@@ -640,9 +637,14 @@ describe("bounded conversation transport", () => {
 		},
 	);
 
-	test("a post-send Codex socket failure spends the unchanged retry on HTTP before shrinking", async () => {
+	test("a second Codex disconnect after reconnecting falls back to HTTP with the reduced request", async () => {
+		const remote = endpoint((socket, _body, index) => {
+			if (index <= 2) socket.terminate();
+			else send(socket, textEvents("Unexpected replay", `resp_${index}`));
+		});
+		await using server = remote.server;
 		await using kit = new LeanSessionKit();
-		const gateway = { ...model, baseUrl: "https://socket-recovery.invalid/v1" };
+		const gateway = { ...model, baseUrl: `${server.url.origin}/v1` };
 		kit.authStorage.keys.setRuntime(gateway.provider, createCodexTestToken());
 		const settings = Settings.isolated({
 			"providers.openaiWebsockets": "on",
@@ -651,24 +653,6 @@ describe("bounded conversation transport", () => {
 			"retry.baseDelayMs": 1,
 		});
 		settings.maxContext = 98_000;
-		const uploads: { transport: string; input: string }[] = [];
-		installScriptedWebSocket((socket, body, index) => {
-			uploads.push({ transport: "ws", input: JSON.stringify(body.input) });
-			if (!index)
-				socket.emit("error", new ErrorEvent("error", { message: "Invalid WebSocket frame: FIN must be set" }));
-			else replyWithAnswer(socket, body, index);
-		});
-		vi.spyOn(globalThis, "fetch").mockImplementation(
-			asGlobalFetch((input, init) => {
-				const url = input instanceof Request ? input.url : String(input);
-				if (!url.startsWith(gateway.baseUrl)) return new Response(null, { status: 404 });
-				const body = JSON.parse(String(init?.body)) as { input: unknown };
-				uploads.push({ transport: "http", input: JSON.stringify(body.input) });
-				return uploads.length === 2
-					? Response.json({ error: { message: "Service unavailable" } }, { status: 503 })
-					: sseResponse(createCompletedCodexSse("Recovered"));
-			}),
-		);
 		const session = await kit.start({
 			model: gateway,
 			settings,
@@ -680,15 +664,18 @@ describe("bounded conversation transport", () => {
 		const log = " report evidence".repeat(1_500);
 		await session.prompt(`Review the report. ${log} Give the verdict.`);
 		await session.waitForIdle();
-		expect(uploads.map(item => item.transport).slice(0, 2)).toEqual(["ws", "http"]);
-		expect(uploads).toHaveLength(3);
-		expect(uploads[0]!.input).toContain(log);
-		expect(uploads[1]!.input).toBe(uploads[0]!.input);
-		expect(uploads[2]!.input).not.toContain(log);
-		expect(uploads[2]!.input).toContain("Give the verdict.");
+		expect(remote.requests).toHaveLength(2);
+		const [first, retry] = remote.requests;
+		expect(retry.connection).not.toBe(first.connection);
+		expect(JSON.stringify(first.body.input)).toContain(log);
+		expect(retry.body.input).toEqual(first.body.input);
+		expect(remote.httpRequests).toHaveLength(1);
+		const reduced = JSON.stringify(remote.httpRequests[0].input);
+		expect(reduced).not.toContain(log);
+		expect(reduced).toContain("Give the verdict.");
 		expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
 	});
-	test("an oversized replay uses HTTP for that body only, without waiting for compaction", async () => {
+	test("fits oversized full requests on WebSocket and never dispatches an irreducible frame", async () => {
 		await using kit = new LeanSessionKit();
 		const { session, limit, send } = await boundedSession(kit);
 		const ws = installScriptedWebSocket();
@@ -700,16 +687,13 @@ describe("bounded conversation transport", () => {
 		const turn = (context: Context) =>
 			streamBoundedRequest(session, limit, model, context.messages, context, options, send).result();
 		expect((await turn(prompt(large))).stopReason).toBe("stop");
-		expect(fetch.requests).toHaveLength(1);
-		expect(ws.requests).toHaveLength(0);
+		expect(Buffer.byteLength(JSON.stringify(ws.requests[0]))).toBeLessThanOrEqual(100_000);
+		expect(JSON.stringify(ws.requests[0].input)).toContain("evidence");
 		expect((await turn(prompt("Shorter request"))).stopReason).toBe("stop");
-		expect(ws.requests).toHaveLength(1);
 		limit.clearHistory();
 		expect((await turn(prompt("Shorter branch"))).stopReason).toBe("stop");
-		expect(ws.requests).toHaveLength(2);
 		expect((await turn(prompt(large))).stopReason).toBe("stop");
 		expect(beforePromptDispatch).toHaveBeenCalledTimes(4);
-		expect(fetch.requests).toHaveLength(2);
 		const noise = new Uint8Array(140_000);
 		let seed = 9;
 		for (let i = 0; i < noise.length; i++) {
@@ -719,7 +703,7 @@ describe("bounded conversation transport", () => {
 		const rejected = await turn({ ...prompt("Question"), systemPrompt: [noise.toBase64()] });
 		expect(rejected.errorMessage).toContain("100000");
 		expect(beforePromptDispatch).toHaveBeenCalledTimes(4);
-		expect(fetch.requests).toHaveLength(2);
-		expect(ws.requests).toHaveLength(2);
+		expect(fetch.requests).toHaveLength(0);
+		expect(ws.requests).toHaveLength(4);
 	});
 });
