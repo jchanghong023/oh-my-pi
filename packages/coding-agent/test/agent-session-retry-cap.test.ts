@@ -2256,6 +2256,90 @@ describe("AgentSession retry delay cap", () => {
 		},
 	);
 
+	describe("bounded Codex conversation", () => {
+		const alternate = "openai-codex/gpt-6.2-sol";
+		it.each(["any", "except-usage-limit", "usage-limit"])(
+			"respects the %s fallback policy only after the reduced request fails",
+			async fallbackOn => {
+				const { requested, session, events } = await run({
+					model: CODEX,
+					maxContext: 98_000,
+					settings: {
+						...TRANSIENT,
+						"retry.modelFallback": true,
+						"retry.fallbackOn": fallbackOn,
+						"retry.fallbackChains": { [CODEX]: [alternate] },
+					},
+					replies: ({ model, n }) =>
+						n <= 3
+							? scriptedStream(model, [], { errorStatus: 503, errorMessage: "Service unavailable" })
+							: scriptedStream(model, [{ type: "text", text: "Report delivered" }]),
+				});
+				const switchAllowed = fallbackOn !== "usage-limit";
+				expect(requested).toEqual([CODEX, CODEX, CODEX, switchAllowed ? alternate : CODEX]);
+				expect(events("retry_fallback_applied")).toHaveLength(switchAllowed ? 1 : 0);
+				expect(lastAssistant(session).content).toEqual([{ type: "text", text: "Report delivered" }]);
+			},
+		);
+
+		it.each([false, true])("keeps a local context failure terminal (already retrying: %s)", async retrying => {
+			let prepared = 0;
+			const { requested, session, events } = await run({
+				model: CODEX,
+				maxContext: 98_000,
+				agent: {
+					transformContext: async messages => {
+						if (++prepared === (retrying ? 2 : 1)) throw new TypeError("Local context hook failed");
+						return messages;
+					},
+				},
+				replies: ({ model, n }) =>
+					n === 1 && retrying
+						? scriptedStream(model, [], { errorMessage: "Codex stream ended before terminal completion event" })
+						: scriptedStream(model, [{ type: "text", text: "Unexpected continuation" }]),
+			});
+			expect(requested).toEqual(retrying ? [CODEX] : []);
+			expect(lastAssistant(session)).toMatchObject({
+				stopReason: "error",
+				errorMessage: "Local context hook failed",
+			});
+			expect(events("auto_retry_start")).toHaveLength(retrying ? 1 : 0);
+			expect(session.isRetrying).toBe(false);
+		});
+
+		it("does not restart after the pending preview reaches the agent loop limit", async () => {
+			let calls = 0;
+			const { session, events } = await run({
+				model: CODEX,
+				maxContext: 98_000,
+				agent: {
+					getToolChoice: () =>
+						calls < 4
+							? {
+									soft: true,
+									id: "preview",
+									toolName: "resolve",
+									reminder: [{ role: "user", content: "Resolve the pending preview.", timestamp: 1 }],
+								}
+							: undefined,
+				},
+				tools: [
+					{
+						name: "resolve",
+						label: "Resolve",
+						description: "Resolve the pending preview",
+						parameters: type({}),
+						execute: async () => ({ content: [{ type: "text", text: "Resolved" }] }),
+					},
+				],
+				replies: ({ model }) => scriptedStream(model, [{ type: "text", text: `Declined ${++calls}` }]),
+			});
+			expect(lastAssistant(session)).toMatchObject({ stopReason: "error", errorFromAgentLoop: true });
+			expect(events("auto_retry_start")).toEqual([]);
+			expect(calls).toBe(4);
+		});
+	});
+
 	it("uses the configured quota fallback when a continuing 403 changes to a usage limit", async () => {
 		authStorage.keys.setRuntime("openai", "openai-test-key");
 		const { requested, session } = await run({

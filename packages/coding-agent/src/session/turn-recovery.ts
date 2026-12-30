@@ -36,7 +36,6 @@ import {
 } from "@oh-my-pi/pi-catalog/model-thinking";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
 import {
-	extractHttpStatusFromError,
 	isUnexpectedSocketCloseMessage,
 	logger,
 	prompt,
@@ -1189,33 +1188,27 @@ export class TurnRecovery {
 		return true;
 	}
 
-	/** Last resort after all normal owners declined the failed dispatch. */
-	recoverDispatch(message: IssuedProviderAssistantMessage, reportOnly: boolean): Promise<boolean> | false {
-		if (
-			!this.limit ||
-			message.errorMessage?.includes(REQUEST_SIZE_EXCEEDED) ||
-			message.errorMessage === NO_CONTEXT_ROOM ||
-			this.#retryCancelRequested ||
-			this.#host.streamingEditAbortTriggered() ||
-			isSchemaEnforcementFailure(message)
-		)
-			return false;
-		const id = this.#classifyRetryMessage(message);
+	/** Count consecutive failed requests, not repetitions of the same error code. */
+	async recoverDispatch(message: AssistantMessage, reportOnly: boolean): Promise<boolean> {
+		if (!this.limit || this.#retryCancelRequested || this.#host.streamingEditAbortTriggered()) return false;
 		if (message.stopReason === "aborted") {
 			if (!this.isRetryableReasonlessAbort(message) && !this.classifyResolvedInterruptedToolTurn(message))
 				return false;
 		} else if (message.stopReason === "length") {
 			if (reportOnly || message.content.some(block => block.type === "toolCall")) return false;
-		} else if (
-			message.stopReason !== "error" ||
-			AIError.is(id, AIError.Flag.MalformedFunctionCall) ||
-			(!message[kUsageLimitRequestProvider] &&
-				!message.errorStatus &&
-				!AIError.retriable(id) &&
-				!extractHttpStatusFromError({ message: message.errorMessage }))
+		} else if (message.stopReason !== "error") return false;
+
+		// Consult the configured chain only after the shortened request failed.
+		// A switch must not start a fresh series of original-body retries.
+		if (
+			!reportOnly &&
+			this.limit.failures >= 2 &&
+			!this.#host.modelFallbackDisabled?.() &&
+			this.isHardErrorFallbackEligible(message) &&
+			(await this.handleRetryableError(message, { fallbackOnly: true }))
 		)
-			return false;
-		return this.#handleRetryableError(message, { continuous: { reportOnly } });
+			return true;
+		return this.handleRetryableError(message, { continuous: { reportOnly } });
 	}
 
 	/** Removes a persisted failed assistant turn after its persistence slot settles; returns the dropped branch entry id. */
@@ -1269,31 +1262,6 @@ export class TurnRecovery {
 	/** Applies model fallback policy from live usage health before a turn starts. */
 	maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
 		return this.#maybeApplyUsageAwareFallback(signal, confirmer);
-	}
-
-	/** Applies automatic retry, credential rotation, and model fallback policy. */
-	handleRetryableError(message: AssistantMessage, options?: RetryPolicyOptions): Promise<boolean> {
-		if (this.limit?.lastFailure && this.limit.lastFailure === this.#failureKey(message)) {
-			// The same failure keeps its exhausted retry budget, but the quota
-			// fallback chain can now contain a usable model (e.g. after a login).
-			const retry = cfgRetry.get(this.#host.settings);
-			if (
-				retry.enabled &&
-				retry.modelFallback &&
-				retryFallbackAdmits(retry.fallbackOn, true) &&
-				options?.allowModelFallback !== false &&
-				!this.#host.modelFallbackDisabled?.() &&
-				AIError.is(this.#classifyRetryMessage(message), AIError.Flag.UsageLimit)
-			)
-				return this.#handleRetryableError(message, { ...options, fallbackOnly: true });
-			return Promise.resolve(false);
-		}
-		return this.#handleRetryableError(message, options);
-	}
-
-	#failureKey(message: AssistantMessage, id = this.#classifyRetryMessage(message)): string {
-		const status = message.errorStatus ?? extractHttpStatusFromError({ message: message.errorMessage });
-		return `${message.provider}/${message.model}:${status}:${id}`;
 	}
 
 	/**
@@ -2454,7 +2422,7 @@ export class TurnRecovery {
 		) {
 			return terminal();
 		}
-		return (await this.#handleRetryableError(message, { allowModelFallback: false })) ? "handled-retry" : terminal();
+		return (await this.handleRetryableError(message, { allowModelFallback: false })) ? "handled-retry" : terminal();
 	}
 
 	/**
@@ -3709,7 +3677,7 @@ export class TurnRecovery {
 	 * the error without a same-model backoff retry.
 	 * @returns true if retry was initiated, false if max retries exceeded or disabled
 	 */
-	async #handleRetryableError(message: AssistantMessage, options?: RetryPolicyOptions): Promise<boolean> {
+	async handleRetryableError(message: AssistantMessage, options?: RetryPolicyOptions): Promise<boolean> {
 		if (
 			this.limit &&
 			(message.errorMessage === NO_CONTEXT_ROOM || message.errorMessage?.includes(REQUEST_SIZE_EXCEEDED))
@@ -3734,7 +3702,7 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * The retry policy {@link #handleRetryableError} applies. A throw outside
+	 * The retry policy {@link handleRetryableError} applies. A throw outside
 	 * its dead ends leaves the saga for the caller to close.
 	 */
 	async #applyRetryPolicy(message: AssistantMessage, options?: RetryPolicyOptions): Promise<boolean> {
@@ -3754,11 +3722,6 @@ export class TurnRecovery {
 				{ terminalTurn: message },
 			);
 			return false;
-		}
-		if (!options?.continuous && !options?.fallbackOnly && this.limit?.lastFailure) {
-			// A new failure gets the normal retry budget, without closing the open retry.
-			this.limit.lastFailure = undefined;
-			this.#retryAttempt = 0;
 		}
 		if (this.#retryAttempt === 0) {
 			this.#genericAbortStreak = 0;
@@ -3790,7 +3753,6 @@ export class TurnRecovery {
 		const errorMessage = message.errorMessage || "Unknown error";
 		const id = this.#classifyRetryMessage(message);
 		if (options?.continuous && this.limit) {
-			this.limit.lastFailure = this.#failureKey(message, id);
 			const attempt = ++this.limit.failures;
 			const delayMs = Math.max(
 				this.#parseRetryAfterMsFromError(errorMessage) ?? 0,
@@ -4272,7 +4234,7 @@ export class TurnRecovery {
 
 		if (options?.fallbackOnly) {
 			if (!switchedModel) return false;
-			if (this.limit) this.limit.lastFailure = undefined;
+			if (this.limit) this.limit.failures++;
 		}
 
 		// The provider stopped during reasoning, not before generation. If the configured chain

@@ -243,7 +243,7 @@ describe("SDK provider-directed recovery", () => {
 		return { session, sessionManager, requests, stopErrors, compactions, notices };
 	}
 
-	it("continues an active goal only after the normal provider recovery runs out", async () => {
+	it("keeps working on a bounded goal without starting separate overflow compactions", async () => {
 		const { session, requests, compactions } = await create({
 			maxContext: 30_000,
 			replies: [429, 500, 503, "success"],
@@ -255,8 +255,11 @@ describe("SDK provider-directed recovery", () => {
 		});
 		await session.prompt(rejectedPrompt);
 		await session.waitForIdle();
-		expect(compactions).toEqual(["overflow", "overflow"]);
+		expect(compactions).toEqual([]);
 		expect(requests.map(request => request.model)).toEqual([primary, primary, primary, primary]);
+		expect(requests[1]?.messages.join("")).toContain("Old work. ".repeat(1_000));
+		expect(requests[2]!.messages.join("").length).toBeLessThan(requests[1]!.messages.join("").length);
+		expect(requests[3]?.messages.join("")).toContain("Add this clarification.");
 		expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
 	});
 

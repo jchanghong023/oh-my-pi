@@ -9,6 +9,7 @@ import type { AssistantMessageEvent, Context, Message, Model, SimpleStreamOption
 import { createProviderErrorMessage } from "@oh-my-pi/pi-ai/providers/error-message";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import {
+	BOUNDED_ATTEMPT,
 	dispatchBudgetedPrompt,
 	REQUEST_BODY_LIMIT,
 	REQUEST_SIZE_EXCEEDED,
@@ -19,10 +20,11 @@ import type { AgentSession } from "./agent-session";
 import { compressMessages } from "./compress-role";
 import { clipUserText, completeExchange, type ContextLimit, expendableReply, projectReplay } from "./context-limit";
 import { CostCapError } from "./cost-gate";
-import { boundedImageBytes, fitBoundedContextImages } from "./provider-image-budget";
+import { boundedImageBytes, fitBoundedContextImages, shrinkBoundedContextImages } from "./provider-image-budget";
 import { textContent } from "./transcript/transcript-entry";
 
 type Summarize = (messages: Message[]) => Promise<string | undefined>;
+type ReductionReason = { bytes?: number; incremental: boolean; remote?: boolean };
 
 const MIN_CLIP_BYTES = 256;
 
@@ -102,7 +104,7 @@ async function reduceRequest(
 	session: AgentSession,
 	model: Model,
 	context: Context,
-	{ bytes, incremental, remote }: NonNullable<RequestBudget["rejected"]>,
+	{ bytes, incremental, remote }: ReductionReason,
 	summarize: Summarize,
 	preserveLastUser: boolean,
 ): Promise<Context | undefined> {
@@ -110,10 +112,13 @@ async function reduceRequest(
 	const part = start ? { ...context, messages: context.messages.slice(start) } : context;
 	const { messages } = part;
 	// A refused upload may already measure below the nominal limit. Its actual margin is unknown.
-	const excess = remote ? Math.ceil(bytes / 4) : bytes - REQUEST_BODY_LIMIT;
+	const excess = bytes === undefined ? 0 : remote ? Math.ceil(bytes / 4) : bytes - REQUEST_BODY_LIMIT;
 	const imageBytes = boundedImageBytes(part, model);
 	if (imageBytes > excess) {
-		const fitted = await fitBoundedContextImages(part, model, imageBytes - excess);
+		const fitted =
+			bytes === undefined
+				? await shrinkBoundedContextImages(part, model)
+				: await fitBoundedContextImages(part, model, imageBytes - excess);
 		if (boundedImageBytes(fitted, model) < imageBytes) {
 			return start ? { ...context, messages: context.messages.slice(0, start).concat(fitted.messages) } : fitted;
 		}
@@ -166,7 +171,8 @@ async function reduceRequest(
 					Buffer.byteLength(textContent(next.content)) >= MIN_CLIP_BYTES
 				);
 			};
-			if (messages.some(discard)) return { ...context, messages: messages.filter((m, i) => !discard(m, i)) };
+			if ((bytes !== undefined || imageBytes > 0) && messages.some(discard))
+				return { ...context, messages: messages.filter((m, i) => !discard(m, i)) };
 		}
 		for (const [index, message] of messages.entries()) {
 			if (message.role !== role || (preserveLastUser && index === lastUser)) continue;
@@ -181,7 +187,7 @@ async function reduceRequest(
 			}
 			const text = textContent(message.content, "\n");
 			const size = Buffer.byteLength(text);
-			if (size < MIN_CLIP_BYTES) continue;
+			if (!size || (bytes !== undefined && size < MIN_CLIP_BYTES)) continue;
 			const largest = candidates[largestIndex];
 			if (!largest || (largest.message.role === role && size > largest.size)) largestIndex = candidates.length;
 			candidates.push({ index, message, text, size });
@@ -204,10 +210,15 @@ async function reduceRequest(
 			}
 		}
 	}
+	if (bytes === undefined && !summary && !incremental && !imageBytes) {
+		const replay = projectReplay(messages, session.agent.tokenizer, undefined, false);
+		return replay && { ...context, messages: replay };
+	}
 	let result: Message[] | undefined;
 	let saved = 0;
 	for (const { index, message, text, size } of candidates) {
-		const fraction = Math.max(0.01, Math.min(0.75, 1 - (excess - saved) / size));
+		if (!summary && size < MIN_CLIP_BYTES) continue;
+		const fraction = bytes === undefined ? 0.5 : Math.max(0.01, Math.min(0.75, 1 - (excess - saved) / size));
 		const replacement = summary ?? clipUserText(text, Math.floor(text.length * fraction));
 		summary = undefined;
 		const block = { type: "text" as const, text: replacement };
@@ -222,14 +233,14 @@ async function reduceRequest(
 		if (saved >= excess) return { ...context, messages: result };
 	}
 	if (result && saved > 0) return { ...context, messages: result };
-	if (incremental) return;
+	if (incremental || bytes === undefined) return;
 	// Even short calls and results have wire overhead. Use the same action/decision priorities
 	// as token recovery, then let the transport remeasure the actual encoding.
 	const replay = projectReplay(messages, session.agent.tokenizer, excess / bytes, preserveLastUser);
 	return replay && { ...context, messages: replay };
 }
 
-/** Only retry a locally refused request or a size refusal before generation. Never replay visible output. */
+/** Fit locally before dispatch. Conversation failures, including size refusals, belong to turn recovery. */
 export function streamBoundedRequest(
 	session: AgentSession,
 	limit: ContextLimit,
@@ -247,26 +258,55 @@ export function streamBoundedRequest(
 		let rejectedEncodings: RequestBudget["rejectedEncodings"];
 		// Image-only fitting does not consume the chance to summarize text. Never send a failed
 		// projection back to the same compressor on each local fitting pass.
-		let triedSummary = false;
+		let triedSummary = source ? limit.summaryAttempted : false;
 		let recoveredRemote = false;
 		async function summarize(messages: Message[]) {
 			if (triedSummary) return undefined;
 			triedSummary = true;
+			if (source) limit.summaryAttempted = true;
 			return compressMessages(session, messages, options.signal);
 		}
+		async function reduce(reason: ReductionReason) {
+			const tokenizer = session.agent.tokenizer;
+			for (;;) {
+				const alreadyTried = triedSummary;
+				const reduced = await reduceRequest(session, model, context, reason, summarize, !source);
+				if (!reduced || tokenizer.countMessages(reduced.messages) <= tokenizer.countMessages(context.messages))
+					return reduced;
+				// A shorter digest can cost more tokens. Discard it and fit locally now,
+				// using the same one-shot summarizer guard, not another service attempt.
+				if (alreadyTried || !triedSummary) return;
+			}
+		}
+		if (
+			source &&
+			(limit.failures === 2 || (limit.failures > 2 && (limit.incremental || boundedImageBytes(context, model))))
+		) {
+			const reduced = await output.trackLocalWork(reduce({ incremental: limit.incremental }));
+			if (reduced) {
+				context = reduced;
+				limit.stageRequest(source, context.messages, options.maxTokens);
+			}
+		}
+		const httpOnly = !source || (limit.failures > 0 && limit.retryOverHttp);
 		// Removing repetitive history can increase compressed size. Measure progress on the
 		// original body, but keep using upload bytes for admission and the reduction target.
 		for (;;) {
 			options.signal?.throwIfAborted();
 			const requestBudget: RequestBudget = {
-				httpOnly: source === undefined || limit.httpOnly,
+				httpOnly,
+				attempt: source ? limit.failures : undefined,
 				rejectedEncodings,
 			};
 			let started: AssistantMessageEvent | undefined;
 			let failure: Extract<AssistantMessageEvent, { type: "error" }> | undefined;
 			let delivered = false;
 			try {
-				const stream = await dispatch(model, context, { ...options, requestBudget });
+				const stream = await dispatch(model, context, {
+					...options,
+					...(source && BOUNDED_ATTEMPT),
+					requestBudget,
+				});
 				output.forwardLocalWorkFrom(stream);
 				for await (const event of stream) {
 					if (!delivered && event.type === "start") {
@@ -279,8 +319,8 @@ export function streamBoundedRequest(
 					}
 					if (!delivered) {
 						// A custom transport may not use the shared HTTP or WebSocket sender.
-						if (event.type !== "error") dispatchBudgetedPrompt(requestBudget);
-						if (source) limit.httpOnly = requestBudget.httpOnly;
+						if (event.type !== "error" && requestBudget.beforePromptDispatch)
+							dispatchBudgetedPrompt(requestBudget);
 						if (started) output.push(started);
 						delivered = true;
 					}
@@ -294,35 +334,29 @@ export function streamBoundedRequest(
 				if (!requestBudget.rejected || delivered) throw error;
 				if (requestBudget.rejected.remote)
 					failure = { type: "error", reason: "error", error: createProviderErrorMessage(model, error) };
+			} finally {
+				if (source) {
+					limit.incremental = requestBudget.incremental === true;
+					limit.retryOverHttp = requestBudget.retryOverHttp === true;
+				}
 			}
-			if (source) limit.httpOnly = requestBudget.httpOnly;
 			const rejection = requestBudget.rejected;
 			options.signal?.throwIfAborted();
 			rejectedEncodings = requestBudget.rejectedEncodings;
 			if (incremental !== rejection.incremental) {
 				lastOriginalBytes = Infinity;
-				triedSummary = false;
+				if (!source) triedSummary = false;
 			}
-			// Only one immediate recovery for a server refusal. Further failures belong to
-			// normal turn recovery (backoff, provider errors and cancellation).
-			if (rejection.remote && recoveredRemote && failure) {
+			// Only an independent handoff, which has no enclosing turn, retries here.
+			if (rejection.remote && (source || recoveredRemote) && failure) {
 				output.push(failure);
 				return;
 			}
 			if (rejection.remote) recoveredRemote = true;
 			logger.debug("Bounded request: reducing after size refusal", rejection);
 			const originalBytes = rejection.originalBytes ?? rejection.bytes;
-			const reduced =
-				originalBytes < lastOriginalBytes
-					? await output.trackLocalWork(
-							reduceRequest(session, model, context, rejection, summarize, source === undefined),
-						)
-					: undefined;
-			if (
-				!reduced ||
-				session.agent.tokenizer.countMessages(reduced.messages) >
-					session.agent.tokenizer.countMessages(context.messages)
-			) {
+			const reduced = originalBytes < lastOriginalBytes ? await output.trackLocalWork(reduce(rejection)) : undefined;
+			if (!reduced) {
 				if (rejection.remote && failure) {
 					output.push(failure);
 					return;
@@ -332,7 +366,7 @@ export function streamBoundedRequest(
 			incremental = rejection.incremental;
 			lastOriginalBytes = originalBytes;
 			context = reduced;
-			if (source) limit.stageRequest(source, reduced.messages);
+			if (source) limit.stageRequest(source, reduced.messages, options.maxTokens);
 		}
 		const error = createProviderErrorMessage(
 			model,

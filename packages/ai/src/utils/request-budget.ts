@@ -1,10 +1,17 @@
 import { NonRetryableFetchError } from "@oh-my-pi/pi-utils";
 
 export const REQUEST_BODY_LIMIT = 100_000;
+export const BOUNDED_ATTEMPT = { callerOwnsRetries: true, maxHttpAttempts: 1, codexSseMaxAttempts: 1 } as const;
 export const REQUEST_SIZE_EXCEEDED = "--max-context: request body exceeds";
 
 export interface RequestBudget {
 	httpOnly: boolean;
+	/** Previous failed sends of this unfinished conversation request, excluding local fitting passes. */
+	attempt?: number;
+	/** The socket failed after sending. The next caller-owned attempt should use HTTP. */
+	retryOverHttp?: boolean;
+	/** A dispatched append can only be reduced after its accepted prefix. */
+	incremental?: boolean;
 	/** `<origin> <encoding>` refusals carried over while fitting this logical request. */
 	rejectedEncodings?: Set<string>;
 	/** Armed after provider admission. Commit only when the selected body or frame fits. */
@@ -13,7 +20,8 @@ export interface RequestBudget {
 	rejected?: { bytes: number; incremental: boolean; remote?: boolean; originalBytes?: number };
 }
 
-export function dispatchBudgetedPrompt(budget: RequestBudget): void {
+export function dispatchBudgetedPrompt(budget: RequestBudget, incremental = false): void {
+	budget.incremental = incremental;
 	if (!budget.beforePromptDispatch) return;
 	budget.beforePromptDispatch();
 	budget.beforePromptDispatch = undefined;

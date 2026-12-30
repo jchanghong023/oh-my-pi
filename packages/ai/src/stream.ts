@@ -1193,6 +1193,12 @@ function streamSimpleRequest<TApi extends Api>(
 			const retryState = createAuthRetryKeyState(lastKey);
 			let failure = await runAttempt(initial);
 			if (!failure) return;
+			// Bounded turn recovery owns the next attempt, including a gateway
+			// rejection that happens to look like a credential failure.
+			if (requestOptions.callerOwnsRetries) {
+				emitFailure(failure);
+				return;
+			}
 			let credentialId = typeof initial === "object" ? initial.credentialId : undefined;
 			let reportedFailure = failure;
 			while (true) {
@@ -2121,6 +2127,7 @@ function mapOptionsForApi<TApi extends Api>(
 				serviceTier: options?.serviceTier,
 				preferWebsockets: options?.preferWebsockets,
 				codexCompaction: options?.codexCompaction,
+				callerOwnsRetries: options?.callerOwnsRetries,
 				codexSocketErrorFallback: options?.codexSocketErrorFallback,
 				codexAccessPrograms: options?.codexAccessPrograms,
 				reasoningSummary,

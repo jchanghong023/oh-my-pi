@@ -35,7 +35,7 @@
 - 用 `/skill:jch-review-decide` 整理本次或前文的审查意见。即使需求没提到某项现有功能，也会先问你是否停用，最后只列待改项，不修改代码。
 - 在 `/model` 选用 `opencode-go/free`，按发布日期从新到旧尝试明确免费且不消耗套餐额度的 Go 聊天模型。全部失败后，OMP 仍可按原有设置切换到付费备用模型。
 - 普通会话和 `/team` 均可委派内置 `tester` 编写、优化和审查单元测试。Team 仍由独立验收者统一运行测试。
-- 使用 `--max-context` 时，主、子会话的图文共享 100,000 字节请求预算。HTTP 检查实际上传大小；WebSocket 增量无法确定上传大小时先发送，被拦截后再缩减。全量消息超限时改用 HTTP，正式压缩后再尝试 WebSocket。
+- 使用 `--max-context` 时，主、子会话的图文共享 100,000 字节请求预算。HTTP 按实际上传大小检查，Codex 全量消息超限时仅本次改走 HTTP，临时缩小后即可重新使用 WebSocket。
 - 在 `/models` 为 `@compress` 选择独立的摘要模型，用于处理超大的新增内容、HTTP 上传超限或原生上下文压缩失败。未配置或不可用时仍可本地缩减，原始记录不变。
 - `/session` 显示最近一次模型 HTTP 请求的原始正文大小和上传正文大小，或 WebSocket 协商的压缩方式和压缩前的全量或增量消息大小。无法确认 WebSocket 压缩方式时显示 `unknown`。
 - `--max-context 30k` 为本次主、子会话按 30000 token 分配上下文，提醒模型分批读取文件。Codex 和 Cursor 不接受指定输出上限。自动压缩或交接后优先保留本轮用户要求；可单独使用或与 `--pi` 组合。
@@ -81,6 +81,7 @@
 
 ### Changed
 
+- 使用 `--max-context` 时，Codex 对话请求出错只原样重试一次，再失败就缩图或用 `@compress` 提炼。同一段历史只尝试提炼一次，仍失败则按配置尝试备用模型或逐步缩小并间隔重试，可随时停止。
 - `/goal-autopilot` now asks the main agent to check its work against the original goal once before marking it complete. Regular `/goal` is unchanged.
 - `/review` keeps diff text and previews out of the main model’s request. Reviewers read their assigned changes directly.
 - `jch-web-api` 盘点网站接口时默认列出 JSON 和 JSONP 接口，并区分触发操作、已确认用途和抓包未覆盖的范围。

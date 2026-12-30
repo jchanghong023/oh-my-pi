@@ -740,6 +740,8 @@ export interface StreamOptions {
 	 * Set to one when the caller owns transient retries and model fallback.
 	 */
 	maxHttpAttempts?: number;
+	/** @internal Surface a failed attempt to the caller instead of rotating credentials or restarting a looping reply. */
+	callerOwnsRetries?: boolean;
 	/** @internal Per-attempt dispatch budget for bounded-context sessions. */
 	requestBudget?: RequestBudget;
 	apiKey?: string;

@@ -603,7 +603,7 @@ interface CutAttempt {
  * error.
  */
 export function withThinkingLoopGuard<
-	O extends { signal?: AbortSignal; loopGuard?: StreamOptions["loopGuard"] } | undefined,
+	O extends Pick<StreamOptions, "signal" | "loopGuard" | "callerOwnsRetries"> | undefined,
 >(
 	model: Model<Api>,
 	context: Context,
@@ -631,7 +631,7 @@ export function withThinkingLoopGuard<
 			const cut = await pumpAttempt(first.events, outer, config);
 			if (!cut) return;
 			const prior = abandon(first.controller, model, cut);
-			if (caller?.aborted) {
+			if (caller?.aborted || options?.callerOwnsRetries) {
 				outer.push({ type: "error", reason: "error", error: prior.failed });
 				return;
 			}

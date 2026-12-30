@@ -712,7 +712,7 @@ export class ResponsesWebSocketConnection {
 				cause: this.#closedError?.cause,
 			});
 		}
-		if (serialized) dispatchBudgetedPrompt(serialized.budget);
+		if (serialized) dispatchBudgetedPrompt(serialized.budget, request?.incremental);
 		else beforePromptDispatch?.();
 		try {
 			socket.send(payload);

@@ -14,7 +14,14 @@ import { compressMessages } from "@oh-my-pi/pi-coding-agent/session/compress-rol
 import { computeSessionContextBreakdown } from "@oh-my-pi/pi-coding-agent/session/context-usage-runtime";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
+import {
+	createCodexTestToken,
+	createCompletedCodexSse,
+	createSseTestModel,
+	sseResponse,
+} from "../../ai/test/helpers/tai5";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { asGlobalFetch } from "./helpers/fetch-mock";
 import { captureFetchBodies, LeanSessionKit } from "./helpers/sdk-lean-session";
 import { IMAGE_ONE } from "./helpers/tcodingagen23";
 import { toolCall, toolResult } from "./helpers/tcodingagen25";
@@ -607,7 +614,8 @@ describe("SDK session context and dispatch", () => {
 				role: "toolResult",
 				toolCallId: "evidence",
 				toolName: "bash",
-				content: [{ type: "text", text: " raw evidence".repeat(1_000) }],
+				// Reclaim enough of the billed input to return below the recovery threshold.
+				content: [{ type: "text", text: " raw evidence".repeat(4_000) }],
 				isError: false,
 				timestamp: Date.now(),
 			});
@@ -626,11 +634,8 @@ describe("SDK session context and dispatch", () => {
 						: { content: ["Eight services were inspected."] };
 				}
 				if (++mainRequests > 1) return { content: ["Done."] };
-				return {
-					stopReason: "error",
-					errorMessage: "413 maximum context length is 30000 tokens",
-					responseStatus: 413,
-				};
+				// A full input window with no delivered answer still starts formal compaction.
+				return { stopReason: "length", content: [], usage: { input: 29_900 } };
 			},
 		});
 		vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue([model]);
@@ -665,7 +670,7 @@ describe("SDK session context and dispatch", () => {
 		const finished: string[] = [];
 		let cancelled = false;
 		if (stage === "committing" || stage === "rescue") {
-			// The overflow retry must still be too large after the summary is saved.
+			// The retry must still be too large after the summary is saved.
 			const getBreakdown = session.getContextBreakdown.bind(session);
 			vi.spyOn(session, "getContextBreakdown").mockImplementation(options => {
 				const breakdown = getBreakdown(options);
@@ -778,6 +783,89 @@ describe("SDK session context and dispatch", () => {
 		expect(answer.match(/server evidence/g)?.length ?? 0).toBeLessThan(15_000);
 	});
 
+	it.each([
+		{ errors: [403, 407, 407, 407], summary: "success" },
+		{ errors: [503, 500, 413], summary: "failed" },
+		{ errors: [413, 413, 403], summary: "too large" },
+		{ errors: [0, 0, 0], summary: "success" },
+		{ errors: [407], summary: "unneeded" },
+		{ errors: [500, 500, 500], summary: "preflight" },
+	])(
+		"bounded Codex HTTP retries the original input once for $errors, then uses one summary ($summary)",
+		async ({ errors, summary }) => {
+			const model = createSseTestModel("https://gateway.invalid/v1");
+			const compressor = { ...createSseTestModel("https://summary.invalid/v1"), id: "retry-summary" };
+			const log = " service log".repeat(summary === "preflight" ? 10_000 : 3_000);
+			const requests: string[] = [];
+			const summaries: string[] = [];
+			vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue([model, compressor]);
+			kit.authStorage.keys.setRuntime(model.provider, createCodexTestToken());
+			vi.spyOn(globalThis, "fetch").mockImplementation(
+				asGlobalFetch((input, init) => {
+					const url = input instanceof Request ? input.url : String(input);
+					if (url.startsWith(compressor.baseUrl)) {
+						summaries.push(String(init?.body));
+						if (summary === "failed")
+							return Response.json({ error: { message: "Unavailable" } }, { status: 503 });
+						return sseResponse(
+							createCompletedCodexSse(
+								summary === "too large" ? log.repeat(2) : "The deployment failed on port 8123.",
+							),
+						);
+					}
+					if (!url.startsWith(model.baseUrl)) return new Response(null, { status: 404 });
+					const body = JSON.parse(String(init?.body)) as { input: unknown };
+					requests.push(JSON.stringify(body.input));
+					const status = errors[requests.length - 1];
+					if (status === undefined) return sseResponse(createCompletedCodexSse("Report complete."));
+					if (!status) throw new DOMException("Timed out before first response", "TimeoutError");
+					return Response.json({ error: { message: "Unavailable" } }, { status });
+				}),
+			);
+			const options = quietOptions({
+				modelRoles: { compress: `${compressor.provider}/${compressor.id}` },
+				"providers.openaiWebsockets": "off",
+				"retry.enabled": true,
+				"retry.maxRetries": 8,
+				"retry.baseDelayMs": 1,
+			});
+			options.settings.maxContext = 98_000;
+			const sessionManager = SessionManager.inMemory(kit.dir.path());
+			sessionManager.appendMessage({ role: "user", content: "Review the deployment.", timestamp: 1 });
+			sessionManager.appendMessage(createAssistantMessage(log));
+			const session = await kit.start({
+				...options,
+				model,
+				sessionManager,
+				toolNames: [],
+				customSystemPrompt: "Report the cause.",
+			});
+			const attempts: number[] = [];
+			session.subscribe(event => {
+				if (event.type === "auto_retry_start") attempts.push(event.attempt);
+			});
+			await session.prompt("Explain the result.");
+			await session.waitForIdle();
+			expect(attempts).toEqual(errors.map((_, index) => index + 1));
+			expect(requests).toHaveLength(errors.length + 1);
+			expect(requests[0]).toContain(summary === "preflight" ? "port 8123" : log);
+			expect(requests[1]).toBe(requests[0]);
+			expect(summaries).toHaveLength(errors.length > 1 ? 1 : 0);
+			if (errors.length > 1) {
+				expect(summaries[0]).toContain(log);
+				for (const body of requests.slice(2)) {
+					expect(body).not.toContain(log);
+					expect(body).toContain("Explain the result.");
+				}
+				if (summary === "success") expect(requests[2]).toContain("port 8123");
+			}
+			expect(session.getLastAssistantMessage()?.content).toContainEqual(
+				expect.objectContaining({ text: "Report complete." }),
+			);
+			expect(session.messages.some(m => m.role === "assistant" && textOf(m) === log)).toBe(true);
+		},
+	);
+
 	it("shrinks rejected requests without losing a choice, its question, or the original transcript", async () => {
 		const goal = "Produce the route inventory";
 		const question = "A: group by module or B: by date?";
@@ -792,11 +880,11 @@ describe("SDK session context and dispatch", () => {
 		const model = createMockModel({
 			handler(context) {
 				requests.push(context);
-				if (requests.length === 1 || requests.length === 3)
+				if ([1, 2, 4, 5].includes(requests.length))
 					return { stopReason: "error", errorMessage: "403", responseStatus: 403, responseHeaders: {} };
 				return {
 					content: [
-						requests.length === 2
+						requests.length === 3
 							? `Grouped by module.\n${secondLog}\nAll routes listed.`
 							: "Inventory complete.",
 					],
@@ -811,20 +899,22 @@ describe("SDK session context and dispatch", () => {
 			if (event.type === "auto_retry_start") attempts.push(event.attempt);
 		});
 		await session.prompt("选 A");
-		expect(requests).toHaveLength(2);
-		const retried = JSON.stringify(requests[1]?.messages);
+		expect(requests).toHaveLength(3);
+		expect(requests[1]?.messages).toEqual(requests[0]?.messages);
+		const retried = JSON.stringify(requests[2]?.messages);
 		expect(retried.length).toBeLessThan(JSON.stringify(requests[0]?.messages).length);
 		for (const text of [goal, question, "选 A"]) expect(retried).toContain(text);
 		expect(retried).not.toContain(log);
 		await session.prompt("Continue the inventory.");
-		const next = requests[2]!.messages;
-		const accepted = requests[1]!.messages;
+		const next = requests[3]!.messages;
+		const accepted = requests[2]!.messages;
 		expect(next.slice(0, accepted.length)).toEqual(accepted);
 		expect(JSON.stringify(next.slice(accepted.length))).toContain("Grouped by module.");
 		expect(JSON.stringify(next)).toContain("Continue the inventory.");
 		expect(JSON.stringify(next)).not.toContain(log);
-		expect(attempts).toEqual([1, 1]);
-		const reduced = requests[3]!.messages;
+		expect(attempts).toEqual([1, 2, 1, 2]);
+		expect(requests[4]!.messages).toEqual(next);
+		const reduced = requests[5]!.messages;
 		expect(JSON.stringify(next)).toContain("GET /routes/239");
 		expect(JSON.stringify(reduced)).not.toContain("GET /routes/239");
 		expect(JSON.stringify(reduced)).not.toContain(log);
@@ -832,7 +922,7 @@ describe("SDK session context and dispatch", () => {
 			accepted.filter(m => m.role === "developer").length,
 		);
 		await session.prompt("Publish the result.");
-		expect(requests[4]!.messages.slice(0, reduced.length)).toEqual(reduced);
+		expect(requests[6]!.messages.slice(0, reduced.length)).toEqual(reduced);
 		expect(session.messages.some(m => m.role === "assistant" && textOf(m) === log)).toBe(true);
 		await session.resetSessionContext();
 		await session.prompt("Fresh request.");

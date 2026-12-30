@@ -765,6 +765,7 @@ function toolMetadataImageBytes(metadata: ToolResultProviderMetadata | undefined
 interface BoundedImageFit {
 	model: Model;
 	ratio: number;
+	preserve?: boolean;
 }
 
 /**
@@ -786,6 +787,15 @@ function inlineImageFromDataUri(imageUrl: unknown): ImageContent | undefined {
 	}
 }
 
+async function fitImageShare(image: ImageContent, bytes: number, fit: BoundedImageFit): Promise<ImageContent | null> {
+	const target = Math.floor(bytes * fit.ratio);
+	const fitted = await fitBoundedImage(image, fit.model, target);
+	if (fitted || !fit.preserve) return fitted;
+	// An unknown service limit is not grounds to omit an image. Try the smallest
+	// possible saving before retaining the last usable encoding.
+	return (await fitBoundedImage(image, fit.model, bytes - 1)) ?? image;
+}
+
 /** Validate existing data URLs, or fit them to their share of an explicit request budget. */
 async function prepareImageUrl(url: string, fit?: BoundedImageFit): Promise<string | TextContent> {
 	const bytes = fit ? inlineImageUrlBytes(url) : 0;
@@ -795,7 +805,7 @@ async function prepareImageUrl(url: string, fit?: BoundedImageFit): Promise<stri
 	if (fit?.ratio === 0) return IMAGE_OMISSION;
 	const image = inlineImageFromDataUri(url);
 	if (fit) {
-		const fitted = image && (await fitBoundedImage(image, fit.model, Math.floor(bytes * fit.ratio)));
+		const fitted = image && (await fitImageShare(image, bytes, fit));
 		return fitted ? `data:${fitted.mimeType};base64,${fitted.data}` : IMAGE_OMISSION;
 	}
 	if (!image) return url;
@@ -814,7 +824,7 @@ async function prepareImageBlock(image: ImageContent, model: Model, fit?: Bounde
 			const url = await prepareImageUrl(image.url, fit);
 			return typeof url === "string" ? { ...image, url } : url;
 		}
-		return (await fitBoundedImage(image, model, Math.floor(bytes * fit.ratio))) ?? IMAGE_OMISSION;
+		return (await fitImageShare(image, bytes, fit)) ?? IMAGE_OMISSION;
 	}
 	if (!sendsInlineImageBytes(image, model)) return image;
 	const reason = await unreadableImageReason(image);
@@ -1010,6 +1020,11 @@ async function prepareImageMessage(
  */
 export function dropUnreadableContextImages(context: Context, model: Model): Promise<Context> {
 	return prepareContextImages(context, model);
+}
+
+/** No measured excess: shrink each uploaded image progressively, never replacing one with an omission. */
+export function shrinkBoundedContextImages(context: Context, model: Model): Promise<Context> {
+	return prepareContextImages(context, model, { model, ratio: 0.5, preserve: true });
 }
 
 /** Shares the available bytes proportionally across inline images, without mutating the transcript. */

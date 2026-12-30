@@ -1423,6 +1423,26 @@ describe("openai-codex streaming", () => {
 	};
 
 	it.each([
+		["server_error", { type: "error", code: "server_error", message: "Internal server error" }],
+		["upstream stream break", UPSTREAM_STREAM_BREAK],
+		["missing terminal", { type: "response.created", response: { id: "resp_cut", status: "in_progress" } }],
+	] as const)("bounded Codex leaves SSE %s recovery to the caller", async (_name, event) => {
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const fetchMock = captureFetch((_request, index) =>
+			sseResponse(index === 0 ? toSse([event]) : createCompletedCodexSse("Unexpected retry")),
+		);
+		const result = await completeSimple(createSseTestModel(), createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
+			fetch: fetchMock,
+			callerOwnsRetries: true,
+			codexSseMaxAttempts: 1,
+			requestBudget: { httpOnly: false },
+		});
+		expect(result.stopReason).toBe("error");
+		expect(fetchMock.requests).toHaveLength(1);
+	});
+
+	it.each([
 		[
 			"model_error",
 			{
@@ -2667,6 +2687,64 @@ describe("openai-codex streaming", () => {
 		expect(retryInput).not.toContain("Partial answer");
 	});
 
+	it.each([
+		[2, 60_000, {}],
+		[3, 120_000, {}],
+		[5, 300_000, {}],
+		[9, 900_000, {}],
+		[3, 150_000, { streamIdleTimeoutMs: 150_000 }],
+		[9, 500, { streamFirstEventTimeoutMs: 500, streamIdleTimeoutMs: 150_000 }],
+	] as const)(
+		"bounded Codex websocket attempt %i waits %i ms for its first event",
+		async (attempt, deadline, overrides) => {
+			await withEnv(
+				{
+					PI_STREAM_IDLE_TIMEOUT_MS: undefined,
+					PI_OPENAI_STREAM_IDLE_TIMEOUT_MS: undefined,
+					PI_STREAM_FIRST_EVENT_TIMEOUT_MS: undefined,
+					PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS: undefined,
+				},
+				async () => {
+					vi.useFakeTimers();
+					for (const delay of [deadline - 1, deadline]) {
+						const ws = installScriptedWebSocket(
+							(socket, request, index) => {
+								queueMicrotask(() => {
+									vi.advanceTimersByTime(delay);
+									queueMicrotask(() => replyWithAnswer(socket, request, index));
+								});
+							},
+							{
+								onConnect(socket) {
+									queueMicrotask(() => {
+										socket.readyState = MockWebSocket.OPEN;
+										socket.emit("open", new Event("open"));
+									});
+									return false;
+								},
+							},
+						);
+						using options = wsSession(`bounded-wait-${delay}`, {
+							...overrides,
+							callerOwnsRetries: true,
+							codexSocketErrorFallback: true,
+							requestBudget: { httpOnly: false, attempt },
+						});
+						const result = await runCodex(
+							createCodexTestModel(CHATGPT_BACKEND),
+							createCodexTestContext(),
+							options,
+						);
+						expect(result.stopReason).toBe(delay < deadline ? "stop" : "error");
+						if (delay === deadline)
+							expect(result.errorMessage).toContain("timeout waiting for first websocket event");
+						expect(ws.requests).toHaveLength(1);
+					}
+				},
+			);
+		},
+	);
+
 	it("waits for caller abort when a prewarmed websocket is silent before its first event", async () => {
 		const controller = new AbortController();
 		// Abort once the request is out and the client is waiting for its first event.
@@ -3537,6 +3615,66 @@ describe("openai-codex streaming", () => {
 			expect(fetchMock.requests).toHaveLength(0);
 		}
 	});
+
+	it.each(["server_error", "frame fault", "connection limit", "degenerate tool", "stale anchor"] as const)(
+		"bounded Codex leaves websocket %s recovery to the caller",
+		async mode => {
+			vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+			const ws = installScriptedWebSocket((socket, request, index) => {
+				if (index !== 1) return replyWithAnswer(socket, request, index);
+				if (mode === "frame fault") {
+					socket.emit("error", new ErrorEvent("error", { message: "Invalid WebSocket frame: FIN must be set" }));
+				} else if (mode === "degenerate tool") {
+					socket.sendJson(itemAdded(stalledCall("ws_whitespace")));
+					sendWhitespaceFlood(socket, "fc_ws_whitespace");
+				} else if (mode === "stale anchor") {
+					socket.sendJson({
+						type: "error",
+						code: "previous_response_not_found",
+						message: "Previous response not found",
+					});
+				} else if (mode === "connection limit") {
+					socket.sendJson({
+						type: "error",
+						code: "websocket_connection_limit_reached",
+						message: "Connection limit",
+					});
+				} else {
+					socket.sendJson({ type: "error", code: "server_error", message: "Internal server error" });
+				}
+			});
+			const model = createCodexTestModel(CHATGPT_BACKEND);
+			const fetchMock = captureFetch(() => sseResponse(createCompletedCodexSse("HTTP")));
+			using options = wsSession(`bounded-${mode}`, {
+				fetch: fetchMock,
+				callerOwnsRetries: true,
+				codexSocketErrorFallback: true,
+			});
+			const initial = createCodexTestContext("First question");
+			const first = await runCodex(model, initial, options);
+			const history = nextTurn(initial, first, "Second question");
+			const requestBudget: RequestBudget = { httpOnly: false };
+			const failed = await runCodex(model, history, { ...options, requestBudget });
+			expect(failed.stopReason).toBe("error");
+			expect(ws.requests.map(frame => frame.previous_response_id)).toEqual([undefined, "resp_1"]);
+			expect(fetchMock.requests).toHaveLength(0);
+			if (mode === "degenerate tool") expect(failed.content).toEqual([]);
+
+			const http = mode === "frame fault" || mode === "connection limit";
+			expect(Boolean(requestBudget.retryOverHttp)).toBe(http);
+			const recovered = await runCodex(model, history, {
+				...options,
+				requestBudget: { ...requestBudget, attempt: 1 },
+			});
+			expect(recovered.stopReason).toBe("stop");
+			expect(fetchMock.requests).toHaveLength(http ? 1 : 0);
+			expect(ws.requests).toHaveLength(http ? 2 : 3);
+			if (mode === "stale anchor") {
+				expect(ws.requests[2]?.previous_response_id).toBeUndefined();
+				expect(JSON.stringify(ws.requests[2]?.input)).toContain("First question");
+			}
+		},
+	);
 
 	it.each(["closed", "cleared text then closed", "degenerate tool"] as const)(
 		"does not replay a bounded Codex response after streaming text: %s",

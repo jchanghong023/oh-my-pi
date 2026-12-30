@@ -13,7 +13,7 @@ import type {
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { recordSizeRefusal, type RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
+import { BOUNDED_ATTEMPT, recordSizeRefusal, type RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { logger } from "@oh-my-pi/pi-utils";
 import { assistantMessage } from "./helpers/uai2";
@@ -161,6 +161,17 @@ describe("streamSimple resolver auth retry", () => {
 		});
 		const result = await streamSimple(model, context, {
 			requestBudget,
+			apiKey: resolver("first", "sibling"),
+		}).result();
+		expect(result.errorStatus).toBe(403);
+		expect(keysOf(attempts)).toEqual(["first"]);
+	});
+
+	it("surfaces a bounded gateway error before sending the same request with another account", async () => {
+		const attempts = provider(key => (key === "first" ? errorMessage("该网站上传文件受限", 403) : "ok"));
+		const result = await streamSimple(model, context, {
+			requestBudget: { httpOnly: false },
+			...BOUNDED_ATTEMPT,
 			apiKey: resolver("first", "sibling"),
 		}).result();
 		expect(result.errorStatus).toBe(403);

@@ -4069,8 +4069,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 				: this.#sideStreamFn,
 			providerSessionState: this.#providerSessionState,
-			preferWebsockets: model =>
-				this.#recovery.limit?.httpOnly ? false : resolveWebsocketPreference(this.settings, model),
+			preferWebsockets: model => resolveWebsocketPreference(this.settings, model),
 			model: () => this.model,
 			thinkingLevel: () => this.thinkingLevel,
 			isDisposed: () => this.#isDisposed,
@@ -4200,7 +4199,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rebaseAdvisorPrefix: reason => this.#advisors.rebaseDeliveredPrefixes(reason),
 			rebaseAfterCompaction: committed => {
 				if (committed && this.#recovery.limit) {
-					this.#recovery.limit.clearHistory(true);
+					this.#recovery.limit.clearHistory();
 					// A rewritten transcript needs a new anchor; do not carry an upgrade refusal across it.
 					const model = this.model;
 					if (model?.api === "openai-responses") {
@@ -7160,7 +7159,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// repeatedly on provider errors otherwise leaves no actionable trace
 			// outside the session transcript (issue #6177).
 			logTurnError(msg);
-			if (bounded && msg.stopReason === "error" && msg.errorMessage === NO_CONTEXT_ROOM) {
+			if (
+				bounded &&
+				msg.stopReason === "error" &&
+				(msg.errorMessage === NO_CONTEXT_ROOM || msg.errorFromAgentLoop || msg.errorInternal)
+			) {
 				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 				await finishRecovery({ allowRecovery: false });
 				return;
@@ -7298,9 +7301,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// credential is still blocked or rotated exactly once.
 			await this.#recovery.recordUsageLimitOutcome(msg);
 
+			// A bounded conversation owns the retry before any error-specific retry or
+			// overflow compaction can replay the request. Keep other continuation owners.
+			if (bounded && msg.stopReason === "error") {
+				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+				const waking = this.#wakeSources();
+				const continuing =
+					!waking &&
+					!msg.content.some(block => block.type === "toolCall") &&
+					(await this.#emitSessionStopEvent(activeMessages, msg));
+				await finishRecovery({ continuing, allowRecovery: !waking });
+				return;
+			}
+
 			let compactionResult = COMPACTION_CHECK_NONE;
 			let checkedCompaction = false;
-			if (activeGoal) {
+			if (activeGoal && !(bounded && msg.stopReason === "aborted")) {
 				// Payload rejections and overflows the chain may take get a pre-compaction chain consult; checkCompaction()'s overflow path commits a remedy before returning (#9235).
 				if (
 					(AIError.isPayloadRejection(msg) || AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0)) &&
@@ -7349,7 +7365,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 
 			const resolvedInterruptedToolTurn = this.#recovery.classifyResolvedInterruptedToolTurn(msg);
-			if (this.#recovery.isRetryableReasonlessAbort(msg) || resolvedInterruptedToolTurn === "reasonless-abort") {
+			if (
+				!bounded &&
+				(this.#recovery.isRetryableReasonlessAbort(msg) || resolvedInterruptedToolTurn === "reasonless-abort")
+			) {
 				const didRetry = await this.#recovery.handleRetryableError(
 					msg,
 					resolvedInterruptedToolTurn === "reasonless-abort"
@@ -9159,8 +9178,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * the branch's persisted head for the current model is reused while its cache may be warm, and
 	 * the next allowed reconcile folds whatever differs.
 	 */
-	#restartHeads(transcript: "same" | "rewritten" | "new-session" = "rewritten"): void {
-		if (transcript !== "same") this.#recovery.limit?.clearHistory(transcript === "new-session");
+	#restartHeads(transcript: "same" | "rewritten" = "rewritten"): void {
+		if (transcript !== "same") this.#recovery.limit?.clearHistory();
 		this.#prefixEpoch++;
 		this.#prefixEpochGuard.reset();
 		this.#pinnedTextVerbosity.clear();
@@ -17491,7 +17510,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#models.restoreThinkingLevel(this.configuredThinkingLevel());
 			}
 			// The new transcript has no head of its own yet: its first request folds one.
-			this.#restartHeads("new-session");
+			this.#restartHeads();
 			this.#memory.rekeyForCurrentSessionId();
 			// Best-effort, as the prewalk reset above: the new session is committed, so a memory backend whose
 			// prompt rebuild fails must not stop the rest of its setup. The rebuild below renders the prompt again.
@@ -20343,7 +20362,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#extensionRunner) {
 			await this.#extensionRunner.emit({ type: "session_switch", reason: "resume", previousSessionFile });
 		}
-		this.#restartHeads(switchingToDifferentSession ? "new-session" : "rewritten");
+		this.#restartHeads();
 		try {
 			// A pause without a turn leaves the last persisted head masked. Restore
 			// the goal's ask policy after adopting that head, even while it is warm.
@@ -20577,11 +20596,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			if (!skipConversationRestore) {
 				this.replaceMessagesFromSessionContext(sessionContext.messages);
-				this.#restartHeads("new-session");
+				this.#restartHeads();
 				this.#advisors.resetSessionState();
 				this.#closeCodexProviderSessionsForHistoryRewrite();
 			} else {
-				this.#recovery.limit?.clearHistory(true);
+				this.#recovery.limit?.clearHistory();
 			}
 			this.clearTaskGoal();
 
@@ -20717,7 +20736,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 
 			this.replaceMessagesFromSessionContext(sessionContext.messages);
-			this.#restartHeads("new-session");
+			this.#restartHeads();
 			this.clearTaskGoal();
 			this.#advisors.resetSessionState();
 			this.#closeCodexProviderSessionsForHistoryRewrite();

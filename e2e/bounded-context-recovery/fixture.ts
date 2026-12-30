@@ -31,6 +31,7 @@ export async function readHttpFrame(request: Request): Promise<RequestFrame> {
 export function provider(
 	t: Context,
 	options: {
+		path?: string;
 		http?: (request: RequestFrame, index: number) => Response | Promise<Response>;
 	} = {},
 ) {
@@ -41,7 +42,7 @@ export function provider(
 		port: 0,
 		async fetch(request) {
 			const pathname = new URL(request.url).pathname;
-			if (pathname !== "/v1/responses") return new Response(null, { status: 404 });
+			if (pathname !== (options.path ?? "/v1/responses")) return new Response(null, { status: 404 });
 			if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
 				return new Response(null, { status: 400 });
 			}
@@ -78,7 +79,9 @@ export function refusal(status: number, message: string): Response {
 
 export const mainModel = "openai/e2e-main";
 
-export async function configure(t: Context, url: string, settings: ObjectFrame = {}, summaryUrl?: string) {
+const codexModel = "socket/e2e-main";
+
+export async function configure(t: Context, url: string, settings: ObjectFrame = {}, codexSummaryUrl?: string) {
 	const model = (id: string, contextWindow: number, reasoning = false) => ({
 		id,
 		name: id,
@@ -96,16 +99,26 @@ export async function configure(t: Context, url: string, settings: ObjectFrame =
 		auth: "none",
 		models,
 	});
-	const selected = mainModel;
-	const providers = {
-		openai: endpoint(url, [
-			model("e2e-main", 480_000),
-			model("e2e-small", 16_000),
-			model("e2e-worker", 128_000),
-			{ ...model("e2e-vision", 480_000), input: ["text", "image"] },
-		]),
-		...(summaryUrl ? { "e2e-summary": endpoint(summaryUrl, [model("digest", 480_000, true)]) } : {}),
-	};
+	const codex = (baseUrl: string, entry: ObjectFrame) => ({
+		baseUrl,
+		api: "openai-codex-responses",
+		apiKey: "fixture-codex-key",
+		models: [entry],
+	});
+	const selected = codexSummaryUrl ? codexModel : mainModel;
+	const providers = codexSummaryUrl
+		? {
+				socket: codex(url, model("e2e-main", 480_000)),
+				"e2e-summary": codex(codexSummaryUrl, { ...model("digest", 480_000, true), preferWebsockets: false }),
+			}
+		: {
+				openai: endpoint(url, [
+					model("e2e-main", 480_000),
+					model("e2e-small", 16_000),
+					model("e2e-worker", 128_000),
+					{ ...model("e2e-vision", 480_000), input: ["text", "image"] },
+				]),
+			};
 	const agent = path.join(t.env.OMP_CONFIG_ROOT!, "profiles", t.profile, "agent");
 	await Bun.write(path.join(agent, "models.yml"), JSON.stringify({ providers }));
 	await Bun.write(
@@ -116,7 +129,7 @@ export async function configure(t: Context, url: string, settings: ObjectFrame =
 				smol: selected,
 				slow: selected,
 				task: selected,
-				...(summaryUrl ? { compress: "e2e-summary/digest" } : {}),
+				...(codexSummaryUrl ? { compress: "e2e-summary/digest" } : {}),
 			},
 			defaultThinkingLevel: "off",
 			providers: { openaiResponsesWebsockets: false, cacheWarming: "off" },
@@ -128,7 +141,9 @@ export async function configure(t: Context, url: string, settings: ObjectFrame =
 	);
 }
 
-export const startup = ["--model", mainModel, "--no-title", "--no-lsp", "--no-context-files"];
+const startupFlags = ["--no-title", "--no-lsp", "--no-context-files"];
+export const startup = ["--model", mainModel, ...startupFlags];
+export const codexStartup = ["--model", codexModel, ...startupFlags];
 export const lean = ["--no-extensions", "--no-tools"];
 
 export async function command(t: Context, client: Client, args: ObjectFrame): Promise<ObjectFrame> {
@@ -162,7 +177,7 @@ export function content(message: ObjectFrame): string {
 		? blocks
 		: Array.isArray(blocks)
 			? blocks
-					.filter(block => block.type === "text")
+					.filter(block => block.type === "text" || block.type === "input_text" || block.type === "output_text")
 					.map(block => block.text)
 					.join("")
 			: "";

@@ -1332,10 +1332,16 @@ function createRequestSetup(options: OpenAICodexResponsesOptions | undefined): C
 	const websocketIdleTimeoutMs = options?.streamIdleTimeoutMs ?? CODEX_WEBSOCKET_IDLE_TIMEOUT_MS;
 	// HTTP must tolerate slow upstreams within its existing retry budget.
 	const firstEventTimeoutMs = options?.streamFirstEventTimeoutMs ?? getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs);
+	const previousAttempts = options?.callerOwnsRetries ? (options.requestBudget?.attempt ?? 0) : 0;
 	const websocketFirstEventTimeoutMs = (attempt: number) =>
 		options?.streamFirstEventTimeoutMs ??
 		CODEX_WEBSOCKET_FIRST_EVENT_TIMEOUT_MS ??
-		getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs, undefined, attempt, options?.streamIdleTimeoutMs !== undefined);
+		getOpenAIStreamFirstEventTimeoutMs(
+			idleTimeoutMs,
+			undefined,
+			previousAttempts + attempt,
+			options?.streamIdleTimeoutMs !== undefined,
+		);
 	const wrapCodexSseStream = (
 		source: AsyncGenerator<Record<string, unknown>>,
 	): AsyncGenerator<Record<string, unknown>> =>
@@ -1710,6 +1716,7 @@ async function openInitialCodexEventStream(
 	if (
 		websocketState &&
 		!options?.requestBudget?.httpOnly &&
+		!options?.requestBudget?.retryOverHttp &&
 		shouldUseCodexWebSocket(model, websocketState, options?.preferWebsockets)
 	) {
 		const websocketRetryBudget = options?.codexSocketErrorFallback ? 0 : CODEX_WEBSOCKET_RETRY_BUDGET;
@@ -1766,7 +1773,10 @@ async function openInitialCodexEventStream(
 	try {
 		return await openCodexSseTransport(model, requestContext, requestSetup, options, websocketState, transformedBody);
 	} catch (error) {
-		if (!dropRejectedCodexAccessPrograms(transformedBody, model, requestContext.accountId, error)) {
+		if (
+			!dropRejectedCodexAccessPrograms(transformedBody, model, requestContext.accountId, error) ||
+			options?.callerOwnsRetries
+		) {
 			throw error;
 		}
 		return openCodexSseTransport(model, requestContext, requestSetup, options, websocketState, transformedBody);
@@ -1944,7 +1954,7 @@ function makeCodexWebSocketFrame(requestContext: CodexRequestContext, body: Requ
 function lockCodexHttpForOversizedReplay(requestContext: CodexRequestContext, budget: RequestBudget | undefined): void {
 	if (!budget || budget.httpOnly) return;
 	// Once the append path is unavailable, the size of the full frame, not
-	// the last delta or the compressed HTTP upload, determines the session lock.
+	// the last delta or the compressed HTTP upload, determines this request's transport.
 	serializeBoundedResponsesRequest(
 		makeCodexWebSocketFrame(requestContext, requestContext.transformedBody),
 		budget,
@@ -2246,7 +2256,7 @@ async function openCodexSseTransport(
 				requestContext.requestMetadata,
 				requestSetup.requestSignal,
 				requestSetup.firstEventTimeoutMs,
-				options?.codexSseMaxAttempts,
+				options?.callerOwnsRetries ? 1 : options?.codexSseMaxAttempts,
 				codexRawEventObserver(options, model),
 				wrapFetchForRequestCompression(options?.fetch ?? fetch, model, diagnostics),
 				options?.onResponse
@@ -3091,10 +3101,7 @@ class CodexStreamProcessor {
 		if (await this.#tryReplayWebsocketFailureOverSse(error)) {
 			return true;
 		}
-		if (await this.#tryRetryProviderError(error)) {
-			return true;
-		}
-		return false;
+		return this.options?.callerOwnsRetries ? false : this.#tryRetryProviderError(error);
 	}
 
 	/**
@@ -3117,6 +3124,7 @@ class CodexStreamProcessor {
 		// never reaches the caller's message.
 		this.#dropTrailingDegenerateToolCall();
 		if (
+			this.options?.callerOwnsRetries ||
 			this.runtime.degenerateToolCallRetries >= CODEX_DEGENERATE_TOOL_CALL_RETRY_LIMIT ||
 			!this.runtime.canSafelyReplayWebsocketOverSse ||
 			this.output.content.some(block => block.type !== "thinking") ||
@@ -3199,6 +3207,11 @@ class CodexStreamProcessor {
 			return false;
 		}
 
+		if (this.options?.callerOwnsRetries) {
+			if (this.options.requestBudget) this.options.requestBudget.retryOverHttp = true;
+			return false;
+		}
+
 		CODEX_DEBUG &&
 			logger.debug("[codex] codex websocket connection limit reached, reconnecting", {
 				hadContent: this.output.content.length > 0,
@@ -3253,6 +3266,7 @@ class CodexStreamProcessor {
 		) {
 			return false;
 		}
+		if (this.options?.callerOwnsRetries) return false;
 		await this.#replayRebuiltRequest();
 		return true;
 	}
@@ -3299,6 +3313,7 @@ class CodexStreamProcessor {
 		this.runtime.providerRetryAttempt += 1;
 		resetCodexWebSocketAppendState(websocketState);
 		this.requestContext.turnState.value = undefined;
+		if (this.options?.callerOwnsRetries) return false;
 		this.runtime.resetAccumulators();
 		this.runtime.sawTerminalEvent = false;
 		resetOutputState(this.output);
@@ -3330,6 +3345,7 @@ class CodexStreamProcessor {
 		this.runtime.providerRetryAttempt += 1;
 		resetCodexWebSocketAppendState(websocketState);
 		websocketState.modelsEtag = undefined;
+		if (this.options?.callerOwnsRetries) return false;
 		this.runtime.resetAccumulators();
 		this.runtime.sawTerminalEvent = false;
 		resetOutputState(this.output);
@@ -3377,6 +3393,11 @@ class CodexStreamProcessor {
 			isFatal ||
 			this.runtime.websocketStreamRetries >= CODEX_WEBSOCKET_RETRY_BUDGET;
 		recordCodexWebSocketFailure(state, activateFallback);
+		if (this.options?.callerOwnsRetries) {
+			// The next owner attempt, not this stream, pays for the HTTP replay.
+			if (activateFallback && this.options.requestBudget) this.options.requestBudget.retryOverHttp = true;
+			return false;
+		}
 		CODEX_DEBUG &&
 			logger.debug("[codex] codex websocket stream fallback", {
 				error: streamError.message,
@@ -3701,7 +3722,7 @@ export async function prewarmOpenAICodexResponses(
 		captureResponseHeaders?: boolean;
 	},
 ): Promise<void> {
-	if (options?.requestBudget?.httpOnly) return;
+	if (options?.requestBudget?.httpOnly || options?.requestBudget?.retryOverHttp) return;
 	const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
 	if (!apiKey) return;
 	const accountId = getCodexAccountId(apiKey);

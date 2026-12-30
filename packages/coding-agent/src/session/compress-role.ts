@@ -10,7 +10,7 @@ import {
 	type UserContentBlock,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import type { RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
+import { BOUNDED_ATTEMPT, type RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { clampThinkingLevelForModel, getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { logger, prompt, stringifyJson } from "@oh-my-pi/pi-utils";
@@ -165,6 +165,7 @@ export async function compressMessages(
 			cacheRetention: "none",
 			preferWebsockets: false,
 			deltaTunnel: false,
+			...(settings.maxContext && BOUNDED_ATTEMPT),
 			maxInFlightRequests: validateProviderMaxInFlightRequests(cfgProvidersMaxInFlightRequests.get(settings)),
 			fallbacks: [],
 		};

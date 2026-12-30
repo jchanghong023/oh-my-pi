@@ -9,15 +9,18 @@ import { collapsedExchangeNote, collapsedToolCall } from "@oh-my-pi/pi-agent-cor
 import type { Context, Message, Model, SimpleStreamOptions, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import reminder from "../prompts/system/context-limit.md" with { type: "text" };
 import { assistantTurnProducedOutput } from "./messages";
+import { boundedImageBytes } from "./provider-image-budget";
 import { textContent } from "./transcript/transcript-entry";
 
 export const NO_CONTEXT_ROOM = "--max-context: not enough room for instructions, tools and a reply";
 export const kStreamResumeReminder = Symbol("stream-resume-reminder");
 export const kBoundedAnswerReminder = Symbol("bounded-answer-reminder");
+const MIN_RECOVERY_HISTORY = 512;
 
 interface ReducedHistory {
 	source: Message[];
 	sent: Message[];
+	maxTokens?: number;
 	notice?: Message;
 }
 
@@ -42,16 +45,17 @@ function withoutExpiredBoundedAnswerReminder(messages: Message[]): Message[] {
 /** One session, not one model. Only the wire projection is shortened. */
 export class ContextLimit {
 	failures = 0;
-	lastFailure?: string;
+	summaryAttempted = false;
+	incremental = false;
+	retryOverHttp = false;
 	compactionFailed = false;
-	httpOnly = false;
 	#accepted?: ReducedHistory;
 	#pending?: ReducedHistory;
 
 	constructor(readonly ceiling: number) {}
 
-	clearHistory(resetTransport = false): void {
-		if (resetTransport) this.httpOnly = false;
+	clearHistory(): void {
+		this.retryOverHttp = this.incremental = this.summaryAttempted = false;
 		this.#accepted = this.#pending = undefined;
 	}
 
@@ -65,11 +69,12 @@ export class ContextLimit {
 	}
 
 	/** Commit only on a successful assistant turn, just like a token-budget reduction. */
-	stageRequest(source: Message[], sent: Message[]): void {
+	stageRequest(source: Message[], sent: Message[], maxTokens?: number): void {
 		const normalized = withoutExpiredBoundedAnswerReminder(source);
 		this.#pending = {
 			source: normalized === source ? source.slice() : normalized,
 			sent,
+			maxTokens,
 			notice: sent.find(m => kRecoveryNotice in m),
 		};
 	}
@@ -82,7 +87,7 @@ export class ContextLimit {
 	reset(): void {
 		this.#pending = undefined;
 		this.failures = 0;
-		this.lastFailure = undefined;
+		this.retryOverHttp = this.incremental = this.summaryAttempted = false;
 		this.compactionFailed = false;
 	}
 
@@ -102,19 +107,30 @@ export class ContextLimit {
 		const reserve = Math.min(requested, MIN_FITTED_OUTPUT_TOKENS);
 		const source = withoutExpiredBoundedAnswerReminder(context.messages);
 		let messages = source;
+		let retryMaxTokens: number | undefined;
 		if (main) {
-			this.#pending = undefined;
-			const prior = this.#accepted;
+			// An unchanged retry needs the exact projection that failed, even before
+			// an assistant response has committed it for subsequent turns.
+			if (!this.failures) {
+				this.#pending = undefined;
+				this.retryOverHttp = false;
+			}
+			const prior = this.#pending ?? this.#accepted;
 			if (prior) {
 				// Only append to an unchanged source. Never replay stale content after a rewrite.
 				if (
 					source.length >= prior.source.length &&
 					prior.source.every((m, i) => m === source[i] || Bun.deepEquals(m, source[i]))
 				) {
-					messages = prior.sent.slice();
-					for (let i = prior.source.length; i < source.length; i++) messages.push(source[i]!);
+					messages = prior.sent;
+					if (this.failures === 1 && prior === this.#pending && source.length === prior.source.length)
+						retryMaxTokens = prior.maxTokens;
+					if (source.length > prior.source.length) {
+						messages = messages.slice();
+						for (let i = prior.source.length; i < source.length; i++) messages.push(source[i]!);
+					}
 				} else {
-					this.#accepted = undefined;
+					this.clearHistory();
 				}
 			}
 		}
@@ -123,28 +139,34 @@ export class ContextLimit {
 			messages = messages.filter((message, i) => i === latestReminder || !(kStreamResumeReminder in message));
 		}
 		const size = tokenizer.countMessages(messages) + messages.length * MESSAGE_FRAMING_TOKENS;
-		const level = main ? Math.max(this.failures, Number(this.compactionFailed)) : 0;
+		// The first retry is unchanged. On the second failure the sender gets
+		// the intact history for summarization before any lossy local projection.
+		const level = main ? Math.max(this.failures - 1, Number(this.compactionFailed)) : 0;
 		const divisor = 2 ** Math.min(level, 16);
 		let budget = room - reserve;
-		if (level) {
+		// Let the sender try another image encoding before a soft recovery target drops pictures.
+		if (
+			level &&
+			(!this.failures || (this.failures > 2 && !this.incremental && !boundedImageBytes({ messages }, model)))
+		) {
 			const fixed = fixedCost(messages, tokenizer);
 			const history = Math.min(size, budget) - fixed;
-			budget = Math.min(budget, fixed + Math.max(512, Math.floor(history / divisor)));
+			budget = Math.min(budget, fixed + Math.max(MIN_RECOVERY_HISTORY, Math.floor(history / divisor)));
 		}
 		let input = size;
 		if (size > budget) {
 			// A summarizer with its own source slicing must re-plan rather than lose material here.
 			if (mode === "side" || budget <= 0) throw new Error(NO_CONTEXT_ROOM);
-			const notice = (main ? this.#accepted?.notice : undefined) ?? recoveryNotice();
+			const notice = (main ? (this.#pending ?? this.#accepted)?.notice : undefined) ?? recoveryNotice();
 			const fitted = project(messages, tokenizer, budget, room - reserve, notice, mode === "handoff");
 			if (!fitted) throw new Error(NO_CONTEXT_ROOM);
 			messages = fitted;
 			input = tokenizer.countMessages(messages) + messages.length * MESSAGE_FRAMING_TOKENS;
-			if (main && (level || this.#accepted)) this.#pending = { source: source.slice(), sent: messages, notice };
+			if (main) this.#pending = { source: source.slice(), sent: messages, notice };
 		}
 		if (input + reserve > room) throw new Error(NO_CONTEXT_ROOM);
 		const output = Math.min(room - input, requested);
-		options.maxTokens = Math.max(reserve, Math.floor(output / divisor));
+		options.maxTokens = Math.min(retryMaxTokens ?? Infinity, Math.max(reserve, Math.floor(output / divisor)));
 		return messages === context.messages ? context : { ...context, messages };
 	}
 }
@@ -247,17 +269,21 @@ function fixedCost(messages: Message[], tokenizer: Tokenizer, preserveLast = fal
 	return fixed;
 }
 
-/** A byte refusal supplies a reduction target, not a new token window. */
+/** Only a measured byte refusal can force the request below the recovery floor. */
 export function projectReplay(
 	messages: Message[],
 	tokenizer: Tokenizer,
-	fraction: number,
+	fraction: number | undefined,
 	preserveLast: boolean,
 ): Message[] | undefined {
 	const notice = messages.find(m => kRecoveryNotice in m) ?? recoveryNotice();
 	const size = tokenizer.countMessages(messages) + messages.length * MESSAGE_FRAMING_TOKENS;
 	const fixed = fixedCost(messages, tokenizer, preserveLast);
-	const budget = size - Math.ceil((size - fixed) * Math.max(0.1, Math.min(fraction, 0.5)));
+	const budget =
+		fraction === undefined
+			? fixed + Math.max(MIN_RECOVERY_HISTORY, Math.floor((size - fixed) / 2))
+			: size - Math.ceil((size - fixed) * Math.max(0.1, Math.min(fraction, 0.5)));
+	if (budget >= size) return;
 	return project(messages, tokenizer, budget, size, notice, preserveLast);
 }
 
