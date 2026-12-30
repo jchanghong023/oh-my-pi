@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "bun:test";
-import { type Context, Effort, type Model, type ProviderSessionState } from "@oh-my-pi/pi-ai";
+import { type Context, Effort, type Model, type ProviderSessionState, resolveCacheRetention } from "@oh-my-pi/pi-ai";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
@@ -11,7 +11,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { TerminalLaunchRequest } from "@oh-my-pi/pi-coding-agent/subprocess/terminal-launch";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { $flag, getInstallId, TempDir } from "@oh-my-pi/pi-utils";
 import {
 	interactiveContext,
 	luna,
@@ -60,7 +60,8 @@ async function fixture(settingOverrides: Record<string, unknown> = {}) {
 	async function request(session: AgentSession, model: Model, key: string | undefined) {
 		await session.setModel(model);
 		await session.prompt("Continue the code review.");
-		expect(requests.at(-1)?.key).toBe(key ?? session.agent.sessionId);
+		const shared = model === luna && $flag("OMP_CODEX_SHARED_CACHE") && resolveCacheRetention() !== "none";
+		expect(requests.at(-1)?.key).toBe(shared ? getInstallId() : (key ?? session.agent.sessionId));
 	}
 	return {
 		dir,

@@ -11,9 +11,6 @@ test("a fresh bundled workflow resolver repairs a truncated template in a previo
 	await using temp = await TempDir.create("omp-bundled-workflow-cache-");
 	const pkg = temp.join("packages", "coding-agent");
 	const source = path.join(pkg, "src", "spec-driven");
-	const dist = path.join(pkg, "dist");
-	await fs.mkdir(source, { recursive: true });
-	await fs.mkdir(dist, { recursive: true });
 	await fs.symlink(
 		path.resolve(import.meta.dir, "../../../..", "node_modules"),
 		temp.join("node_modules"),
@@ -39,7 +36,7 @@ test("a fresh bundled workflow resolver repairs a truncated template in a previo
 		},
 		{ compress: "gzip" },
 	);
-	await Bun.write(path.join(dist, "bundled-workflows.tar.gz"), await archive.bytes());
+	await Bun.write(path.join(pkg, "dist", "bundled-workflows.tar.gz"), await archive.bytes());
 
 	const agentDir = temp.join("agent");
 	const first: typeof WorkflowResolver = await import(pathToFileURL(path.join(source, "bundled-workflows.ts")).href);

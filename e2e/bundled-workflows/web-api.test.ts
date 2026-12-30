@@ -72,7 +72,11 @@ export default [
 					language: "js",
 					timeout: 25,
 					code: `
-const tab = await browser.open({ name: 'fixture', url: ${JSON.stringify(url)}, app: 'chromium', allowed_domains: ['127.0.0.1'], argv: [${JSON.stringify(`--user-data-dir=${profile}`)}, '--disable-background-networking'] });
+const tab = await browser.open({
+  name: 'fixture', url: ${JSON.stringify(url)}, app: ${JSON.stringify(chrome)},
+  allowed_domains: ['127.0.0.1'],
+  argv: [${JSON.stringify(`--user-data-dir=${profile}`)}, '--headless', '--no-first-run', '--no-default-browser-check', '--disable-background-networking'],
+});
 try {
   const initial = await tab.requests();
   await tab.click('#query');

@@ -525,9 +525,9 @@ describe("OpenCode provider discovery", () => {
 			for (const id of ["go-allowance", "tiered", "unknown-rate", "image-charge", "subq-savant-1.4-free"]) {
 				expect(getModelPricingStatus(model(id))).not.toBe("free");
 			}
-			expect(ids(resolved.models)).toContain("priced-free");
-			expect(ids(resolved.models)).toContain("subq-savant-1.4-free");
-			expect(ids(resolved.models)).not.toContain("free");
+			const discoveredIds = ids(resolved.models);
+			expect(discoveredIds).toEqual(expect.arrayContaining(["priced-free", "subq-savant-1.4-free"]));
+			expect(discoveredIds).not.toContain("free");
 
 			const cached = await resolveProviderModels(manager([]), "offline");
 			expect(candidates(cached.models)).toEqual(expected);

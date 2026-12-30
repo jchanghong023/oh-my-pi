@@ -277,17 +277,8 @@ describe("goal runtime", () => {
 		expect(h.persists.at(-1)?.state?.goal.objective).toBe("Second");
 	});
 	it("drops a non-whitelisted origin restored from persisted mode data", () => {
-		const persistedGoal = {
-			id: "goal-1",
-			objective: "Ship the release",
-			status: "active",
-			tokensUsed: 3,
-			timeUsedSeconds: 4,
-			createdAt: 5,
-			updatedAt: 6,
-		};
-
-		expect(goalFromModeData({ goal: { ...persistedGoal, origin: "someone-else" } })?.origin).toBeUndefined();
+		const goal = { ...goalState().goal, origin: "someone-else" };
+		expect(goalFromModeData({ goal })?.origin).toBeUndefined();
 	});
 
 	it.each(["active", "continuation", "budget-limit"] as const)(

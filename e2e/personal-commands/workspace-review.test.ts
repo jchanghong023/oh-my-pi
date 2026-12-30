@@ -258,11 +258,13 @@ async function forkReport(t: Context) {
 	);
 	const lines = report.split("\n").map(line => line.trim().replace(/^\||\|$/g, ""));
 	const findings: string[] = [];
+	// File coverage may precede the findings. A row with any commentary still counts.
+	const coverage = /^\s*`?(?:core\/key|ui\/display)\.ts`?\s*\|\s*已审查(?:（[\w-]+）|\([\w-]+\))?\s*$/;
 	let inTable = false;
 	for (const line of lines) {
 		if (!line.includes("|")) inTable = false;
 		else if (line.split("|").every(cell => /^\s*:?-+:?\s*$/.test(cell))) inTable = true;
-		else if (inTable) findings.push(line);
+		else if (inTable && !coverage.test(line)) findings.push(line);
 	}
 	t.check(findings.length === 1, "两个模块的同一根因只报告一次，未把定制列为额外缺陷", findings);
 	const finding = findings[0];

@@ -61,7 +61,7 @@ describe("provider-facing system prompt", () => {
 	it.each([false, true])(
 		"render-system matches the first model request (print: %s)",
 		async print => {
-			await withEnv({ OMP_OFFLINE: undefined }, async () => {
+			await withEnv({ OMP_OFFLINE: undefined, SHELL: "/bin/csh" }, async () => {
 				const template = kit.dir.join("template.md");
 				const text = "Local release-review instructions.";
 				const preload = kit.dir.join("reject-network.ts");
@@ -122,6 +122,7 @@ describe("provider-facing system prompt", () => {
 				const sent = model.calls[0]?.context.systemPrompt;
 				if (!sent) throw new Error("The first model request did not include a system prompt");
 				expect(sent.some(block => block.includes(text))).toBe(true);
+				expect(stdout).not.toContain('<system-notice id="offline');
 				expect(stdout.trimEnd()).toBe(sent.join("\n\n"));
 			});
 		},

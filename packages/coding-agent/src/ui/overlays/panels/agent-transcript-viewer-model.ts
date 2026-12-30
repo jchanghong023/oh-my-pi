@@ -10,7 +10,7 @@
  * read-only.
  */
 import type * as fs from "node:fs";
-import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { getPreservedArchive } from "@oh-my-pi/snapcompact";
 import type { CustomMessageContent } from "../../../session/messages";
 import {
@@ -42,7 +42,7 @@ import { fileChangeToolCall, ToolCall, type ToolCallOptions, type ToolCallResult
 import type { LineValue } from "./common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { sendOperatorMessage } from "../../../registry/agent-chat";
-import { isLegacyWorkPoolEndAbort, isSubmittedYield } from "../../../task/yield-sections";
+import { isSubmittedYield } from "../../../task/yield-sections";
 
 export type ViewerAgentStatus = "running" | "idle" | "parked" | "aborted";
 
@@ -259,7 +259,6 @@ export class AgentTranscriptViewerModel {
 	#loading = false;
 	#idlePolls = 0;
 	#tools = new Map<string, ToolCall>();
-	#previousYield: ToolResultMessage | undefined;
 	#tally = new TurnUsageTally();
 	#poll: NodeJS.Timeout | undefined;
 	#disposed = false;
@@ -555,7 +554,6 @@ export class AgentTranscriptViewerModel {
 
 	#rebuild(entries: readonly ViewerEntry[]): void {
 		this.#retireCalls();
-		this.#previousYield = undefined;
 		this.#tally.reset();
 		this.#append(entries);
 	}
@@ -578,15 +576,11 @@ export class AgentTranscriptViewerModel {
 				this.#addFileChanges(added, toolCallId, toolName, frame.details, entry.at);
 				continue;
 			}
-			const previous = this.#previousYield;
-			this.#previousYield = undefined;
 			if (entry.type === "compaction") {
 				added.push(compactionBlock(entry.id, entry, getPreservedArchive(entry.preserveData)?.frames.length ?? 0));
 				continue;
 			}
 			const message = entry.message;
-			if (message.role === "toolResult" && message.toolName === "yield") this.#previousYield = message;
-			if (message.role === "assistant" && isLegacyWorkPoolEndAbort(message, previous)) continue;
 			// A turn's prompt starts its clock, as in the main transcript (`/skill:` and collab prompts included).
 			this.#tally.observe(message);
 			switch (message.role) {

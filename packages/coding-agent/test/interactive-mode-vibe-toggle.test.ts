@@ -90,6 +90,16 @@ interface Fixture {
 	term: ModeTerminal;
 }
 
+function liveTeamParent(manager: AsyncJobManager, session: AgentSession) {
+	return vibeParent(manager, {
+		getAgentId: () => session.getAgentId() ?? null,
+		getSessionId: () => session.sessionManager.getSessionId(),
+		getSessionFile: () => session.sessionFile ?? null,
+		getAgentSession: () => session,
+		sessionManager: session.sessionManager,
+	});
+}
+
 describe("InteractiveMode vibe mode toggle", () => {
 	let streamFn: StreamFn | undefined;
 	let storage: FileSessionStorage;
@@ -1630,13 +1640,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 			await mode.init({ suppressWelcomeIntro: true });
 			await session.sessionManager.ensureOnDisk();
 			await mode.handleVibeModeCommand(undefined, undefined, "team");
-			const parent = vibeParent(manager, {
-				getAgentId: () => session.getAgentId() ?? null,
-				getSessionId: () => session.sessionManager.getSessionId(),
-				getSessionFile: () => session.sessionFile ?? null,
-				getAgentSession: () => session,
-				sessionManager: session.sessionManager,
-			});
+			const parent = liveTeamParent(manager, session);
 			const registry = VibeSessionRegistry.global();
 			const { id, jobId } = await registry.spawn(parent, { cli: "fast", prompt: "Run the job" });
 			await registry.send(parent, { session: id, message: "Verify the result" });
@@ -1706,13 +1710,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 		});
 		try {
 			await persistVibe(fixture, undefined, "team");
-			const parent = vibeParent(manager, {
-				getAgentId: () => session.getAgentId() ?? null,
-				getSessionId: () => session.sessionManager.getSessionId(),
-				getSessionFile: () => session.sessionFile ?? null,
-				getAgentSession: () => session,
-				sessionManager: session.sessionManager,
-			});
+			const parent = liveTeamParent(manager, session);
 			const registry = VibeSessionRegistry.global();
 			const teardown = Promise.withResolvers<void>();
 			const killAll = registry.killAll.bind(registry);
@@ -1784,13 +1782,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 		});
 		try {
 			await persistVibe(fixture, undefined, "team");
-			const parent = vibeParent(manager, {
-				getAgentId: () => session.getAgentId() ?? null,
-				getSessionId: () => session.sessionManager.getSessionId(),
-				getSessionFile: () => session.sessionFile ?? null,
-				getAgentSession: () => session,
-				sessionManager: session.sessionManager,
-			});
+			const parent = liveTeamParent(manager, session);
 			const registry = VibeSessionRegistry.global();
 			const { id } = await registry.spawn(parent, { cli: "fast", prompt: "Initial task" });
 			await registry.wait(parent, { sessions: [id], timeoutMs: 1_000 });

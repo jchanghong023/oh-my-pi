@@ -31,13 +31,7 @@ import { activityClock, activitySummary } from "../../ui/overlays/pickers/agent-
 import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { truncateToWidth } from "../../utils/text-width";
 import { compactDisplayPath, CompactFileDiff } from "../compact-file-diff";
-import {
-	cleanLine,
-	compactBashWork,
-	compactFileSummary,
-	type CompactToolSummary,
-	summarizeCompactTool,
-} from "../compact-tool-summary";
+import { cleanLine, compactActionTarget, compactBashWork, compactFileSummary } from "../compact-tool-summary";
 import type { CompactDockEvent } from "../controllers/event-controller";
 import { decodeStreamedToolArgs } from "../controllers/tool-args-reveal";
 import type { InteractiveModeContext } from "../types";
@@ -376,12 +370,6 @@ function streamedArgs(block: ToolCall): unknown {
 		: decodeStreamedToolArgs(partial, { rawInput: block.customWireName !== undefined });
 }
 
-function categoryOf(name: string, summary: CompactToolSummary, started: boolean): ToolCategory {
-	if (!started) return "prepare";
-	if (summary.file) return summary.file.category === "read" ? "read" : "write";
-	return name === "bash" ? "exec" : "call";
-}
-
 /** Newest displayable thought of the thinking block, unfitted; empty for placeholder-only content. */
 function compactThinkingLine(source: string, proseOnly: boolean): string {
 	const formatted = formatThinkingForDisplay(source, proseOnly);
@@ -544,7 +532,7 @@ export class CompactDock {
 			ctx.shell.dock,
 			this.#active,
 			() => ctx.shell.size().columns,
-			width => this.#activityRows(width),
+			width => this.render(width),
 			width => this.#diff.render(width),
 			() => ctx.interruptFromPointer(),
 			() => {
@@ -762,11 +750,6 @@ export class CompactDock {
 			}
 		}
 		return compact && this.#diff.handleKey(key);
-	}
-
-	/** The rows this block paints at `width`: summary, OMP action, then up to four content rows. */
-	render(width: number): readonly CompactRow[] {
-		return this.#activityRows(width);
 	}
 
 	toggleDetails(): boolean {
@@ -1041,7 +1024,8 @@ export class CompactDock {
 		return Math.min(cap, height - fixed - replyRows(height) - 2);
 	}
 
-	#activityRows(width: number): readonly CompactRow[] {
+	/** The rows this block paints at `width`: summary, OMP action, then up to four content rows. */
+	render(width: number): readonly CompactRow[] {
 		const limit = this.#activityRowLimit(width);
 		if (limit < 1) return [];
 		const contentWidth = width - 5;
@@ -1223,8 +1207,8 @@ export class CompactDock {
 					animated: activity.running,
 				};
 			}
-			const summary = summarizeCompactTool(call.name, call.args, call.intent);
-			const category = categoryOf(call.name, summary, call.started);
+			const file = compactFileSummary(call.name, call.args);
+			const category = call.started ? (file?.category ?? (call.name === "bash" ? "exec" : "call")) : "prepare";
 			// A higher-priority job may have displaced this exact call. Never hide its only description.
 			if (this.#toolRows().live.some(item => item.id === call.id && content.includes(item.row))) {
 				const stage =
@@ -1240,14 +1224,12 @@ export class CompactDock {
 			}
 			const extra = running > 1 ? " +" + (running - 1) : "";
 			const lead = `${ACTION_WORDS[category]} · ${call.name}`;
-			const target =
-				summary.command ??
-				(summary.file
-					? truncateStart(
-							compactDisplayPath(this.ctx.viewSession.sessionManager.getCwd(), summary.file.path),
-							width - visibleWidth(lead + extra) - 3,
-						)
-					: summary.detail);
+			const target = file
+				? truncateStart(
+						compactDisplayPath(this.ctx.viewSession.sessionManager.getCwd(), file.path),
+						width - visibleWidth(lead + extra) - 3,
+					)
+				: compactActionTarget(call.name, call.args, call.intent);
 			const text = target ? `${lead} · ${target}` : lead;
 			return {
 				tag: "omp",

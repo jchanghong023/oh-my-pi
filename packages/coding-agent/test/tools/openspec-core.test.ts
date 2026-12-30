@@ -73,9 +73,8 @@ test("creates schema metadata and counts custom tracked artifacts in the selecte
 	await withFixture(async project => {
 		await runOpenSpec(project, { action: "init" });
 		const schemaDir = path.join(project, "openspec", "schemas", "core-test-flow");
-		await fs.mkdir(path.join(schemaDir, "templates"), { recursive: true });
-		await fs.writeFile(path.join(schemaDir, "schema.yaml"), customSchema);
-		await fs.writeFile(path.join(schemaDir, "templates", "checklist.md"), "## Custom workflow checklist\n");
+		await Bun.write(path.join(schemaDir, "schema.yaml"), customSchema);
+		await Bun.write(path.join(schemaDir, "templates", "checklist.md"), "## Custom workflow checklist\n");
 		const cwd = path.join(project, "openspec", "schemas");
 		expect(await runOpenSpec(cwd, { action: "schemas" })).toMatchObject({
 			schemas: expect.arrayContaining([
@@ -95,9 +94,8 @@ test("creates schema metadata and counts custom tracked artifacts in the selecte
 			template: "## Custom workflow checklist\n",
 			changeDir,
 		});
-		await fs.mkdir(path.join(changeDir, "work", "first", "nested"), { recursive: true });
 		const taskFile = path.join(changeDir, "work", "first", "nested", "todo.md");
-		await fs.writeFile(taskFile, "## 1. Work\n\n- [x] 1.1 Done\n- [ ] 1.2 Remaining\n");
+		await Bun.write(taskFile, "## 1. Work\n\n- [x] 1.1 Done\n- [ ] 1.2 Remaining\n");
 		const metadataTime = new Date("2024-01-01T00:00:00.000Z");
 		const taskTime = new Date("2024-02-01T00:00:00.000Z");
 		await fs.utimes(meta, metadataTime, metadataTime);
@@ -113,9 +111,7 @@ test("creates schema metadata and counts custom tracked artifacts in the selecte
 			items: [{ id: change, valid: true }],
 		});
 
-		const broken = path.join(project, "openspec", "changes", "broken");
-		await fs.mkdir(broken);
-		await fs.writeFile(path.join(broken, ".openspec.yaml"), "schema: [");
+		await Bun.write(path.join(project, "openspec", "changes", "broken", ".openspec.yaml"), "schema: [");
 		expect(await runOpenSpec(cwd, { action: "status" })).toMatchObject({
 			changes: [
 				{ changeName: "broken", status: [{ severity: "error", code: "change_error" }] },
@@ -188,9 +184,9 @@ test("reads nested specs in full or as an overview and validates a selected coll
 			"- **THEN** their preferences are saved",
 			"",
 		].join("\n");
-		await fs.mkdir(specDir, { recursive: true });
-		await fs.writeFile(specPath, markdown);
-		await runOpenSpec(project, { action: "new_change", change: "missing-deltas" });
+		await Bun.write(specPath, markdown);
+		const change = "missing-deltas";
+		await runOpenSpec(project, { action: "new_change", change });
 
 		expect(await runOpenSpec(specDir, { action: "list", kind: "specs" })).toMatchObject({
 			specs: [{ id, requirementCount: 1, retirementPath: specPath }],
@@ -208,7 +204,7 @@ test("reads nested specs in full or as an overview and validates a selected coll
 		expect(await runOpenSpec(specDir, { action: "validate", kind: "all" })).toMatchObject({
 			items: [
 				{
-					id: "missing-deltas",
+					id: change,
 					type: "change",
 					valid: false,
 					issues: expect.arrayContaining([expect.objectContaining({ level: "ERROR" })]),
@@ -220,14 +216,12 @@ test("reads nested specs in full or as an overview and validates a selected coll
 			error: { code: "invalid_item" },
 		});
 
-		const change = "missing-deltas";
 		const changeDir = path.join(project, "openspec", "changes", change);
 		const proposal =
 			"# Save settings\n\n## Why\n\nRemember prior choices.\n\n## What Changes\n\nAdd saved preferences.\n";
 		await fs.writeFile(path.join(changeDir, "proposal.md"), proposal);
 		const deltaDir = path.join(changeDir, "specs", "preferences");
-		await fs.mkdir(deltaDir, { recursive: true });
-		await fs.writeFile(path.join(deltaDir, "spec.md"), markdown.replace("## Requirements", "## ADDED Requirements"));
+		await Bun.write(path.join(deltaDir, "spec.md"), markdown.replace("## Requirements", "## ADDED Requirements"));
 		expect(await runOpenSpec(specDir, { action: "show", kind: "change", id: change })).toMatchObject({
 			id: change,
 			title: "Save settings",
@@ -256,8 +250,7 @@ test("checks concrete artifact paths against the schema and refuses escaped real
 		const relative = "specs/platform/session/spec.md";
 		const specPath = path.join(changeDir, relative);
 		expect(await runOpenSpec(project, { ...request, path: relative })).toEqual({ path: specPath, exists: false });
-		await fs.mkdir(path.dirname(specPath), { recursive: true });
-		await fs.writeFile(specPath, "spec\n");
+		await Bun.write(specPath, "spec\n");
 		expect(await runOpenSpec(project, { ...request, path: relative })).toEqual({ path: specPath, exists: true });
 
 		await fs.symlink(

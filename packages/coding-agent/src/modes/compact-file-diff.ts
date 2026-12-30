@@ -149,14 +149,11 @@ function isSnapshotTool(name: string): boolean {
  * `Ctrl+O` expands the displayed batch, Esc folds it back.
  */
 export class CompactFileDiff {
-	readonly #changes = signal<readonly TurnToolDiff[]>(NO_DIFFS);
-	get #batch(): readonly TurnToolDiff[] {
-		return this.#changes();
-	}
+	readonly #batch = signal<readonly TurnToolDiff[]>(NO_DIFFS);
 	#setBatch(batch: readonly TurnToolDiff[], omitted = 0): void {
 		this.#omitted = omitted;
 		this.#stats = undefined;
-		this.#changes.set(batch);
+		this.#batch.set(batch);
 	}
 	#omitted = 0;
 	#calls = new Map<string, TurnCall>();
@@ -374,27 +371,20 @@ export class CompactFileDiff {
 
 	#recordResult(id: string, name: string, result: unknown, isError?: boolean): boolean {
 		const call = this.#registerCall(id, name);
-		if (call.diffs !== undefined || (!isFileTool(name) && !isSnapshotTool(name))) return false;
-		call.diffs = this.#collectResult(call, result, isError);
+		if (call.diffs !== undefined) return false;
 		const snapshot = isSnapshotTool(name);
-		if (
-			snapshot &&
-			isRecord(result) &&
-			isRecord(result.details) &&
-			typeof result.details.changesOmitted === "number"
-		) {
-			call.omitted = result.details.changesOmitted;
+		if (!snapshot && !isFileTool(name)) return false;
+		call.diffs = this.#collectResult(call, result, isError);
+		const details = isRecord(result) && isRecord(result.details) ? result.details : undefined;
+		if (snapshot) {
+			if (typeof details?.changesOmitted === "number") call.omitted = details.changesOmitted;
+			return true;
 		}
-		let changed = call.diffs.length > 0 || snapshot;
+		let changed = call.diffs.length > 0;
 		// The flushing tool carries final previews, including when formatting
 		// restored a file to its original contents.
-		if (
-			isFileTool(name) &&
-			isRecord(result) &&
-			isRecord(result.details) &&
-			Array.isArray(result.details.formattedWrites)
-		) {
-			for (const update of result.details.formattedWrites) {
+		if (Array.isArray(details?.formattedWrites)) {
+			for (const update of details.formattedWrites) {
 				if (!isRecord(update) || typeof update.toolCallId !== "string") continue;
 				const earlier = this.#calls.get(update.toolCallId);
 				if (!earlier?.diffs) continue;
@@ -440,7 +430,7 @@ export class CompactFileDiff {
 			}
 		}
 		if (!last) {
-			if (this.#batch.length) {
+			if (this.#batch().length) {
 				this.#setBatch(NO_DIFFS);
 				this.#resetPreview();
 				if (notify) this.onChange();
@@ -458,7 +448,7 @@ export class CompactFileDiff {
 			if (call === last) break;
 			if (call === batchBoundary) inBatch = true;
 		}
-		const previous = this.#batch;
+		const previous = this.#batch();
 		if (
 			this.#omitted === omitted &&
 			previous.length === batch.length &&
@@ -761,7 +751,7 @@ export class CompactFileDiff {
 			this.close();
 			return true;
 		}
-		if (this.#batch.length === 0 || this.ctx.shell.size().columns < 2 || this.availableRows(true) < 1) return false;
+		if (this.#batch().length === 0 || this.ctx.shell.size().columns < 2 || this.availableRows(true) < 1) return false;
 		this.expanded.set(true);
 		this.#offset = 0;
 		this.onChange();
@@ -769,7 +759,7 @@ export class CompactFileDiff {
 	}
 
 	handleKey(key: string): boolean {
-		if (!this.expanded() || this.#batch.length === 0 || this.ctx.shell.focused() !== this.ctx.composer.field)
+		if (!this.expanded() || this.#batch().length === 0 || this.ctx.shell.focused() !== this.ctx.composer.field)
 			return false;
 		// A fitted-out terminal diff must leave navigation and dismissal to the visible UI.
 		if (this.ctx.composer.completing() || this.#page === 0) return false;
@@ -890,7 +880,9 @@ export class CompactFileDiff {
 	}
 
 	render(width: number): readonly string[] {
-		if (this.ctx.displayMode !== "compact" || this.#batch.length === 0) return [];
+		if (this.ctx.displayMode !== "compact") return [];
+		const changes = this.#batch();
+		if (!changes.length) return [];
 		const availableRows = width < 1 ? 0 : this.availableRows(this.expanded());
 		if (availableRows < 1) {
 			this.#page = 0;
@@ -898,21 +890,19 @@ export class CompactFileDiff {
 		}
 		// Keep the header and one detail or overflow row in short terminals.
 		// A space survives the terminal renderer's trimming of empty leading dock rows.
-		const gap = availableRows > 2 && (this.expanded() || availableRows > this.#batch.length) ? [" "] : [];
-		const maxRows = availableRows - gap.length;
-		const bodyWidth = Math.max(1, width);
 		if (!this.expanded()) {
 			if (availableRows === 1) return [this.#summary(width, this.expandKey?.() ?? "")];
-			return [...gap, ...this.#previewRows(bodyWidth, maxRows)];
+			const gap = availableRows > 2 && availableRows > changes.length ? [" "] : [];
+			return [...gap, ...this.#previewRows(width, availableRows - gap.length)];
 		}
 		const rows: string[] = [];
 		const navigation = availableRows > 1;
 		const starts: number[] = [];
 		const ends: number[] = [];
-		for (const change of this.#batch) {
+		for (const change of changes) {
 			if (rows.length > 0 && availableRows > 2) rows.push("");
 			starts.push(rows.length);
-			rows.push(...this.#cardRows(change, bodyWidth, "expanded"));
+			rows.push(...this.#cardRows(change, width, "expanded"));
 			ends.push(rows.length);
 		}
 		this.#page = Math.min(availableRows - Number(navigation), rows.length);
@@ -922,7 +912,7 @@ export class CompactFileDiff {
 		const page = rows.slice(this.#offset, end);
 		if (navigation && page.length) {
 			const index = ends.findIndex(last => last > this.#offset);
-			const change = this.#batch[index]!;
+			const change = changes[index]!;
 			const file = compactDisplayPath(
 				this.ctx.viewSession.sessionManager.getCwd(),
 				change.move ?? change.path,
@@ -959,12 +949,14 @@ export class CompactFileDiff {
 	}
 
 	#summary(width: number, key: string): string {
+		const changes = this.#batch();
+		const count = changes.length;
 		if (this.#stats === undefined) {
 			let added = 0;
 			let removed = 0;
 			let known = 0;
 			const kinds = { 新增: 0, 修改: 0, 删除: 0, 移动: 0, 写入: 0 };
-			for (const change of this.#batch) {
+			for (const change of changes) {
 				if (change.move || (change.sourcePath && change.sourcePath !== change.path)) kinds.移动++;
 				else if (change.op === "create") kinds.新增++;
 				else if (change.op === "delete") kinds.删除++;
@@ -977,21 +969,18 @@ export class CompactFileDiff {
 				known++;
 			}
 			const types = Object.entries(kinds)
-				.flatMap(([name, total]) =>
-					total ? [this.#batch.length === 1 && !this.#omitted ? name : `${name} ${total}`] : [],
-				)
+				.flatMap(([name, total]) => (total ? [count === 1 && !this.#omitted ? name : `${name} ${total}`] : []))
 				.join(" · ");
-			const partial = known < this.#batch.length || this.#omitted > 0;
+			const partial = known < count || this.#omitted > 0;
 			const lines = known ? ` +${added}/-${removed}${partial ? "（部分统计）" : ""}` : "";
 			this.#stats = { types, lines };
 		}
-		const count = this.#batch.length;
 		const { types, lines } = this.#stats;
 		const hint = key ? ` · ${key} 展开` : "";
 		let label: string;
 		let suffix = "";
 		if (count === 1 && !this.#omitted) {
-			const change = this.#batch[0]!;
+			const change = changes[0]!;
 			const file = compactDisplayPath(this.ctx.viewSession.sessionManager.getCwd(), change.move ?? change.path);
 			const prefix = `${types} `;
 			const minimum = visibleWidth(prefix) + Math.min(8, visibleWidth(file));
@@ -1008,7 +997,8 @@ export class CompactFileDiff {
 	}
 
 	#previewRows(width: number, maxRows: number): readonly string[] {
-		const count = this.#batch.length;
+		const changes = this.#batch();
+		const count = changes.length;
 		const hidden = count > maxRows ? count - Math.max(1, maxRows - 1) : 0;
 		const showOverflow = hidden > 0 && maxRows > 1;
 		let clipped = showOverflow;
@@ -1019,7 +1009,7 @@ export class CompactFileDiff {
 		// first. Reverse at the end to keep the visible edits in execution order.
 		for (let index = count - 1; index >= hidden; index--) {
 			const room = remaining - (index - hidden);
-			const change = this.#batch[index]!;
+			const change = changes[index]!;
 			const card = this.#cardRows(change, width, room === 1 ? "header" : "preview");
 			if (
 				card.length > room ||

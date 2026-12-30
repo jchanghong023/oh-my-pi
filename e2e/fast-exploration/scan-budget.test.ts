@@ -15,7 +15,7 @@ export default [
 			const accepted = await client.send({
 				type: "prompt",
 				message:
-					"请通过 task 委派 scan 只读核实 routes.txt 中的报告状态查询接口，等待查证完成后告诉我请求方法、完整路径和出处。",
+					'请用 task 工具派工，明确指定 agent: "scan"。让该代理只读查阅 routes.txt，核实其中记载的报告状态查询接口。等它返回后，告诉我请求方法、完整路径和出处。',
 			});
 			t.check(accepted.success, "主会话接受委派任务", accepted);
 			await t.wait(() => client.events.some(event => event.type === "session_settled"), "查证结果回到主会话");

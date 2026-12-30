@@ -1,25 +1,9 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { submit, type Terminal, terminal } from "../helpers/terminal";
+import { submit, terminal } from "../helpers/terminal";
 import { type Context, test } from "../helpers/suite";
 import { runtimeProvider, startDaemon } from "./state-provider";
-
-async function quit(t: Context, ui: Terminal) {
-	await submit(ui, "/quit");
-	let exit: unknown;
-	try {
-		await ui.wait("E2E-interactive-exit-sentinel-that-is-never-printed", 5000);
-	} catch (error) {
-		exit = error;
-	}
-	t.check(
-		exit instanceof Error && exit.message.includes("OMP 终端进程已退出（退出码 0）"),
-		"/quit 正常退出真实终端进程",
-		String(exit),
-	);
-	await ui.close();
-}
 
 export default [
 	test("两个终端共用后台时仍可补全，正常退出后仍能恢复本终端记录", async (t: Context) => {
@@ -73,7 +57,7 @@ export default [
 			}
 			return false;
 		}, "本次终端会话已落盘并包含用户消息和真实产品接收的回复");
-		await quit(t, first);
+		await first.quit();
 		const resumed = await terminal(t, [...fixture.args, "--session-dir", history, "--resume", sessionFile], {
 			env: fixture.env,
 			cols: 150,
@@ -90,9 +74,9 @@ export default [
 			"未提交的另一终端草稿没有被转发",
 			chatUsers,
 		);
-		await quit(t, resumed);
+		await resumed.quit();
 		await second.keys("ctrl+u");
-		await quit(t, second);
+		await second.quit();
 	}),
 	test("临时调整子代理并发数后恢复默认值", async (t: Context) => {
 		const fixture = await runtimeProvider(t, () => "Unexpected model request");
@@ -102,6 +86,6 @@ export default [
 		await ui.wait("Max concurrent tasks: 4");
 		await submit(ui, "/maxconcurrency reset");
 		await ui.wait("Max concurrent tasks: 32");
-		await quit(t, ui);
+		await ui.quit();
 	}),
 ];

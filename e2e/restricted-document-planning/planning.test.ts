@@ -76,10 +76,12 @@ async function modelTerminal(t: Context) {
 		t.capture(`${label}-input`, prompt);
 		if (prompt.includes("\n")) {
 			await ui.paste(prompt);
-			await ui.keys("enter");
 		} else {
-			await submit(ui, prompt);
+			await ui.type(prompt);
+			// The new ordinary session has only shown its frame; wait for the question to echo before Enter.
+			if (ui !== document.ui) await ui.wait(prompt);
 		}
+		await ui.keys("enter");
 		const mode = /^\/(requirements|solution)\b/.exec(prompt)?.[1];
 		if (mode) await ui.wait(`👥 /${mode}`, 12_000);
 		let messages: Message[] = [];

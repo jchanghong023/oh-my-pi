@@ -41,7 +41,7 @@ v19.6.0（`f8e5b80af1229795be26731e0904864a0090f3de`）复核：仅对批量粘�
 v19.8.16（`83588ff44170f7d425c20e3d09a708fb8ee18a76`）复核：逐条对照上次同步点（v19.8.15 之后的 `cf2b9937a19969038699e0c1f1fc808293ba17bf`）以来的上游提交（含合并）与合并前 fork（`bad6afacc3492ac042faa066fefd9aef994221b9`）。以下为源码和夹具复核，未逐项重跑历史验收；未发现本版新增的完整替代，原受影响基线、历史验证与移除条件不变。
 
 - 终端与浏览器：上游改动 TUI 渲染和响应式更新，未替代等待光标回复时拆分 Esc。`input-controller.ts` 只精简 Finder 粘贴注释，仍需在取消后先回填路径再重放输入。`/copy` 与 `/rewind` 共用筛选不替代 Undo 的 `exactLeaf`。ARIA 元素身份修复 `882827c09d` 已在两端上游基线中；本地差异仍是隐藏菜单按 `scanId` 隔离，未见专门回归。
-- 会话与存储：上游 `agent-session.ts` 的压缩失败状态清理不替代定时提示落盘确认与去重、ACP 原始空会话校验。保留 SQL/Redis 附件清理重试、追加回滚的 bigint 文件身份、长路径扫描和指定 ID 扫描前后的占用检查。`ui-helpers.ts` 改为后台卡片结束前不提前结算，未替代旧工作池记录回放时的中断过滤。
+- 会话与存储：上游 `agent-session.ts` 的压缩失败状态清理不替代定时提示落盘确认与去重、ACP 原始空会话校验。保留 SQL/Redis 附件清理重试、追加回滚的 bigint 文件身份、长路径扫描和指定 ID 扫描前后的占用检查。
 - 代理与服务：本地 SDK 关闭已按 `releaseRootRuntime(session.instanceKey)` 限定释放范围；仍需在恢复前一并记录全部待恢复 ID、按注册实例清理推测启动、预留新代理名称及 Team 满额时排队续派。MCP 清单部分失败报告、末个本地租约断开等待、发现期间释放后阻止连接均无上游替代。保留会话内启用语言服务时的状态更新与预热。
 - Shell 与 Eval：#24844、#24846 保留会话环境和命令链中的变量变更，未替代 Linux locale 探测、Windows direnv 路径列表处理、PTY 程序名诊断或 Unix 超时进程身份检查。#24845 处理单元结束后仍运行的任务写文件及工具调用报错，不替代 Windows 取消时同步输出、前台求值转后台时的名额检查。上游改动跟踪脚本的环境注入，未收紧 `d172cc18dc` 的发布失败处理；仍需限定 Windows `EPERM` 且目标内容一致。跨 root 的 Shell 子作业仍无原子预准入，本地也未修补。
 - 原生与文件：上游新增 WASM 分支并拆分 `task/native.rs`，没有解决 Windows 注册时提前创建 Tokio 池的问题，仍需本地首次安装同步。`path_policy.rs` 改用严格百分号解码，未替代 Windows 文档根及固定名称比较。保留 Reftable 重放补丁完整性检查、VFS 重开时检查当前权限及独立打开的偏移隔离、seccomp 自读探测与 rsync 取消结果一致性；上游 rsync 传输编码改动不涉及退出码。
@@ -407,6 +407,23 @@ v19.4.3（`95ebe3e61d`）包含 `4ca10c01b2`，已在上游将 Shell 请求的 `
 - 上游状态：未提交
 - 本轮复核：保留。上游仍在同一用例中创建超长路径且未限定平台，本地用例拆分仍有差异。Windows 实机待复验。
 - 移除条件：上游拆分用例或启用 Windows 长路径。
+
+##### Windows 验收的环境依赖与上游用例差异
+
+- 基线：`b417d79affbf235aa9f04d7e10bb83f5f01bda0a`，Windows x64、Bun 1.5.0。
+- 分类：测试环境、路径及资源生命周期；不以其他平台通过代替 Windows 通过。上游状态：未提交。
+- 链接权限：当前用户没有创建符号链接权限，技能、插件、配置、工作树、会话、更新和文件工具等 120 项在建链时返回 `EPERM`，另有 3 项 URL 链接用例无法用 `ln -s` 建链。`utils/test/browsers.test.ts` 解压 Linux 样本后 `readlink` 返回 `EINVAL`，与 Windows 无权限时提取普通文件副本的行为一致。不得把普通文件视为已验证链接行为。
+- 路径与目录隔离：`utils/test/bun.test.ts`、`agent-session-acp-permission`、`path-literal-colon-selector`、`media-gen` 和 `event-controller-read-grouping` 依赖 POSIX 路径、`HOME` 或未缩写的临时目录；`discovery/custom-context-files` 从临时项目向上查找时还会发现真实用户目录的规则。Python RPC `test_client.py` 将系统路径与固定 `/tmp/...` 比较，导致路径及模拟恢复失败分支在 Windows 不成立。
+- 句柄清理：`cli/auth-services-broken-extensions` 和 `perf/digest` 共 23 项删除临时目录报 `EBUSY`，分别残留 `legacy-pi-extension-cache.db` 或 `models.db`、`perf.db`。仅凭残留文件不能确认句柄持有者。`mcp-session-tool-views` 同时连接四个本地服务时在 `connectServers` 等待超过 30 秒，未进入正常的工具调用验证；阻塞根因未确认。
+- 本地处理及验证：未更改上游断言、权限或平台假设。上述失败用例在 Ubuntu 26.04 复测通过，文件写入权限用例以非 root 账号执行。Python RPC 在 Windows 有 6 项失败（含子用例），Ubuntu 113 项及 37 个子用例通过。原始上游 Windows 对照也复现了摘要数据库删除失败、四服务连接超时和图库路径不符。
+- 移除条件：相同 Windows 条件下，上游能区分链接与降级副本、路径等价性、临时目录归属，完成资源清理和并行连接，且对应验证通过。
+
+##### Windows 测试依赖与浏览器兼容性
+
+- 基线：`b417d79affbf235aa9f04d7e10bb83f5f01bda0a`。分类：环境依赖与浏览器兼容性；上游状态：未提交。
+- 症状与根因：构建缺少 CMake；WindowsApps 的 `python3.exe` 是商店入口而非解释器，Eval 和 Binary Ninja 工作进程断管、缺少文件或启动超时。Edge 将 `chrome://version/` 重定向至 `edge://version/`，另有崩溃恢复、PDF 下载和截图用例失败。Windows 下页面与部分 Worker 返回的浏览器标识不一致，具体原因未确认。
+- 本地处理及验证：隔离提供构建依赖和 Python 3.13，保留原检查及断言。Windows Rust 静态检查、测试及上述 Python 子进程用例通过；Chrome for Testing 159 下版本页、崩溃恢复、PDF 用例通过。项目锁定的 Chrome 157 下，Windows 原始上游和 Fork 的 `browser-stealth-native`、`stealth/worker` 各有一项失败；相同版本 Ubuntu 6 项通过。
+- 移除条件：Windows 验收环境提供可运行的工具链与真实解释器，受支持浏览器通过对应的页面、进程和 Worker 测试。
 
 #### Scenario: 记录新的基线缺陷修复
 
@@ -869,21 +886,6 @@ OMP 在 Git 工作区的子目录中加载 GitHub `@` 提及时，MUST 以当前
 - 上游状态：未提交。
 - 本轮复核：v19.4.4（`a9fcb2a51bc7`）的 `run` 仍可在会话返回后根据取消标记覆写退出码；保留 `0a0bc2122f`，由确定结果的阶段同时决定退出码和取消诊断。仅源码对照，未重新运行验证。
 - 移除条件：上游使用同一结果决定取消诊断与退出码，且晚到的取消不覆写已确定的结果。
-
-### Requirement: 旧版工作池正常完成后的中断误报
-子代理历史回放 MUST 区分旧版工作池正常收尾留下的空中断和真实中断。
-
-- 基线：`72c608d70e702e7938722c74d384b66f5c869d92`，实际会话版本 `19.5.1`。
-- 症状：最后一项提交成功后，子代理会话仍显示 `Operation aborted`。
-- 根因：旧版把带数组标签的最终提交当作增量提交，忽略批次完成标记，执行器收尾时留下零用量的空中断消息。
-- 本地修复：`ui-helpers.ts` 回放子代理时跳过紧随成功完成批次的空白、零用量通用中断，不改写历史。
-- 验证：`session-focus-transcript-rebuild.test.ts` 对比完整和部分提交后的同一中断；`agent-session-yield-empty-stop-suppression.test.ts` 覆盖当前运行时正常结束。
-- 上游状态：`19.6.0` 已修正新任务的结束判定；旧记录回放修复未提交上游。
-- 移除条件：上游回放能正确处理旧记录，或不再支持受影响的会话格式。
-
-#### Scenario: 回放旧版工作池记录
-- **WHEN** 成功提交最后一项后紧接空白、零用量的通用中断
-- **THEN** 不报告中断；仅部分提交时仍显示真实中断。
 
 ### Requirement: 会话释放后 MCP 发现不得重新启动服务
 关闭或重载 MCP 管理器后，旧的在途发现 MUST NOT 再连接或启动 MCP 服务。

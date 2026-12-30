@@ -81,11 +81,16 @@ const ZERO_USAGE = {
 const V2_ON = { enabled: true, v2StreamingEnabled: true };
 const GO = { provider: "opencode-go", baseUrl: "https://opencode.ai/zen/go/v1" };
 
+let previousSharedCache: string | undefined;
 beforeEach(() => {
+	previousSharedCache = Bun.env.OMP_CODEX_SHARED_CACHE;
+	delete Bun.env.OMP_CODEX_SHARED_CACHE;
 	vi.spyOn(piUtils, "getInstallId").mockReturnValue(TEST_INSTALLATION_ID);
 });
 
 afterEach(() => {
+	if (previousSharedCache === undefined) delete Bun.env.OMP_CODEX_SHARED_CACHE;
+	else Bun.env.OMP_CODEX_SHARED_CACHE = previousSharedCache;
 	vi.restoreAllMocks();
 });
 
@@ -3007,7 +3012,8 @@ describe("Responses Lite remote compaction", () => {
 		expect(v2.body.input?.at(-1)).toEqual({ type: "compaction_trigger" });
 	});
 
-	test("V1 and V2 compaction of a fork route to the inherited cache session but keep the fork's identity", async () => {
+	test.each([false, true])("V1 and V2 preserve the fork's identity with shared cache: %s", async shared => {
+		if (shared) Bun.env.OMP_CODEX_SHARED_CACHE = "1";
 		const model = makeCodexLiteModel();
 		const sessionId = "fork-session";
 		const cacheAffinitySessionId = "parent-session";
@@ -3022,7 +3028,8 @@ describe("Responses Lite remote compaction", () => {
 		const request = { ...liteRequest(model, sessionId), cacheAffinitySessionId };
 		await requestCompactionV2Streaming(model, CODEX_RESIDENCY_TOKEN, request, undefined, options);
 
-		expect(requests.map(({ headers }) => headers.get("session-id"))).toEqual(["parent-session", "parent-session"]);
+		const route = shared ? TEST_INSTALLATION_ID : cacheAffinitySessionId;
+		expect(requests.map(({ headers }) => headers.get("session-id"))).toEqual([route, route]);
 		expect(requests[1].body.client_metadata).toMatchObject({ session_id: sessionId });
 	});
 

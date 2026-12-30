@@ -633,6 +633,7 @@ describe("snapcompact archive read by another model", () => {
 		const { session, mock } = startSession(sessionManager, glmFlash, {
 			"retry.enabled": true,
 			"retry.baseDelayMs": 1,
+			"compaction.thresholdPercent": -1,
 			"compaction.reserveTokens": 140_000, // Leaves ~63K of the fallbacks' 203K windows.
 			"retry.fallbackChains": { "fireworks/glm-5.3-flash": ["fireworks/glm-5", "fireworks/glm-5.1"] },
 		});

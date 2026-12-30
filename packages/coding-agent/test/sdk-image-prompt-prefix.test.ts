@@ -77,7 +77,7 @@ const extendsPrevious = (next: SentRequest, previous: SentRequest) =>
  * Answers every model request with "ok", the first ones as `calls` says instead, and returns what each carried. The fake goes in as the request's own
  * `fetch`: requests to Anthropic do not use the global one.
  */
-function captureAnthropicRequests(calls: Reply[] = [], onRequest?: () => void): SentRequest[] {
+function captureAnthropicRequests(calls: Reply[] = [], onRequest?: () => void | Promise<void>): SentRequest[] {
 	const requests: SentRequest[] = [];
 	const reply = (next: Reply = "ok") => {
 		const parts = Array.isArray(next) ? next : [next];
@@ -143,7 +143,7 @@ function captureAnthropicRequests(calls: Reply[] = [], onRequest?: () => void): 
 		}
 		return events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
 	};
-	const fetch = mockFetch((input, init) => {
+	const fetch = mockFetch(async (input, init) => {
 		if (String(input).endsWith("/cache_touch")) {
 			onRequest?.();
 			return new Response("{}");
@@ -152,7 +152,7 @@ function captureAnthropicRequests(calls: Reply[] = [], onRequest?: () => void): 
 		const text =
 			typeof body === "string" ? body : Buffer.from(Bun.gunzipSync(body as Uint8Array<ArrayBuffer>)).toString();
 		requests.push(sentRequest(text));
-		onRequest?.();
+		await onRequest?.();
 		if (calls[requests.length - 1] === "hang") {
 			return new Promise<Response>((_, reject) => {
 				init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason), { once: true });
@@ -327,7 +327,7 @@ describe("images of a conversation on Anthropic's API", () => {
 		kit: LeanSessionKit,
 		calls?: Reply[],
 		options?: Partial<CreateAgentSessionOptions>,
-		onRequest?: () => void,
+		onRequest?: () => void | Promise<void>,
 	) {
 		const requests = captureAnthropicRequests(calls, onRequest);
 		const sessionManager = SessionManager.create(kit.dir.path(), kit.dir.path());
@@ -738,7 +738,7 @@ describe("images of a conversation on Anthropic's API", () => {
 		]),
 	)("keeps images dropped after a %s cut before %s", async (cut, _row, addRow) => {
 		await using kit = new LeanSessionKit("pi-image-prefix-row-", { keys: ["anthropic"] });
-		let onRequest: (() => void) | undefined;
+		let onRequest: (() => Promise<void>) | undefined;
 		const byFork = cut === "fork";
 		const { session, sessionManager, send } = await startFull(
 			kit,
@@ -747,12 +747,18 @@ describe("images of a conversation on Anthropic's API", () => {
 			() => onRequest?.(),
 		);
 		let row: string | undefined;
-		// Saved while the request that dropped images waits for its reply.
-		onRequest = () => {
+		// Dispatch commits the user input. Hold the reply until the session sees it.
+		const input = Promise.withResolvers<void>();
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "message_end" && event.message.role === "user") input.resolve();
+		});
+		onRequest = async () => {
+			if (byFork) await input.promise;
 			const saved = JSON.stringify(sessionManager.getBranch().at(-1));
 			if (saved.includes(byFork ? "one more" : '"toolResult"')) row ??= addRow(sessionManager);
 		};
 		const dropping = await send("one more", byFork ? [png(200, 16)] : []);
+		unsubscribe();
 		onRequest = undefined;
 		expect(dropping.images).toBe(76);
 		const branch = sessionManager.getBranch();

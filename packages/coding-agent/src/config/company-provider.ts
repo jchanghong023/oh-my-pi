@@ -220,10 +220,6 @@ function ensureStartupSnapshot(): CompanySnapshot {
 const offlineKey = "omp.company-provider.offline";
 let offlineEnabled = false;
 
-function companyLaneActive(): boolean {
-	return isMainThread ? offlineEnabled : getEnvironmentData(offlineKey) === true;
-}
-
 function snapshotForTransport(snapshot: CompanySnapshot): CompanySnapshot {
 	const { config } = snapshot;
 	if (!config) return snapshot;
@@ -282,20 +278,20 @@ export async function setCompanyOfflineEnabled(enabled: boolean): Promise<void> 
 
 /** Whether the company lane is active in this process (regardless of configuration validity). */
 export function isCompanyLaneActive(): boolean {
-	return companyLaneActive();
+	return isMainThread ? offlineEnabled : getEnvironmentData(offlineKey) === true;
 }
 
 /** Whether a model provider is the process's fixed intranet lane. */
 export function usesCompanyModelLane(provider: string | undefined): boolean {
-	return provider === COMPANY_PROVIDER_ID && companyLaneActive();
+	return provider === COMPANY_PROVIDER_ID && isCompanyLaneActive();
 }
 
 export function getCompanyConfig(): Readonly<CompanyConfig> | undefined {
-	return companyLaneActive() ? ensureStartupSnapshot().config : undefined;
+	return isCompanyLaneActive() ? ensureStartupSnapshot().config : undefined;
 }
 
 export function getCompanyConfigError(): string | undefined {
-	return companyLaneActive() ? ensureStartupSnapshot().error : undefined;
+	return isCompanyLaneActive() ? ensureStartupSnapshot().error : undefined;
 }
 
 export function companyModelCredentialError(

@@ -18,12 +18,6 @@ export interface CompactFileSummary {
 	edit?: InspectedInputEntry;
 }
 
-export interface CompactToolSummary {
-	detail: string;
-	command?: string;
-	file?: CompactFileSummary;
-}
-
 type Fields = Record<string, unknown>;
 
 function text(value: unknown): string | undefined {
@@ -63,14 +57,11 @@ function taskItem(value: unknown): string | undefined {
 
 function taskTarget(fields: Fields): string | undefined {
 	if (!Array.isArray(fields.tasks)) return taskItem(fields);
-	const tasks = fields.tasks;
-	if (!tasks.length) return undefined;
-	let first: string | undefined;
-	for (const task of tasks) {
-		first = taskItem(task);
-		if (first) break;
+	for (const task of fields.tasks) {
+		const first = taskItem(task);
+		if (first) return `${first} (${fields.tasks.length} tasks)`;
 	}
-	return first ? `${first} (${tasks.length} tasks)` : undefined;
+	return undefined;
 }
 
 function astEditTarget(fields: Fields): string {
@@ -235,7 +226,7 @@ export function compactBashWork(cwd: string, details: Fields): string | undefine
 	return parts.length ? parts.join(" · ") : undefined;
 }
 
-export function compactFileSummary(name: string, args: unknown, intent?: unknown): CompactFileSummary | undefined {
+export function compactFileSummary(name: string, args: unknown): CompactFileSummary | undefined {
 	if (name !== "read" && name !== "write" && name !== "edit" && name !== "apply_patch" && name !== "ast_edit")
 		return undefined;
 	const fields = asRecord(args) ?? {};
@@ -243,7 +234,7 @@ export function compactFileSummary(name: string, args: unknown, intent?: unknown
 	const paths = edit?.path ? undefined : fileTargets(name, fields);
 	const path = paths?.[0] ?? edit?.path;
 	if (!path) return undefined;
-	const description = firstText(intent, fields.i, fields.intent, fields.title);
+	const description = firstText(fields.i, fields.intent, fields.title);
 	const count = paths?.length ?? edit?.count ?? 0;
 	return {
 		category: name === "read" ? "read" : "write",
@@ -254,14 +245,17 @@ export function compactFileSummary(name: string, args: unknown, intent?: unknown
 	};
 }
 
-/** Project only request-side intent, commands and known operation/target fields. */
-export function summarizeCompactTool(name: string, args: unknown, intent?: unknown): CompactToolSummary {
-	const file = compactFileSummary(name, args, intent);
-	if (file) return { detail: join(file.path + file.countSuffix, file.intent), file };
+/** The action row needs a non-file target only when the tool's own row is displaced. */
+export function compactActionTarget(name: string, args: unknown, intent?: unknown): string {
 	const fields = asRecord(args) ?? {};
-	const description = firstText(intent, fields.i, fields.intent, fields.title);
-	const command = firstText(fields.command, name === "eval" ? fields.code : undefined);
-	if (command)
-		return { detail: description && cleanLine(description) !== cleanLine(command) ? description : "", command };
-	return { detail: description ?? fallback(name, fields) };
+	return (
+		firstText(
+			fields.command,
+			name === "eval" ? fields.code : undefined,
+			intent,
+			fields.i,
+			fields.intent,
+			fields.title,
+		) ?? fallback(name, fields)
+	);
 }

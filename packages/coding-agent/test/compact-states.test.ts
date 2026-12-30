@@ -255,7 +255,7 @@ describe("compact terminal states", () => {
 			await mark("retrying");
 			await clickCancel();
 			await term.waitFor(() => omp().includes("已取消重试"), 1000);
-			expect(abort).toHaveBeenCalledWith({ userInitiated: true });
+			expect(session.isRetrying).toBe(false);
 			await dispatch({
 				type: "agent_end",
 				messages: [{ ...createAssistantMessage(""), stopReason: "error", errorMessage: "Timeout" }],

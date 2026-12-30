@@ -159,7 +159,7 @@ it.each([true, false])("shows the assignment and submitted answer in Hub history
 	expect(shown).not.toContain("INTERNAL SYSTEM PROMPT");
 	expect(shown).toContain("LAST FINDING");
 	expect(shown.match(/FIRST FINDING/g)).toHaveLength(1);
-	expect(shown.includes("Operation aborted")).toBe(!complete);
+	expect(shown).toContain("Operation aborted");
 });
 
 it("renders a real error with an Error: line", () => {

@@ -585,6 +585,20 @@ describe("CompactDock six-row content", () => {
 });
 
 describe("CompactDock tool summaries", () => {
+	it("counts source files for a multi-file apply_patch move", () => {
+		const { dock, context } = makeDock({});
+		const input = [
+			"*** Begin Patch",
+			"*** Update File: src/a.ts\n*** Move to: src/b.ts\n@@\n-a\n+b",
+			"*** Update File: src/c.ts\n*** Move to: src/d.ts\n@@\n-c\n+d",
+			"*** End Patch",
+		].join("\n");
+		finish(presentTool(context, "apply_patch", { input }));
+		const row = dock.render(120).find(candidate => candidate.tag === "tool");
+		expect(row?.text).toContain("src/a.ts");
+		expect(row?.text).toContain("(2 files)");
+	});
+
 	it("shows a read path and intent with no output", () => {
 		const { dock, context } = makeDock({});
 		const reads = context.presentReadGroup();

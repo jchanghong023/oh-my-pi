@@ -46,7 +46,7 @@ export default [
 		await ui.type("reviewer");
 		await ui.wait(/reviewer[\s\S]*reviewer/, 5_000);
 		await ui.keys("enter");
-		await ui.wait(/π-debug[12].*reviewer/, 6_000);
+		await ui.wait("Session-only model: privacy-loopback/reviewer", 6_000);
 		const afterSwitch = "Review the project layout.";
 		await ui.paste(afterSwitch);
 		await ui.wait(afterSwitch, 5_000);
@@ -58,7 +58,7 @@ export default [
 			),
 		);
 		t.equal(switched?.model, "reviewer");
-		await ui.close();
+		await ui.quit();
 		t.equal(fixture.reports, []);
 		const stats = await fixture.run(["stats", "--json"], { OMP_OFFLINE: "1" });
 		t.equal(stats.code, 0);

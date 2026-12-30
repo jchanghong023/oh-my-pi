@@ -12,23 +12,15 @@ describe("Settings model role clears", () => {
 		{ scope: "whole map", modelRoles: null },
 	])("does not restore a process default over a runtime null ($scope)", ({ modelRoles }) => {
 		const settings = Settings.isolated({ modelRoles });
-		const dispose = settings.installModelRoleDefaults({ smol: "proc/default" });
-		try {
-			expect(settings.getModelRole("smol")).toBeUndefined();
-			expect(Object.hasOwn(settings.getModelRoles(), "smol")).toBe(false);
-		} finally {
-			dispose();
-		}
+		settings.installModelRoleDefaults({ smol: "proc/default" });
+		expect(settings.getModelRole("smol")).toBeUndefined();
+		expect(Object.hasOwn(settings.getModelRoles(), "smol")).toBe(false);
 	});
 
 	it("keeps a project-level null with nothing below it cleared", () => {
 		const settings = Settings.isolated();
-		const dispose = settings.installModelRoleDefaults({ smol: "proc/default" });
-		try {
-			settings.clearProjectModelRole("smol");
-			expect(settings.getModelRole("smol")).toBeUndefined();
-		} finally {
-			dispose();
-		}
+		settings.installModelRoleDefaults({ smol: "proc/default" });
+		settings.clearProjectModelRole("smol");
+		expect(settings.getModelRole("smol")).toBeUndefined();
 	});
 });

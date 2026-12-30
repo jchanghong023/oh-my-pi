@@ -32,6 +32,8 @@ describe("Linux intranet cache root (/dev/shm)", () => {
 		configRoot = path.join(os.tmpdir(), `omp-shm-test-${Snowflake.next()}`);
 		privateRoot = path.join(SHM_ROOT, `omp-${UID}`);
 		__resetDirsFromEnvForTests();
+		process.env.OMP_OFFLINE = "1";
+		process.env.OMP_CONFIG_ROOT = configRoot;
 	});
 
 	afterEach(() => {
@@ -41,8 +43,6 @@ describe("Linux intranet cache root (/dev/shm)", () => {
 	});
 
 	it("routes cache paths to the private /dev/shm root in offline mode", () => {
-		process.env.OMP_OFFLINE = "1";
-		process.env.OMP_CONFIG_ROOT = configRoot;
 		refreshDirsFromEnv();
 
 		expect(getStatsDbPath()).toBe(path.join(privateRoot, "stats.db"));
@@ -51,8 +51,6 @@ describe("Linux intranet cache root (/dev/shm)", () => {
 	});
 
 	it("creates the profiles container under the private /dev/shm root", () => {
-		process.env.OMP_OFFLINE = "1";
-		process.env.OMP_CONFIG_ROOT = configRoot;
 		setProfile("team");
 
 		const profileRoot = path.join(privateRoot, "profiles", "team");
@@ -69,8 +67,6 @@ describe("Linux intranet cache root (/dev/shm)", () => {
 
 	it("falls back to the configured root when /dev/shm is missing", () => {
 		shm.entries.delete(path.normalize(SHM_ROOT));
-		process.env.OMP_OFFLINE = "1";
-		process.env.OMP_CONFIG_ROOT = configRoot;
 		refreshDirsFromEnv();
 
 		expect(getStatsDbPath()).toBe(path.join(configRoot, "stats.db"));
@@ -80,8 +76,6 @@ describe("Linux intranet cache root (/dev/shm)", () => {
 
 	it("falls back without changing an existing group-writable directory", () => {
 		shm.entries.set(privateRoot, { mode: DIRECTORY_MODE | 0o770, uid: UID });
-		process.env.OMP_OFFLINE = "1";
-		process.env.OMP_CONFIG_ROOT = configRoot;
 		refreshDirsFromEnv();
 
 		expect(getStatsDbPath()).toBe(path.join(configRoot, "stats.db"));
@@ -96,8 +90,6 @@ describe("Linux intranet cache root (/dev/shm)", () => {
 			shm.entries.set(directory, { mode: DIRECTORY_MODE | 0o750, uid: UID });
 		}
 		shm.entries.set(profiles, { mode: DIRECTORY_MODE | 0o755, uid: UID });
-		process.env.OMP_OFFLINE = "1";
-		process.env.OMP_CONFIG_ROOT = configRoot;
 		setProfile("team");
 		expect(getStatsDbPath()).toBe(path.join(team, "stats.db"));
 		for (const directory of [privateRoot, profiles, team]) {
@@ -107,8 +99,6 @@ describe("Linux intranet cache root (/dev/shm)", () => {
 	});
 
 	it("keeps fallback paths inside the current profile and retries SHM after reinitialization", () => {
-		process.env.OMP_OFFLINE = "1";
-		process.env.OMP_CONFIG_ROOT = configRoot;
 		process.env.XDG_CACHE_HOME = path.join(configRoot, "other-cache");
 		const profiles = path.join(privateRoot, "profiles");
 		const team = path.join(profiles, "team");
@@ -130,7 +120,7 @@ describe("Linux intranet cache root (/dev/shm)", () => {
 	});
 
 	it("uses the default persistent root instead of XDG when shared memory is unavailable", () => {
-		process.env.OMP_OFFLINE = "1";
+		delete process.env.OMP_CONFIG_ROOT;
 		process.env.XDG_CACHE_HOME = configRoot;
 		process.env.XDG_DATA_HOME = configRoot;
 		shm.entries.delete(SHM_ROOT);
@@ -148,8 +138,6 @@ describe("Linux intranet cache root (/dev/shm)", () => {
 	});
 
 	it("uses persistent storage only for blocked branches of the shared root", () => {
-		process.env.OMP_OFFLINE = "1";
-		process.env.OMP_CONFIG_ROOT = configRoot;
 		shm.entries.set(path.join(privateRoot, "agent"), { mode: DIRECTORY_MODE | 0o500, uid: UID });
 		refreshDirsFromEnv();
 		expect(getAgentCacheDir()).toBe(path.join(configRoot, "agent", "cache"));
@@ -159,8 +147,6 @@ describe("Linux intranet cache root (/dev/shm)", () => {
 	});
 
 	test.skipIf(path.sep !== "/")("maps a shared-memory grammar override to persistent storage", () => {
-		process.env.OMP_OFFLINE = "1";
-		process.env.OMP_CONFIG_ROOT = configRoot;
 		refreshDirsFromEnv();
 		process.env.PI_NATIVES_DIR = path.join(SHM_ROOT, "grammars-override");
 		expect(intranetFallbackPath(getNativeGrammarsDir())).toBe(path.join(configRoot, "natives", "grammars"));

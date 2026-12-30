@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { resolveCacheRetention } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -11,7 +12,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { $flag, getInstallId, TempDir } from "@oh-my-pi/pi-utils";
 import { mockSessionStream } from "./helpers/Ucodingagen10";
 import { codexResponseEvents, createCodexTestModel, createCodexTestToken } from "../../ai/test/helpers/tai5";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
@@ -147,6 +148,8 @@ describe("provider prompt-cache key session affinity", () => {
 		const main = await kit.start({ model, sessionManager: manager, getApiKey: () => token });
 		const root = main.sessionId;
 		await main.prompt("Main");
+		const sharedKey =
+			$flag("OMP_CODEX_SHARED_CACHE") && resolveCacheRetention() !== "none" ? getInstallId() : undefined;
 		await manager.flush();
 		const source = manager.getSessionFile()!;
 		expect(await main.fork()).toBe(true);
@@ -160,10 +163,10 @@ describe("provider prompt-cache key session affinity", () => {
 			expect(session.model?.baseUrl).toBe(model.baseUrl);
 			expect(session.sessionId).not.toBe(root);
 			await session.prompt("Continue fork");
-			expect(handshakes.at(-1)?.get("session-id")).toBe(root);
+			expect(handshakes.at(-1)?.get("session-id")).toBe(sharedKey ?? root);
 			expect(handshakes.at(-1)?.get("x-client-request-id")).toBe(session.sessionId);
 			expect(requests.at(-1)).toMatchObject({
-				prompt_cache_key: root,
+				prompt_cache_key: sharedKey ?? root,
 				client_metadata: { session_id: session.sessionId },
 			});
 			expect(requests.at(-1)?.previous_response_id).toBeUndefined();
@@ -179,7 +182,7 @@ describe("provider prompt-cache key session affinity", () => {
 		expect(resumed.model?.baseUrl).toBe(model.baseUrl);
 		await resumed.prompt("Resume fork");
 		expect(handshakes).toHaveLength(4);
-		expect(handshakes.at(-1)?.get("session-id")).toBe(root);
+		expect(handshakes.at(-1)?.get("session-id")).toBe(sharedKey ?? root);
 		expect(handshakes.at(-1)?.get("x-client-request-id")).toBe(reopened.getSessionId());
 		await resumed.dispose();
 
@@ -191,9 +194,9 @@ describe("provider prompt-cache key session affinity", () => {
 		});
 		await pinned.prompt("Pinned fork");
 		expect(handshakes).toHaveLength(5);
-		expect(handshakes.at(-1)?.get("session-id")).toBe("pinned");
+		expect(handshakes.at(-1)?.get("session-id")).toBe(sharedKey ?? "pinned");
 		expect(handshakes.at(-1)?.get("x-client-request-id")).toBe("pinned");
-		expect(requests.at(-1)?.prompt_cache_key).toBe(root);
+		expect(requests.at(-1)?.prompt_cache_key).toBe(sharedKey ?? root);
 		await pinned.dispose();
 
 		const memory = SessionManager.inMemory(cwd);
@@ -208,15 +211,15 @@ describe("provider prompt-cache key session affinity", () => {
 		expect(await ephemeral.fork(memory.getLeafId()!)).toBe(true);
 		await ephemeral.prompt("Continue in memory");
 		expect(ephemeral.sessionId).not.toBe(parent);
-		expect(handshakes.at(-1)?.get("session-id")).toBe(parent);
+		expect(handshakes.at(-1)?.get("session-id")).toBe(sharedKey ?? parent);
 		expect(handshakes.at(-1)?.get("x-client-request-id")).toBe(ephemeral.sessionId);
-		expect(requests.at(-1)?.prompt_cache_key).toBe(parent);
+		expect(requests.at(-1)?.prompt_cache_key).toBe(sharedKey ?? parent);
 
 		// Compaction reuses the fork's socket; another route would close it and miss the cache.
 		const opened = handshakes.length;
 		await ephemeral.compact();
 		expect(requests.at(-1)?.input.at(-1)?.type).toBe("compaction_trigger");
-		expect(requests.at(-1)?.prompt_cache_key).toBe(parent);
+		expect(requests.at(-1)?.prompt_cache_key).toBe(sharedKey ?? parent);
 		expect(handshakes).toHaveLength(opened);
 	});
 

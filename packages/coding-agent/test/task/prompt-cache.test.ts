@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
-import type { Context, Model, ProviderSessionState, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import {
+	type Context,
+	type Model,
+	type ProviderSessionState,
+	resolveCacheRetention,
+	type SimpleStreamOptions,
+} from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildTransformedCodexRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { buildParams as buildResponsesParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
@@ -16,7 +22,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import type { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { $flag, getInstallId, TempDir } from "@oh-my-pi/pi-utils";
 import { localSession } from "../helpers/local-session";
 
 interface RecordedRequest {
@@ -316,9 +322,13 @@ describe("task sibling prompt-cache routing", () => {
 				[modelId, expected, false],
 			]);
 			expectIsolatedChildren(requests, "parent-provider-lineage");
+			const sharedKey =
+				provider === "openai-codex" && $flag("OMP_CODEX_SHARED_CACHE") && resolveCacheRetention() !== "none"
+					? getInstallId()
+					: undefined;
 			if (model.api !== "openai-completions" && model.api !== "anthropic-messages") {
 				expect(requests.map(request => request.wireKey)).toEqual(
-					requests.map(request => expected ?? request.sessionId),
+					requests.map(request => sharedKey ?? expected ?? request.sessionId),
 				);
 			}
 			if (provider === "openai" || provider === "openai-codex") {
@@ -327,9 +337,9 @@ describe("task sibling prompt-cache routing", () => {
 				// first request goes out.
 				const originalKey = requests[0]!.sessionId;
 				const { after, headers } = await h.forkAndReopen(h.childFor(originalKey));
-				expect(after[0]?.wireKey).toBe(originalKey);
+				expect(after[0]?.wireKey).toBe(sharedKey ?? originalKey);
 				expect(after.slice(1).map(request => request?.wireKey)).toEqual(
-					after.slice(1).map(request => request?.sessionId),
+					after.slice(1).map(request => sharedKey ?? request?.sessionId),
 				);
 				expect(after.map(request => request?.sessionId)).not.toContain(originalKey);
 				expect(headers.slice(1)).toEqual([undefined, undefined]);
@@ -484,17 +494,19 @@ describe("task sibling prompt-cache routing", () => {
 				{ sessionId: "request-conversation", promptCacheKey: "explicit-request" },
 			);
 			await explicit.result();
+			const sharedKey =
+				$flag("OMP_CODEX_SHARED_CACHE") && resolveCacheRetention() !== "none" ? getInstallId() : undefined;
 			// [provider, promptCacheKey option, wire key, session id] per request.
 			expect(
 				h.requests.map(request => [request.provider, request.cacheKey, request.wireKey, request.sessionId]),
 			).toEqual([
 				["muse-code", "configured-child", "configured-child", "child-conversation"],
-				["openai-codex", "configured-child", "configured-child", "child-conversation"],
-				["openai-codex", undefined, "child-conversation", "child-conversation"],
+				["openai-codex", "configured-child", sharedKey ?? "configured-child", "child-conversation"],
+				["openai-codex", undefined, sharedKey ?? "child-conversation", "child-conversation"],
 				["muse-code", "parent:task", "parent:task", "child-conversation"],
-				["openai-codex", undefined, "fallback-conversation", "fallback-conversation"],
-				["openai-codex", "explicit-child", "explicit-child", "child-conversation"],
-				["openai-codex", "explicit-request", "explicit-request", "request-conversation"],
+				["openai-codex", undefined, sharedKey ?? "fallback-conversation", "fallback-conversation"],
+				["openai-codex", "explicit-child", sharedKey ?? "explicit-child", "child-conversation"],
+				["openai-codex", "explicit-request", sharedKey ?? "explicit-request", "request-conversation"],
 			]);
 		},
 	);

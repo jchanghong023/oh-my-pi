@@ -494,21 +494,26 @@ it("acknowledges after more than 2 MiB of new logs and across read and poll boun
 	expect(await confirmation.read(file)).toBe(true);
 });
 
-function messageHistoryFixture(db: Database) {
+function historyFixture(db: Database) {
 	db.run(`CREATE TABLE RecordTab (
 		RECORD_ID INTEGER PRIMARY KEY, CONTENT VARCHAR(2500), FILELIST VARCHAR(2048),
 		GROUPID VARCHAR(32), GROUPNAME VARCHAR(64), SHOWTEXT VARCHAR(700), UTCSTAMP VARCHAR(32)
 	)`);
 	return {
-		insert: db.prepare("INSERT INTO RecordTab VALUES (?, ?, ?, ?, ?, ?, ?)"),
-		open: () =>
+		get insert() {
+			return db.prepare("INSERT INTO RecordTab VALUES (?, ?, ?, ?, ?, ?, ?)");
+		},
+		get group() {
+			return db.prepare("INSERT INTO RecordTab (RECORD_ID, GROUPID, GROUPNAME) VALUES (?, ?, ?)");
+		},
+		open: (target: "yellowomp" | "redomp" = "yellowomp") =>
 			historyReader(
 				sql =>
 					db
 						.query(sql)
 						.values()
 						.map(row => row.map(value => String(value ?? ""))),
-				"yellowomp",
+				target,
 				"C:\\Mock",
 				() => {},
 			),
@@ -519,7 +524,7 @@ function messageHistoryFixture(db: Database) {
 // IDs, timestamps, paths and message bodies are synthetic. No client database is opened.
 it("reads Windows text, captioned images and image-only rows through the history queries", () => {
 	using db = new Database(":memory:");
-	const { insert, open } = messageHistoryFixture(db);
+	const { insert, open } = historyFixture(db);
 	insert.run(1, "<msg/>", null, "100", "yellowomp", "hello", "1700000000001");
 	insert.run(2, "<msg/>", samples.original, "100", "yellowomp", "photo", "1700000000002");
 	insert.run(3, "<msg/>", samples.received, "100", "yellowomp", "preview", "1700000000003");
@@ -549,7 +554,7 @@ it("reads Windows text, captioned images and image-only rows through the history
 
 it("preserves pending records when history is incomplete instead of delivering a partial batch", () => {
 	using db = new Database(":memory:");
-	const { insert, open } = messageHistoryFixture(db);
+	const { insert, open } = historyFixture(db);
 	insert.run(101, "<msg/>", null, "100", "yellowomp", "first", "1700000000101");
 	insert.run(102, "<msg/>", null, "100", "yellowomp", "second", "1700000000102");
 	const history = open();
@@ -567,28 +572,9 @@ it("preserves pending records when history is incomplete instead of delivering a
 	]);
 });
 
-function chatHistoryFixture(db: Database) {
-	db.run("CREATE TABLE RecordTab (RECORD_ID INTEGER PRIMARY KEY, GROUPID TEXT, GROUPNAME TEXT)");
-	const insert = db.prepare("INSERT INTO RecordTab VALUES (?, ?, ?)");
-	return {
-		insert,
-		open: (target: "yellowomp" | "redomp" = "yellowomp") =>
-			historyReader(
-				sql =>
-					db
-						.query(sql)
-						.values()
-						.map(row => row.map(value => String(value ?? ""))),
-				target,
-				"mock-account",
-				() => {},
-			),
-	};
-}
-
 it("uses the latest group names and preserves the matching group's full ID", () => {
 	using db = new Database(":memory:");
-	const { insert, open } = chatHistoryFixture(db);
+	const { group: insert, open } = historyFixture(db);
 	insert.run(101, "123", "yellowomp");
 	insert.run(102, "912345678912345678", "old");
 	insert.run(103, "123", "Yellow-OMP");
@@ -605,7 +591,7 @@ it("uses the latest group names and preserves the matching group's full ID", () 
 
 it("does not forward a group whose latest locally visible name is not redomp", () => {
 	using db = new Database(":memory:");
-	const { insert, open } = chatHistoryFixture(db);
+	const { group: insert, open } = historyFixture(db);
 	insert.run(101, "123", "redomp");
 	insert.run(102, "123", "renamed");
 	expect(() => open("redomp")).toThrow("当前账号找不到 redomp 群聊记录");
@@ -617,7 +603,7 @@ it("does not forward a group whose latest locally visible name is not redomp", (
 
 it("rejects ambiguous latest group names instead of choosing a reply target", () => {
 	using db = new Database(":memory:");
-	const { insert, open } = chatHistoryFixture(db);
+	const { group: insert, open } = historyFixture(db);
 	insert.run(101, "123", "yellowomp");
 	insert.run(102, "456", "yellowomp");
 	expect(open).toThrow("找到多个 yellowomp 群");

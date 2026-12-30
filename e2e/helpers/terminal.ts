@@ -38,6 +38,7 @@ export interface Terminal extends TerminalInput {
 	osc(code: number): readonly string[];
 	waitOsc(code: number, payload: string | RegExp, timeoutMs?: number): Promise<string>;
 	replyProgramStatus(): Promise<void>;
+	quit(): Promise<void>;
 	close(): Promise<void>;
 }
 
@@ -200,6 +201,7 @@ export async function terminal(t: Context, args: string[] = [], options: Termina
 		oscTail = /^\x1b\][^\x07\x1b]*\x1b?$/.test(tail) ? tail : text.endsWith("\x1b") ? "\x1b" : "";
 	};
 	let failure: Error | undefined;
+	let exitCode: number | undefined;
 	let closing: Promise<void> | undefined;
 	const fail = (error: Error) => {
 		failure ??= error;
@@ -230,6 +232,7 @@ export async function terminal(t: Context, args: string[] = [], options: Termina
 						fail(new Error(message.message));
 						break;
 					case "exit":
+						exitCode = message.code;
 						fail(new Error(`OMP 终端进程已退出（退出码 ${message.code}）`));
 						break;
 				}
@@ -303,6 +306,20 @@ export async function terminal(t: Context, args: string[] = [], options: Termina
 			return visible();
 		};
 		return {
+			async quit(this: Terminal) {
+				await submit(this, "/quit");
+				await t.wait(
+					() => {
+						if (exitCode !== undefined) return true;
+						active();
+						return false;
+					},
+					"/quit 正常退出真实终端进程",
+					5000,
+				);
+				t.equal(exitCode, 0);
+				await close();
+			},
 			async keys(key) {
 				write(keyBytes(key));
 			},

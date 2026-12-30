@@ -112,11 +112,9 @@ function limitHttpBody(send: FetchImpl, budget: RequestBudget): FetchImpl {
 		const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
 		signal?.throwIfAborted();
 		const body = init?.body;
-		let bytes: number;
-		if (typeof body === "string") bytes = Buffer.byteLength(body);
-		else if (ArrayBuffer.isView(body) || body instanceof ArrayBuffer) bytes = body.byteLength;
-		else if (body instanceof Blob) bytes = body.size;
-		else if (body != null || (input instanceof Request && input.body)) {
+		let bytes = body instanceof Blob ? body.size : requestBodyBytes(body);
+		if (bytes === undefined) {
+			if (body == null && !(input instanceof Request && input.body)) return send(input, init);
 			// Preserve native serialization (for example, a multipart boundary) while
 			// retaining at most the budget, even for a streaming body.
 			const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
@@ -125,7 +123,7 @@ function limitHttpBody(send: FetchImpl, budget: RequestBudget): FetchImpl {
 			input = request;
 			init = { ...init, headers: request.headers, body: data?.bytes as Uint8Array<ArrayBuffer> | undefined };
 			bytes = data?.bytes.byteLength ?? 0;
-		} else return send(input, init);
+		}
 		if (bytes > REQUEST_BODY_LIMIT) rejectOversize(budget, bytes, false);
 		checkUploadHandoff(budget, bytes);
 		return send(input, init);
@@ -221,9 +219,7 @@ export function transportFetch(
 		}
 		beforeDispatch?.();
 		const post = (init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST";
-		if (post) {
-			recordDispatchOrigin(model, input);
-		}
+		if (post) recordDispatchOrigin(model, input);
 		init = withInferenceUserAgent(input, init);
 		const extraCa = resolveExtraCa();
 		if (extraCa) init = withExtraCaInit(init, extraCa);
@@ -239,7 +235,7 @@ export function transportFetch(
 		}
 		const response = await base(input, init);
 		const result = session ? await session.wrapResponse(response) : response;
-		if (budget && !tunnelUrl && (result.status === 403 || result.status === 413)) {
+		if (budget && (result.status === 403 || result.status === 413)) {
 			const body = init?.body;
 			const bytes = body instanceof Blob ? body.size : requestBodyBytes(body);
 			if (bytes !== undefined) rejectedUploadBytes.set(result, bytes);

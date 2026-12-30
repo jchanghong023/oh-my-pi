@@ -28,6 +28,7 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 		restoreExists = () => exists.mockRestore();
 		configRoot = path.join(import.meta.dir, "omp-shm-config");
 		process.env.OMP_CONFIG_ROOT = configRoot;
+		process.env.OMP_OFFLINE = "1";
 		home = path.join(configRoot, "home");
 		const homedir = spyOn(os, "homedir").mockReturnValue(home);
 		restoreHome = () => homedir.mockRestore();
@@ -43,7 +44,6 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 	});
 
 	it.each(["beforeOpen", "afterChmod"] as const)("rejects a private root replaced %s", step => {
-		process.env.OMP_OFFLINE = "1";
 		const original = { mode: DIRECTORY_MODE | 0o750, uid: UID };
 		const replacement = { mode: DIRECTORY_MODE | (step === "beforeOpen" ? 0o750 : 0o700), uid: UID };
 		shm.entries.set(privateRoot, original);
@@ -55,7 +55,6 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 	});
 
 	it("accepts the same directory already tightened by a concurrent loader", () => {
-		process.env.OMP_OFFLINE = "1";
 		const entry = { mode: DIRECTORY_MODE | 0o755, uid: UID };
 		shm.entries.set(privateRoot, entry);
 		shm.beforeOpen = () => {
@@ -66,7 +65,6 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 	});
 
 	it("keeps the profiles layout under the private /dev/shm root", () => {
-		process.env.OMP_OFFLINE = "1";
 		process.env.OMP_PROFILE = "team";
 
 		expect(offlineRoot.resolveNativeDirs()).toEqual({
@@ -77,7 +75,6 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 
 	it("reads and installs grammars in the same persistent directory when the shared grammar child is unsafe", () => {
 		const restoreDirs = __saveDirsForTests();
-		process.env.OMP_OFFLINE = "1";
 		process.env.OMP_PROFILE = "team";
 		const nativeRoot = path.join(privateRoot, "profiles", "team", "natives");
 		shm.entries.set(nativeRoot, { mode: DIRECTORY_MODE | 0o700, uid: UID });
@@ -94,7 +91,6 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 
 	it("keeps the executable addon off an XDG cache root on the shared-memory mount", () => {
 		delete process.env.OMP_CONFIG_ROOT;
-		process.env.OMP_OFFLINE = "1";
 		const xdgCache = path.join(SHM_ROOT, "xdg-cache");
 		shm.entries.set(path.normalize(path.join(xdgCache, "omp")), { mode: DIRECTORY_MODE | 0o700, uid: UID });
 		process.env.XDG_CACHE_HOME = xdgCache;
@@ -108,7 +104,6 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 	it("keeps grammars off an XDG cache when the private root is unavailable", () => {
 		delete process.env.OMP_CONFIG_ROOT;
 		shm.entries.delete(path.normalize(SHM_ROOT));
-		process.env.OMP_OFFLINE = "1";
 		const xdgCache = path.join(SHM_ROOT, "xdg-cache");
 		shm.entries.set(path.normalize(path.join(xdgCache, "omp")), { mode: DIRECTORY_MODE | 0o700, uid: UID });
 		process.env.XDG_CACHE_HOME = xdgCache;
@@ -120,6 +115,7 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 	});
 
 	it("keeps the addon off shared memory when the symlinked XDG cache has no natives directory yet", () => {
+		delete process.env.OMP_OFFLINE;
 		delete process.env.OMP_CONFIG_ROOT;
 		const xdgCache = path.join(configRoot, "xdg-symlink");
 		const migratedRoot = path.join(xdgCache, "omp");
@@ -149,13 +145,11 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 	});
 
 	it("rejects a shared-memory config root when no persistent addon path remains", () => {
-		process.env.OMP_OFFLINE = "1";
 		process.env.OMP_CONFIG_ROOT = path.resolve(SHM_ROOT, "config");
 		expect(() => offlineRoot.resolveNativeDirs()).toThrow("PI_NATIVES_DIR");
 	});
 
 	it("checks the final embedded addon even under a persistent override and config root", () => {
-		process.env.OMP_OFFLINE = "1";
 		const override = path.join(home, "custom");
 		process.env.PI_NATIVES_DIR = override;
 		const relative = path.join("1.0.0", "embedded-hash", "addon.node");
@@ -176,7 +170,6 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 
 	it("keeps an executable XDG cache root for the addon", () => {
 		delete process.env.OMP_CONFIG_ROOT;
-		process.env.OMP_OFFLINE = "1";
 		const xdgCache = path.join(configRoot, "xdg-cache");
 		shm.entries.set(path.normalize(path.join(xdgCache, "omp")), { mode: DIRECTORY_MODE | 0o700, uid: UID });
 		process.env.XDG_CACHE_HOME = xdgCache;
@@ -188,7 +181,6 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 	});
 
 	it("uses a shared-memory PI_NATIVES_DIR for grammars but not for the addon", () => {
-		process.env.OMP_OFFLINE = "1";
 		const sharedNatives = path.join(SHM_ROOT, "shared-natives");
 		process.env.PI_NATIVES_DIR = sharedNatives;
 
@@ -200,7 +192,6 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 
 	it("falls back when /dev/shm is world-writable without the sticky bit", () => {
 		shm.entries.set(path.normalize(SHM_ROOT), { mode: DIRECTORY_MODE | 0o777, uid: 0 });
-		process.env.OMP_OFFLINE = "1";
 
 		expect(offlineRoot.resolveNativeDirs()).toEqual({
 			nativesDir: path.join(configRoot, "natives"),
@@ -211,7 +202,6 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 
 	it.each([0o700, 0o755])("leaves another user's shared-memory directory untouched (mode %i)", mode => {
 		shm.entries.set(privateRoot, { mode: DIRECTORY_MODE | mode, uid: UID + 1 });
-		process.env.OMP_OFFLINE = "1";
 
 		expect(offlineRoot.resolveNativeDirs()).toEqual({
 			nativesDir: path.join(configRoot, "natives"),
@@ -222,7 +212,6 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 
 	it("keeps the persistent root on non-Linux platforms", () => {
 		shm.platform = "darwin";
-		process.env.OMP_OFFLINE = "1";
 
 		expect(offlineRoot.resolveNativeDirs()).toEqual({
 			nativesDir: path.join(configRoot, "natives"),
@@ -232,6 +221,7 @@ describe("native loader intranet cache root (/dev/shm)", () => {
 	});
 
 	it("keeps the persistent root when OMP_OFFLINE is unset", () => {
+		delete process.env.OMP_OFFLINE;
 		expect(offlineRoot.resolveNativeDirs()).toEqual({
 			nativesDir: path.join(configRoot, "natives"),
 			addonCacheDir: path.join(configRoot, "natives"),

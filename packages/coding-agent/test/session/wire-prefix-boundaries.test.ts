@@ -12,7 +12,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CacheWarmer } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
 import { cfgTextVerbosity } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { $flag, getInstallId, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { useSessionHarness } from "../helpers/agent-session-9";
 
 interface RecordedFrame {
@@ -268,7 +268,13 @@ describe("wire-prefix and cursor boundaries", () => {
 				const mainFrame = server.frames[0]!;
 				expect(mainFrame.transport).toBe("websocket");
 				const mainSocketIndex = mainFrame.socketIndex;
-				expect(mainFrame.body.prompt_cache_key).toBe(variant.expectPromptCacheKey ? session.sessionId : undefined);
+				const route =
+					variant.label === "codex" &&
+					$flag("OMP_CODEX_SHARED_CACHE") &&
+					ai.resolveCacheRetention(turn1.options.cacheRetention) !== "none"
+						? getInstallId()
+						: session.sessionId;
+				expect(mainFrame.body.prompt_cache_key).toBe(variant.expectPromptCacheKey ? route : undefined);
 
 				// 2. Flip textVerbosity mid-epoch (must stay pinned at "low").
 				cfgTextVerbosity.set(session.settings, "high");

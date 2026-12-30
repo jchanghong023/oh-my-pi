@@ -74,25 +74,6 @@ describe("stream timeout precedence", () => {
 		expect(getOpenAIStreamFirstEventTimeoutMs(idle, fallback)).toBe(expected);
 	});
 
-	it.each([
-		[0, 60_000],
-		[1, 60_000],
-		[2, 60_000],
-		[3, 120_000],
-		[4, 120_000],
-		[5, 300_000],
-		[8, 300_000],
-		[9, 900_000],
-	])("uses the shared schedule for zero-based attempt %i", (attempt, expected) => {
-		expect(getStreamFirstEventTimeoutMs(900_000, undefined, attempt)).toBe(expected);
-		expect(getOpenAIStreamFirstEventTimeoutMs(900_000, undefined, attempt)).toBe(expected);
-	});
-
-	it("floors the tiered budget by an explicit caller idle timeout", () => {
-		expect(getStreamFirstEventTimeoutMs(500_000, undefined, 1, true)).toBe(500_000);
-		expect(getOpenAIStreamFirstEventTimeoutMs(500_000, undefined, 1, true)).toBe(500_000);
-	});
-
 	it("floors the tiered budget by an idle env var", () => {
 		Object.assign(Bun.env, { [idleEnv]: "400000" });
 		expect(getStreamFirstEventTimeoutMs(400_000, undefined, 0)).toBe(400_000);

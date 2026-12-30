@@ -203,7 +203,8 @@ export class PromptScheduler {
 	cancel(id: number): boolean {
 		const prompt = this.#prompts.find(prompt => prompt.id === id);
 		if (!prompt) return false;
-		this.#cancelPending([prompt]);
+		this.#prompts = this.#prompts.filter(pending => pending !== prompt);
+		this.#cancelDeliveries([prompt]);
 		return true;
 	}
 
@@ -244,10 +245,8 @@ export class PromptScheduler {
 		this.#persist();
 	}
 
-	#cancelPending(prompts: readonly ScheduledPrompt[]): void {
-		this.#prompts = this.#prompts.filter(prompt => !prompts.includes(prompt));
-		// Invalidate in-flight admission first and recall queued input before
-		// notifying observers of the new persisted schedule.
+	#cancelDeliveries(prompts: readonly ScheduledPrompt[]): void {
+		// Admission is already invalidated. Recall queued input before notifying observers.
 		try {
 			for (const prompt of prompts) this.#host.cancelDelivery?.(prompt);
 		} finally {
@@ -258,7 +257,9 @@ export class PromptScheduler {
 	/** Drop every pending prompt; returns how many there were. */
 	cancelAll(): number {
 		const pending = this.#prompts;
-		if (pending.length > 0) this.#cancelPending(pending);
+		if (pending.length === 0) return 0;
+		this.#prompts = [];
+		this.#cancelDeliveries(pending);
 		return pending.length;
 	}
 

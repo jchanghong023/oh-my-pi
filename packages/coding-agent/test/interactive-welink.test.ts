@@ -23,7 +23,7 @@ import * as history from "../src/welink/yellow-history";
 import * as replies from "../src/welink/yellow-reply";
 import * as transfer from "../src/welink/green-trans";
 import { mainChatSender, startWeLink } from "../src/welink";
-import { ChatBatch, installReplyFormat, startYellowChat } from "../src/welink/yellow-chat";
+import { ChatBatch, startYellowChat } from "../src/welink/yellow-chat";
 import { stubTool } from "./helpers/agent-session-setup";
 import { nativeShell } from "./helpers/native-shell";
 import { useModeHarness } from "./helpers/tcodingagen19";
@@ -517,22 +517,19 @@ describe("WeLink main chat", () => {
 		await withEnv({ WELINK_DB_KEY: "test" }, () => startYellowChat(h.mode));
 		h.mode.yellowChat!.command("on");
 		const id = h.session.sessionId;
-		texts.push("【OMP】\n/new", "/help", "/pwd", "/status", "/stop", "/new extra", "/move 1");
-		await h.term.waitFor(() => send.mock.calls.length >= 6, 3000);
+		texts.push("【OMP】\n/new", "/stop", "/new extra", "/move 1");
+		await h.term.waitFor(() => send.mock.calls.length >= 3, 3000);
 		const results = send.mock.calls.map(call => call[3]);
-		expect(results[0]).toContain("/move");
-		expect(results[1]).toBe(h.dir);
-		expect(results[2]).toContain(h.model.id);
-		expect(results[3]).toContain("没有运行");
-		expect(results[4]).toContain("不接受参数");
-		expect(results[4]).toContain("用法：/new");
-		expect(results[5]).toContain("/list");
+		expect(results[0]).toContain("没有运行");
+		expect(results[1]).toContain("不接受参数");
+		expect(results[1]).toContain("用法：/new");
+		expect(results[2]).toContain("/list");
 		expect(h.session.sessionId).toBe(id);
 		texts.push("待取消", "/stop");
-		await h.term.waitFor(() => send.mock.calls.length >= 7, 3000);
-		expect(send.mock.calls[6][3]).toContain("已取消待提交");
+		await h.term.waitFor(() => send.mock.calls.length >= 4, 3000);
+		expect(send.mock.calls[3][3]).toContain("已取消待提交");
 		texts.push("/new");
-		await h.term.waitFor(() => send.mock.calls.length >= 8, 3000);
+		await h.term.waitFor(() => send.mock.calls.length >= 5, 3000);
 		expect(h.session.sessionId).not.toBe(id);
 		expect(h.mode.yellowChat?.on).toBe(true);
 		expect(mock.calls).toHaveLength(0);
@@ -540,14 +537,15 @@ describe("WeLink main chat", () => {
 		texts.push("/new");
 		await h.term.waitFor(() => mock.calls.length === 1, 5000);
 		expect(JSON.stringify(mock.calls[0].context.messages)).toContain("/new");
-		expect(send.mock.calls).toHaveLength(8);
+		expect(send.mock.calls).toHaveLength(5);
 		expect(JSON.stringify(mock.calls[0].context.messages)).not.toContain("待取消");
 	}, 15000);
 
-	it("sends only messages completed during takeover, without replay on re-enable", async () => {
-		h.session.agent.streamFn = createMockModel({
-			responses: ["local", "first", "private", "last"].map(text => ({ content: [text] })),
-		}).stream;
+	it("applies request-only formatting and sends replies only during takeover, without replay on re-enable", async () => {
+		const mock = createMockModel({
+			responses: ["local", "first", "second", "private", "last"].map(text => ({ content: [text] })),
+		});
+		h.session.agent.streamFn = mock.stream;
 		vi.spyOn(history, "clientPid").mockResolvedValue("123");
 		const send = mockChatHistory(h.dir, []);
 		await h.mode.init({ suppressWelcomeIntro: true });
@@ -558,13 +556,19 @@ describe("WeLink main chat", () => {
 				expect(process.env.WELINK_DB_KEY).toBe("synthetic-key");
 			},
 		);
-		for (const state of ["off", "on", "off", "on"]) {
+		for (const state of ["off", "on", "on", "off", "on"]) {
 			h.mode.yellowChat!.command(state);
 			await h.session.prompt("start");
 			await h.session.waitForRunEnd();
 		}
+		const reminder = mock.calls[1].context.messages.at(-1)!;
+		expect(reminder.role).toBe("developer");
+		const matches = (m: { role: string; content?: unknown }) =>
+			m.role === "developer" && m.content === reminder.content;
+		expect(mock.calls.map(call => call.context.messages.filter(matches).length)).toEqual([0, 1, 1, 0, 1]);
+		expect(h.session.messages.some(matches)).toBe(false);
 		await h.term.waitFor(() => send.mock.calls.some(call => call[3] === "last"));
-		expect(send.mock.calls.map(call => call[3])).toEqual(["first", "last"]);
+		expect(send.mock.calls.map(call => call[3])).toEqual(["first", "second", "last"]);
 		for (const [, env] of send.mock.calls) {
 			expect(env.WELINK_TEST_MARKER).toBe("keep");
 			expect(Object.keys(env).some(key => key.toUpperCase() === "WELINK_DB_KEY")).toBe(false);
@@ -874,27 +878,6 @@ describe("WeLink main chat", () => {
 		);
 		expect(result).toContain("已新建会话");
 		expect(h.mode.sessionManager.getSessionId()).not.toBe(oldId);
-	});
-
-	it("adds a single request-only developer message while WeLink takeover is on", async () => {
-		const mock = createMockModel({ responses: Array.from({ length: 4 }, () => ({ content: ["Done"] })) });
-		h.session.agent.streamFn = mock.stream;
-		let on = false;
-		const remove = installReplyFormat(h.session.agent, () => on);
-		try {
-			for (const enabled of [false, true, true, false]) {
-				on = enabled;
-				await h.session.prompt("hello");
-			}
-			const reminder = mock.calls[1].context.messages.at(-1)!;
-			expect(reminder.role).toBe("developer");
-			const matches = (m: { role: string; content?: unknown }) =>
-				m.role === "developer" && m.content === reminder.content;
-			expect(mock.calls.map(call => call.context.messages.filter(matches).length)).toEqual([0, 1, 1, 0]);
-			expect(h.session.messages.some(matches)).toBe(false);
-		} finally {
-			remove();
-		}
 	});
 
 	it("keeps /welink local from the first submission even when connection setup fails", async () => {

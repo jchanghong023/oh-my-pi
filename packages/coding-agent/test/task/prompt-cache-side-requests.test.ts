@@ -1,10 +1,11 @@
 import { afterEach, expect, it, vi } from "bun:test";
+import { resolveCacheRetention } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { $flag, getInstallId, TempDir } from "@oh-my-pi/pi-utils";
 import { luna, mockResponsesWire, openMockSession } from "../helpers/Ucodingagen10";
 
 interface Request {
@@ -76,7 +77,8 @@ it.each([
 			expect(current.map(r => r.stage)).toEqual(["primary", "ephemeral", "handoff"]);
 			expect(current.map(r => r.provider)).toEqual(Array(3).fill(switchToLuna ? "openai-codex" : "muse-code"));
 			const expected = explicit ? "live-explicit-cache" : switchToLuna ? "child-provider-session" : "parent:task";
-			expect(current.map(r => r.key)).toEqual(Array(3).fill(expected));
+			const shared = switchToLuna && $flag("OMP_CODEX_SHARED_CACHE") && resolveCacheRetention() !== "none";
+			expect(current.map(r => r.key)).toEqual(Array(3).fill(shared ? getInstallId() : expected));
 			const primary = current[0];
 			for (const side of current.slice(1)) {
 				expect(side.system).toEqual(primary.system);

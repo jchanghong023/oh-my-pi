@@ -1,4 +1,4 @@
-import { environment, LOCAL_EMBEDDING_ENV, owned } from "./helpers/Umnemopi1";
+import { embeddingServer, environment, LOCAL_EMBEDDING_ENV, owned } from "./helpers/Umnemopi1";
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import {
@@ -142,34 +142,19 @@ describe("optional embeddings", () => {
 	});
 
 	it("does not route an API model to the chat base URL or send chat keys", async () => {
-		let chatRequests = 0;
-		const chat = Bun.serve({
-			port: 0,
-			fetch: () => {
-				chatRequests += 1;
-				return Response.json({ data: [] });
-			},
+		using chat = embeddingServer();
+		using _settings = environment({
+			MNEMOPI_NO_EMBEDDINGS: undefined,
+			MNEMOPI_EMBEDDING_MODEL: "openai/text-embedding-3-small",
+			MNEMOPI_EMBEDDING_API_URL: undefined,
+			MNEMOPI_EMBEDDING_API_KEY: undefined,
+			OPENROUTER_BASE_URL: chat.url,
+			OPENROUTER_API_KEY: "sk-or-chat",
+			OPENAI_API_KEY: "sk-openai-chat",
 		});
-
-		try {
-			using _settings = environment({
-				MNEMOPI_NO_EMBEDDINGS: undefined,
-				MNEMOPI_EMBEDDING_MODEL: "openai/text-embedding-3-small",
-				MNEMOPI_EMBEDDING_API_URL: undefined,
-				MNEMOPI_EMBEDDING_API_KEY: undefined,
-				OPENROUTER_BASE_URL: chat.url.toString().replace(/\/+$/, ""),
-				OPENROUTER_API_KEY: "sk-or-chat",
-				OPENAI_API_KEY: "sk-openai-chat",
-			});
-			// The official OpenRouter host has no explicit or host-managed
-			// key here, so API embeddings stay unavailable rather than
-			// falling back to the chat gateway or its credentials.
-			expect(await available()).toBe(false);
-			expect(await embed(["hi"])).toBeNull();
-			expect(chatRequests).toBe(0);
-		} finally {
-			chat.stop(true);
-		}
+		expect(await available()).toBe(false);
+		expect(await embed(["hi"])).toBeNull();
+		expect(chat.requests).toHaveLength(0);
 	});
 
 	it("flattens async batches into one matrix", async () => {

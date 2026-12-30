@@ -527,7 +527,7 @@ describe("live Cursor focus recovery without another delta", () => {
 	});
 
 	it.each([true, false])(
-		"shows submitted data or errors in compact mode and preserves real interruptions (complete: %s)",
+		"shows submitted data or errors in compact mode and replays recorded aborts (complete: %s)",
 		async complete => {
 			const evidence = Array.from({ length: 51 }, (_, index) => ({
 				finding: index === 50 ? "RESULT_END" : `finding ${index + 1}`,
@@ -579,7 +579,7 @@ describe("live Cursor focus recovery without another delta", () => {
 			await focus.focusAgent("Worker");
 			expect(rendered(ctx)).toContain("RESULT_END");
 			expect(count(ctx, "RESULT_START")).toBe(1);
-			expect(rendered(ctx).includes("Operation aborted")).toBe(!complete);
+			expect(rendered(ctx)).toContain("Operation aborted");
 		},
 	);
 

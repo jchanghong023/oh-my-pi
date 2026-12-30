@@ -105,7 +105,8 @@ export class GoalTool implements AgentTool<typeof goalSchema, GoalToolDetails> {
 			const dropped = await runtime.dropGoal();
 			response = buildGoalToolResponse(dropped ?? null);
 		} else {
-			response = buildGoalToolResponse(await runtime.completeGoalFromTool(), { includeCompletionReport: true });
+			const completed = await runtime.completeGoalFromTool();
+			response = buildGoalToolResponse(completed, { includeCompletionReport: true });
 		}
 		let text: string;
 		if (response.goal) {

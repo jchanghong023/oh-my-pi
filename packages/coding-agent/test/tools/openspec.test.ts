@@ -155,6 +155,14 @@ it("does not initialize a project when cancelled during bundled resource prepara
 	await expect(fs.access(project.join("openspec"))).rejects.toHaveProperty("code", "ENOENT");
 });
 
+async function initProject(kit: LeanSessionKit, change?: string) {
+	const cwd = kit.dir.path();
+	const tool = new OpenSpecTool(toolSession(cwd, { agentDir: cwd }));
+	expect((await tool.execute("init", { action: "init" })).isError).toBe(false);
+	if (change) expect((await tool.execute("seed", { action: "new_change", change })).isError).toBe(false);
+	return tool;
+}
+
 it("requires approval to initialize OpenSpec under a protected directory, even with an explicit allow", async () => {
 	await using kit = new LeanSessionKit("@omp-openspec-init-approval-");
 	const session = await kit.start({
@@ -175,8 +183,7 @@ it("protects OpenSpec change and archive targets without prompting for unrelated
 	await using kit = new LeanSessionKit("@omp-openspec-project-approval-");
 	const cwd = kit.dir.join("subdir");
 	await fs.mkdir(cwd);
-	const setup = new OpenSpecTool(toolSession(kit.dir.path(), { agentDir: kit.dir.path() }));
-	expect((await setup.execute("init", { action: "init" })).isError).toBe(false);
+	const setup = await initProject(kit);
 	const session = await kit.start({
 		cwd,
 		hasUI: false,
@@ -222,8 +229,7 @@ it("protects OpenSpec change and archive targets without prompting for unrelated
 
 it("protects nested OpenSpec specification targets without blocking a public sibling", async () => {
 	await using kit = new LeanSessionKit("@omp-openspec-spec-approval-");
-	const setup = new OpenSpecTool(toolSession(kit.dir.path(), { agentDir: kit.dir.path() }));
-	expect((await setup.execute("init", { action: "init" })).isError).toBe(false);
+	await initProject(kit);
 	const privateId = "platform/internal";
 	const publicId = "platform/public";
 	for (const id of [privateId, publicId]) {
@@ -243,10 +249,8 @@ it("protects nested OpenSpec specification targets without blocking a public sib
 
 it("requires OpenSpec approval to validate a change against protected formal specifications", async () => {
 	await using kit = new LeanSessionKit("@omp-openspec-validate-approval-");
-	const setup = new OpenSpecTool(toolSession(kit.dir.path(), { agentDir: kit.dir.path() }));
 	const change = "adjust-alerts";
-	expect((await setup.execute("init", { action: "init" })).isError).toBe(false);
-	expect((await setup.execute("seed", { action: "new_change", change })).isError).toBe(false);
+	const setup = await initProject(kit, change);
 	const spec = "specs/alerts/spec.md";
 	await Bun.write(kit.dir.join(`openspec/${spec}`), notificationSpec);
 	await Bun.write(
@@ -270,10 +274,8 @@ it("requires OpenSpec approval to validate a change against protected formal spe
 
 it("lets OpenSpec return project creation instructions without reading a protected change", async () => {
 	await using kit = new LeanSessionKit("@omp-openspec-instruction-approval-");
-	const setup = new OpenSpecTool(toolSession(kit.dir.path(), { agentDir: kit.dir.path() }));
 	const change = "internal-alerts";
-	expect((await setup.execute("init", { action: "init" })).isError).toBe(false);
-	expect((await setup.execute("seed", { action: "new_change", change })).isError).toBe(false);
+	await initProject(kit, change);
 	await Bun.write(kit.dir.join("openspec/config.yaml"), "context: Keep the project context in every new change.\n");
 	const session = await kit.start({
 		hasUI: false,
@@ -294,8 +296,7 @@ it.each(["OpenSpec root", "working directory"] as const)(
 		await using kit = new LeanSessionKit("@omp-openspec-retarget-");
 		const cwd = kit.dir.join("subdir");
 		await fs.mkdir(cwd);
-		const parent = new OpenSpecTool(toolSession(kit.dir.path(), { agentDir: kit.dir.path() }));
-		expect((await parent.execute("parent-init", { action: "init" })).isError).toBe(false);
+		await initProject(kit);
 		const { session, setToolUIContext } = await kit.create({
 			cwd,
 			hasUI: true,
@@ -325,11 +326,8 @@ it.each(["OpenSpec root", "working directory"] as const)(
 
 it("protects any dated destination for the same OpenSpec change and the archive lock, not other changes", async () => {
 	await using kit = new LeanSessionKit("@omp-openspec-archive-approval-");
-	const cwd = kit.dir.path();
-	const setup = new OpenSpecTool(toolSession(cwd, { agentDir: cwd }));
-	expect((await setup.execute("init", { action: "init" })).isError).toBe(false);
 	const change = "update-module";
-	expect((await setup.execute("seed", { action: "new_change", change })).isError).toBe(false);
+	await initProject(kit, change);
 	const archive = "openspec/changes/archive";
 	const old = `${archive}/2001-02-03-other-${change}`;
 	await fs.mkdir(kit.dir.join(old));
@@ -359,11 +357,8 @@ it("protects any dated destination for the same OpenSpec change and the archive 
 
 it("asks again after approving the same protected OpenSpec preview in Ask and remember mode", async () => {
 	await using kit = new LeanSessionKit("@omp-openspec-repeat-approval-");
-	const cwd = kit.dir.path();
-	const setup = new OpenSpecTool(toolSession(cwd, { agentDir: cwd }));
-	expect((await setup.execute("init", { action: "init" })).isError).toBe(false);
 	const change = "protected-change";
-	expect((await setup.execute("seed", { action: "new_change", change })).isError).toBe(false);
+	await initProject(kit, change);
 	const { session, setToolUIContext } = await kit.create({
 		hasUI: true,
 		settings: Settings.isolated({

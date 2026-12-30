@@ -50,7 +50,6 @@ import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../sla
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import { STEP_SUMMARY_PURPOSE, stepSummariesFromUsage } from "../../step-summary/step-summarizer";
-import { isLegacyWorkPoolEndAbort } from "../../task/yield-sections";
 import type { QueuedMessageGroup } from "../../ui/dock/queue";
 import type { Shell, TranscriptBlock } from "../../ui/shell";
 import { SpokenTurnBlock } from "../../ui/transcript/messages/frame";
@@ -759,14 +758,6 @@ export class UiHelpers {
 				flushPendingUsage();
 			}
 			if (message.role === "assistant") {
-				const previous = messages[i - 1];
-				if (
-					ctx.viewSession !== this.ctx.session &&
-					previous?.role === "toolResult" &&
-					isLegacyWorkPoolEndAbort(message, previous)
-				) {
-					continue;
-				}
 				const timeline = splitAssistantMessageToolTimeline(message);
 				const assistant = ctx.presentAssistant(timeline.beforeTools, {
 					linkTargets: assistantMessageLinkTargets(message, linkTargets),

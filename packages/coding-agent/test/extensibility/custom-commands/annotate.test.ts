@@ -317,7 +317,7 @@ describe("/annotate contracts", () => {
 			selectResults: ["Code review", "2. Review uncommitted changes"],
 			cwd: "/live-worktree",
 		});
-		spyOn(vcs, "repo").mockReturnValue({} as VcsRepo);
+		spyOn(vcs, "repo").mockReturnValue({ root: () => "/live-worktree" } as VcsRepo);
 		const target = localTarget();
 		const resolveLocalReviewTarget = vi.fn(
 			async (_kind: "base-branch" | "uncommitted" | "commit", _cwd: string, _ui: ReviewTargetUI) => target,

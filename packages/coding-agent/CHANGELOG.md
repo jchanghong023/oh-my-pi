@@ -75,6 +75,7 @@
 
 ### Changed
 
+- 子代理会话和 Hub 恢复显示旧版工作池历史中记录的 `Operation aborted`，即使当时整批任务已完成。
 - 使用 `--max-context` 时，Codex 对话请求出错只原样重试一次，再失败就用 `@compress` 提炼或在本地缩减。同一段历史只尝试提炼一次，仍失败则按配置尝试备用模型或逐步缩小并间隔重试，可随时停止。
 - 受限 Codex 会话每次发送完整有效上下文，复用交接摘要和已确认的进度；单次新输入本身放不下时只提炼必要的新增内容。
 - `/goal-autopilot` now asks the main agent to check its work against the original goal once before marking it complete. Regular `/goal` is unchanged.
