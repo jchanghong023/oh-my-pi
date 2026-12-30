@@ -6,6 +6,8 @@
 
 - Company intranet mode defaults to compatible Unicode symbols on older terminals, while honoring explicit symbol-set selections and theme overrides.
 
+## [19.9.1] - 2026-12-30
+
 ### Fixed
 
 - Releasing a native Tern slider now updates the extension's bound value and display ([#24939](https://github.com/can1357/oh-my-pi/issues/24939)).
