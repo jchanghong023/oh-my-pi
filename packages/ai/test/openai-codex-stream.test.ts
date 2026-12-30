@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
+import { constants as zlibConstants, deflateRawSync } from "node:zlib";
 import { type } from "@oh-my-pi/omptype";
 import { completeSimple, getProviderDetails, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -3440,7 +3441,10 @@ describe("openai-codex streaming", () => {
 						queueMicrotask(() => socket.emit("error", new ErrorEvent("error", { message: "Upgrade rejected" })));
 						return false;
 					}
-					socket.handshakeHeaders = { "sec-websocket-extensions": "permessage-deflate" };
+					// A reconnect must not reuse the previous socket's negotiated compression.
+					socket.handshakeHeaders = {
+						"sec-websocket-extensions": index === 0 && cause !== "payload hook" ? "permessage-deflate" : "",
+					};
 				},
 			});
 			const model = createCodexTestModel(CHATGPT_BACKEND);
@@ -3484,6 +3488,42 @@ describe("openai-codex streaming", () => {
 		},
 	);
 
+	it.each([
+		["permessage-deflate", 95_000, true],
+		["permessage-deflate", 95_001, false],
+		["permessage-deflate; client_max_window_bits=12", 95_000, false],
+	] as const)("preflights the final frame with %s at %i estimated bytes", async (extensions, target, fits) => {
+		const ws = installScriptedWebSocket(undefined, {
+			onConnect(socket) {
+				socket.handshakeHeaders = { "sec-websocket-extensions": extensions };
+			},
+		});
+		// Repeat a block beyond the 4 KiB window but within 32 KiB; then tune the incompressible tail.
+		const data = Array.from({ length: 14_000 }, (_, i) => Bun.hash(String(i)).toString(16)).join("");
+		const prefix = data.slice(0, 16_000).repeat(3);
+		const frame = { type: "response.create", input: [{ role: "user", content: "" }] };
+		let end = 162_000;
+		let size = 0;
+		for (let i = 0; i < 32 && size !== target; i++) {
+			frame.input[0].content = prefix + data.slice(16_000, end);
+			const flushed = deflateRawSync(JSON.stringify(frame), { level: 5, finishFlush: zlibConstants.Z_SYNC_FLUSH });
+			size = flushed.length - 4 + 14;
+			end += target - size;
+		}
+		expect(size).toBe(target);
+		using options = wsSession("bounded-compressed-frame");
+		const budget: RequestBudget = { httpOnly: false };
+		const result = await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), {
+			...options,
+			requestBudget: budget,
+			onPayload: () => frame,
+		});
+		expect(result.stopReason).toBe(fits ? "stop" : "error");
+		expect(ws.requests).toHaveLength(fits ? 1 : 0);
+		if (fits) expect(ws.requests[0].input).toEqual(frame.input);
+		else expect(budget.rejected?.bytes).toBe(Buffer.byteLength(JSON.stringify(frame)));
+	});
+
 	it("refuses the oversized full replay after reconnecting from a small failed append", async () => {
 		const ws = installScriptedWebSocket((socket, request, index) => {
 			if (index !== 2) return replyWithAnswer(socket, request, index);
@@ -3512,48 +3552,49 @@ describe("openai-codex streaming", () => {
 		expect(ws.sockets).toHaveLength(2);
 	});
 
-	it.each(["permessage-deflate", "unknown"] as const)(
-		"checks the final Codex append at the byte boundary before sending with %s compression",
-		async compression => {
-			const ws = installScriptedWebSocket(undefined, {
-				onConnect: socket => {
-					if (compression === "permessage-deflate") {
-						socket.handshakeHeaders = { "sec-websocket-extensions": compression };
-					}
+	it.each([
+		"",
+		"permessage-deflate; client_max_window_bits=8",
+		"permessage-deflate; client_max_window_bits",
+		undefined,
+	])("keeps the raw Codex append boundary without a usable compression window (%s)", async extensions => {
+		const compression = extensions === undefined ? "unknown" : extensions ? "permessage-deflate" : "none";
+		const ws = installScriptedWebSocket(undefined, {
+			onConnect: socket => {
+				if (extensions !== undefined) socket.handshakeHeaders = { "sec-websocket-extensions": extensions };
+			},
+		});
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("bounded-oversized-delta");
+		const context = createCodexTestContext();
+		const requestBudget: RequestBudget = { httpOnly: false };
+		const first = await runCodex(model, context, { ...options, requestBudget });
+		const onSseEvent = vi.fn();
+		const append = (bytes: number, budget: RequestBudget) =>
+			runCodex(model, nextTurn(context, first, "界".repeat(30_000)), {
+				...options,
+				requestBudget: budget,
+				onSseEvent,
+				onPayload(payload) {
+					const frame = requireRecord(payload, "frame");
+					const metadata = requireRecord(frame.client_metadata, "client metadata");
+					metadata.padding = "";
+					metadata.padding = "a".repeat(bytes - Buffer.byteLength(JSON.stringify(frame)));
 				},
 			});
-			const model = createCodexTestModel(CHATGPT_BACKEND);
-			using options = wsSession("bounded-oversized-delta");
-			const context = createCodexTestContext();
-			const requestBudget: RequestBudget = { httpOnly: false };
-			const first = await runCodex(model, context, { ...options, requestBudget });
-			const onSseEvent = vi.fn();
-			const append = (bytes: number, budget: RequestBudget) =>
-				runCodex(model, nextTurn(context, first, "界".repeat(30_000)), {
-					...options,
-					requestBudget: budget,
-					onSseEvent,
-					onPayload(payload) {
-						const frame = requireRecord(payload, "frame");
-						const metadata = requireRecord(frame.client_metadata, "client metadata");
-						metadata.padding = "";
-						metadata.padding = "a".repeat(bytes - Buffer.byteLength(JSON.stringify(frame)));
-					},
-				});
-			expect((await append(REQUEST_BODY_LIMIT + 1, requestBudget)).stopReason).toBe("error");
-			expect(requestBudget.rejected).toEqual({ bytes: REQUEST_BODY_LIMIT + 1, incremental: true });
-			expect(ws.requests).toHaveLength(1);
-			expect((await append(REQUEST_BODY_LIMIT, { httpOnly: false })).stopReason).toBe("stop");
-			expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1"]);
-			expect(ws.sockets).toHaveLength(1);
-			expect(onSseEvent).toHaveBeenCalledWith(
-				expect.objectContaining({
-					webSocketRequest: { bytes: REQUEST_BODY_LIMIT, compression, incremental: true },
-				}),
-				model,
-			);
-		},
-	);
+		expect((await append(REQUEST_BODY_LIMIT + 1, requestBudget)).stopReason).toBe("error");
+		expect(requestBudget.rejected).toEqual({ bytes: REQUEST_BODY_LIMIT + 1, incremental: true });
+		expect(ws.requests).toHaveLength(1);
+		expect((await append(REQUEST_BODY_LIMIT, { httpOnly: false })).stopReason).toBe("stop");
+		expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1"]);
+		expect(ws.sockets).toHaveLength(1);
+		expect(onSseEvent).toHaveBeenCalledWith(
+			expect.objectContaining({
+				webSocketRequest: { bytes: REQUEST_BODY_LIMIT, compression, incremental: true },
+			}),
+			model,
+		);
+	});
 
 	it.each([
 		"1009",

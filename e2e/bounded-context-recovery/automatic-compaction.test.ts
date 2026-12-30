@@ -43,6 +43,14 @@ async function pasteReport(t: Context) {
 		`2026-10-12 10:30:00 checkout ${i === 550 ? marker : `OK order R-${i}`} payment status checked`.padEnd(99, "."),
 	);
 	const report = `${rows.join("\n")}\n`;
+	// Numeric transaction IDs fit the 98k token window but still exceed 95,000 bytes after DEFLATE.
+	const transactions = rows.map((row, i) => {
+		if (i === 0 || i === 550 || i === rows.length - 1) return row;
+		return Array.from({ length: 11 }, (_, j) => String(Bun.hash(`${i}-${j}`)))
+			.join("")
+			.slice(0, 202);
+	});
+	const dense = `${transactions.join("\n")}\n`;
 	const question = "找出支付记录中失败的订单号";
 	const digest = "唯一失败订单是 R-731";
 	const prepare = "准备帮我核对支付记录。";
@@ -86,18 +94,17 @@ async function pasteReport(t: Context) {
 			const input = JSON.stringify(body.input);
 			const previous = main.at(-1);
 			main.push({ connection: socket.data.id, body, id });
-			const verified =
-				input.includes(digest) ||
-				(previous &&
-					body.previous_response_id === previous.id &&
-					JSON.stringify(previous.body.input).includes(digest));
-			const reply = verified
-				? input.includes(followup)
-					? "复核完成 R-731"
-					: "摘要核对成功 R-731"
-				: input.includes(question)
-					? "缺少摘要"
-					: "请提供支付记录";
+			const accepted =
+				previous && body.previous_response_id === previous.id ? JSON.stringify(previous.body.input) : "";
+			const reply = input.includes(marker)
+				? "原文核对成功 R-731"
+				: input.includes(digest)
+					? "摘要核对成功 R-731"
+					: input.includes(followup) && (accepted.includes(marker) || accepted.includes(digest))
+						? "复核完成 R-731"
+						: input.includes(prepare)
+							? "请提供支付记录"
+							: "缺少记录";
 			send(socket, textEvents(reply, id));
 		},
 		{
@@ -122,24 +129,26 @@ async function pasteReport(t: Context) {
 		remote.server.stop(true);
 	});
 	const context = await codexLoopback(t, remote.server.url.origin, http.url, summaries.url);
-	for (const mode of ["首条", "追加", "临时回退"] as const) {
-		t.step(`${mode}粘贴 110 KB 文本，WebSocket 可用时提炼后续接`);
+	for (const mode of ["首条", "追加", "密集追加", "临时回退"] as const) {
+		const reduce = mode === "密集追加";
+		const append = mode === "追加" || reduce;
+		t.step(reduce ? "压缩后仍放不下时只提炼新增附件，不试发" : `${mode}粘贴 110 KB 日志，保留原文并继续增量追问`);
 		offline = mode === "临时回退";
 		const before = summaries.requests.length;
 		const start = main.length;
 		const ui = await terminal(context, launch, { env: { PI_CODEX_WEBSOCKET: "1" } });
 		await ui.wait("e2e-main", 10_000);
-		if (mode === "追加") {
+		if (append) {
 			await submit(ui, prepare);
 			await ui.wait("请提供支付记录");
 		}
 		await ui.type(question);
-		await ui.paste(report);
+		await ui.paste(reduce ? dense : report);
 		await ui.wait("Attach as a wrapped block");
 		await ui.keys("enter");
 		await ui.keys("enter");
-		const expected = offline ? "原文核对成功 R-731" : "摘要核对成功 R-731";
-		const screen = await ui.wait(/核对成功 R-731|缺少原文|缺少摘要/, 10_000);
+		const expected = reduce ? "摘要核对成功 R-731" : "原文核对成功 R-731";
+		const screen = await ui.wait(/核对成功 R-731|缺少原文|缺少记录/, 10_000);
 		t.check(screen.includes(expected), expected, screen);
 		if (offline) {
 			t.equal(summaries.requests.length, before);
@@ -149,27 +158,40 @@ async function pasteReport(t: Context) {
 			t.check(sent[0].raw > 100_000 && sent[0].wire! <= 100_000, "握手失败后 HTTP 无损压缩上传", sent);
 			offline = false;
 			await submit(ui, recover);
-			await ui.wait("摘要核对成功 R-731");
+			await ui.wait(/请核对刚才的失败订单。[\s\S]*原文核对成功 R-731/);
 		}
 		await submit(ui, followup);
 		await ui.wait("复核完成 R-731");
 		await ui.close();
 		t.equal(sent.length, mode === "临时回退" ? 1 : 0);
-		t.equal(summaries.requests.length, before + 1);
-		const source = JSON.stringify(summaries.requests[before].body.input);
-		t.check(
-			source.includes(rows[0]) && source.includes(rows.at(-1)!) && !source.includes("准备帮我核对"),
-			"摘要收到整份记录，不带无关历史",
-			{ head: source.slice(0, 200), tail: source.slice(-200) },
-		);
+		t.equal(summaries.requests.length, before + Number(reduce));
 		const turns = main.slice(start);
-		t.equal(turns.length, mode === "追加" ? 3 : 2);
+		t.equal(turns.length, append ? 3 : 2);
+		const uploaded = turns.at(-2)!.body;
+		if (reduce) {
+			const source = JSON.stringify(summaries.requests[before].body.input);
+			t.check(
+				source.includes(rows[0]) && source.includes(rows.at(-1)!) && !source.includes(prepare),
+				"摘要收到整份记录，不带无关历史",
+				{ head: source.slice(0, 200), tail: source.slice(-200) },
+			);
+			t.check(JSON.stringify(uploaded.input).includes(digest), "压缩后仍超限时使用摘要", mode);
+		} else {
+			t.check(
+				(uploaded.input as ObjectFrame[]).some(item => content(item).includes(report.trimEnd())),
+				"完整日志无损送达",
+				mode,
+			);
+			t.check(Buffer.byteLength(JSON.stringify(uploaded)) > 100_000, "超出原文上限仍无损发送", mode);
+		}
 		for (const [i, turn] of turns.entries()) {
 			t.equal(turn.connection, turns[0].connection);
 			t.equal(turn.body.previous_response_id, turns[i - 1]?.id);
-			t.check(Buffer.byteLength(JSON.stringify(turn.body)) <= 100_000, "仅发送合格的 WebSocket 消息", i);
+			if (reduce || turn.body !== uploaded)
+				t.check(Buffer.byteLength(JSON.stringify(turn.body)) <= 100_000, "不试发超限原文", i);
 		}
-		t.check(!JSON.stringify(turns.at(-1)!.body.input).includes(digest), "追问不重发摘要", mode);
+		const last = JSON.stringify(turns.at(-1)!.body.input);
+		t.check(!last.includes(digest) && !last.includes(marker), "追问不重发记录或摘要", mode);
 	}
 }
 
@@ -455,7 +477,7 @@ export default [
 			return events;
 		}
 		const remote = endpoint((socket, body, index) => send(socket, respond(body, `resp_ws_${index}`)), {
-			perMessageDeflate: true,
+			perMessageDeflate: false,
 			httpResponse: (body, index) => sse(respond(body, `resp_http_${index}`)),
 		});
 		t.defer(() => remote.server.stop(true));
@@ -567,7 +589,7 @@ export default [
 		t.check(Buffer.byteLength(table) * 16 > 1_048_576, "累计送达超过 1 MiB", table.length);
 		t.equal(remote.requests.length, start + 16);
 		t.equal(summaries.requests.length, count);
-		t.step("已协商传输压缩时也只提炼超大增量，在原连接继续追问");
+		t.step("未协商传输压缩时只提炼超大增量，在原连接继续追问");
 		const before = remote.requests.length;
 		order.length = 0;
 		await prompt(t, client, "ticket", supplement);
@@ -599,6 +621,6 @@ export default [
 		await client.close();
 		await reviewAfterDisconnect(t, false);
 		await reviewAfterDisconnect(t, true);
-		await pasteReport(t);
 	}),
+	test("Codex 粘贴 110 KB 日志无损发送，仅提炼压缩后仍超限的附件，HTTP 恢复后继续增量追问", pasteReport),
 ];

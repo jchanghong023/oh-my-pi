@@ -259,6 +259,11 @@ export class ResponsesWebSocketConnection {
 		return this.#compression;
 	}
 
+	get negotiatedExtensions(): string | undefined {
+		// Bun's evented ws exposes only extension names on the socket; the upgrade has the parameters.
+		return this.#handshakeHeaders?.get("sec-websocket-extensions") ?? this.#socket?.extensions;
+	}
+
 	get closedError(): ResponsesWebSocketTransportError | undefined {
 		return this.#closedError;
 	}
@@ -383,7 +388,7 @@ export class ResponsesWebSocketConnection {
 				try {
 					this.#lastInboundAt = Date.now();
 					this.#handshakeHeaders = extractWebSocketHandshakeHeaders(socket, event) ?? this.#handshakeHeaders;
-					const extensions = this.#handshakeHeaders?.get("sec-websocket-extensions") ?? socket.extensions;
+					const extensions = this.negotiatedExtensions;
 					if (extensions != null || this.#handshakeHeaders) {
 						this.#compression = /(?:^|,)\s*permessage-deflate\s*(?:;|,|$)/i.test(extensions ?? "")
 							? "permessage-deflate"

@@ -1,4 +1,5 @@
 import { scheduler } from "node:timers/promises";
+import { constants as zlibConstants, deflateRawSync } from "node:zlib";
 import { type } from "@oh-my-pi/omptype";
 import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
@@ -2075,7 +2076,11 @@ async function openCodexWebSocketTransport(
 		}
 		const frame = withCodexRoutingFieldsFirst(websocketRequest);
 		const serialized = requestBudget && serializeResponsesRequest(frame, requestBudget);
-		if (serialized && serialized.bytes > REQUEST_BODY_LIMIT) {
+		if (
+			serialized &&
+			serialized.bytes > REQUEST_BODY_LIMIT &&
+			!websocketConnection.fitsCompressed(serialized.payload)
+		) {
 			// Only a genuine append must preserve the prefix; a full replay can reduce old turns too.
 			rejectOversize(
 				serialized.budget,
@@ -4219,6 +4224,37 @@ class CodexWebSocketConnection {
 
 	get compression(): WebSocketRequestInfo["compression"] {
 		return this.#channel.compression;
+	}
+
+	/** Only for an oversized bounded response.create. Never feed trial bytes or history into the live deflater. */
+	fitsCompressed(payload: string): boolean {
+		if (this.compression !== "permessage-deflate") return false;
+		const extension = this.#channel.negotiatedExtensions
+			?.split(",")
+			.find(value => /^\s*permessage-deflate\s*(?:;|$)/i.test(value));
+		if (!extension) return false;
+		let windowBits: number | undefined;
+		for (const param of extension.split(";").slice(1)) {
+			if (!/^\s*client_max_window_bits\b/i.test(param)) continue;
+			const match = /^\s*client_max_window_bits\s*=\s*(9|1[0-5])\s*$/i.exec(param);
+			if (!match || windowBits !== undefined) return false;
+			windowBits = Number(match[1]);
+		}
+		let bytes: number;
+		try {
+			bytes = deflateRawSync(payload, {
+				level: 5,
+				windowBits: windowBits ?? 15,
+				finishFlush: zlibConstants.Z_SYNC_FLUSH,
+			}).byteLength;
+		} catch {
+			// An unavailable estimate leaves the raw-size gate in force.
+			return false;
+		}
+		// RFC 7692 omits the sync-flush trailer. Near the cutoff the masked frame header is 14 bytes.
+		const compressed = bytes - 4;
+		const header = compressed <= 125 ? 6 : compressed <= 65_535 ? 8 : 14;
+		return compressed + header <= REQUEST_BODY_LIMIT - 5_000;
 	}
 
 	isOpen(): boolean {

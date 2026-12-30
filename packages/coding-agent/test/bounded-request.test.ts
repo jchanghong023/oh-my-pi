@@ -28,6 +28,16 @@ import { toolCall, toolResult } from "./helpers/tcodingagen25";
 
 const model = createCodexTestModel(CHATGPT_BACKEND);
 const large = " evidence".repeat(12_000);
+
+function denseText(length: number): string {
+	const noise = new Uint8Array(length);
+	let seed = 9;
+	for (let i = 0; i < noise.length; i++) {
+		seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+		noise[i] = seed >>> 24;
+	}
+	return noise.toBase64();
+}
 function prompt(text: string): Context {
 	return { messages: [{ role: "user", content: text, timestamp: 1 }] };
 }
@@ -364,7 +374,7 @@ describe("bounded conversation transport", () => {
 			limit.accept();
 			context = nextTurn(context, result, next);
 		};
-		await turn(`${large} SAGE-411`);
+		await turn(`${denseText(96_000)} SAGE-411`);
 		expect(summarize).not.toHaveBeenCalled();
 		const appended = context.messages.slice(-1);
 		await turn("Continue");
@@ -694,13 +704,7 @@ describe("bounded conversation transport", () => {
 		expect((await turn(prompt("Shorter branch"))).stopReason).toBe("stop");
 		expect((await turn(prompt(large))).stopReason).toBe("stop");
 		expect(beforePromptDispatch).toHaveBeenCalledTimes(4);
-		const noise = new Uint8Array(140_000);
-		let seed = 9;
-		for (let i = 0; i < noise.length; i++) {
-			seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-			noise[i] = seed >>> 24;
-		}
-		const rejected = await turn({ ...prompt("Question"), systemPrompt: [noise.toBase64()] });
+		const rejected = await turn({ ...prompt("Question"), systemPrompt: [denseText(140_000)] });
 		expect(rejected.errorMessage).toContain("100000");
 		expect(beforePromptDispatch).toHaveBeenCalledTimes(4);
 		expect(fetch.requests).toHaveLength(0);
