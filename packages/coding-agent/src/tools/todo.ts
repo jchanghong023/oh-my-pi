@@ -13,7 +13,7 @@ import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallb
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import { earlierCalls, everyCall, type FileTouchingTool } from "./earlier-calls";
 
-import todoDescription from "../prompts/tools/todo.md" with { type: "text" };
+import todoDescription from "../fork/prompts/tools/todo.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
 import type { SessionEntry } from "../session/session-entries";
 

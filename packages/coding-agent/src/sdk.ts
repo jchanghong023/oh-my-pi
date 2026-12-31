@@ -234,7 +234,7 @@ import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
 import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.md" with { type: "text" };
 import mcpToolCommandGuidanceTemplate from "./prompts/system/mcp-tool-command-guidance.md" with { type: "text" };
-import piSystemPrompt from "./prompts/system/pi.md" with { type: "text" };
+import { renderPiSubagentPrompt } from "./fork/prompts/pi/system";
 import lateDiagnosticTemplate from "./prompts/tools/lsp-late-diagnostic.md" with { type: "text" };
 import { AgentIdOwnedError, AgentLifecycleManager, freeAgentIdForSpawn } from "./registry/agent-lifecycle";
 import { IrcBus } from "./irc/bus";
@@ -5352,18 +5352,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				resolvedCustomPrompt:
 					filePrompt ??
 					options.customSystemPrompt ??
-					(options.piShortPrompt
-						? prompt
-								.render(piSystemPrompt, {
-									filterTools: true,
-									bash: toolNames.includes("bash"),
-									read: toolNames.includes("read"),
-									grep: toolNames.includes("grep"),
-									edit: toolNames.includes("edit"),
-									write: toolNames.includes("write"),
-								})
-								.trim()
-						: undefined),
+					(options.piShortPrompt ? renderPiSubagentPrompt(toolNames) : undefined),
 				systemPromptTemplate: fileTemplate ?? options.systemPromptTemplate,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
 				modelInstructions: selectModelInstructions(agent?.state.model ?? model),

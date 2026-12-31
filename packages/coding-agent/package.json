@@ -567,6 +567,9 @@
 			"types": "./src/web/search/providers/*.ts",
 			"import": "./src/web/search/providers/*.ts"
 		},
+		"./prompts/system/pi": "./src/fork/prompts/pi/system/pi.md",
+		"./prompts/tools/bash": "./src/fork/prompts/pi/tools/bash.md",
+		"./prompts/tools/todo": "./src/fork/prompts/tools/todo.md",
 		"./prompts/*": "./src/prompts/*.md",
 		"./*.js": "./src/*.ts"
 	},
