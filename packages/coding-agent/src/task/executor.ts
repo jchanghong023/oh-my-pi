@@ -2686,7 +2686,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				if (event.toolName === "yield") {
 					const details = event.result?.details;
 					const providerInterruptedYield =
-						activeSession?.settings.maxContext &&
+						activeSession?.boundedRecovery &&
 						isRecord(details) &&
 						details.__synthetic === true &&
 						(details.source === "assistant_stop_error" || details.source === "assistant_stop_aborted");
@@ -2791,7 +2791,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					// Aborting at the work limit can emit a synthetic final message before another dispatch.
 					if (
 						budgetStopRequested &&
-						activeSession?.settings.maxContext &&
+						activeSession?.boundedRecovery &&
 						isRecord(event.message) &&
 						event.message.stopReason === "aborted" &&
 						!(kUsageLimitRequestProvider in event.message)
@@ -2834,7 +2834,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						const stopReason = isRecord(event.message) ? event.message.stopReason : undefined;
 						const failedAttempt = stopReason === "error" || stopReason === "aborted";
 						// Failed responses never dispatch local calls; server work may already have run.
-						if (failedAttempt && activeSession?.settings.maxContext && !completedServerWork) failedRequests++;
+						if (failedAttempt && activeSession?.boundedRecovery && !completedServerWork) failedRequests++;
 						if (!failedAttempt && !startedMoreWork && hasText) awaitingToolReply = false;
 						const didWork = completedServerWork || (startedMoreWork && !(answeringTodoReminder && failedAttempt));
 						if (answeringTodoReminder && !didWork) {
@@ -3578,11 +3578,21 @@ async function driveSessionToResult(
 			while (!abortSignal.aborted) {
 				if (!monitor.yieldCalled()) {
 					await runYieldLadder();
-					if (
-						!monitor.yieldCalled() &&
-						(monitor.budgetStopRequested() || session.getLastAssistantMessage()?.stopReason === "error")
-					)
-						break;
+					if (!monitor.yieldCalled()) {
+						if (monitor.budgetStopRequested()) break;
+						if (session.getLastAssistantMessage()?.stopReason === "error") {
+							// A delivered wake can own recovery instead of a retry. Do not reap its children
+							// or send another prompt while that continuation is still pending.
+							if (
+								!session.boundedRecovery ||
+								!session.isRunActive ||
+								!(session.isRetrying || session.isStreaming || session.wakeSources?.queued)
+							)
+								break;
+							await waitForRunEndOrTurnStop();
+							continue;
+						}
+					}
 				}
 				// Let the parked yield's turn-stop session abort settle before
 				// prompting again (mirrors waitForBudgetStop).

@@ -261,7 +261,26 @@ describe("AgentSession retry recovery", () => {
 		expect(agent.state.messages.at(-1)).toMatchObject({ content: [{ type: "text", text: "resumed on request" }] });
 	});
 
+	it("respects disabled retries on a non-Codex model with a temporary window", async () => {
+		const settings = Settings.isolated({ "compaction.enabled": false, "retry.enabled": false });
+		settings.maxContext = 30_000;
+		const { agent, session, mock } = harness.create({
+			settings,
+			mock: {
+				responses: [{ stopReason: "error", errorMessage: "HTTP 403" }],
+				handler: { content: ["Unexpected retry"] },
+			},
+		});
+		agent.setModelResolver(next => harness.registry.fitContextWindow(next, settings));
+		await session.prompt("Read the report");
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(1);
+		expect(session.getLastAssistantMessage()).toMatchObject({ stopReason: "error", errorMessage: "HTTP 403" });
+		expect(session.getContextUsage()?.contextWindow).toBe(30_000);
+	});
+
 	it("keeps bounded recovery open while an extension delays the successful message_end", async () => {
+		harness.auth.keys.setRuntime(codex.primary.provider, "codex-test-key");
 		const cwd = harness.dir.path();
 		const sessionManager = SessionManager.inMemory(cwd);
 		harness.defer(() => sessionManager.close());
@@ -303,6 +322,7 @@ describe("AgentSession retry recovery", () => {
 		});
 		settings.maxContext = 30_000;
 		const { session, mock } = harness.create({
+			model: codex.primary,
 			sessionManager,
 			extensionRunner,
 			settings,

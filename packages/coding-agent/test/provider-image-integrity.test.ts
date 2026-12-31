@@ -35,6 +35,7 @@ import {
 } from "../../ai/test/helpers/tai5";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
+import { fakeProcess, spySpawn } from "./helpers/ucodingagen14";
 
 // This PNG decodes despite unusual IEND framing; the corrupt variant retains the signature and trailer.
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
@@ -155,6 +156,59 @@ describe("--max-context image requests", () => {
 		expect(history).toContain("Continue 1");
 		expect(history).toContain("Continue 2");
 		expect(context.messages[0]?.content).toEqual([plain, large, inline]);
+	});
+
+	test("replays video previews as OCR text only when bounded, preserving the video and surrounding text", async () => {
+		const video = {
+			type: "video" as const,
+			videoId: "vid_1",
+			sourcePath: "local://demo.mp4",
+			mimeType: "video/mp4",
+			preview: { ...inline },
+		};
+		const context: Context = {
+			messages: [
+				{ role: "user", content: [plain, video, { type: "text", text: "Check the title." }], timestamp: 0 },
+			],
+		};
+		const original = structuredClone(context);
+		const codex = createCodexTestModel(CHATGPT_BACKEND, { input: ["text", "image"], preferWebsockets: false });
+		const fetch = captureFetch();
+		const settings = Settings.isolated();
+		const notices: string[] = [];
+		const send = createSettingsAwareStreamFn(settings, undefined, { notifyOcr: reason => notices.push(reason) });
+		const ocr = spySpawn(() => fakeProcess("Demo title"));
+		using ordinary = wsSession("ordinary-preview");
+		const before = await send(codex, context, { apiKey: ordinary.apiKey, fetch });
+		expect((await before.result()).stopReason).toBe("stop");
+		expect(JSON.stringify(fetch.requests[0]!.body.input)).toContain(png);
+		expect(ocr.calls).toHaveLength(0);
+
+		settings.maxContext = 30_000;
+		using bounded = wsSession("bounded-preview");
+		let turn = context;
+		for (let i = 1; i <= 2; i++) {
+			const reply = await (await send(codex, turn, { apiKey: bounded.apiKey, fetch })).result();
+			expect(reply.stopReason).toBe("stop");
+			const input = JSON.stringify(fetch.requests[i]!.body.input);
+			expect(input).toMatch(/what is in this screenshot\?.*\[图片 OCR\]\\nDemo title.*Check the title\./);
+			expect(input).not.toContain("input_image");
+			expect(input).not.toContain(png);
+			if (i === 1) {
+				turn = nextTurn(turn, reply, "Continue");
+				turn.messages.push({
+					role: "user",
+					content: [{ ...video, videoId: "vid_2", preview: { ...inline, data: blob } }],
+					timestamp: 2,
+				});
+			} else {
+				expect(input).toContain("图片文字识别失败");
+				expect(input).not.toContain(blob);
+			}
+		}
+		expect(notices).toEqual(["图片文字识别失败 (jchocr)：没有可供本地识别的图片数据"]);
+		expect(ocr.cmds()).toEqual([["jchocr", "--stdin"]]);
+		expect(context).toEqual(original);
 	});
 
 	test("keeps Anthropic gzip transport and full instructions after replacing a large image with OCR text", async () => {

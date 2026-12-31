@@ -8,9 +8,10 @@ import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
-import type { Message } from "@oh-my-pi/pi-ai";
+import type { Message, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { AutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
@@ -189,7 +190,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 		kit: LeanSessionKit,
 		sessionManager = SessionManager.create(h.dir, h.dir),
 		flags: string[] = [],
-		mcpOptions: { mcpManager?: MCPManager; enableMCP?: boolean } = {},
+		overrides: { mcpManager?: MCPManager; enableMCP?: boolean; model?: Model } = {},
 	): Promise<Fixture> {
 		const settings = Settings.isolated({
 			"startup.quiet": true,
@@ -203,7 +204,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 		const eventBus = new EventBus();
 		const session = await kit.start({
 			...options,
-			...mcpOptions,
+			...overrides,
 			bindProcessState: false,
 			eventBus,
 			settings,
@@ -1420,9 +1421,10 @@ describe("InteractiveMode vibe mode toggle", () => {
 	);
 
 	it.each(["enter", "exit"] as const)("cancels a pending PI retry when users %s Requirements", async transition => {
-		await using kit = new LeanSessionKit("pi-requirements-retry-", { keys: ["openai"] });
+		await using kit = new LeanSessionKit("pi-requirements-retry-", { keys: ["openai-codex"] });
 		const manager = new MCPManager(h.dir, async () => ({ configs: {}, sources: {}, exaApiKeys: [] }));
 		const fixture = await openPiMode(kit, undefined, ["--max-context", "30k"], {
+			model: getBundledModel("openai-codex", "gpt-6.3-astra"),
 			mcpManager: manager,
 			enableMCP: false,
 		});

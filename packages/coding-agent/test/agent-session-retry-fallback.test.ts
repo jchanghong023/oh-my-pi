@@ -701,6 +701,62 @@ const SAGA_WRITE_FAILURES: SagaWriteFailure[] = [
 describe("AgentSession retry fallback", () => {
 	const h = useRetryFallbackHarness();
 
+	it.each(["reserve", "depleted"] as const)(
+		"keeps the Codex retry and reduction ahead of a new %s reading, then restores the refitted primary",
+		async state => {
+			const primary = bundled("openai-codex/gpt-6.2-sol");
+			const fallback = `${CODEX}:high`;
+			const settings = retrySettings(
+				{
+					...RESERVE_AUTO,
+					...COOLDOWN_REVERT,
+					"retry.modelFallback": true,
+					"retry.fallbackOn": "any",
+					"retry.fallbackChains": { default: [fallback] },
+				},
+				{ default: `${sel(primary)}:low` },
+			);
+			settings.maxContext = 30_000;
+			let limited = false;
+			vi.spyOn(h.authStorage.health, "model").mockImplementation(async (_provider, options) => {
+				if (!limited || options.modelId !== primary.id) return usageHealthReport(false);
+				return state === "reserve" ? reserveUsage() : { state: "depleted", accounts: [account(1, "depleted")] };
+			});
+			const { agent, requested } = scriptedAgent(primary, (model, { attempt }) => {
+				if (model.id === primary.id && attempt < 3) {
+					limited = true;
+					return errorStream(model, { errorStatus: 503, errorMessage: `${OVERLOADED_503} retry-after-ms=200` });
+				}
+				return textStream(model, `Answered by ${sel(model)}`);
+			});
+			agent.setModelResolver(model => h.registry.fitContextWindow(model, settings));
+			const session = h.session({ agent, settings, thinkingLevel: Effort.Low });
+			const events = recordEvents(session);
+			const advance = frozenClock();
+			mockSchedulerWaitWithClock();
+
+			await turn(session, "Finish this task despite the outage");
+			expect(requested).toEqual([sel(primary), sel(primary), sel(primary), CODEX]);
+			expect(session.model?.contextWindow).toBe(30_000);
+			expect(session.configuredThinkingLevel()).toBe(Effort.High);
+			expect(events("retry_fallback_applied")).toMatchObject([{ role: "default", to: fallback }]);
+			expect(events("retry_fallback_succeeded")).toEqual([
+				{ type: "retry_fallback_succeeded", model: fallback, role: "default" },
+			]);
+			expect(events("auto_retry_end")).toEqual([expect.objectContaining({ success: true })]);
+
+			limited = false;
+			await turn(session, "Continue while the primary is cooling down");
+			expect(requested.at(-1)).toBe(CODEX);
+			advance(201);
+			await turn(session, "Continue after recovery");
+			expect(requested.slice(4)).toEqual([CODEX, sel(primary)]);
+			expect(session.configuredThinkingLevel()).toBe(Effort.Low);
+			expect(session.model?.contextWindow).toBe(30_000);
+			expect(events("model_changed")).toHaveLength(2);
+		},
+	);
+
 	it("advances through a role-keyed fallback chain across retries", async () => {
 		const { session, requested, contexts, events } = h.fallback({
 			chains: [MINI, GPT4O],

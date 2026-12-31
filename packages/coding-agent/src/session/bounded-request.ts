@@ -1,4 +1,4 @@
-import type { StreamFn } from "@oh-my-pi/pi-agent-core";
+import { MESSAGE_FRAMING_TOKENS, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import {
 	collapsedExchangeNote,
 	collapsedToolCall,
@@ -18,7 +18,14 @@ import {
 import { logger, stringifyJson } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "./agent-session";
 import { compressMessages } from "./compress-role";
-import { clipUserText, completeExchange, type ContextLimit, expendableReply, projectReplay } from "./context-limit";
+import {
+	clipUserText,
+	completeExchange,
+	type ContextLimit,
+	expendableReply,
+	largestAttachment,
+	projectReplay,
+} from "./context-limit";
 import { CostCapError } from "./cost-gate";
 import { textContent } from "./transcript/transcript-entry";
 
@@ -109,6 +116,7 @@ async function reduceRequest(
 	{ bytes, incremental, remote }: ReductionReason,
 	summarize: Summarize,
 	preserveLastUser: boolean,
+	reduceAttachment: (messages: Message[], excess: number) => Promise<Message[] | undefined>,
 ): Promise<Context | undefined> {
 	const start = incremental ? context.messages.findLastIndex(m => m.role === "assistant") + 1 : 0;
 	const messages = start ? context.messages.slice(start) : context.messages;
@@ -172,6 +180,8 @@ async function reduceRequest(
 			};
 			if (bytes !== undefined && messages.some(discard))
 				return { ...context, messages: messages.filter((m, i) => !discard(m, i)) };
+			const reduced = await reduceAttachment(messages, excess);
+			if (reduced) return { ...context, messages: reduced };
 		}
 		for (const [index, message] of messages.entries()) {
 			if (message.role !== role || (preserveLastUser && index === lastUser)) continue;
@@ -259,10 +269,10 @@ export function streamBoundedRequest(
 	async function run(): Promise<void> {
 		let context = initial;
 		const codex = model.api === "openai-codex-responses";
-		let handoff = codex && source && !limit.failures ? limit.handoff : undefined;
+		let handoff = codex && source ? limit.handoff : undefined;
 		let lastOriginalBytes = Infinity;
 		let incremental: boolean | undefined;
-		let rejectedEncodings: RequestBudget["rejectedEncodings"];
+		let rejectedEncodings: RequestBudget["rejectedEncodings"] = source && codex ? limit.rejectedEncodings : undefined;
 		// Never send a failed projection back to the same compressor on each local fitting pass.
 		let triedSummary = source ? limit.summaryAttempted : false;
 		let recoveredRemote = false;
@@ -275,9 +285,55 @@ export function streamBoundedRequest(
 			source = rebuilt.messages;
 			options.maxTokens = maxTokens;
 			context = limit.fit(model, rebuilt, options, session.agent.tokenizer, "main");
+			await fitAttachments();
 			limit.stageRequest(source, context.messages, options.maxTokens);
 		}
+		// A file's own projection records whether it was already reduced. Unlike
+		// replay history, distinct files may each need a digest, one fit at a time.
+		async function reduceAttachment(messages: Message[], excess: number, tokens = false) {
+			const file = largestAttachment(messages);
+			if (!file) return;
+			const tokenizer = session.agent.tokenizer;
+			if (
+				source &&
+				codex &&
+				!file.reduced &&
+				(!limit.handoffAttempted || file.index > messages.findLastIndex(m => m.role === "assistant"))
+			) {
+				const digest = await compressMessages(session, [file.input], options.signal);
+				if (digest) {
+					const replacement = renderCompactionSummaryContext(digest);
+					if (Buffer.byteLength(replacement) < file.size) {
+						const reduced = file.replace(replacement);
+						if (tokenizer.countMessage(reduced[file.index]!) < tokenizer.countMessage(messages[file.index]!))
+							return reduced;
+					}
+				}
+			}
+			const size = tokens ? tokenizer.countMessage(file.input) : file.size;
+			return file.clip(excess ? excess / Math.max(1, size) : 0.5);
+		}
+		async function fitAttachments() {
+			const pending = source && codex ? limit.pendingFiles : undefined;
+			if (!pending || !source || !session.settings.getModelRole("compress")) return;
+			const tokenizer = session.agent.tokenizer;
+			let messages = pending.messages;
+			for (;;) {
+				const excess =
+					tokenizer.countMessages(messages) + messages.length * MESSAGE_FRAMING_TOKENS - pending.budget;
+				if (excess <= 0) break;
+				const reduced = await output.trackLocalWork(reduceAttachment(messages, excess, true));
+				if (!reduced) break;
+				messages = reduced;
+			}
+			options.maxTokens = pending.maxTokens;
+			context = limit.fit(model, { ...context, messages: source }, options, tokenizer, "main", undefined, messages);
+		}
 		if (handoff?.due) await tryHandoff();
+		if (source && codex && limit.pendingFiles) {
+			await fitAttachments();
+			limit.stageRequest(source, context.messages, options.maxTokens);
+		}
 		async function summarize(messages: Message[]) {
 			if (fastHandoff || triedSummary) return undefined;
 			if (source && limit.handoffAttempted) {
@@ -317,7 +373,7 @@ export function streamBoundedRequest(
 			}
 			for (;;) {
 				const alreadyTried = triedSummary;
-				const reduced = await reduceRequest(session, model, context, reason, summarize, !source);
+				const reduced = await reduceRequest(session, model, context, reason, summarize, !source, reduceAttachment);
 				if (!reduced || tokenizer.countMessages(reduced.messages) <= tokenizer.countMessages(context.messages))
 					return reduced;
 				// A shorter digest can cost more tokens. Discard it and fit locally now,
@@ -381,11 +437,12 @@ export function streamBoundedRequest(
 				if (requestBudget.rejected.remote)
 					failure = { type: "error", reason: "error", error: createProviderErrorMessage(model, error) };
 			} finally {
+				rejectedEncodings = requestBudget.rejectedEncodings;
+				if (source && codex) limit.rejectedEncodings = rejectedEncodings;
 				if (source) limit.incremental = !codex && requestBudget.incremental === true;
 			}
 			const rejection = requestBudget.rejected;
 			options.signal?.throwIfAborted();
-			rejectedEncodings = requestBudget.rejectedEncodings;
 			if (handoff && !rejection.remote && rejection.bytes >= HANDOFF_BYTES) {
 				// A local preflight did not consume a service attempt. Remeasure even on a no-op:
 				// this time only the hard limit applies, including after an encoding downgrade.

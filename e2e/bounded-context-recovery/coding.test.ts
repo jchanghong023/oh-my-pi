@@ -1,9 +1,10 @@
 import * as path from "node:path";
 import { sse, toolEvents } from "../../packages/ai/test/fixtures/openai-responses-server";
+import { rpc } from "../helpers/rpc";
 import { type Context, test } from "../helpers/suite";
 import { submit, terminal } from "../helpers/terminal";
 import { checkUpload, codexGateway, conversation, launch, withReasoning } from "./codex";
-import { answer, checkHandoff, content, type ObjectFrame, type RequestFrame } from "./fixture";
+import { answer, checkHandoff, content, messages, type ObjectFrame, type RequestFrame } from "./fixture";
 
 function readEvents(target: string, index: number, bytes: number) {
 	const id = `resp_read_${index}`;
@@ -170,4 +171,61 @@ async function review(t: Context) {
 	}
 }
 
-export default [test("98k 连续调用工具，上传接近和超过限制时主动交接两次，保留审查进度并写出修复", review)];
+async function reviewAttachments(t: Context) {
+	const task = "审查两份支付对账单，指出重复退款的订单和两个退款流水号。";
+	const duplicate = "ORDER-86174";
+	const receipts = ["RF-72913", "RF-91527"];
+	const files = receipts.map((receipt, day) => {
+		const name = `refunds-2026-10-${12 + day}.csv`;
+		const rows = Array.from({ length: 3400 }, (_, i) => {
+			const id = `${day}-${i}`;
+			return i === 1700
+				? `${duplicate},${receipt},480.00`
+				: `ORDER-${Bun.hash(id)},RF-${Bun.hash(`refund-${id}`)},${100 + (i % 800)}.00`;
+		});
+		return { name, text: `order,refund,amount\n${rows.join("\n")}` };
+	});
+	for (const file of files) await Bun.write(path.join(t.cwd, file.name), file.text);
+	const finding = `${duplicate} 有两笔 480 元退款：${receipts.join("、")}`;
+	const verdict = `重复退款：${finding}。`;
+	const gateway = await codexGateway(
+		t,
+		({ body }, index) => {
+			const input = (body.input as ObjectFrame[]).map(content).join("\n");
+			return answer(input.includes(task) && input.includes(finding) ? verdict : "缺少对账依据", index);
+		},
+		({ body }, index) => {
+			const input = (body.input as ObjectFrame[]).map(content).join("\n");
+			const complete = receipts.every(receipt => input.includes(`${duplicate},${receipt},480.00`));
+			return answer(complete ? finding : "未找到重复退款", index);
+		},
+	);
+	t.step("命令行同时附上两天的退款流水，独立压缩模型提炼，主模型交付审查结论");
+	const args = ["--pi", "--max-context", "300k", "-p", ...files.map(file => `@${file.name}`), task];
+	const run = await t.run(gateway.context.cliArgs(args), { env: gateway.context.env });
+	t.check(run.code === 0 && run.stdout.includes(verdict), "输出订单和两笔退款流水号", run);
+	t.equal(
+		gateway.summaries.map(frame => frame.body.model),
+		["digest"],
+	);
+	t.equal(
+		gateway.http.map(frame => frame.body.model),
+		["e2e-main"],
+	);
+	const request = gateway.http[0]!;
+	await checkUpload(t, request, 22);
+	t.check(conversation(request.body), "主模型直接处理新输入，不为未处理的附件生成交接", request.body.tool_choice);
+	t.step("重新打开原会话，用户消息仍含两份完整原文");
+	const resumed = await rpc(gateway.context, ["--pi", "-c"], { env: { PI_CODEX_WEBSOCKET: "0" } });
+	const users = (await messages(t, resumed)).filter(message => message.role === "user");
+	t.equal(users.length, 1);
+	const saved = content(users[0]!);
+	for (const file of files) {
+		t.check(saved.includes(file.name) && saved.includes(file.text), `保留 ${file.name} 全文`, saved.length);
+	}
+}
+
+export default [
+	test("98k 连续调用工具，上传接近和超过限制时主动交接两次，保留审查进度并写出修复", review),
+	test("Codex 提炼多份 @文本附件完成对账审查，恢复会话仍可查看原文", reviewAttachments),
+];

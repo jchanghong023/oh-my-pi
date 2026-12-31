@@ -9,6 +9,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { AuthGatewayTunnel, AuthGatewayTunnelSocket } from "@oh-my-pi/pi-ai/auth-gateway";
 import { isContextOverflow } from "@oh-my-pi/pi-ai/error";
+import { createInitialAssistantMessage } from "@oh-my-pi/pi-ai/providers/assistant-stream";
 import { TUNNEL_MIN_BUN_VERSION, TUNNEL_SUBPROTOCOL } from "@oh-my-pi/pi-ai/providers/delta-tunnel-frame";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
@@ -231,7 +232,22 @@ describe("createSettingsAwareStreamFn", () => {
 		const bounded = createSettingsAwareStreamFn(settings, fn);
 		for (const send of [ordinary, bounded, ordinary]) send(model, context, { maxTokens: 128 });
 		expect(calls.map(call => call.options?.maxTokens)).toEqual([1024, 128, 1024]);
-		expect(calls.map(call => !!call.options?.requestBudget)).toEqual([false, true, false]);
+		expect(calls.map(call => !!call.options?.requestBudget)).toEqual([false, false, false]);
+	});
+
+	it("applies an implicit HTTP budget only to Codex and keeps explicit gateway rejections observable", () => {
+		const settings = Settings.isolated({ "providers.openaiResponsesWebsockets": true });
+		settings.maxContext = 30_000;
+		const { fn, calls } = captureBase();
+		const send = createSettingsAwareStreamFn(settings, fn);
+		send(stubCodexModel, stubContext, { preferWebsockets: true });
+		send(stubResponsesModel, stubContext, { preferWebsockets: true });
+		const gateway = { httpOnly: true };
+		send(stubResponsesModel, stubContext, { requestBudget: gateway });
+		expect(calls[0].options).toMatchObject({ preferWebsockets: false, requestBudget: { httpOnly: true } });
+		expect(calls[1].options?.preferWebsockets).toBe(true);
+		expect(calls[1].options?.requestBudget).toBeUndefined();
+		expect(calls[2].options?.requestBudget).toBe(gateway);
 	});
 
 	it("lowers the output cap so prompt plus output fits the model's context window", () => {
@@ -575,13 +591,16 @@ describe.skipIf(Bun.semver.order(Bun.version, TUNNEL_MIN_BUN_VERSION) < 0)("prov
 		.join("");
 
 	/** A Stencil Cloud stand-in: chat completions over HTTP and, unless `tunnel` is false, through `/v1/tunnel`. */
-	function startCloud({ tunnel: serveTunnel = true } = {}) {
+	function startCloud({ tunnel: serveTunnel = true, native = false } = {}) {
 		const seen = { http: 0, tunneled: 0, upgradeBearers: [] as (string | null)[] };
-		const reply = () => new Response(chatReply, { headers: { "content-type": "text/event-stream" } });
+		const message = createInitialAssistantMessage("openai-completions", "gateway", "vendor/chat-test");
+		message.content = [{ type: "text", text: "ok" }];
+		const body = native ? `data: ${JSON.stringify({ type: "done", reason: "stop", message })}\n\n` : chatReply;
+		const reply = () => new Response(body, { headers: { "content-type": "text/event-stream" } });
 		const tunnel = new AuthGatewayTunnel(async () => {
 			seen.tunneled++;
 			return reply();
-		}, ["/v1/chat/completions"]);
+		}, [native ? "/v1/pi/stream" : "/v1/chat/completions"]);
 		const server = Bun.serve<AuthGatewayTunnelSocket>({
 			port: 0,
 			hostname: "127.0.0.1",
@@ -615,13 +634,14 @@ describe.skipIf(Bun.semver.order(Bun.version, TUNNEL_MIN_BUN_VERSION) < 0)("prov
 		};
 	}
 
-	function chatModel(origin: string) {
+	function chatModel(origin: string, native = false) {
 		return buildModel({
 			id: "vendor/chat-test",
 			name: "chat-test",
-			provider: "stencil",
+			provider: native ? "gateway" : "stencil",
 			api: "openai-completions",
-			baseUrl: `${origin}/v1`,
+			baseUrl: native ? origin : `${origin}/v1`,
+			transport: native ? "pi-native" : undefined,
 			reasoning: false,
 			input: ["text"],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -630,9 +650,9 @@ describe.skipIf(Bun.semver.order(Bun.version, TUNNEL_MIN_BUN_VERSION) < 0)("prov
 		});
 	}
 
-	async function turn(settings: Settings, origin: string, sessionId: string) {
+	async function turn(settings: Settings, origin: string, sessionId: string, native = false) {
 		const context: Context = { messages: [{ role: "user", content: "hi", timestamp: 0 }] };
-		const stream = await createSettingsAwareStreamFn(settings)(chatModel(origin), context, {
+		const stream = await createSettingsAwareStreamFn(settings)(chatModel(origin, native), context, {
 			apiKey: "sk-omp-test",
 			sessionId,
 		});
@@ -649,6 +669,24 @@ describe.skipIf(Bun.semver.order(Bun.version, TUNNEL_MIN_BUN_VERSION) < 0)("prov
 
 			expect(await turn(Settings.isolated(), cloud.origin, "on")).toEqual([{ type: "text", text: "ok" }]);
 			expect(cloud.seen).toEqual({ http: 1, tunneled: 1, upgradeBearers: ["Bearer sk-omp-test"] });
+		} finally {
+			await cloud.stop();
+		}
+	});
+
+	it.each(["stencil", "pi-native"])("keeps the %s tunnel with a temporary context window", async route => {
+		const native = route === "pi-native";
+		const cloud = startCloud({ native });
+		try {
+			const settings = Settings.isolated();
+			for (const cap of [undefined, 30_000]) {
+				settings.maxContext = cap;
+				expect(await turn(settings, cloud.origin, `${route}-${cap}`, native)).toEqual([
+					{ type: "text", text: "ok" },
+				]);
+			}
+			expect(cloud.seen.tunneled).toBe(2);
+			expect(cloud.seen.http).toBe(0);
 		} finally {
 			await cloud.stop();
 		}

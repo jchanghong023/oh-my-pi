@@ -2,6 +2,8 @@ import type { UserMessage } from "@oh-my-pi/pi-ai";
 import { prompt, stringifyJson } from "@oh-my-pi/pi-utils";
 import excerptTemplate from "../prompts/session/fast-handoff-excerpts.md" with { type: "text" };
 import type { SessionEntry } from "./session-entries";
+import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
+import { transcriptEntryMessage } from "./transcript/transcript-entry";
 
 function excerptLine(line: string): string {
 	const text = line.trim().replace(/\s+/gu, " ");
@@ -25,16 +27,17 @@ function userExcerpt(content: UserMessage["content"]): string | undefined {
 	return last === undefined ? excerptLine(first) : `${excerptLine(first)}\n> ${excerptLine(last)}`;
 }
 
-/** The caller supplies only the branch prefix covered by this handoff, including pre-compaction entries. */
-export function appendRecentHistory(summary: string, entries: readonly SessionEntry[]): string {
+/** Read the covered prefix of the original journal, not a model-only shake projection. */
+export function appendRecentHistory(summary: string, entries: readonly SessionEntry[], end: number): string {
 	const records: ({ text: string } | { tool: string; args: string })[] = [];
 	let users = 0;
 	let keptToolBatch = false;
-	for (let i = entries.length - 1; i >= 0 && users < 5; i--) {
+	for (let i = end - 1; i >= 0 && users < 5; i--) {
 		const entry = entries[i];
 		if (entry.type === "reset_boundary") break;
-		if (entry.type !== "message") continue;
-		const { message } = entry;
+		if (entry.type !== "message" && entry.type !== "custom_message") continue;
+		const message = transcriptEntryMessage(entry);
+		if (!message) continue;
 		if (message.role === "assistant") {
 			if (keptToolBatch) continue;
 			for (let j = message.content.length - 1; j >= 0; j--) {
@@ -45,16 +48,21 @@ export function appendRecentHistory(summary: string, entries: readonly SessionEn
 			}
 			continue;
 		}
-		if (
-			message.role !== "user" ||
-			message.synthetic ||
-			message.parentIrc ||
-			message.attribution === "agent" ||
-			message.historyRewriteAt !== undefined
+		let content: UserMessage["content"] | undefined;
+		if (message.role === "custom" && !message.excludeFromContext) {
+			// Never fall back to the expanded skill body, even if the invocation metadata is missing.
+			content = titleTextFromSkillPrompt(message);
+		} else if (
+			message.role === "user" &&
+			!message.synthetic &&
+			!message.parentIrc &&
+			message.attribution !== "agent" &&
+			message.historyRewriteAt === undefined
 		) {
-			continue;
+			content = message.content;
 		}
-		const excerpt = userExcerpt(message.content);
+		if (!content) continue;
+		const excerpt = userExcerpt(content);
 		if (excerpt) {
 			records.push({ text: excerpt });
 			users++;

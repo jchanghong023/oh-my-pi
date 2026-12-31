@@ -735,7 +735,8 @@ import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { streamBoundedRequest } from "./bounded-request";
 import { compressMessages } from "./compress-role";
-import { type ContextLimit, NO_CONTEXT_ROOM } from "./context-limit";
+import { type ContextLimit, kBoundedAnswerReminder, NO_CONTEXT_ROOM } from "./context-limit";
+import { ocrContext } from "./image-ocr";
 import {
 	type RecoveryCompactionResult,
 	type TextOutputSink,
@@ -4006,6 +4007,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: this.#extensionRunner,
+			hasAcceptedReduction: () => contextLimit?.hasAcceptedReduction === true,
+			acceptedReductionTokens: () => contextLimit?.acceptedReductionTokens(this.agent.tokenizer) ?? 0,
 			compressMessages: contextLimit
 				? (messages, signal, focus) => compressMessages(this, messages, signal, focus)
 				: undefined,
@@ -4197,7 +4200,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#maintenance = new SessionMaintenance(maintenanceHost);
 		this.addDisposer(
 			this.agent.addBeforeModelCallHook((_signal, context, inputs) => {
-				if (contextLimit) {
+				if (this.#recovery.boundedRecovery) {
 					this.#boundedActiveMessages = context.messages;
 					this.#boundedTurnInputs = inputs;
 				}
@@ -4251,7 +4254,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							// Handoff generation sets its own output cap; fit the final request before sending it.
 							context = contextLimit.fit(model, context, fitted, this.agent.tokenizer, "side");
 							// A focused handoff brings its own budget so a refusal can't trigger a lossy retry.
-							if (fitted.requestBudget) return this.#sideStreamFn(model, context, fitted);
+							if (model.api !== "openai-codex-responses" || fitted.requestBudget)
+								return this.#sideStreamFn(model, context, fitted);
 							return streamBoundedRequest(
 								this,
 								contextLimit,
@@ -4270,8 +4274,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			obfuscateTextForProvider: text => this.#obfuscateTextForProvider(text),
 			convertMessagesToLlm: (messages, signal, model) => this.convertMessagesToLlm(messages, signal, model),
 			sideRequestOptions: (model, sessionId, request) => this.sideRequestOptions(model, sessionId, request),
-			prepareConversationRequest: (model, context, options) =>
-				this.prepareConversationRequest(model, context, options, !options.requestBudget),
+			prepareConversationRequest: (model, context, options, handoff) =>
+				this.prepareConversationRequest(model, context, options, handoff),
 			releaseSideSession: sessionId => this.releaseSideSession(sessionId),
 		};
 		this.#handoff = new SessionHandoff(handoffHost);
@@ -5010,6 +5014,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#wakeSources(): WakeSources | undefined {
 		return this.#agentInitiatedTurnsSuppressed() ? undefined : this.#wakeSourcesOf(this.#ownerWake());
+	}
+
+	/** A worker's running children are not continuations. Only a delivered wake or a newer loop owns its retry. */
+	#wakeOwnsRecovery(loopEpoch: number): boolean {
+		if (this.#agentKind === "main") return this.#wakeSources() !== undefined;
+		return loopEpoch !== this.#runEpoch || (!this.#agentInitiatedTurnsSuppressed() && this.#hasQueuedWake());
 	}
 
 	#wakeSourcesOf(wake: OwnerWake): WakeSources | undefined {
@@ -6113,7 +6123,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.#settledAgentEnd !== event) {
 				this.#endLoop(event, [...this.agent.state.messages], loopEpoch);
 				if (
-					this.#recovery.limit &&
+					this.#recovery.boundedRecovery &&
 					this.#recovery.isRetrying &&
 					generation === this.#promptGeneration &&
 					loopEpoch === this.#runEpoch
@@ -7002,7 +7012,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					goalStatus: this.#goalModeState?.goal.status,
 				});
 				if (
-					this.#recovery.limit &&
+					this.#recovery.boundedRecovery &&
 					eventPromptGeneration === this.#promptGeneration &&
 					loopEpoch === this.#runEpoch
 				) {
@@ -7037,7 +7047,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			};
 			maintenanceRoute("entered");
 			const generation = this.#promptGeneration;
-			const bounded = this.#recovery.limit !== undefined;
+			const bounded = this.#recovery.boundedRecovery;
 
 			// Keep the retry open until all continuation owners, including bounded recovery, have decided.
 			const finishRecovery = async ({
@@ -7065,7 +7075,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					endLoop({ continuing: true });
 					return;
 				}
-				if (bounded && generation === this.#promptGeneration) {
+				// A tool-free report can finish on a different API while its Codex retry is still open.
+				if (
+					(bounded || (reportOnlyPrompt && this.#recovery.limit?.failures)) &&
+					generation === this.#promptGeneration
+				) {
 					await this.#recovery.settleBoundedRetry(msg, continuing || compaction.continuationScheduled);
 				}
 				endLoop(continuing ? { continuing: true } : undefined);
@@ -7183,7 +7197,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			// Resume visible progress before length recovery can roll it back for compaction.
 			if (
-				this.#recovery.limit &&
+				bounded &&
 				!ttsrAbortPendingAtAgentEnd &&
 				generation === this.#promptGeneration &&
 				!this.#costGate.check() &&
@@ -7222,7 +7236,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// overflow compaction can replay the request. Keep other continuation owners.
 			if (bounded && msg.stopReason === "error") {
 				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
-				const waking = this.#wakeSources();
+				const waking = this.#wakeOwnsRecovery(loopEpoch);
 				const continuing =
 					!waking &&
 					!msg.content.some(block => block.type === "toolCall") &&
@@ -7307,7 +7321,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#resetSessionStopContinuationState();
 				await finishRecovery({
 					continuing: ttsrAbortPendingAtAgentEnd,
-					allowRecovery: bounded && !this.#wakeSources(),
+					allowRecovery: bounded && !this.#wakeOwnsRecovery(loopEpoch),
 				});
 				return;
 			}
@@ -7462,7 +7476,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Something outside the model will resume the run (a background job, a child agent, a
 			// queued peer message): the run pauses until it does, so stop hooks wait for a loop that
 			// actually ends the run (the todo reminder above defers the same way).
-			if (this.#wakeSources()) {
+			if (bounded && msg.stopReason === "length" ? this.#wakeOwnsRecovery(loopEpoch) : this.#wakeSources()) {
 				await finishRecovery({ allowRecovery: false });
 				return;
 			}
@@ -7587,7 +7601,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const isAutomaticRetry = request.options.source === "automatic-retry";
 			// A worker may have spent the shared budget during backoff. End the pending retry
 			// through onSkip rather than waiting for a model response that will never start.
-			if (isAutomaticRetry && this.#recovery.limit && this.#refuseOverCostCap()) {
+			if (isAutomaticRetry && this.#recovery.boundedRecovery && this.#refuseOverCostCap()) {
 				return { status: "skipped", reason: "session-unavailable" };
 			}
 			let reverted = false;
@@ -7624,7 +7638,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return { status: "skipped", reason: reverted ? "post-restore-unavailable" : "session-unavailable" };
 				}
 			}
-			if (cfgRetryUsageAwareFallback.get(this.settings)) {
+			if (cfgRetryUsageAwareFallback.get(this.settings) && !(isAutomaticRetry && this.#recovery.boundedRecovery)) {
 				if (!(await this.#runQueuedUsageAwarePreflight(signal))) {
 					return { status: "skipped", reason: "session-unavailable" };
 				}
@@ -7634,7 +7648,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			for (;;) {
 				try {
-					if (isAutomaticRetry && this.#recovery.limit) {
+					if (isAutomaticRetry && this.#recovery.boundedRecovery) {
 						if (request.options.generation !== this.#promptGeneration) {
 							return { status: "skipped", reason: "stale-generation" };
 						}
@@ -7646,8 +7660,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							await stoppedAtDeadline;
 							return { status: "skipped", reason: "session-unavailable" };
 						}
+						// Recovery selects the fallback after reduction. Mark only this dispatch as
+						// checked, so neither usage hook asks to switch or consumes another loop's check.
+						if (!this.agent.state.isStreaming && cfgRetryUsageAwareFallback.get(this.settings)) {
+							this.#usagePreflightReadyForNextModelCall = true;
+							this.#usagePreflightReadyModel = this.model;
+						}
 					}
-					if (!this.agent.state.isStreaming) onStart?.();
+					if (!this.agent.state.isStreaming) {
+						onStart?.();
+						// A queue drain starts its own turn, unlike a retry of a constrained prompt.
+						if (this.#recovery.limit) this.#recovery.boundedToolChoice = request.options.toolChoice;
+					}
 					if (request.options.reportOnly) this.#reportOnlyPrompt = true;
 					await this.agent.continue(signal, request.options);
 					return { status: "completed" };
@@ -13815,6 +13839,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						// callback fires exactly when this run goes live (never on a busy-retry that
 						// waits behind an autonomous run). A client prompt's claim wakes steers parked
 						// on the dispatch so they admit into the run they targeted.
+						if (this.#recovery.limit) this.#recovery.boundedToolChoice = options?.toolChoice;
 						if (options?.clientOwned) {
 							this.#clientRunClaimed = true;
 							this.#wakeDispatchLiveWaiters();
@@ -18404,6 +18429,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/** Whether service failures on the current model are recovered without spending worker requests. */
+	get boundedRecovery(): boolean {
+		return this.#recovery.boundedRecovery;
+	}
+
 	/** Whether auto-retry is currently in progress. */
 	get isRetrying(): boolean {
 		return this.#recovery.isRetrying;
@@ -18773,10 +18803,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		signal?.throwIfAborted();
 		if (active !== this.#boundedActiveMessages) return;
 		const pending = this.#boundedTurnInputs;
+		// The live session expires this instruction after progress, even when the loop still has an old copy.
+		const reminder = this.agent.state.messages.findLast(message => kBoundedAnswerReminder in message);
 		const committed = await this.#maintenance.runBoundedHandoff(active, signal);
 		signal?.throwIfAborted();
 		limit.handoffAttempted = committed || this.#maintenance.boundedHandoffAttempted;
 		if (!committed) return;
+		// Restore the instruction in memory for this dispatch and any retry. It never has a journal entry.
+		if (reminder && !pending?.some(message => message.role === "user" || kBoundedAnswerReminder in message)) {
+			if (!this.agent.state.messages.some(message => kBoundedAnswerReminder in message))
+				this.agent.appendMessage(reminder);
+			if (!active.some(message => kBoundedAnswerReminder in message)) active.push(reminder);
+		}
 		// Only the loop needs its deferred inputs back. At dispatch, message_end appends each
 		// occurrence to agent.state and the journal; a retry continues from that committed state.
 		if (pending) for (const message of pending) active.push(message);
@@ -18829,10 +18867,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (this.#recovery.limit) {
 			const limit = this.#recovery.limit;
-			const active = isMain && model.api === "openai-codex-responses" ? this.#boundedActiveMessages : undefined;
+			const bounded = isMain && model.api === "openai-codex-responses";
+			const active = bounded ? this.#boundedActiveMessages : undefined;
 			const attempted = active && this.#maintenance.boundedHandoffAttempted;
 			let handoffPercent: number | undefined;
-			if (active && !attempted && !limit.failures) {
+			// An encoding downgrade changes the upload size even on an otherwise identical retry.
+			if (active && !attempted && (!limit.failures || limit.rejectedEncodings?.size)) {
 				// An outstanding tool batch is still unread; only an earlier answer is processed history.
 				let pendingTools = false;
 				for (let i = active.length - 1; i >= 0; i--) {
@@ -18858,8 +18898,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 			if (isMain) limit.handoffAttempted = !!attempted;
 			if (isMain && fitted !== context) this.#prefixEpochGuard.reset();
-			if (isMain)
-				return { context: fitted, options: prepared, limit: this.#recovery.limit, source: context.messages };
+			if (bounded) return { context: fitted, options: prepared, limit, source: context.messages };
 			context = fitted;
 		}
 		return { context, options: prepared };
@@ -19170,6 +19209,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// The tool result is new input. Refit without replaying persistent controls
 					// or committing any of the isolated side turn to main history.
 					roundOptions = { ...options, maxTokens: args.maxTokens };
+					context = await ocrContext(context, this.settings, roundOptions.signal, reason =>
+						this.emitNotice("warning", reason, "image-ocr"),
+					);
+					roundOptions.signal?.throwIfAborted();
 					context = limit.fit(model, context, roundOptions, this.agent.tokenizer, "side");
 				}
 				const source = await this.#sideStreamFn(model, context, roundOptions);
@@ -19309,12 +19352,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				undefined,
 				context && { ...context, abort: () => abort.abort(), toolNames: [...tools.keys()] },
 			);
-			const readsImages = model.input.includes("image");
+			const keepImages = this.#recovery.limit !== undefined || model.input.includes("image");
 			return {
 				role: "toolResult",
 				toolCallId: call.id,
 				toolName: call.name,
-				content: readsImages ? result.content : result.content.filter(block => block.type !== "image"),
+				content: keepImages ? result.content : result.content.filter(block => block.type !== "image"),
 				isError: result.isError === true,
 				timestamp: Date.now(),
 			};

@@ -2725,6 +2725,121 @@ describe("openai-codex streaming", () => {
 		},
 	);
 
+	it.each([
+		["just before the deadline", 0, 4_999, "stop", {}],
+		["at the deadline", 0, 5_000, "error", {}],
+		["after a retry tier change", 3, 65_000, "error", {}],
+		["with an explicit deadline", 9, 5_000, "error", { streamFirstEventTimeoutMs: 60_000 }],
+		["with the watchdog disabled", 0, 65_000, "stop", { streamFirstEventTimeoutMs: 0 }],
+	] as const)(
+		"shares the bounded HTTP budget across headers and keepalives %s",
+		async (_, attempt, delay, stop, overrides) => {
+			await withEnv(
+				{
+					PI_STREAM_IDLE_TIMEOUT_MS: undefined,
+					PI_OPENAI_STREAM_IDLE_TIMEOUT_MS: undefined,
+					PI_STREAM_FIRST_EVENT_TIMEOUT_MS: undefined,
+					PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS: undefined,
+				},
+				async () => {
+					vi.useFakeTimers();
+					const fetchMock = captureFetch(() => {
+						vi.advanceTimersByTime(55_000);
+						const encoder = new TextEncoder();
+						let sentStatus = false;
+						return sseResponse(
+							new ReadableStream<Uint8Array>(
+								{
+									pull(controller) {
+										if (!sentStatus) {
+											sentStatus = true;
+											vi.advanceTimersByTime(4_000);
+											controller.enqueue(encoder.encode(toSse([{ type: "response.in_progress" }])));
+											return;
+										}
+										queueMicrotask(() => {
+											vi.advanceTimersByTime(delay - 4_000);
+											controller.enqueue(encoder.encode(createCompletedCodexSse("Answer")));
+											controller.close();
+										});
+									},
+								},
+								{ highWaterMark: 0 },
+							),
+						);
+					});
+					const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
+						...overrides,
+						fetch: fetchMock,
+						callerOwnsRetries: true,
+						requestBudget: { httpOnly: false, attempt },
+					});
+					expect(fetchMock.requests).toHaveLength(1);
+					expect(result.stopReason).toBe(stop);
+					if (stop === "error") expect(AIError.is(result.errorId, AIError.Flag.Timeout)).toBe(true);
+				},
+			);
+		},
+	);
+
+	it.each([
+		["default first attempt", 0, undefined, 60_000],
+		["WebSocket idle override", 0, "150000", 150_000],
+		["provider retries and a reconnect", 3, undefined, 120_000],
+	] as const)("grades WebSocket waits across %s", async (_, failures, idle, deadline) => {
+		await withEnv(
+			{
+				PI_STREAM_IDLE_TIMEOUT_MS: undefined,
+				PI_OPENAI_STREAM_IDLE_TIMEOUT_MS: undefined,
+				PI_STREAM_FIRST_EVENT_TIMEOUT_MS: undefined,
+				PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS: undefined,
+				PI_CODEX_WEBSOCKET_IDLE_TIMEOUT_MS: idle,
+			},
+			async () => {
+				vi.useFakeTimers();
+				vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+				for (const delay of [deadline - 1, deadline]) {
+					const sent = Promise.withResolvers<MockWebSocket>();
+					const ws = installScriptedWebSocket(
+						(socket, request, index) => {
+							if (index < failures) {
+								const code = index === 1 ? "websocket_connection_limit_reached" : "server_error";
+								socket.sendJson({ type: "error", code, message: code });
+							} else if (index === failures) {
+								sent.resolve(socket);
+							} else {
+								replyWithAnswer(socket, request, index);
+							}
+						},
+						{
+							onConnect(socket) {
+								queueMicrotask(() => {
+									socket.readyState = MockWebSocket.OPEN;
+									socket.emit("open", new Event("open"));
+								});
+								return false;
+							},
+						},
+					);
+					using options = wsSession(`ws-graded-${delay}`);
+					const result = runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), options);
+					const socket = await sent.promise;
+					vi.advanceTimersByTime(delay);
+					// Let the socket's pending receive settle before delivering the candidate reply.
+					await Promise.resolve();
+					socket.emitCodexResponse({ text: "Original answer", responseId: "resp_original" });
+					const reply = await result;
+					const retried = delay === deadline;
+					expect(ws.requests).toHaveLength(failures + (retried ? 2 : 1));
+					expect(reply.stopReason).toBe("stop");
+					expect(reply.content).toEqual([
+						expect.objectContaining({ text: retried ? `Answer ${failures + 2}` : "Original answer" }),
+					]);
+				}
+			},
+		);
+	});
+
 	it("waits for caller abort when a prewarmed websocket is silent before its first event", async () => {
 		const controller = new AbortController();
 		// Abort once the request is out and the client is waiting for its first event.

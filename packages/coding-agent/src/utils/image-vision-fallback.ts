@@ -38,7 +38,7 @@ import type { Settings } from "../config/settings";
 import { type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls";
 import { cfgImagesBlockImages } from "../modes/settings";
 import type { CostGateApi } from "../session/cost-gate";
-import { ocrContext, ocrImage, withCachedOcr } from "../session/image-ocr";
+import { ocrContext, ocrImage, ocrSource, withCachedOcr } from "../session/image-ocr";
 import { journalCompletion, type ModelUsageLedger } from "../session/model-usage-journal";
 import { cfgImagesDescribeForTextModels } from "../session/settings";
 import describeUserPrompt from "../prompts/tools/image-attachment-describe.md" with { type: "text" };
@@ -438,9 +438,16 @@ export class ImageDescriptions {
 		const { settings, notifyOcr } = this.#getDeps();
 		if (settings.maxContext) {
 			for (const message of messages) {
-				if (!("content" in message) || !Array.isArray(message.content)) continue;
-				for (const part of message.content) {
-					if (part.type === "image") await ocrImage(part, settings, signal, notifyOcr);
+				if (message.role === "fileMention") {
+					for (const file of message.files) {
+						const image = file.video ? file.video.preview : file.image;
+						if (image) await ocrImage(image, settings, signal, notifyOcr);
+					}
+				} else if ("content" in message && Array.isArray(message.content)) {
+					for (const part of message.content) {
+						const image = ocrSource(part);
+						if (image) await ocrImage(image, settings, signal, notifyOcr);
+					}
 				}
 			}
 			return;
@@ -591,9 +598,9 @@ export class ImageDescriptions {
 	 */
 	withDescriptions<M extends Message | AgentMessage>(message: M, frozenFor?: Model<Api>): M {
 		if (!("content" in message) || !Array.isArray(message.content)) return message;
-		if (!message.content.some(part => part.type === "image")) return message;
 		const deps = this.#getDeps();
 		if (deps.settings.maxContext) return withCachedOcr(message, deps.settings);
+		if (!message.content.some(part => part.type === "image")) return message;
 		const content = describableContent(message);
 		if (!content) return message;
 		const localRoot = resolveLocalRoot(deps.localProtocolOptions);

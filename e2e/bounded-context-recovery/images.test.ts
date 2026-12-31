@@ -1,10 +1,10 @@
 import * as path from "node:path";
-import { sse, textEvents } from "../../packages/ai/test/fixtures/openai-responses-server";
+import { sse, textEvents, toolEvents } from "../../packages/ai/test/fixtures/openai-responses-server";
 import { rpc } from "../helpers/rpc";
 import { type Context, test } from "../helpers/suite";
 import { submit, terminal, type Terminal } from "../helpers/terminal";
 import { codexGateway, conversation, launch } from "./codex";
-import { answer, content, messages, type ObjectFrame } from "./fixture";
+import { answer, content, messages, type ObjectFrame, type RequestFrame } from "./fixture";
 
 // The ticket number exists only as pixels. Nothing in the filename, prompt or model reply supplies it.
 async function screenshot(t: Context) {
@@ -36,7 +36,7 @@ async function pastePng(ui: Terminal, data: string) {
 	await ui.type(packet("OK") + packet(`${png};${data}`) + packet("DONE"));
 }
 
-async function imageTurn(t: Context) {
+async function prepareScreenshot(t: Context) {
 	const { file, data } = await screenshot(t);
 	t.step("用真实 jchocr 校验截图可识别，识别结果不传给 OMP");
 	const ocr = Bun.which("jchocr", { PATH: t.env.PATH });
@@ -49,6 +49,23 @@ async function imageTurn(t: Context) {
 	const reference = await t.run([ocr, file], { env });
 	if (reference.code !== 0) t.block(`本机 jchocr 无法识别测试图片：${reference.stderr}`);
 	t.check(reference.stdout.includes("736284"), "jchocr 从截图中识别出 736284", reference.stdout);
+	return { env, file, data };
+}
+
+function checkTextOnly(t: Context, frames: RequestFrame[], data: string) {
+	for (const frame of frames) {
+		const payload = JSON.stringify(frame.body);
+		t.check(
+			!payload.includes(data) &&
+				!/"type":"(?:input_)?(?:image|video)"|data:(?:image|video)\/|iVBORw0KGgo|\/9j\/4AA/.test(payload),
+			"无原图、视频、缩略图或 Base64 图片",
+			{ model: frame.body.model, bytes: frame.bodyBytes },
+		);
+	}
+}
+
+async function imageTurn(t: Context) {
+	const { env, data } = await prepareScreenshot(t);
 	const intro = "接下来我会发工单截图，请帮我核对编号。";
 	const ask = "请核对截图中的工单编号。";
 	const again = "刚才的截图中有工单号吗？";
@@ -94,7 +111,7 @@ async function imageTurn(t: Context) {
 			return answer(found ? "已找到编号" : "没有收到编号", index);
 		},
 		undefined,
-		{ images: { noAutoResize: true } },
+		{ images: { noAutoResize: true }, composer: { predictions: false } },
 	);
 	t.step("真实终端输入框粘贴截图，发送后用户气泡仍显示图片附件");
 	const ui = await terminal(gateway.context, launch, { env });
@@ -137,14 +154,9 @@ async function imageTurn(t: Context) {
 	await resumed.close();
 	t.step("首轮和追问只发送图片识别文字，所有模型请求都不携带图像");
 	t.equal(turns.length, 2);
-	for (const frame of [...gateway.http, ...gateway.summaries]) {
-		const payload = JSON.stringify(frame.body);
-		t.check(
-			!payload.includes(data) && !payload.includes('"type":"input_image"') && !payload.includes("data:image/"),
-			"无原图、缩略图或 Base64 图片",
-			{ model: frame.body.model, bytes: frame.bodyBytes },
-		);
-	}
+	checkTextOnly(t, [...gateway.http, ...gateway.summaries], data);
+	t.equal(gateway.socket.upgrades.length, 0);
+	t.equal(gateway.summaries.length, 0);
 	for (const body of turns) {
 		const input = body.input as ObjectFrame[];
 		const text = screenshotText(input);
@@ -155,7 +167,66 @@ async function imageTurn(t: Context) {
 		);
 		t.equal(input.map(content).join("\n").split("736284").length - 1, 1);
 	}
+}
+
+async function videoAndSideQuestion(t: Context) {
+	const { env, file, data } = await prepareScreenshot(t);
+	const ffmpeg = Bun.which("ffmpeg");
+	if (!ffmpeg || !Bun.which("ffprobe")) t.block("视频预览需要 ffmpeg 和 ffprobe");
+	t.step("把工单截图录成短视频，编号只出现在画面中");
+	const clip = await t.run([
+		ffmpeg,
+		"-v",
+		"error",
+		"-loop",
+		"1",
+		"-i",
+		file,
+		"-vf",
+		"crop=640:360:0:0",
+		"-t",
+		"3",
+		"-pix_fmt",
+		"yuv420p",
+		"screen.mp4",
+	]);
+	t.check(clip.code === 0, "生成工单录屏", clip.stderr);
+	const video = "请核对 @screen.mp4 画面中的工单号。";
+	const side = "请读取 ticket.png，比对截图与录屏中的工单号。";
+	function respond({ body }: RequestFrame, index: number) {
+		const items = body.input as ObjectFrame[];
+		const last = content(items.findLast(item => item.role === "user") ?? {});
+		if (last.includes(side)) {
+			const read = items.find(item => item.type === "function_call" && item.name === "read");
+			if (!read)
+				return sse(toolEvents("read", JSON.stringify({ path: "ticket.png" }), "resp_ticket", "call_ticket"));
+			const result = items.find(item => item.type === "function_call_output" && item.call_id === read.call_id);
+			return answer(
+				result && JSON.stringify(result.output).includes("736284") ? "截图编号匹配" : "截图缺少编号",
+				index,
+			);
+		}
+		if (last.includes("screen.mp4") && items.some(item => content(item).includes(video))) {
+			return answer(last.includes("736284") ? "录屏编号已确认" : "录屏缺少编号", index);
+		}
+		return answer("工单核对", index);
+	}
+	const gateway = await codexGateway(t, respond, undefined, { composer: { predictions: false } });
+	const ui = await terminal(gateway.context, [...launch, "--no-title"], { env });
+	await ui.wait("e2e-main", 10_000);
+	t.step("通过 @ 引用录屏，模型从预览文字获得编号");
+	await submit(ui, video);
+	await ui.wait("录屏编号已确认", 20_000);
+	t.step("在 /btw 里实际读取 PNG，旁路回答必须依据配对的读取结果");
+	await submit(ui, `/btw ${side}`);
+	await ui.wait("截图编号匹配", 20_000);
+	t.equal(gateway.http.length, 3);
+	checkTextOnly(t, [...gateway.http, ...gateway.summaries], data);
+	t.equal(gateway.socket.upgrades.length, 0);
 	t.equal(gateway.summaries.length, 0);
 }
 
-export default [test("98k 输入框粘贴图片，聊天保留原图，模型只收到 jchocr 文字", imageTurn, { timeoutMs: 55_000 })];
+export default [
+	test("98k 输入框粘贴图片，聊天保留原图，模型只收到 jchocr 文字", imageTurn, { timeoutMs: 55_000 }),
+	test("视频 @引用和 /btw 读图仅发送本机 jchocr 识别文字", videoAndSideQuestion, { timeoutMs: 65_000 }),
+];

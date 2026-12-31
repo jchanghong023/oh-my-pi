@@ -105,7 +105,7 @@ import type { CompactOptions, ContextUsage } from "../extensibility/extensions/t
 import type { GoalModeState } from "../goals/state";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import type { MemoryBackendOperationContext } from "../memory-backend/types";
-import { customMessageEntryMessage } from "./transcript/transcript-entry";
+import { customMessageEntryMessage, isUserRequestEntry } from "./transcript/transcript-entry";
 import {
 	type CompactionBoundaries,
 	computeCompactionBoundaries,
@@ -627,6 +627,8 @@ export interface SessionMaintenanceHost {
 	extensionRunner: ExtensionRunner | undefined;
 	sideStreamFn: StreamFn;
 	compressMessages?: SummaryOptions["compressMessages"];
+	hasAcceptedReduction?(): boolean;
+	acceptedReductionTokens?(): number;
 	providerSessionState: Map<string, ProviderSessionState>;
 	/** Codex-only request preference from the live session setting. */
 	preferWebsockets(model: Model): boolean | undefined;
@@ -1772,6 +1774,9 @@ export class SessionMaintenance {
 		const snapshot = background
 			? {
 					entries: bounded?.entries ?? manager.getModelBranch(),
+					// The processed prefix may end before a shake already applied to this snapshot.
+					sourceLeaf: fastHandoff ? manager.getLeafId() : undefined,
+					navigation: manager.branchNavigationRevision,
 					sessionId: manager.getSessionId(),
 					generation: this.#host.promptGeneration(),
 					messages: bounded?.messages ?? this.#host.messages().slice(),
@@ -1785,9 +1790,12 @@ export class SessionMaintenance {
 				for (let i = end - 1; i >= 0; i--) {
 					const entry = snapshot.entries[i];
 					if (entry.type === "reset_boundary" || entry.type === "compaction") break;
-					if (entry.type !== "message") continue;
-					if (entry.message.role === "assistant" || entry.message.role === "toolResult") break;
-					if (entry.message.role === "user") end = i;
+					if (
+						entry.type === "message" &&
+						(entry.message.role === "assistant" || entry.message.role === "toolResult")
+					)
+						break;
+					if (isUserRequestEntry(entry)) end = i;
 				}
 				if (end < snapshot.entries.length) {
 					snapshot.entries.length = end;
@@ -2270,7 +2278,6 @@ export class SessionMaintenance {
 				});
 				if (document === undefined) throw new Error("Handoff generation returned no document");
 				({ summary, details } = handoffSummaryFromDocument(document, preparation));
-				if (fastHandoff && snapshot) summary = appendRecentHistory(summary, snapshot.entries);
 				shortSummary = undefined;
 				firstKeptEntryId = preparation.firstKeptEntryId;
 				tokensBefore = preparation.tokensBefore;
@@ -2336,17 +2343,23 @@ export class SessionMaintenance {
 				if (compactionSignal.aborted) {
 					throw new CompactionCancelledError(undefined, { cause: compactionSignal.reason });
 				}
+				const reduced = bounded && this.#host.hasAcceptedReduction?.();
 				if (snapshot) {
 					const branch = manager.getBranchView();
-					const leaf = snapshot.entries.at(-1);
-					const last = leaf ? findCompactionSnapshot(branch, leaf.id) : -1;
-					const firstKept = fastHandoff ? last + 1 : branch.findIndex(entry => entry.id === firstKeptEntryId);
+					const leafId = snapshot.sourceLeaf ?? snapshot.entries.at(-1)?.id;
+					const last = leafId ? findCompactionSnapshot(branch, leafId) : -1;
+					const firstKept = fastHandoff
+						? snapshot.entries.length
+						: branch.findIndex(entry => entry.id === firstKeptEntryId);
 					if (
 						this.#host.isDisposed() ||
 						this.#host.isSessionTransitioning() ||
 						(bounded ? this.#autoCompactionAbortController !== compactionAbortController : this.isCompacting) ||
 						(fastHandoff &&
-							(this.#model?.id !== activeModel.id || this.#model.provider !== activeModel.provider)) ||
+							(snapshot.navigation !== manager.branchNavigationRevision ||
+								this.#model?.id !== activeModel.id ||
+								this.#model.provider !== activeModel.provider ||
+								this.#model.api !== activeModel.api)) ||
 						snapshot.sessionId !== manager.getSessionId() ||
 						snapshot.generation !== this.#host.promptGeneration() ||
 						last < 0 ||
@@ -2355,8 +2368,11 @@ export class SessionMaintenance {
 						throw new Error("Conversation changed while compacting; discarded the summary");
 					}
 					if (fastHandoff) {
+						summary = appendRecentHistory(summary, branch, firstKept);
 						firstKeptEntryId = branch[firstKept]?.id ?? "";
-						tokensBefore = this.#projectCurrentBranchContextTokens();
+						// Compare like-for-like projections even without a provider usage anchor.
+						const savings = reduced ? (this.#host.acceptedReductionTokens?.() ?? 0) : 0;
+						tokensBefore = Math.max(0, this.#projectCurrentBranchContextTokens() - savings);
 					}
 				}
 				await this.#commitCompactionEntry({
@@ -2369,7 +2385,7 @@ export class SessionMaintenance {
 								tokensBefore,
 								firstKeptEntryId,
 								tokensAfter,
-								preparation.tokensBefore || tokensBefore,
+								reduced ? tokensBefore : preparation.tokensBefore || tokensBefore,
 								selectedMethod,
 							)
 						) {
@@ -4333,9 +4349,17 @@ export class SessionMaintenance {
 			const history = this.#host.messages();
 			if (history.some(hasOcrImages)) await this.#host.prepareImageDescriptions(history, model, options?.signal);
 			if (messages.some(hasOcrImages)) await this.#host.prepareImageDescriptions(messages, model, options?.signal);
-			if (
-				this.#boundedThresholdReached(this.#estimatePrePromptContextTokens(messages, boundedWindow), boundedWindow)
-			) {
+			// A reduced prefix is invisible to the stored-history estimate. Trust a reported
+			// threshold crossing, otherwise let the final fitted request check both limits.
+			let tokens: number;
+			if (this.#host.hasAcceptedReduction?.()) {
+				const anchor = this.#host.getContextBreakdown({ contextWindow: boundedWindow })?.anchor;
+				if (!anchor) return;
+				tokens = calculateContextTokens(anchor.usage);
+			} else {
+				tokens = this.#estimatePrePromptContextTokens(messages, boundedWindow);
+			}
+			if (this.#boundedThresholdReached(tokens, boundedWindow)) {
 				await this.runBoundedHandoff(undefined, options?.signal);
 			}
 			return;
@@ -5616,13 +5640,14 @@ export class SessionMaintenance {
 		telemetry: SummaryOptions["telemetry"],
 	): SummaryOptions {
 		const preferWebsockets = this.#host.preferWebsockets(candidate);
-		const requestBudget = this.#host.settings.maxContext ? { httpOnly: preferWebsockets === false } : undefined;
+		const requestBudget =
+			this.#host.settings.maxContext && candidate.api === "openai-codex-responses" ? { httpOnly: true } : undefined;
 		return {
 			...(requestBudget && {
 				requestBudget,
 				fetch: transportFetch(candidate, undefined, undefined, undefined, requestBudget),
-				compressMessages: this.#host.compressMessages,
 			}),
+			...(this.#host.settings.maxContext && { compressMessages: this.#host.compressMessages }),
 			metadata: this.#host.agent.metadataForProvider(candidate.provider),
 			convertToLlm,
 			buildProviderContext: (summarized, retained, signal, model) =>
@@ -9016,7 +9041,8 @@ export class SessionMaintenance {
 			signal,
 			onAttempt: message => journal?.(message),
 			...(settings.maxContext && {
-				requestBudget: { httpOnly: true },
+				fitContext: true,
+				...(smolModel.api === "openai-codex-responses" && { requestBudget: { httpOnly: true } }),
 				completeImpl: async (model, context, options) => {
 					const stream = await this.#host.sideStreamFn(model, context, options);
 					for await (const _ of stream) {

@@ -148,6 +148,45 @@ describe("bounded HTTP transport", () => {
 		expect(calls[1].body).toBe(request.body);
 	});
 
+	it.each([400, 415])("returns Codex JSON %i intact and preflights the next conversation attempt", async status => {
+		const error = { error: { message: "Invalid request" } };
+		const { calls, fetch } = captureFetch([Response.json(error, { status })]);
+		const first: RequestBudget = { httpOnly: true, attempt: 0, handoffAt: 95_000 };
+		const request = { ...post(), body: "中".repeat(32_000) };
+		const response = await transportFetch(codex, fetch, undefined, undefined, first)(codexUrl, request);
+		expect(response.status).toBe(status);
+		expect(await response.json()).toEqual(error);
+		expect(calls.map(encoding)).toEqual(["zstd"]);
+
+		const retry: RequestBudget = { ...first, attempt: 1 };
+		const bounded = transportFetch(codex, fetch, undefined, undefined, retry);
+		await expect(bounded(codexUrl, request)).rejects.toThrow(/handoff/);
+		delete retry.handoffAt;
+		await expect(bounded(codexUrl, { ...request, body: large })).rejects.toThrow(REQUEST_SIZE_EXCEEDED);
+		expect(calls.map(encoding)).toEqual(["zstd"]);
+		await (await bounded(codexUrl, request)).body?.cancel();
+		expect(calls.map(encoding)).toEqual(["zstd", null]);
+		expect(calls[1].body).toBe(request.body);
+	});
+
+	it("remembers a successful plain Codex retry only for bounded requests to that gateway", async () => {
+		const { calls, fetch } = captureFetch([proxyPage(415)]);
+		const first: RequestBudget = { httpOnly: true, attempt: 0 };
+		const send = async (budget: RequestBudget) => {
+			const response = await transportFetch(codex, fetch, undefined, undefined, budget)(codexUrl, post());
+			await response.body?.cancel();
+			return response.status;
+		};
+		expect(await send(first)).toBe(415);
+		expect(await send({ ...first, attempt: 1 })).toBe(200);
+		await send({ httpOnly: true, attempt: 0 });
+		await wrapFetchForRequestCompression(fetch, codex)(codexUrl, post());
+		const other = await transportFetch(copilot, fetch, undefined, undefined, { httpOnly: true })(COPILOT_URL, post());
+		await other.body?.cancel();
+		expect(calls.map(encoding)).toEqual(["zstd", null, null, "zstd", "zstd"]);
+		expect(calls[2]!.body).toBe(LARGE_BODY);
+	});
+
 	it("checks compressed upload bytes and refuses oversized raw fallback before dispatch", async () => {
 		const { calls, fetch } = captureFetch([Response.json({}), anthropicRejection()]);
 		const budget: RequestBudget = { httpOnly: false };

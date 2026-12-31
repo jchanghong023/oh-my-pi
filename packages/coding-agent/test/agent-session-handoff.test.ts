@@ -34,6 +34,9 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { captureFetch, createCodexTestToken, createSseTestModel } from "../../ai/test/helpers/tai5";
+import { asGlobalFetch } from "./helpers/fetch-mock";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
 import { toolResult } from "./helpers/tcodingagen25";
 import { fileToolSession } from "./helpers/Ucodingagen24";
 
@@ -89,6 +92,51 @@ interface BuildOptions {
 	seed?: Message[];
 	config?: Partial<AgentSessionConfig>;
 }
+
+it("does not hand off an oversized original transcript when its accepted Codex copy fits the next turn", async () => {
+	const model = createSseTestModel("https://handoff-reduced.invalid/v1");
+	const gateway = captureFetch();
+	const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch((input, init) => {
+			const url = input instanceof Request ? input.url : String(input);
+			return url.startsWith(model.baseUrl) ? gateway(input, init) : new Response(null, { status: 404 });
+		}),
+	);
+	try {
+		await using kit = new LeanSessionKit("pi-handoff-reduced-");
+		kit.authStorage.keys.setRuntime(model.provider, createCodexTestToken());
+		const settings = Settings.isolated({
+			"advisor.enabled": false,
+			"compaction.thresholdPercent": 35,
+			"providers.openaiWebsockets": "off",
+			"todo.enabled": false,
+		});
+		settings.maxContext = 98_000;
+		const session = await kit.start({
+			model,
+			settings,
+			bindProcessState: false,
+			cacheWarming: "off",
+			enableIrc: false,
+			toolNames: [],
+			customSystemPrompt: "Summarize the log.",
+		});
+		// The original crosses both limits; even 95 KB of this text stays below 35% of 98k.
+		const original = `Review:${" log".repeat(48_000)}\nIdentify warnings.`;
+		await session.prompt(original);
+		await session.waitForIdle();
+		await session.prompt("Any failures?");
+		await session.waitForIdle();
+		expect(gateway.requests).toHaveLength(2);
+		const [first, next] = gateway.requests.map(request => JSON.stringify(request.body.input));
+		expect(first).not.toContain(" log".repeat(48_000));
+		expect(next).toContain("Identify warnings.");
+		expect(next).toContain("Any failures?");
+		expect(JSON.stringify(session.messages)).toContain(" log".repeat(48_000));
+	} finally {
+		fetchSpy.mockRestore();
+	}
+});
 
 describe("AgentSession handoff", () => {
 	// The registry's bundled-model load dominates setup; the auth store and model never change.
@@ -224,6 +272,7 @@ describe("AgentSession handoff", () => {
 		authStorage = await AuthStorage.create(path.join(sharedDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		authStorage.keys.setRuntime("openai", "test-key");
+		authStorage.keys.setRuntime("openai-codex", "test-key");
 		modelRegistry = new ModelRegistry(authStorage);
 		model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 	});
@@ -290,7 +339,8 @@ describe("AgentSession handoff", () => {
 			userMessage("Prepare to transfer the work."),
 			assistantMessage(model, [{ type: "text", text: "Ready." }]),
 		];
-		await rebuild({ maxContext, seed, config: { sideStreamFn } });
+		const active = _budget === "upload" ? getBundledModel("openai-codex", "gpt-6.3-astra")! : model;
+		await rebuild({ maxContext, seed, agent: { initialState: { model: active } }, config: { sideStreamFn } });
 		session.agent.replaceMessages(seed);
 		const oldLeaf = sessionManager.getBranch().at(-1);
 
@@ -300,6 +350,65 @@ describe("AgentSession handoff", () => {
 		expect(sends).toBe(sent);
 		expect(sessionManager.getBranch().at(-1)).toEqual(oldLeaf);
 		expect(session.agent.state.messages[2]).toEqual(seed[2]);
+	});
+
+	it("hands off a shaken history with only user-invoked skills in the five recent requests", async () => {
+		const side = createMockModel({ responses: [{ content: [HANDOFF_TEXT] }] });
+		await rebuild({ seed: [], config: { sideStreamFn: side.stream } });
+		sessionManager.appendMessage({
+			role: "user",
+			content: [
+				{ type: "text", text: "Outside the five" },
+				{ type: "image", data: "AAAA", mimeType: "image/png" },
+			],
+			timestamp: Date.now(),
+		});
+		for (const text of ["First", "Second", "Third", "Fourth"]) sessionManager.appendMessage(userMessage(text));
+		sessionManager.appendCustomMessageEntry(
+			"skill-prompt",
+			"Expanded instructions",
+			true,
+			{ name: "review", args: "src" },
+			"user",
+		);
+		sessionManager.appendCustomMessageEntry(
+			"skill-prompt",
+			"Injected instructions",
+			true,
+			{ name: "injected" },
+			"agent",
+		);
+		sessionManager.appendCustomMessageEntry("skill-prompt", "No invocation metadata", true, {}, "user");
+		sessionManager.appendMessage(assistantMessage(model, [{ type: "text", text: "Reviewed." }]));
+		expect((await session.shake("images")).imagesDropped).toBe(1);
+		const result = await session.compact(undefined, { mode: "handoff", fastHandoff: {} });
+		expect(result.summary).toMatch(/First.*Second.*Third.*Fourth.*\/skill:review src/s);
+		expect(result.summary).not.toMatch(
+			/Outside the five|Expanded instructions|Injected instructions|injected|No invocation metadata/,
+		);
+		expect(lastCompaction().summary).toBe(result.summary);
+	});
+
+	it("rejects a fast handoff when a new shake rewrites its snapshot during generation", async () => {
+		const side = createMockModel({ responses: [{ content: [HANDOFF_TEXT] }] });
+		const seed = [
+			userMessage("Read this"),
+			assistantMessage(model, [
+				{ type: "thinking", thinking: "Earlier reasoning" },
+				{ type: "text", text: "Done" },
+			]),
+		];
+		const sideStreamFn: StreamFn = async (...args) => {
+			const entryId = sessionManager.getBranch().findLast(entry => entry.type === "message")!.id;
+			await sessionManager.appendShakeDelta({ at: Date.now(), ops: [{ kind: "thinking", entryId }] });
+			return side.stream(...args);
+		};
+		await rebuild({ seed, config: { sideStreamFn } });
+		session.agent.replaceMessages(seed);
+		await expect(session.compact(undefined, { mode: "handoff", fastHandoff: {} })).rejects.toThrow(
+			"Conversation changed",
+		);
+		expect(hasCompaction()).toBe(false);
 	});
 
 	it("marks only applied edits as modified in the handoff, including a partially rejected batch", async () => {

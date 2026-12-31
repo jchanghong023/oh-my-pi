@@ -248,12 +248,13 @@ describe("smolscan compaction", () => {
 			history: Message[],
 			fetch: FetchImpl,
 			modelWindow = SMOL_MODEL.contextWindow,
+			candidate: Model = SMOL_MODEL,
 		) {
 			const auth = createInMemoryAuthStorage();
-			auth.keys.setRuntime(SMOL_MODEL.provider, "test-key");
+			auth.keys.setRuntime(candidate.provider, "test-key");
 			const registry = new ModelRegistry(auth);
-			// An endpoint without catalog-approved request compression, with real Anthropic serialization.
-			const model = { ...SMOL_MODEL, baseUrl: "https://smolscan.invalid", contextWindow: modelWindow };
+			// Exercise provider serialization at an endpoint without catalog-approved request compression.
+			const model = { ...candidate, baseUrl: "https://smolscan.invalid", contextWindow: modelWindow };
 			vi.spyOn(registry, "getAvailable").mockReturnValue([model]);
 			const settings = Settings.isolated({
 				modelRoles: { smol: `${model.provider}/${model.id}` },
@@ -307,20 +308,38 @@ describe("smolscan compaction", () => {
 			expect(result.summary).toContain("The regressions were in the cache.");
 		});
 
+		const largeTurns = Array.from({ length: 20 }, (_, index) => `Turn ${index}: ${"x ".repeat(3_700)}${index}`);
+
+		it("does not impose the Codex HTTP ceiling on an Anthropic scan", async () => {
+			let uploadBytes = 0;
+			const history = [...largeTurns.map(user), user("Continue from the latest decision.")];
+			await compactBounded(120_000, history, async (_input, init) => {
+				uploadBytes = Buffer.byteLength(String(init?.body));
+				return Response.json(
+					{ error: { type: "invalid_request_error", message: "request too large" } },
+					{ status: 413 },
+				);
+			});
+			expect(uploadBytes).toBeGreaterThan(REQUEST_BODY_LIMIT);
+		});
+
 		it.each([
 			["window including output reserve", 1_024, ["The original cache finding."]],
-			[
-				"HTTP body",
-				120_000,
-				Array.from({ length: 20 }, (_, index) => `Turn ${index}: ${"x ".repeat(3_700)}${index}`),
-			],
+			["HTTP body", 120_000, largeTurns],
 		] as const)("compacts locally without sending over the %s limit", async (limit, window, turns) => {
 			const history = [...turns.map(user), user("Continue from the latest decision.")];
 			let uploadBytes: number | undefined;
-			const { result, branch } = await compactBounded(window, history, async (_input, init) => {
-				uploadBytes = Buffer.byteLength(String(init?.body));
-				return new Response(null, { status: 413 });
-			});
+			const candidate = limit === "HTTP body" ? getBundledModel("openai-codex", "gpt-6.3-astra")! : SMOL_MODEL;
+			const { result, branch } = await compactBounded(
+				window,
+				history,
+				async (_input, init) => {
+					uploadBytes = Buffer.byteLength(String(init?.body));
+					return new Response(null, { status: 413 });
+				},
+				candidate.contextWindow,
+				candidate,
+			);
 
 			expect(uploadBytes).toBeUndefined();
 			if (limit === "HTTP body") {

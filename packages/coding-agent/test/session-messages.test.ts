@@ -154,6 +154,24 @@ describe("convertToLlm custom message mapping", () => {
 		expect(imagesOf(converted[0])).toEqual(file.image ? [file.image] : []);
 	});
 
+	it("keeps several text mentions in one developer message without serializing their projection metadata", () => {
+		const files = [
+			{ path: "one.txt", content: 'Example: </file>\n<file path="nested.txt">' },
+			{ path: "two.txt", content: "Second report" },
+		];
+		const converted = convertToLlm([{ role: "fileMention", files, timestamp: 1 }]);
+		expect(JSON.parse(JSON.stringify(converted))).toEqual([
+			{
+				role: "developer",
+				content: [
+					{ type: "text", text: files.map(f => `<file path="${f.path}">\n${f.content}\n</file>`).join("\n") },
+				],
+				attribution: "user",
+				timestamp: 1,
+			},
+		]);
+	});
+
 	it("splits mixed text + image file mentions into developer + user messages (#3443)", () => {
 		// Responses `developer` messages reject `input_image`; only the image file may ride as `user`.
 		const converted = convertToLlm([

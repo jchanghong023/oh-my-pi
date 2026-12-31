@@ -40,6 +40,10 @@ export const rejectedUploadBytes = new WeakMap<Response, number>();
  * the next request falls back to that host's next accepted encoding.
  */
 const rejectedEncodings = new Set<string>();
+/** A bounded Codex retry must not change encoding selection for other models or ordinary sessions. */
+const boundedCodexRejections = new Set<string>();
+// Local handoff or fitting can replace the body without advancing the service attempt.
+const rejectedCodexBodies = new WeakMap<Set<string>, bigint>();
 
 /**
  * `<origin> <status>` pairs where a non-JSON refusal of a compressed body
@@ -257,6 +261,8 @@ async function inspectCompressedResponse(
  * host, so a genuine 400 never disables compression. When a non-JSON refusal
  * recurs uncompressed with the same status and a non-JSON body, that status
  * stops being re-checked for the host.
+ * Bounded conversations instead return the refusal intact: the session owns
+ * every retry and skips the rejected encoding for this logical request.
  */
 export function wrapFetchForRequestCompression(base: FetchImpl, model: Model, budget?: RequestBudget): FetchImpl {
 	if (boundedCompressionFetches.has(base)) return base;
@@ -285,12 +291,23 @@ export function wrapFetchForRequestCompression(base: FetchImpl, model: Model, bu
 		const policy = resolveRequestCompression(model, url);
 		if (!policy) return sendPlain(base, input, init, budget);
 		const origin = new URL(url).origin;
+		const boundedCodex = budget && model.api === "openai-codex-responses";
+		let plainRetryKey: string | undefined;
 		let originalBytes: number | undefined;
 		let smallestOversizedBody = Infinity;
 		let rejected: { encoding: RequestBodyEncoding; status: number } | undefined;
 		for (const encoding of policy.encodings) {
 			const key = `${origin} ${encoding}`;
-			if (rejectedEncodings.has(key) || budget?.rejectedEncodings?.has(key)) continue;
+			if (rejectedEncodings.has(key) || (boundedCodex && boundedCodexRejections.has(key))) continue;
+			if (budget?.rejectedEncodings?.has(key)) {
+				if (
+					boundedCodex &&
+					budget.attempt === 1 &&
+					rejectedCodexBodies.get(budget.rejectedEncodings) === Bun.hash(body)
+				)
+					plainRetryKey = key;
+				continue;
+			}
 			const level = (budget ? BOUNDED_COMPRESSION_LEVEL : COMPRESSION_LEVEL)[encoding];
 			let compressed: Uint8Array;
 			try {
@@ -328,9 +345,13 @@ export function wrapFetchForRequestCompression(base: FetchImpl, model: Model, bu
 			const refusal = `${origin} ${response.status}`;
 			if (suspect === "proxy" && encodingUnrelatedRefusals.has(refusal)) return response;
 
-			await response.body?.cancel().catch(() => {});
 			// Even a locally fitting plain fallback can hit a tighter remote limit.
-			if (budget) (budget.rejectedEncodings ??= new Set()).add(key);
+			if (budget) {
+				(budget.rejectedEncodings ??= new Set()).add(key);
+				if (boundedCodex && budget.attempt === 0) rejectedCodexBodies.set(budget.rejectedEncodings, Bun.hash(body));
+				if (budget.attempt !== undefined) return response;
+			}
+			await response.body?.cancel().catch(() => {});
 			// A fitting alternate encoding can rescue a body that cannot be resent plain.
 			if (uploadBudget && originalBytes > REQUEST_BODY_LIMIT) {
 				rejected ??= { encoding, status: response.status };
@@ -354,7 +375,9 @@ export function wrapFetchForRequestCompression(base: FetchImpl, model: Model, bu
 				rejectOversize(uploadBudget, Math.min(originalBytes, smallestOversizedBody), false, originalBytes);
 			}
 		}
-		return sendPlain(base, input, init, budget);
+		const plain = await sendPlain(base, input, init, budget);
+		if (plainRetryKey && plain.ok) boundedCodexRejections.add(plainRetryKey);
+		return plain;
 	};
 	if (base.preconnect) wrapped.preconnect = base.preconnect;
 	if (budget) boundedCompressionFetches.add(wrapped);
@@ -364,5 +387,6 @@ export function wrapFetchForRequestCompression(base: FetchImpl, model: Model, bu
 /** Test hook: clears every per-host latch. */
 export function resetRequestCompressionForTesting(): void {
 	rejectedEncodings.clear();
+	boundedCodexRejections.clear();
 	encodingUnrelatedRefusals.clear();
 }

@@ -15,7 +15,6 @@ import {
 	LIVE_ENDED_MESSAGE_TYPE,
 	type LiveDelegationDetails,
 	type HookMessage,
-	type FileMentionMessage,
 	isUserInvokedSkillPrompt,
 	isUserTurnInitiator,
 	type SkillPromptDetails,
@@ -1334,6 +1333,41 @@ function liveDelegationConversation(details: unknown): LiveDelegationDetails["co
 	return turns;
 }
 
+// Only the file-mention converter can grant this provenance. Never infer it from
+// developer text, which can contain the same markup in a mandatory instruction.
+const kTextFiles = Symbol("text-file-mentions");
+export interface MentionedTextFile {
+	path: string;
+	content: string;
+	reduced?: boolean;
+}
+
+function wrapMention(file: MentionedTextFile): string {
+	const inner = file.content ? `\n${file.content}\n` : "\n";
+	return `<file path="${file.path}">${inner}</file>`;
+}
+
+export function textFileMessage(timestamp: number, files: MentionedTextFile[]): Message {
+	const text = files.map(wrapMention).join("\n");
+	const message = {
+		role: "developer" as const,
+		content: [{ type: "text" as const, text }],
+		attribution: "user" as const,
+		timestamp,
+		[kTextFiles]: { text, files },
+	};
+	return message;
+}
+
+export function mentionedTextFiles(message: Message): MentionedTextFile[] | undefined {
+	if (message.role !== "developer" || !(kTextFiles in message)) return;
+	const { text, files } = message[kTextFiles] as { text: string; files: MentionedTextFile[] };
+	// Never restore original plaintext over a provider-side rewrite.
+	const block = message.content[0];
+	if (message.content.length === 1 && typeof block !== "string" && block?.type === "text" && block.text === text)
+		return files;
+}
+
 /** Convert one message to its LLM fragment. `interruptedNext` is true only for an
  *  assistant turn immediately followed by its interrupted-thinking marker. */
 function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: SecretObfuscator): Message[] {
@@ -1379,23 +1413,14 @@ function convertOneContent(m: AgentMessage, interruptedNext: boolean, obfuscator
 			// through `user`, the only Responses content slot that legitimately accepts
 			// `input_image` (Codex chatgpt.com /codex/responses rejects everything else
 			// with `Invalid value: 'input_image'`, #3443).
-			const wrap = (file: FileMentionMessage["files"][number]): string => {
-				const inner = file.content ? `\n${file.content}\n` : "\n";
-				return `<file path="${file.path}">${inner}</file>`;
-			};
 			const textFiles = m.files.filter(file => !file.image && !file.audio && !file.video);
 			const mediaFiles = m.files.filter(file => file.image || file.audio || file.video);
 			const out: Message[] = [];
-			if (textFiles.length > 0) {
-				out.push({
-					role: "developer",
-					content: [{ type: "text" as const, text: textFiles.map(wrap).join("\n") }],
-					attribution: "user",
-					timestamp: m.timestamp,
-				});
-			}
+			if (textFiles.length > 0) out.push(textFileMessage(m.timestamp, textFiles));
 			if (mediaFiles.length > 0) {
-				const content: UserContentBlock[] = [{ type: "text" as const, text: mediaFiles.map(wrap).join("\n") }];
+				const content: UserContentBlock[] = [
+					{ type: "text" as const, text: mediaFiles.map(wrapMention).join("\n") },
+				];
 				for (const file of mediaFiles) {
 					if (file.video) content.push(file.video);
 					else if (file.image) content.push(file.image);

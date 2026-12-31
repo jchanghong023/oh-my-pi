@@ -15,10 +15,13 @@ import { computeSessionContextBreakdown } from "@oh-my-pi/pi-coding-agent/sessio
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
 import {
+	captureFetch,
+	codexResponseEvents,
 	createCodexTestToken,
 	createCompletedCodexSse,
 	createSseTestModel,
 	sseResponse,
+	toSse,
 } from "../../ai/test/helpers/tai5";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
@@ -280,27 +283,33 @@ describe("SDK session context and dispatch", () => {
 	});
 
 	it("resumes a cut-off answer above the fixed-context recovery band without losing its ending", async () => {
-		const requests: Context[] = [];
-		const model = createMockModel({
-			contextWindow: 128_000,
-			handler(context) {
-				requests.push(context);
-				if (requests.length === 1) return { content: ["The outstanding balance is"], stopReason: "length" };
-				return { content: ["42 dollars."] };
-			},
+		const model = createSseTestModel("https://balance.invalid/v1");
+		kit.authStorage.keys.setRuntime(model.provider, createCodexTestToken());
+		const gateway = captureFetch(({ url }, index) => {
+			if (!url.startsWith(model.baseUrl)) return new Response(null, { status: 404 });
+			if (index) return sseResponse(createCompletedCodexSse("42 dollars."));
+			const events = codexResponseEvents({
+				text: "The outstanding balance is",
+				response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } },
+			});
+			events.at(-1)!.type = "response.incomplete";
+			return sseResponse(toSse(events));
 		});
+		vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(gateway));
 		const options = quietOptions({ "compaction.enabled": true, "compaction.asyncEnabled": false });
 		options.settings.maxContext = 30_000;
 		const session = await kit.start({
 			...options,
 			model,
 			toolNames: [],
-			customSystemPrompt: " rule".repeat(20_000),
+			// Keep the same token pressure but stay below the 95 KB handoff trigger on continuation.
+			customSystemPrompt: " do".repeat(20_000),
 		});
 		await session.prompt("Report the outstanding balance.");
 		await session.waitForIdle();
-		expect(requests).toHaveLength(2);
-		expect(JSON.stringify(requests[1]?.messages)).toContain("The outstanding balance is");
+		expect(gateway.requests).toHaveLength(2);
+		expect(JSON.stringify(gateway.requests[1]!.body.input)).toContain("The outstanding balance is");
+		expect(session.messages.find(m => m.role === "assistant")?.stopReason).toBe("length");
 		expect(session.messages.filter(m => m.role === "assistant").map(textOf)).toEqual([
 			"The outstanding balance is",
 			"42 dollars.",
@@ -308,32 +317,25 @@ describe("SDK session context and dispatch", () => {
 	});
 
 	it("uses an isolated role for oversized HTTP history, remembers its summary, and preserves unbounded uploads", async () => {
-		const model = buildModel({
-			id: "byte-limit",
-			name: "Byte limit",
-			api: "openai-completions",
-			provider: "byte-test",
-			baseUrl: "https://byte-test.invalid/v1",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 200_000,
-			maxTokens: 4096,
-		});
+		const model = { ...createSseTestModel("https://byte-test.invalid/v1"), contextWindow: 200_000, maxTokens: 4096 };
 		const compressor = createMockModel({
 			id: "log-summary",
 			handler: { content: ["Log finding: port 8081 is closed."] },
 		});
 		vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue([model, compressor]);
-		kit.authStorage.keys.setRuntime(model.provider, "test-key");
-		const bodies = captureFetchBodies(undefined, { url: model.baseUrl });
+		kit.authStorage.keys.setRuntime(model.provider, createCodexTestToken());
+		const gateway = captureFetch();
+		vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(gateway));
 		const log = " service log".repeat(10_000);
 		for (const cap of [200_000, undefined]) {
-			const options = quietOptions({ modelRoles: { compress: `mock/${compressor.id}` } });
+			const options = quietOptions({
+				modelRoles: { compress: `mock/${compressor.id}` },
+				"providers.openaiWebsockets": "off",
+			});
 			options.settings.maxContext = cap;
 			const sessionManager = SessionManager.inMemory(kit.dir.path());
-			sessionManager.appendMessage({ role: "user", content: "Inspect logs", timestamp: Date.now() });
-			sessionManager.appendMessage(createAssistantMessage(log));
+			// Unprocessed input needs a digest, not a handoff of completed work.
+			sessionManager.appendMessage({ role: "user", content: log, timestamp: Date.now() });
 			const session = await kit.start({
 				...options,
 				model,
@@ -346,12 +348,13 @@ describe("SDK session context and dispatch", () => {
 				session.freshSession();
 				await session.prompt("And the port?");
 			}
-			expect(session.messages.some(m => m.role === "assistant" && textOf(m) === log)).toBe(true);
+			expect(session.messages.some(m => m.role === "user" && textOf(m) === log)).toBe(true);
 		}
 		expect(compressor.calls).toHaveLength(1);
 		expect(JSON.stringify(compressor.calls[0]!.context)).toContain(log);
 		expect(compressor.calls[0]!.context.tools ?? []).toEqual([]);
 		expect(JSON.stringify(compressor.calls[0]!.context.messages)).not.toContain("Report the result.");
+		const bodies = gateway.requests.map(request => JSON.stringify(request.body));
 		expect(bodies).toHaveLength(3);
 		for (const body of bodies.slice(0, 2)) {
 			expect(Buffer.byteLength(body)).toBeLessThanOrEqual(100_000);
@@ -359,6 +362,8 @@ describe("SDK session context and dispatch", () => {
 			expect(body).toContain("Report the result.");
 			expect(body).not.toContain(log);
 		}
+		expect(bodies[1]).toContain("And the port?");
+		expect(Buffer.byteLength(bodies[2]!)).toBeGreaterThan(100_000);
 		expect(bodies[2]).toContain(log);
 	});
 
@@ -968,45 +973,51 @@ describe("SDK session context and dispatch", () => {
 		sessionManager.appendMessage(createAssistantMessage(log));
 		sessionManager.appendMessage({ role: "user", content: "What are the choices?", timestamp: Date.now() });
 		sessionManager.appendMessage(createAssistantMessage(question));
-		const requests: Context[] = [];
-		const model = createMockModel({
-			handler(context) {
-				requests.push(context);
-				if ([1, 2, 4, 5].includes(requests.length))
-					return { stopReason: "error", errorMessage: "403", responseStatus: 403, responseHeaders: {} };
-				return {
-					content: [
-						requests.length === 3
-							? `Grouped by module.\n${secondLog}\nAll routes listed.`
-							: "Inventory complete.",
-					],
-				};
-			},
+		const model = createSseTestModel("https://inventory.invalid/v1");
+		kit.authStorage.keys.setRuntime(model.provider, createCodexTestToken());
+		const requests: { role?: string }[][] = [];
+		const gateway = captureFetch(({ url, body }) => {
+			if (!url.startsWith(model.baseUrl)) return new Response(null, { status: 404 });
+			requests.push(body.input as { role?: string }[]);
+			if ([1, 2, 4, 5].includes(requests.length)) {
+				return Response.json({ error: { message: "Forbidden" } }, { status: 403 });
+			}
+			const reply =
+				requests.length === 3 ? `Grouped by module.\n${secondLog}\nAll routes listed.` : "Inventory complete.";
+			return sseResponse(createCompletedCodexSse(reply));
 		});
+		vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(gateway));
 		const options = quietOptions({ "retry.baseDelayMs": 1 });
 		options.settings.maxContext = 30_000;
-		const session = await kit.start({ ...options, sessionManager, model });
+		const session = await kit.start({
+			...options,
+			sessionManager,
+			model,
+			toolNames: [],
+			customSystemPrompt: "Report the routes.",
+		});
 		const attempts: number[] = [];
 		session.subscribe(event => {
 			if (event.type === "auto_retry_start") attempts.push(event.attempt);
 		});
 		await session.prompt("选 A");
 		expect(requests).toHaveLength(3);
-		expect(requests[1]?.messages).toEqual(requests[0]?.messages);
-		const retried = JSON.stringify(requests[2]?.messages);
-		expect(retried.length).toBeLessThan(JSON.stringify(requests[0]?.messages).length);
+		expect(requests[1]).toEqual(requests[0]);
+		const retried = JSON.stringify(requests[2]);
+		expect(retried.length).toBeLessThan(JSON.stringify(requests[0]).length);
 		for (const text of [goal, question, "选 A"]) expect(retried).toContain(text);
 		expect(retried).not.toContain(log);
 		await session.prompt("Continue the inventory.");
-		const next = requests[3]!.messages;
-		const accepted = requests[2]!.messages;
+		expect(requests).toHaveLength(6);
+		const next = requests[3]!;
+		const accepted = requests[2]!;
 		expect(next.slice(0, accepted.length)).toEqual(accepted);
 		expect(JSON.stringify(next.slice(accepted.length))).toContain("Grouped by module.");
 		expect(JSON.stringify(next)).toContain("Continue the inventory.");
 		expect(JSON.stringify(next)).not.toContain(log);
 		expect(attempts).toEqual([1, 2, 1, 2]);
-		expect(requests[4]!.messages).toEqual(next);
-		const reduced = requests[5]!.messages;
+		expect(requests[4]).toEqual(next);
+		const reduced = requests[5]!;
 		expect(JSON.stringify(next)).toContain("GET /routes/239");
 		expect(JSON.stringify(reduced)).not.toContain("GET /routes/239");
 		expect(JSON.stringify(reduced)).not.toContain(log);
@@ -1014,11 +1025,16 @@ describe("SDK session context and dispatch", () => {
 			accepted.filter(m => m.role === "developer").length,
 		);
 		await session.prompt("Publish the result.");
-		expect(requests[6]!.messages.slice(0, reduced.length)).toEqual(reduced);
+		expect(requests[6]!.slice(0, reduced.length)).toEqual(reduced);
+		expect(session.getLastAssistantMessage()?.content).toContainEqual(
+			expect.objectContaining({ text: "Inventory complete." }),
+		);
 		expect(session.messages.some(m => m.role === "assistant" && textOf(m) === log)).toBe(true);
 		await session.resetSessionContext();
 		await session.prompt("Fresh request.");
-		expect(JSON.stringify(requests.at(-1)!.messages)).not.toContain(goal);
+		expect(requests).toHaveLength(8);
+		expect(JSON.stringify(requests.at(-1))).toContain("Fresh request.");
+		expect(JSON.stringify(requests.at(-1))).not.toContain(goal);
 	});
 
 	it("budgets conversation and summary payloads against the effective window after switching models", async () => {

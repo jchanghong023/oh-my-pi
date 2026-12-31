@@ -14,10 +14,12 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { formatTaskResultSummary } from "@oh-my-pi/pi-coding-agent/task/result-summary";
+import { useSessionHarness } from "../helpers/agent-session-8";
 import {
 	assistantStop,
 	childSessionDefaults,
 	executorOptions,
+	luna,
 	mockCreateAgentSession,
 	sessionEvents,
 	yieldEnd,
@@ -179,6 +181,65 @@ function runChild(harness: AsyncQuiescenceHarness, id: string, overrides?: Parti
 	mockCreateAgentSession(harness.session);
 	return runSubprocess(executorOptions(id, { outputSchema: {}, ...overrides }));
 }
+
+describe("worker recovery with an active child", () => {
+	const harness = useSessionHarness();
+
+	it("retries a Codex failure without waiting for a running descendant to wake the worker", async () => {
+		const settings = Settings.isolated({
+			"retry.enabled": false,
+			"retry.baseDelayMs": 1,
+			"compaction.enabled": false,
+			"advisor.enabled": false,
+		});
+		settings.maxContext = 30_000;
+		harness.authStorage.keys.setRuntime(luna.provider, "test-key");
+		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const done = Promise.withResolvers<string>();
+		const { session, mock } = harness.create({
+			model: luna,
+			config: { settings, agentKind: "sub", agentId: "Worker", asyncJobManager: manager },
+			mock: {
+				responses: [
+					{ stopReason: "error", errorMessage: "HTTP 503 Service Unavailable" },
+					{ content: ["Recovered while child is working."] },
+				],
+			},
+		});
+		const id = manager.register("task", "Child", () => done.promise, { ownerId: "Worker" });
+		try {
+			await session.prompt("Report progress.", { attribution: "agent" });
+			await session.waitForIdle();
+			expect(session.wakeSources?.jobs).toContain(id);
+			expect(mock.calls).toHaveLength(2);
+			expect(session.getLastAssistantMessage()?.content).toMatchObject([
+				{ text: "Recovered while child is working." },
+			]);
+		} finally {
+			done.resolve("finished");
+			await manager.waitForAll();
+			await manager.dispose();
+		}
+	});
+
+	it("leaves non-Codex worker service errors terminal when ordinary retries are disabled", async () => {
+		const settings = Settings.isolated({ "retry.enabled": false, "compaction.enabled": false });
+		settings.maxContext = 30_000;
+		const { session, mock } = harness.create({
+			config: { settings, agentKind: "sub", agentId: "Worker" },
+			mock: {
+				responses: [
+					{ stopReason: "error", errorMessage: "HTTP 503 Service Unavailable" },
+					{ content: ["Unexpected retry."] },
+				],
+			},
+		});
+		await session.prompt("Report progress.", { attribution: "agent" });
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(1);
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("error");
+	});
+});
 
 describe("runSubprocess async quiescence fresh-yield contract", () => {
 	afterEach(() => {

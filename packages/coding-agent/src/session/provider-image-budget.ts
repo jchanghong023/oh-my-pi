@@ -847,20 +847,25 @@ async function prepareImageContent(
 	let replaced: UserContentBlock[] | undefined;
 	for (let index = 0; index < content.length; index++) {
 		const part = content[index];
-		if (part.type === "video" && fit && part.preview && typeof model !== "function") {
-			const preview = await prepareImageBlock(part.preview, model, fit);
-			if (preview === part.preview) continue;
-			replaced ??= [...content];
-			replaced[index] = { ...part, preview: preview.type === "image" ? preview : undefined };
+		let block = part;
+		if (part.type === "video" && part.preview) {
+			if (typeof model === "function") {
+				// Keep the video reference, but never let a fallback route send the contact sheet.
+				replaced ??= content.slice(0, index);
+				replaced.push({ ...part, preview: undefined });
+				block = { type: "text", text: await model(part.preview) };
+			} else if (fit) {
+				const preview = await prepareImageBlock(part.preview, model, fit);
+				if (preview !== part.preview) block = { ...part, preview: preview.type === "image" ? preview : undefined };
+			}
 		} else if (part.type === "image") {
-			const image: UserContentBlock =
+			block =
 				typeof model === "function"
 					? { type: "text", text: await model(part) }
 					: await prepareImageBlock(part, model, fit);
-			if (image === part) continue;
-			replaced ??= [...content];
-			replaced[index] = image;
 		}
+		if (block !== part) replaced ??= content.slice(0, index);
+		replaced?.push(block);
 	}
 	return replaced;
 }

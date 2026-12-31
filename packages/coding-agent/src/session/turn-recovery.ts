@@ -17,6 +17,7 @@ import type {
 	Model,
 	ModelUsageHealth,
 	TextContent,
+	ToolChoice,
 	AnthropicFallbackCreditHandle,
 } from "@oh-my-pi/pi-ai";
 import { calculateRateLimitBackoffMs, isBillingCapUsageLimit, parseRateLimitReason } from "@oh-my-pi/pi-ai";
@@ -500,8 +501,8 @@ type RetrySagaEnd = Omit<Extract<AgentSessionEvent, { type: "auto_retry_end" }>,
 
 /** How {@link TurnRecovery.handleRetryableError} may recover a failed turn. */
 type RetryPolicyOptions = {
-	continuous?: { reportOnly: boolean };
-	fallbackOnly?: boolean;
+	continuous?: AgentContinueOptions;
+	fallbackOnly?: AgentContinueOptions;
 	allowModelFallback?: boolean;
 	fireworksFastFallback?: boolean;
 	hardErrorFallback?: boolean;
@@ -525,6 +526,12 @@ type IssuedProviderAssistantMessage = AssistantMessage & { [kUsageLimitRequestPr
 /** Owns terminal-stop recovery, automatic retries, and fallback routing. */
 export class TurnRecovery {
 	readonly limit?: ContextLimit;
+	boundedToolChoice?: ToolChoice;
+
+	get boundedRecovery(): boolean {
+		return this.limit !== undefined && this.#host.model()?.api === "openai-codex-responses";
+	}
+
 	readonly #host: TurnRecoveryHost;
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	#retryAbortController: AbortController | undefined;
@@ -798,6 +805,7 @@ export class TurnRecovery {
 		this.#removeBoundedAnswerReminder();
 		if (this.limit) {
 			this.limit.reset();
+			this.boundedToolChoice = undefined;
 			this.#retryCancelRequested = false;
 		}
 		this.#emptyStopRetryCount = 0;
@@ -939,7 +947,7 @@ export class TurnRecovery {
 	 * waiting, about to dispatch, or returned without opening a model turn.
 	 */
 	stopBoundedRetryAtDeadline(): Promise<void> | undefined {
-		const deadline = this.limit && this.#host.agent.deadline;
+		const deadline = this.limit?.failures ? this.#host.agent.deadline : undefined;
 		if (deadline === undefined || this.#retryAttempt === 0 || Date.now() < deadline) return;
 		if (this.#retryCancelRequested || this.#host.abortInProgress() || this.#host.isDisposed()) return;
 
@@ -1184,13 +1192,17 @@ export class TurnRecovery {
 			[kBoundedAnswerReminder]: true,
 		} as const satisfies AgentMessage & { [kBoundedAnswerReminder]: true };
 		this.#host.agent.appendMessage(reminder);
-		this.#host.scheduleAgentContinue({ source: "bounded-answer", generation: this.#host.promptGeneration() });
+		this.#host.scheduleAgentContinue({
+			source: "bounded-answer",
+			generation: this.#host.promptGeneration(),
+			toolChoice: this.boundedToolChoice,
+		});
 		return true;
 	}
 
 	/** Count consecutive failed requests, not repetitions of the same error code. */
 	async recoverDispatch(message: AssistantMessage, reportOnly: boolean): Promise<boolean> {
-		if (!this.limit || this.#retryCancelRequested || this.#host.streamingEditAbortTriggered()) return false;
+		if (!this.boundedRecovery || this.#retryCancelRequested || this.#host.streamingEditAbortTriggered()) return false;
 		if (message.stopReason === "aborted") {
 			if (!this.isRetryableReasonlessAbort(message) && !this.classifyResolvedInterruptedToolTurn(message))
 				return false;
@@ -1200,15 +1212,24 @@ export class TurnRecovery {
 
 		// Consult the configured chain only after the shortened request failed.
 		// A switch must not start a fresh series of original-body retries.
+		const dispatch = reportOnly ? { reportOnly } : { toolChoice: this.boundedToolChoice };
 		if (
-			!reportOnly &&
-			this.limit.failures >= 2 &&
+			(this.limit?.failures ?? 0) >= 2 &&
 			!this.#host.modelFallbackDisabled?.() &&
-			this.isHardErrorFallbackEligible(message) &&
-			(await this.handleRetryableError(message, { fallbackOnly: true }))
-		)
-			return true;
-		return this.handleRetryableError(message, { continuous: { reportOnly } });
+			this.isHardErrorFallbackEligible(message)
+		) {
+			const stopped = this.stopBoundedRetryAtDeadline();
+			if (stopped) {
+				await stopped;
+				return false;
+			}
+			const generation = this.#host.promptGeneration();
+			const model = this.#host.model();
+			if (await this.handleRetryableError(message, { fallbackOnly: dispatch })) return true;
+			if (this.#retryCancelRequested || generation !== this.#host.promptGeneration() || model !== this.#host.model())
+				return false;
+		}
+		return this.handleRetryableError(message, { continuous: dispatch });
 	}
 
 	/** Removes a persisted failed assistant turn after its persistence slot settles; returns the dropped branch entry id. */
@@ -3118,18 +3139,23 @@ export class TurnRecovery {
 		},
 	): Promise<boolean> {
 		const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
-		const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
-		if (!candidate) {
+		const row = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
+		if (!row) {
 			throw new Error(`Retry fallback model not found: ${selector.raw}`);
 		}
-		if (cfgOffline.get(this.#host.settings) && candidate.provider !== this.#host.model()?.provider) return false;
+		// Adopt the same window-fitted row as the agent. Identity after the awaited
+		// swap must still distinguish this selection from a concurrent manual pick.
+		const candidate = this.limit ? this.#host.modelRegistry.fitContextWindow(row, this.#host.settings) : row;
+		const beforeLookup = this.#host.model();
+		if (cfgOffline.get(this.#host.settings) && candidate.provider !== beforeLookup?.provider) return false;
 		const apiKey =
 			options.apiKey ??
 			(await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId(), { signal: options.signal }));
 		if (!apiKey) {
 			throw new Error(`No API key for retry fallback ${selector.raw}`);
 		}
-		if (options.signal?.aborted) return false;
+		const previousModel = this.#host.model();
+		if (options.signal?.aborted || (this.limit && previousModel !== beforeLookup)) return false;
 
 		// Capture the configured selector (auto-aware) so a fallback chain preserves
 		// `auto` instead of collapsing it to the level it resolved to this turn.
@@ -3147,7 +3173,6 @@ export class TurnRecovery {
 						this.#host.thinkingLevelCeiling(candidate),
 					);
 		const candidateSelector = formatModelStringWithRouting(candidate);
-		const previousModel = this.#host.model();
 		// Capture the edit mode under the outgoing model so the base system prompt
 		// can be re-synced once the swap commits — `edit.modelVariants` and other
 		// model-dependent prompt policy would otherwise stay pinned to the
@@ -3241,6 +3266,7 @@ export class TurnRecovery {
 		// attempt too: the retry re-hits the same cap, while a chain entry may sit
 		// under a different one.
 		const sourceModel = this.#host.model();
+		const bounded = this.boundedRecovery;
 		const signerRetryRemains =
 			options?.sameModelRetryAvailable === true &&
 			latestAssistant !== undefined &&
@@ -3363,12 +3389,18 @@ export class TurnRecovery {
 					if (!(error instanceof AIError.MissingApiKeyError)) throw error;
 				}
 				if (!apiKey) continue;
+				if (
+					bounded &&
+					(this.#host.model() !== sourceModel || this.#retryCancelRequested || this.#host.abortInProgress())
+				)
+					return false;
 				const previousEditMode = this.#host.resolveActiveEditMode();
 				const previousSystemPrompt = [...this.#host.agent.state.systemPrompt];
 				const previousTools = [...this.#host.agent.state.tools];
 				const previousWireTools = this.#host.agent.wireTools?.tools;
 				const applied = await this.applyRetryFallbackCandidate(role, selector, currentSelector, {
 					...options,
+					apiKey: bounded ? apiKey : undefined,
 					cause: failedTurnFallbackCause(failedMessage),
 				});
 				// Redemption replays the refused request's frozen `system` and `tools`. If the
@@ -3679,7 +3711,7 @@ export class TurnRecovery {
 	 */
 	async handleRetryableError(message: AssistantMessage, options?: RetryPolicyOptions): Promise<boolean> {
 		if (
-			this.limit &&
+			this.boundedRecovery &&
 			(message.errorMessage === NO_CONTEXT_ROOM || message.errorMessage?.includes(REQUEST_SIZE_EXCEEDED))
 		)
 			return false;
@@ -3766,9 +3798,16 @@ export class TurnRecovery {
 				message.content.some(block => block.type === "text" && hasNonWhitespace(block.text)) &&
 				!message.content.some(block => block.type === "toolCall");
 			if (partial) this.#appendStreamReminder(attempt, "unlimited");
-			return this.#waitAndContinue(message, id, generation, delayMs, 0, preserveFailedTurn || partial, false, {
-				reportOnly: options.continuous.reportOnly,
-			});
+			return this.#waitAndContinue(
+				message,
+				id,
+				generation,
+				delayMs,
+				0,
+				preserveFailedTurn || partial,
+				false,
+				options.continuous,
+			);
 		}
 		// Stencil has already tried the upstream chain. Allow one fresh generation, not ten
 		// repeats of a multi-minute wait. Rate limits keep their own reset and rotation policy.
@@ -3789,7 +3828,7 @@ export class TurnRecovery {
 		// no same-model replay, but the fallback chain still gets its turn.
 		const transportRetriesExhausted = AIError.is(id, AIError.Flag.RetriesExhausted);
 		const retryBudgetExhausted =
-			options?.fallbackOnly === true ||
+			options?.fallbackOnly !== undefined ||
 			transportRetriesExhausted ||
 			this.#retryAttempt > maxRetries ||
 			this.#genericAbortStreak > GENERIC_ABORT_MAX_RETRIES;
@@ -4234,6 +4273,9 @@ export class TurnRecovery {
 
 		if (options?.fallbackOnly) {
 			if (!switchedModel) return false;
+			if (currentSelector) {
+				this.noteRetryFallbackCooldown(currentSelector, usageLimitWaitMs ?? parsedRetryAfterMs, errorMessage);
+			}
 			if (this.limit) this.limit.failures++;
 		}
 
@@ -4393,7 +4435,7 @@ export class TurnRecovery {
 			maxRetries,
 			preserveFailedTurn,
 			switchedModel,
-			{ firstRequestEffort },
+			options?.fallbackOnly ?? { firstRequestEffort },
 			staleUsageLimit ? undefined : usageResetWait,
 		);
 	}
@@ -4412,7 +4454,7 @@ export class TurnRecovery {
 		const errorMessage =
 			message.errorMessage || (message.stopReason === "length" ? "Response hit the output limit." : "Unknown error");
 		// There is no running model request to enforce --max-time during backoff.
-		const deadline = this.limit && this.#host.agent.deadline;
+		const deadline = this.limit?.failures ? this.#host.agent.deadline : undefined;
 		const expiresDuringWait = deadline !== undefined && deadline <= Date.now() + delayMs;
 		if (expiresDuringWait) {
 			delayMs = Math.max(0, deadline - Date.now());
@@ -4465,7 +4507,7 @@ export class TurnRecovery {
 			this.#retryAbortController = undefined;
 		}
 		if (
-			this.limit &&
+			this.limit?.failures &&
 			(this.#retryCancelRequested || this.#host.abortInProgress() || this.#host.promptGeneration() !== generation)
 		) {
 			return this.#endCancelledRetry();

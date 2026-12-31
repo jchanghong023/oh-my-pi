@@ -3,6 +3,7 @@ import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { compact, prepareCompaction } from "@oh-my-pi/pi-agent-core/compaction";
 import { type AssistantMessage, createAssistantMessageEventStream, type Message } from "@oh-my-pi/pi-ai";
+import * as ai from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { reportPromptResult, RpcPromptResults } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
@@ -101,11 +102,46 @@ describe("SDK provider-directed recovery", () => {
 		const stopErrors: string[] = [];
 		const compactions: string[] = [];
 		const notices: string[] = [];
+		const requestApi = options.maxContext ? "openai-codex-responses" : api;
+		const streamSimple: typeof ai.streamSimple = (model, context, streamOptions) => {
+			if (options.maxContext) {
+				streamOptions?.beforeDispatch?.();
+				streamOptions?.beforePromptDispatch?.();
+			}
+			const call = requests.length;
+			requests.push({
+				model: model.id,
+				messages: context.messages.map(text),
+			});
+			const stream = createAssistantMessageEventStream();
+			const message: AssistantMessage = {
+				...createAssistantMessage("Done."),
+				api: model.api,
+				provider,
+				model: model.id,
+			};
+			void Promise.resolve(options.beforeReply?.(session, call)).then(() => {
+				const reply = options.replies?.[call];
+				if (typeof reply === "number") {
+					message.content = options.errorText ? [{ type: "text", text: options.errorText }] : [];
+					message.stopReason = "error";
+					message.errorMessage = seedError(reply);
+					message.errorRequiresCompaction = true;
+					stream.push({ type: "error", reason: "error", error: message });
+				} else {
+					stream.push({ type: "start", partial: message });
+					stream.push({ type: "done", reason: "stop", message });
+				}
+			});
+			return stream;
+		};
+		// Built-in APIs cannot be registered as extension transports. Keep the SDK's request preparation.
+		if (options.maxContext) vi.spyOn(ai, "streamSimple").mockImplementation(streamSimple);
 		const extension: ExtensionFactory = pi => {
 			pi.registerProvider(provider, {
 				baseUrl: "https://provider-recovery.invalid",
 				apiKey: "test-key",
-				api,
+				api: requestApi,
 				models: [primary, larger, fallback].map(id => ({
 					id,
 					name: id,
@@ -115,34 +151,7 @@ describe("SDK provider-directed recovery", () => {
 					maxTokens: 4096,
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				})),
-				streamSimple: (model, context) => {
-					const call = requests.length;
-					requests.push({
-						model: model.id,
-						messages: context.messages.map(text),
-					});
-					const stream = createAssistantMessageEventStream();
-					const message: AssistantMessage = {
-						...createAssistantMessage("Done."),
-						api,
-						provider,
-						model: model.id,
-					};
-					void Promise.resolve(options.beforeReply?.(session, call)).then(() => {
-						const reply = options.replies?.[call];
-						if (typeof reply === "number") {
-							message.content = options.errorText ? [{ type: "text", text: options.errorText }] : [];
-							message.stopReason = "error";
-							message.errorMessage = seedError(reply);
-							message.errorRequiresCompaction = true;
-							stream.push({ type: "error", reason: "error", error: message });
-						} else {
-							stream.push({ type: "start", partial: message });
-							stream.push({ type: "done", reason: "stop", message });
-						}
-					});
-					return stream;
-				},
+				...(options.maxContext ? {} : { streamSimple }),
 			});
 			pi.on("session_before_compact", event => ({
 				compaction: {
@@ -174,7 +183,7 @@ describe("SDK provider-directed recovery", () => {
 				});
 				sessionManager.appendMessage({
 					...createAssistantMessage("Previous answer"),
-					api,
+					api: requestApi,
 					provider,
 					model: primary,
 					timestamp: 2 * turn + 2,

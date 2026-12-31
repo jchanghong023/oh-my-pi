@@ -99,7 +99,8 @@ export interface RunSmolscanOptions {
 	/** Callback invoked with the raw offload text when an artifact needs to be written. */
 	saveArtifact?: (text: string) => Promise<string | undefined>;
 	signal?: AbortSignal;
-	/** Bounded requests use a completion function that fits the effective context window. */
+	/** A fitted completion can fall back locally on overflow without changing the model's transport. */
+	fitContext?: boolean;
 	requestBudget?: RequestBudget;
 	completeImpl?: SmolscanCompleteFn;
 	onAttempt?: (message: AssistantMessage) => void;
@@ -971,6 +972,7 @@ export async function runSmolscanCompaction(options: RunSmolscanOptions): Promis
 
 	const complete = options.completeImpl ?? completeSimple;
 	const { requestBudget, signal } = options;
+	const bounded = options.fitContext || requestBudget !== undefined;
 	const run = () =>
 		complete(
 			options.smolModel,
@@ -992,7 +994,7 @@ export async function runSmolscanCompaction(options: RunSmolscanOptions): Promis
 		);
 	let reply: AssistantMessage | undefined;
 	try {
-		if (requestBudget && signal?.aborted) return undefined;
+		if (bounded && signal?.aborted) return undefined;
 		reply = requestBudget
 			? await run()
 			: await retryTransientCompletion(run, {
@@ -1002,18 +1004,18 @@ export async function runSmolscanCompaction(options: RunSmolscanOptions): Promis
 					onAttempt: options.onAttempt,
 				});
 	} catch (error) {
-		if (requestBudget && signal?.aborted) return undefined;
+		if (bounded && signal?.aborted) return undefined;
 		const noRoom = error instanceof Error && error.message === NO_CONTEXT_ROOM;
-		if (!requestBudget || (!requestBudget.rejected && !noRoom)) throw error;
+		if (!bounded || (!requestBudget?.rejected && !noRoom)) throw error;
 	}
 	let marks: Map<number, SmolscanMark> | undefined;
 	if (reply) {
 		if (requestBudget && (!requestBudget.rejected || requestBudget.rejected.remote)) options.onAttempt?.(reply);
-		if (reply.stopReason === "aborted" || (requestBudget && signal?.aborted)) return undefined;
+		if (reply.stopReason === "aborted" || (bounded && signal?.aborted)) return undefined;
 		if (reply.stopReason === "error") {
 			if (
-				!requestBudget ||
-				(!requestBudget.rejected && !AIError.isContextOverflow(reply) && !AIError.isPayloadRejection(reply))
+				!bounded ||
+				(!requestBudget?.rejected && !AIError.isContextOverflow(reply) && !AIError.isPayloadRejection(reply))
 			) {
 				throw new Error(reply.errorMessage?.trim() || "smolscan model call failed");
 			}

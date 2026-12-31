@@ -867,6 +867,31 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(fetch).toHaveBeenCalledTimes(1);
 		});
 
+		test.each([undefined, 30_000])("rotates accounts before changing free models with maxContext %s", async cap => {
+			const { authStorage, modelRegistry } = await catalog();
+			const settings = withRoles({ default: free });
+			settings.maxContext = cap;
+			const { session } = await start({ authStorage, modelRegistry, settings });
+			const calls: string[] = [];
+			const send = session.agent.streamFn;
+			session.agent.streamFn = (model, context, options) =>
+				send(model, context, {
+					...options,
+					apiKey: ctx => (ctx.lastChance ? "second" : "first"),
+					fetch: async (input, init) => {
+						const request = input instanceof Request ? input : new Request(String(input), init);
+						const body = (await request.json()) as { model: string };
+						calls.push(`${body.model}:${request.headers.get("authorization")}`);
+						return body.model === a
+							? Response.json({ error: { message: "denied" } }, { status: 403 })
+							: chatSse();
+					},
+				});
+			await session.prompt("Answer briefly.");
+			expect(calls).toEqual([`${a}:Bearer first`, `${a}:Bearer second`, `${b}:Bearer first`]);
+			expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		});
+
 		test("rotates accounts before switching targets and follows refreshed pricing on the next request", async () => {
 			const { modelRegistry, data, refresh } = await catalog();
 			const selected = modelRegistry.find("opencode-go", "free")!;

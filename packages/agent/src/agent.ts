@@ -389,6 +389,8 @@ export interface AgentPromptOptions {
 /** Controls a continuation without changing the model or the session's configured reasoning level. */
 export interface AgentContinueOptions {
 	queuedOnly?: boolean;
+	/** Preserve a prompt's explicit tool constraint when retrying its dispatch. */
+	toolChoice?: ToolChoice;
 	/** Retry a report dispatch without reopening the tool loop. */
 	reportOnly?: boolean;
 	/** Apply to the first model dispatch only, and only if it still targets this model. */

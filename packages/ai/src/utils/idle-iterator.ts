@@ -104,7 +104,8 @@ export function usesDefaultStreamFirstEventTimeout(explicitTimeoutMs: number | u
  * Returns the first-event timeout used for OpenAI-family streaming transports.
  *
  * Precedence: explicit `PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS` (including a
- * `"0"` disable) wins outright. Explicit generic first-event or OpenAI idle
+ * `"0"` disable) wins outright. On graded attempts a generic first-event
+ * override also wins. Otherwise generic first-event or OpenAI idle
  * configuration, and model-specific fallbacks, can retain the idle floor for
  * slow OpenAI-compatible backends. A zero fallback disables the first-event
  * watchdog unless an environment override is set.
@@ -132,11 +133,17 @@ export function getOpenAIStreamFirstEventTimeoutMs(
 	const genericFirstEventRaw = $env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS;
 	const base = normalizeIdleTimeoutMs(genericFirstEventRaw, fallback);
 	if (base === undefined || base <= 0) return 0;
+	if (attempt !== undefined && genericFirstEventRaw !== undefined) return base;
 	if (idleTimeoutMs === undefined || idleTimeoutMs <= 0) return base;
 	return genericFirstEventRaw !== undefined ||
 		firstEventUsesIdleFloor(attempt, fallbackMs, idleTimeoutFloorsFirstEvent)
 		? Math.max(base, idleTimeoutMs)
 		: base;
+}
+
+export interface PreResponseWatchdog {
+	signal: AbortSignal | undefined;
+	clear: () => void;
 }
 
 /**
@@ -162,7 +169,7 @@ export function getOpenAIStreamFirstEventTimeoutMs(
 export function armPreResponseTimeout(
 	callerSignal: AbortSignal | undefined,
 	timeoutMs: number | undefined,
-): { signal: AbortSignal | undefined; clear: () => void } {
+): PreResponseWatchdog {
 	if (timeoutMs === undefined || timeoutMs <= 0) return { signal: callerSignal, clear: () => {} };
 	const controller = new AbortController();
 	const timer = setTimeout(() => {
@@ -176,6 +183,8 @@ export function armPreResponseTimeout(
 export interface IdleTimeoutIteratorOptions {
 	idleTimeoutMs?: number;
 	firstItemTimeoutMs?: number;
+	/** Absolute deadline when the first-item budget also covers opening the transport. */
+	firstItemDeadlineMs?: number;
 	errorMessage: string;
 	firstItemErrorMessage?: string;
 	onIdle?: () => void;
@@ -221,7 +230,9 @@ export async function* iterateWithIdleTimeout<T>(
 ): AsyncGenerator<T> {
 	const firstItemTimeoutMs = options.firstItemTimeoutMs ?? options.idleTimeoutMs;
 	let firstItemDeadlineMs =
-		firstItemTimeoutMs !== undefined && firstItemTimeoutMs > 0 ? Date.now() + firstItemTimeoutMs : undefined;
+		firstItemTimeoutMs !== undefined && firstItemTimeoutMs > 0
+			? (options.firstItemDeadlineMs ?? Date.now() + firstItemTimeoutMs)
+			: undefined;
 	const abortSignal = options.abortSignal;
 	const iterator = iterable[Symbol.asyncIterator]();
 	let iteratorClosed = false;
@@ -419,7 +430,11 @@ export async function* iterateWithIdleTimeout<T>(
 
 			const enforceTimeout = !noTimeoutEnforced && activeTimeoutMs !== undefined && activeTimeoutMs > 0;
 			if (enforceTimeout) {
-				armTimer(Date.now() + activeTimeoutMs!);
+				armTimer(
+					awaitingFirstItem && options.firstItemDeadlineMs !== undefined
+						? firstItemDeadline()!
+						: Date.now() + activeTimeoutMs!,
+				);
 				racers.push(timeoutPromise!);
 			}
 			if (abortPromise) {

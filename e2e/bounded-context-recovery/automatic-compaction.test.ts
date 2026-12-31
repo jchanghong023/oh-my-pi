@@ -34,6 +34,12 @@ export default [
 		const attempts: string[] = [];
 		const followups: string[] = [];
 		const lunchReply = "午餐可以在市政厅广场附近品尝当地菜。";
+		const walking = "午餐后请从这些备选路线中推荐一条。";
+		const walkingReply = "午餐后建议沿博物馆街步行。";
+		const routes = Array.from(
+			{ length: 1_650 },
+			(_, i) => `备选路线 ${i + 1}：从市政厅经博物馆街步行到老城，预计用时 ${20 + (i % 60)} 分钟。`,
+		).join("\n");
 		const updatedDigest = `## Goal\n${digest}，已推荐市政厅广场午餐。`;
 		const destination = `目的地是${goal}。`;
 		const order: string[] = [];
@@ -44,7 +50,10 @@ export default [
 				if (!conversation(body)) {
 					if (input.includes(lunchReply) && !input.includes(recall)) {
 						order.push("主模型交接");
-						return answer(input.includes(goal) ? updatedDigest : "未找到目的地。", index);
+						return answer(
+							input.includes(digest) && input.includes(walkingReply) ? updatedDigest : "未找到目的地。",
+							index,
+						);
 					}
 					return answer("旅行规划", index);
 				}
@@ -54,11 +63,15 @@ export default [
 					if (followups.length === 1) return unavailable(index);
 					return answer(input.includes(updatedDigest) ? destination : "缺少目的地", index);
 				}
+				if (input.includes(walking)) {
+					if (!input.includes(lunchReply) || !input.includes(digest)) return answer("缺少午餐安排", index);
+					return withReasoning(textEvents(walkingReply, `resp_${index}`), index, 96_000);
+				}
 				if (!input.includes(lunch)) return answer("第一天游老城，第二天参观博物馆，第三天去城堡。", index);
 				attempts.push(input);
 				if (attempts.length <= 3) return unavailable(index);
 				if (!input.includes(goal)) return answer("缺少目的地", index);
-				return withReasoning(textEvents(lunchReply, `resp_${index}`), index, 96_000);
+				return answer(lunchReply, index);
 			},
 			({ body }, index) => {
 				order.push("摘要");
@@ -102,6 +115,21 @@ export default [
 			delivered.filter(message => message.role === "assistant" && content(message).includes("市政厅广场")).length,
 			1,
 		);
+
+		t.step("追加路线后原始历史很大，但沿用已接受的缩减副本即可继续，不提前交接");
+		order.length = 0;
+		await prompt(t, client, "walking", `${walking}\n${routes}`);
+		await result(t, client, "walking");
+		t.equal(order, ["对话"]);
+		const projected = (gateway.http.at(-1)!.body.input as ObjectFrame[])
+			.map(item => `${item.role}:${content(item)}`)
+			.join("\n");
+		t.check(
+			projected.includes(attempts[3]!) && projected.includes(lunchReply) && projected.includes(routes),
+			"保留恢复成功的完整输入、午餐答复和新增备选路线",
+			projected.length,
+		);
+		t.equal((await replies(t, client)).at(-1), walkingReply);
 
 		t.step("追问前主动交接一次，服务失败后原样重试，不重复提交追问或交付答案");
 		order.length = 0;

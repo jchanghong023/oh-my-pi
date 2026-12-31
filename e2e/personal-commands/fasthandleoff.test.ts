@@ -71,8 +71,9 @@ async function setup(t: Context, configured: boolean) {
 	async function turn(message: string, expected: string, ...tools: Response[]) {
 		const start = requests.length;
 		queue.push(...tools, expected);
+		const question = message.replace(/^\/skill:\S+\s+/, "");
 		await ui.type(message);
-		await ui.wait(message);
+		await ui.wait(question);
 		await ui.keys("enter");
 		await ui.wait(expected);
 		t.equal(
@@ -80,7 +81,7 @@ async function setup(t: Context, configured: boolean) {
 			Array(tools.length + 1).fill("e2e-main"),
 		);
 		const request = requests[start]!;
-		t.check(input(request).includes(message), "主模型收到本轮提问", message);
+		t.check(input(request).includes(question), "主模型收到本轮提问", question);
 		return request;
 	}
 	async function seed() {
@@ -105,7 +106,7 @@ async function setup(t: Context, configured: boolean) {
 		t.check(input(requests.at(-1)!).includes(evidence), "读取真实文件后再交接", requests.length);
 		return first;
 	}
-	async function start(topic: string) {
+	async function start(topic: string, ...additionalCalls: string[]) {
 		queue.push(summary);
 		const index = requests.length;
 		await submit(ui, topic ? `${command} ${topic}` : command);
@@ -119,7 +120,7 @@ async function setup(t: Context, configured: boolean) {
 		const calls = items.filter(item => item.type === "function_call");
 		t.equal(
 			calls.map(call => call.name),
-			["read", "write", "read"],
+			["read", "write", "read", ...additionalCalls],
 		);
 		t.equal(
 			items.filter(item => item.type === "function_call_output").map(item => item.call_id),
@@ -240,6 +241,34 @@ export default [
 		t.equal(pair[0]!.call_id, pair[1]!.call_id);
 		t.equal(input(continued).split(unread).length - 1, 1);
 		t.equal(resumed.includes("GET /api/v1/resources/"), false);
+	}),
+	test("执行 /shake 后仍能快速交接，保留用户主动调用的技能及参数", async (t: Context) => {
+		const h = await setup(t, false);
+		await h.seed();
+		const skill = "/skill:jch-fushu 健康检查接口只改文档，不改返回码。";
+		const invoked = await h.turn(skill, "只更新文档，接口返回码保持不变。");
+		const bodyMarker = "不另写调研报告";
+		t.check(input(invoked).includes(bodyMarker), "主模型收到展开的内置技能", skill);
+		t.step("再读一份完整路由表，让先前的工具输出退出近期工作区");
+		const inventory = Array.from({ length: 600 }, (_, i) => `GET /service/${i}/details HTTP 200 OK`).join("\n");
+		await Bun.write(path.join(t.cwd, "inventory.txt"), inventory);
+		const review = "再检查完整服务清单，确认健康检查是否单独列出。";
+		const inventoryRead = "inventory.txt:1-600:raw";
+		const read = sse(toolEvents("read", JSON.stringify({ path: inventoryRead }), "resp_list", "call_list"));
+		await h.turn(review, "清单中未单列健康检查。", read);
+		await submit(h.ui, "/shake");
+		await h.ui.wait(/Shaken.*(?:tool result|→)/i);
+		t.step("在刚整理过的会话中手动交接，继续追问");
+		const digest = await h.start(focus, "read");
+		t.equal(digest.includes("/service/599/details"), true);
+		await h.ui.wait(divider);
+		const question = "文档更新时要遵守什么约定？";
+		const next = await h.turn(question, "Keep the health check response unchanged.");
+		const text = checkHandoff(t, next, summary, [original, skill, review], question);
+		t.equal(text.includes(bodyMarker), false);
+		t.equal(text.includes(inventoryRead), true);
+		t.equal(text.includes("/service/599/details"), false);
+		t.equal(text.includes(reply), false);
 	}),
 	...[true, false].map(configured =>
 		test(`${configured ? "已配置 @compress，按重点" : "未配置 @compress，无重点"}仍由当前模型交接并续办`, async (t: Context) => {

@@ -7,7 +7,7 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AdvisorToolFactory } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { emptyUsage } from "../helpers/retry-fallback-harness";
-import { stubTool, useSessionHarness } from "../helpers/agent-session-8";
+import { sonnet, stubTool, useSessionHarness } from "../helpers/agent-session-8";
 import { withEnv } from "../helpers/Ucodingagen4";
 
 const harness = useSessionHarness();
@@ -114,6 +114,43 @@ describe("side turns with read tools", () => {
 		// Nothing of the side rounds lands in main's transcript.
 		expect(session.messages.some(message => message.role === "toolResult")).toBe(false);
 		expect(release).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps unreadable tool images in place as OCR status for a text-only side model", async () => {
+		const settings = Settings.isolated();
+		settings.maxContext = 30_000;
+		const image = { type: "image", data: "", mimeType: "image/png" } as const;
+		const { factory } = sideSlate(async () => ({
+			content: [{ type: "text", text: "before" }, image, { type: "text", text: "after" }],
+		}));
+		const { contexts, sideStreamFn } = scripted([
+			{ content: [call("photo", "read", { path: "photo.png" })], stopReason: "toolUse" },
+			{ content: [{ type: "text", text: "Unreadable." }] },
+		]);
+		const { session } = harness.create({
+			model: { ...sonnet(), input: ["text"] },
+			tools: MAIN_TOOLS,
+			config: { settings, sideStreamFn, sideTools: factory },
+		});
+		const warnings: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice" && event.level === "warning") warnings.push(event.message);
+		});
+
+		const result = await session.runEphemeralTurn({ promptText: "Read the photo", readTools: { names: ["read"] } });
+		expect(toolResults(contexts[1]!)).toMatchObject([
+			{
+				toolCallId: "photo",
+				content: [
+					{ text: "before" },
+					{ type: "text", text: expect.stringContaining("图片文字识别失败") },
+					{ text: "after" },
+				],
+			},
+		]);
+		expect(warnings.some(message => message.includes("jchocr"))).toBe(true);
+		expect(result.messages.find(message => message.role === "toolResult")?.content[1]).toEqual(image);
+		expect(session.messages).toEqual([]);
 	});
 
 	it("does not dispatch a tool continuation that no longer fits the context window", async () => {

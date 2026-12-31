@@ -97,6 +97,7 @@ export interface SessionHandoffHost {
 		model: Model,
 		context: Context,
 		options: SimpleStreamOptions,
+		handoff: boolean,
 	): { context: Context; options: SimpleStreamOptions };
 	/** See `AgentSession.releaseSideSession`. */
 	releaseSideSession(sessionId: string): void;
@@ -139,10 +140,9 @@ export class SessionHandoff {
 		const deadline = timeoutSeconds > 0 ? AbortSignal.timeout(timeoutSeconds * 1000) : undefined;
 		const signal = ptree.combineSignals(cancelSignal, deadline) ?? cancelSignal;
 		// Focused handoffs must not silently proceed with history missing from the model's input.
+		const focused = this.#host.settings.maxContext && !fastHandoff && !autoTriggered && customInstructions?.trim();
 		const requestBudget: RequestBudget | undefined =
-			this.#host.settings.maxContext && !fastHandoff && !autoTriggered && customInstructions?.trim()
-				? { httpOnly: true }
-				: undefined;
+			focused && model.api === "openai-codex-responses" ? { httpOnly: true } : undefined;
 		try {
 			throwIfHandoffAborted(cancelSignal);
 
@@ -190,6 +190,7 @@ export class SessionHandoff {
 					signal,
 					requestBudget,
 				}),
+				!focused,
 			);
 			throwIfHandoffAborted(cancelSignal);
 			let handoffText: string;
@@ -270,10 +271,7 @@ export class SessionHandoff {
 		} catch (error) {
 			throwIfHandoffAborted(cancelSignal);
 			throwIfHandoffTimedOut(deadline, timeoutSeconds);
-			if (
-				requestBudget &&
-				(requestBudget.rejected || (error instanceof Error && error.message === NO_CONTEXT_ROOM))
-			) {
+			if (focused && (requestBudget?.rejected || (error instanceof Error && error.message === NO_CONTEXT_ROOM))) {
 				throw new Error(
 					"Focused handoff needs more room to include the conversation. No handoff was applied; try /compact soft with the same focus.",
 					{ cause: error },

@@ -13,7 +13,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { assistantMessage } from "../helpers/ucodingagen14";
+import { assistantMessage, fakeProcess, spySpawn } from "../helpers/ucodingagen14";
 
 // 1x1 transparent PNG, and a second, distinct 1x1 red PNG.
 const TINY_PNG_BASE64 =
@@ -297,6 +297,64 @@ describe("describeAttachedImagesForTextModel", () => {
 });
 
 describe("ImageDescriptions", () => {
+	it("uses cached preview text for summaries and reports a broken tool preview without sending either image", async () => {
+		const settings = Settings.isolated();
+		settings.maxContext = 30_000;
+		const vision = makeCompleteStub("Unexpected vision call");
+		const notices: string[] = [];
+		const descriptions = new ImageDescriptions(() => ({
+			...makeDeps([textModel, visionModel], vision.fn, settings),
+			notifyOcr: reason => notices.push(reason),
+		}));
+		const ocr = spySpawn((_, index) => (index === 0 ? fakeProcess("Slide title") : fakeProcess("", 1, "bad frame")));
+		const video = {
+			type: "video" as const,
+			videoId: "vid_1",
+			sourcePath: "local://slides.mp4",
+			mimeType: "video/mp4",
+			preview: image(TINY_PNG_BASE64),
+		};
+		const history: Context = {
+			messages: [{ role: "developer", content: [video], timestamp: 0 }],
+		};
+		const original = structuredClone(history);
+		await descriptions.prepare(history.messages, textModel);
+		const summary = descriptions.withDescriptions(history.messages[0]!);
+		expect(summary.content).toEqual([
+			{ ...video, preview: undefined },
+			{ type: "text", text: "[图片 OCR]\nSlide title" },
+		]);
+		const previewVideo = { ...video, videoId: "vid_2", preview: image(RED_PNG_BASE64) };
+		const tool = {
+			role: "toolResult" as const,
+			toolName: "read",
+			toolCallId: "call_1",
+			isError: false,
+			timestamp: 1,
+			content: [{ type: "text" as const, text: "Start" }, previewVideo, { type: "text" as const, text: "End" }],
+		};
+		const request = { messages: [...history.messages, tool] };
+		const projected = await descriptions.sideRequest(() => descriptions.transform(request, visionModel));
+		expect(projected.messages[0]).toEqual(summary);
+		expect(projected.messages[1]).toEqual({
+			...tool,
+			content: [
+				tool.content[0],
+				{ ...previewVideo, preview: undefined },
+				{ type: "text", text: "[图片 OCR：图片文字识别失败]" },
+				tool.content[2],
+			],
+		});
+		expect(notices).toEqual(["图片文字识别失败 (jchocr)：bad frame"]);
+		expect(ocr.cmds()).toEqual([
+			["jchocr", "--stdin"],
+			["jchocr", "--stdin"],
+		]);
+		expect(vision.calls).toHaveLength(0);
+		expect(history).toEqual(original);
+		expect(tool.content[1]).toMatchObject({ preview: image(RED_PNG_BASE64) });
+	});
+
 	const imageContext = (data = RED_PNG_BASE64): Context => ({
 		systemPrompt: [],
 		messages: [{ role: "user", content: [{ type: "text", text: "what is this?" }, image(data)], timestamp: 1 }],

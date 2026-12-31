@@ -1,7 +1,10 @@
-import { describe, expect, test, vi } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
+import { writeFile } from "node:fs/promises";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { Context, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import type { OpenAICodexResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { resetRequestCompressionForTesting } from "@oh-my-pi/pi-ai/utils/request-compression";
+import { resetDispatchOriginsForTesting } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { streamBoundedRequest } from "@oh-my-pi/pi-coding-agent/session/bounded-request";
 import * as compressor from "@oh-my-pi/pi-coding-agent/session/compress-role";
@@ -16,12 +19,15 @@ import {
 	CHATGPT_BACKEND,
 	createCodexTestModel,
 	createCodexTestToken,
+	createCompletedCodexSse,
 	installCodexTestHooks,
 	installScriptedWebSocket,
 	nextTurn,
+	sseResponse,
 	wsSession,
 } from "../../ai/test/helpers/tai5";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { asGlobalFetch } from "./helpers/fetch-mock";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 import { toolCall, toolResult } from "./helpers/tcodingagen25";
 
@@ -77,6 +83,7 @@ function singleBoundedBody(fetch: CapturingFetch) {
 
 describe("bounded conversation transport", () => {
 	installCodexTestHooks();
+	afterEach(resetRequestCompressionForTesting);
 
 	test("reuses an accepted reduction only while the original history remains an unchanged prefix", () => {
 		const limit = new ContextLimit(8_000);
@@ -619,13 +626,9 @@ describe("bounded conversation transport", () => {
 		},
 	);
 
-	test("retries the full HTTP request once, then reduces it without opening a socket", async () => {
-		const remote = endpoint(undefined, {
-			httpResponse: (_body, index) => (index <= 2 ? new Response("Unavailable", { status: 503 }) : undefined),
-		});
-		await using server = remote.server;
-		await using kit = new LeanSessionKit();
-		const gateway = { ...model, baseUrl: `${server.url.origin}/v1` };
+	async function startRetrySession(kit: LeanSessionKit, gateway: typeof model) {
+		// A previous test's origin would cause a startup HEAD to consume the first scripted reply.
+		resetDispatchOriginsForTesting();
 		kit.authStorage.keys.setRuntime(gateway.provider, createCodexTestToken());
 		const settings = Settings.isolated({
 			"providers.openaiWebsockets": "on",
@@ -634,7 +637,7 @@ describe("bounded conversation transport", () => {
 			"retry.baseDelayMs": 1,
 		});
 		settings.maxContext = 98_000;
-		const session = await kit.start({
+		return kit.start({
 			model: gateway,
 			settings,
 			customSystemPrompt: "Read the report.",
@@ -642,6 +645,111 @@ describe("bounded conversation transport", () => {
 			cacheWarming: "off",
 			enableIrc: false,
 		});
+	}
+
+	test.each([96_000, 101_000])("checks handoff before a %i-byte plain Codex retry", async target => {
+		await using kit = new LeanSessionKit();
+		const question = "Which release was approved?";
+		const digest = "## Goal\nThe approved release is SAGE-411.";
+		const fetch = captureFetch(({ body }, index) => {
+			if (index === 0) {
+				const padding = target - Buffer.byteLength(JSON.stringify(body));
+				return sseResponse(createCompletedCodexSse(`SAGE-411 ${denseText(Math.floor((padding * 3) / 4))}`));
+			}
+			if (index === 1) return new Response("Unsupported Content-Encoding", { status: 415 });
+			return sseResponse(
+				createCompletedCodexSse(JSON.stringify(body.input).includes(question) ? "SAGE-411" : digest),
+			);
+		});
+		vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(fetch));
+		const session = await startRetrySession(kit, model);
+		await session.prompt("Review the release report.");
+		await session.prompt(question);
+		await session.waitForIdle();
+
+		const [, rejected, handoff, resumed] = fetch.requests;
+		expect(fetch.requests).toHaveLength(4);
+		expect(rejected!.headers.get("content-encoding")).toBe("zstd");
+		expect(JSON.stringify(rejected!.body.input)).toContain(question);
+		const rawBytes = Buffer.byteLength(JSON.stringify(rejected!.body));
+		expect(rawBytes).toBeGreaterThanOrEqual(95_000);
+		expect(rawBytes > 100_000).toBe(target > 100_000);
+		expect(JSON.stringify(handoff!.body.input)).not.toContain(question);
+		expect(resumed!.headers.has("content-encoding")).toBe(false);
+		const input = JSON.stringify(resumed!.body.input);
+		expect(input).toContain("The approved release is SAGE-411.");
+		expect(input.split(question)).toHaveLength(2);
+		expect(Buffer.byteLength(JSON.stringify(resumed!.body))).toBeLessThanOrEqual(100_000);
+
+		// Success with a different body after handoff says nothing about gateway encoding support.
+		await session.prompt("Check the next release.");
+		await session.waitForIdle();
+		expect(fetch.requests[4]!.headers.get("content-encoding")).toBe("zstd");
+	});
+
+	test("keeps retrying when the paths and short bodies of attached reports exceed the recovery floor", async () => {
+		await using kit = new LeanSessionKit();
+		const paths = Array.from({ length: 48 }, (_, i) => `incident-report-${i}.txt`);
+		await Promise.all(paths.map((path, i) => writeFile(kit.dir.join(path), `incident code: SAGE-${i}`)));
+		const fetch = captureFetch((_request, index) =>
+			index < 4
+				? new Response("Unavailable", { status: 503 })
+				: sseResponse(createCompletedCodexSse("Reports compared.")),
+		);
+		vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(fetch));
+		const session = await startRetrySession(kit, model);
+		await session.prompt(`Compare the reports: ${paths.map(path => `@${path}`).join(" ")}`);
+		await session.waitForIdle();
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
+		expect(fetch.requests).toHaveLength(5);
+		const input = JSON.stringify(fetch.requests.at(-1)!.body.input);
+		expect(input).toContain("Compare the reports");
+		for (const path of paths) expect(input).toContain(`<file path=\\"${path}\\">`);
+	});
+
+	test("counts a rejected Codex encoding and a failed plain retry before reducing the third upload", async () => {
+		await using kit = new LeanSessionKit();
+		const ws = installScriptedWebSocket();
+		const fetch = captureFetch((_request, index) => {
+			if (index === 0) return Response.json({ error: { message: "Invalid request" } }, { status: 400 });
+			if (index === 1) return new Response("Unavailable", { status: 503 });
+			return sseResponse(createCompletedCodexSse("Report complete."));
+		});
+		vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(fetch));
+		const session = await startRetrySession(kit, model);
+		const attempts: number[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") attempts.push(event.attempt);
+		});
+		const log = " report evidence".repeat(1_500);
+		await session.prompt(`Review the report. ${log} Give the verdict.`);
+		await session.waitForIdle();
+
+		expect(attempts).toEqual([1, 2]);
+		expect(fetch.requests.map(request => request.headers.get("content-encoding"))).toEqual(["zstd", null, null]);
+		const [first, retry, last] = fetch.requests;
+		expect(JSON.stringify(first.body.input)).toContain(log);
+		expect(retry.body.input).toEqual(first.body.input);
+		const reduced = JSON.stringify(last.body.input);
+		expect(reduced).not.toContain(log);
+		expect(reduced).toContain("Give the verdict.");
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
+
+		await session.prompt(`Check the appendix. ${log}`);
+		await session.waitForIdle();
+		expect(fetch.requests).toHaveLength(4);
+		expect(fetch.requests[3]!.headers.get("content-encoding")).toBe("zstd");
+		expect(ws.sockets).toHaveLength(0);
+	});
+
+	test("retries the full HTTP request once, then reduces it without opening a socket", async () => {
+		const remote = endpoint(undefined, {
+			httpResponse: (_body, index) => (index <= 2 ? new Response("Unavailable", { status: 503 }) : undefined),
+		});
+		await using server = remote.server;
+		await using kit = new LeanSessionKit();
+		const gateway = { ...model, baseUrl: `${server.url.origin}/v1` };
+		const session = await startRetrySession(kit, gateway);
 		const log = " report evidence".repeat(1_500);
 		await session.prompt(`Review the report. ${log} Give the verdict.`);
 		await session.waitForIdle();

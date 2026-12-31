@@ -8,7 +8,7 @@ import {
 import { collapsedExchangeNote, collapsedToolCall } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Context, Message, Model, SimpleStreamOptions, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import reminder from "../prompts/system/context-limit.md" with { type: "text" };
-import { assistantTurnProducedOutput } from "./messages";
+import { assistantTurnProducedOutput, mentionedTextFiles, type MentionedTextFile, textFileMessage } from "./messages";
 import { textContent } from "./transcript/transcript-entry";
 
 export const NO_CONTEXT_ROOM = "--max-context: not enough room for instructions, tools and a reply";
@@ -21,6 +21,7 @@ interface ReducedHistory {
 	sent: Message[];
 	maxTokens?: number;
 	notice?: Message;
+	files?: { messages: Message[]; budget: number; maxTokens?: number };
 }
 
 /** The loop can still hold the reminder in its own copy after the live session removes it. */
@@ -44,6 +45,7 @@ function withoutExpiredBoundedAnswerReminder(messages: Message[]): Message[] {
 /** One session, not one model. Only the wire projection is shortened. */
 export class ContextLimit {
 	failures = 0;
+	rejectedEncodings?: Set<string>;
 	summaryAttempted = false;
 	handoffAttempted = false;
 	incremental = false;
@@ -54,6 +56,20 @@ export class ContextLimit {
 	#pending?: ReducedHistory;
 
 	constructor(readonly ceiling: number) {}
+
+	get hasAcceptedReduction(): boolean {
+		return !!this.#accepted;
+	}
+
+	acceptedReductionTokens(tokenizer: Tokenizer): number {
+		if (!this.#accepted) return 0;
+		const { source, sent } = this.#accepted;
+		return Math.max(0, tokenizer.countMessages(source) - tokenizer.countMessages(sent));
+	}
+
+	get pendingFiles() {
+		return this.#pending?.files;
+	}
 
 	clearHistory(): void {
 		this.incremental = this.summaryAttempted = false;
@@ -83,7 +99,12 @@ export class ContextLimit {
 	}
 
 	accept(): void {
-		if (this.#pending) this.#accepted = this.#pending;
+		if (this.#pending) {
+			const { source, sent } = this.#pending;
+			const unchanged =
+				source.length === sent.length && source.every((m, i) => m === sent[i] || Bun.deepEquals(m, sent[i]));
+			this.#accepted = unchanged ? undefined : this.#pending;
+		}
 		this.reset();
 	}
 
@@ -92,6 +113,7 @@ export class ContextLimit {
 		this.handoff = undefined;
 		this.handoffAttempted = false;
 		this.failures = 0;
+		this.rejectedEncodings = undefined;
 		this.incremental = this.summaryAttempted = false;
 		this.compactionFailed = false;
 	}
@@ -103,6 +125,7 @@ export class ContextLimit {
 		tokenizer: Tokenizer,
 		mode: "main" | "side" | "handoff",
 		handoffPercent?: number,
+		fileProjection?: Message[],
 	): Context {
 		const main = mode === "main";
 		const window = Math.min(this.ceiling, model.contextWindow || this.ceiling);
@@ -115,16 +138,22 @@ export class ContextLimit {
 		const source = withoutExpiredBoundedAnswerReminder(context.messages);
 		let messages = source;
 		let retryMaxTokens: number | undefined;
-		if (main) {
+		if (fileProjection) {
+			messages = fileProjection;
+		} else if (mode !== "side") {
 			// An unchanged retry needs the exact projection that failed, even before
 			// an assistant response has committed it for subsequent turns.
-			if (!this.failures) this.#pending = undefined;
-			const prior = this.#pending ?? this.#accepted;
+			if (main && !this.failures) this.#pending = undefined;
+			const prior = main ? (this.#pending ?? this.#accepted) : this.#accepted;
 			if (prior) {
 				// Only append to an unchanged source. Never replay stale content after a rewrite.
 				if (
 					source.length >= prior.source.length &&
-					prior.source.every((m, i) => m === source[i] || Bun.deepEquals(m, source[i]))
+					prior.source.every(
+						(m, i) =>
+							m === source[i] ||
+							(!!mentionedTextFiles(m) === !!mentionedTextFiles(source[i]!) && Bun.deepEquals(m, source[i])),
+					)
 				) {
 					messages = prior.sent;
 					if (this.failures === 1 && prior === this.#pending && source.length === prior.source.length)
@@ -133,7 +162,7 @@ export class ContextLimit {
 						messages = messages.slice();
 						for (let i = prior.source.length; i < source.length; i++) messages.push(source[i]!);
 					}
-				} else {
+				} else if (main) {
 					this.clearHistory();
 				}
 			}
@@ -145,7 +174,7 @@ export class ContextLimit {
 		const size = tokenizer.countMessages(messages) + messages.length * MESSAGE_FRAMING_TOKENS;
 		if (main) {
 			this.handoff =
-				handoffPercent !== undefined && !this.failures && !this.summaryAttempted
+				handoffPercent !== undefined && !this.summaryAttempted
 					? { due: size + framing >= (window * handoffPercent) / 100, maxTokens: options.maxTokens }
 					: undefined;
 		}
@@ -155,7 +184,7 @@ export class ContextLimit {
 		const divisor = 2 ** Math.min(level, 16);
 		let budget = room - reserve;
 		if (level && (!this.failures || (this.failures > 2 && !this.incremental))) {
-			const fixed = fixedCost(messages, tokenizer);
+			const fixed = fixedCost(messages, tokenizer, false, true);
 			const history = Math.min(size, budget) - fixed;
 			budget = Math.min(budget, fixed + Math.max(MIN_RECOVERY_HISTORY, Math.floor(history / divisor)));
 		}
@@ -164,11 +193,50 @@ export class ContextLimit {
 			// A summarizer with its own source slicing must re-plan rather than lose material here.
 			if (mode === "side" || budget <= 0) throw new Error(NO_CONTEXT_ROOM);
 			const notice = (main ? (this.#pending ?? this.#accepted)?.notice : undefined) ?? recoveryNotice();
-			const fitted = project(messages, tokenizer, budget, room - reserve, notice, mode === "handoff");
-			if (!fitted) throw new Error(NO_CONTEXT_ROOM);
-			messages = fitted;
-			input = tokenizer.countMessages(messages) + messages.length * MESSAGE_FRAMING_TOKENS;
-			if (main) this.#pending = { source: source.slice(), sent: messages, notice };
+			// If old replies and tool output alone can pay the deficit, keep all
+			// the user's evidence. Don't clip a current attachment just to save a log.
+			if (messages.some(m => m.role === "assistant") && messages.some(mentionedTextFiles)) {
+				const replay = project(messages, tokenizer, budget, room - reserve, notice, mode === "handoff");
+				if (replay && messages.every(m => m.role !== "user" || replay.includes(m))) {
+					messages = replay;
+					input = tokenizer.countMessages(messages) + messages.length * MESSAGE_FRAMING_TOKENS;
+				}
+			}
+			// Fit a safe synchronous copy for token-only callers. The main Codex
+			// sender can substitute digests after giving handoff first refusal.
+			const before = messages;
+			while (input > budget) {
+				const file = largestAttachment(messages);
+				if (!file) {
+					// File paths, wrappers and short bodies are now fixed. Only relax the retry target,
+					// never the actual window or the space reserved for the answer.
+					if (
+						model.api === "openai-codex-responses" &&
+						budget < room - reserve &&
+						messages.some(mentionedTextFiles)
+					) {
+						const floor = fixedCost(messages, tokenizer, false) + MIN_RECOVERY_HISTORY;
+						budget = Math.min(room - reserve, Math.max(budget, floor));
+					}
+					break;
+				}
+				messages = file.clip((input - budget) / Math.max(1, tokenizer.countMessage(file.input)));
+				input = tokenizer.countMessages(messages) + messages.length * MESSAGE_FRAMING_TOKENS;
+			}
+			const files =
+				main && model.api === "openai-codex-responses" && !fileProjection && before !== messages
+					? { messages: before, budget, maxTokens: options.maxTokens }
+					: undefined;
+			if (input > budget) {
+				const fitted = project(messages, tokenizer, budget, room - reserve, notice, mode === "handoff");
+				if (!fitted) throw new Error(NO_CONTEXT_ROOM);
+				messages = fitted;
+				input = tokenizer.countMessages(messages) + messages.length * MESSAGE_FRAMING_TOKENS;
+			}
+			if (main) {
+				this.stageRequest(source, messages);
+				if (files) this.#pending!.files = files;
+			}
 		}
 		if (input + reserve > room) throw new Error(NO_CONTEXT_ROOM);
 		const output = Math.min(room - input, requested);
@@ -182,6 +250,39 @@ export function clipUserText(text: string, length: number): string {
 	return half
 		? `${text.slice(0, half).toWellFormed()}\n[... omitted ...]\n${text.slice(-half).toWellFormed()}`
 		: "[... omitted ...]";
+}
+
+/** Work on one file at a time so every fit/HTTP preflight can spare the remaining files. */
+export function largestAttachment(messages: Message[]) {
+	let largest:
+		| { index: number; files: MentionedTextFile[]; offset: number; file: MentionedTextFile; size: number }
+		| undefined;
+	for (const [index, message] of messages.entries()) {
+		const files = mentionedTextFiles(message);
+		if (!files) continue;
+		for (const [offset, file] of files.entries()) {
+			const size = Buffer.byteLength(file.content);
+			if (size > (largest?.size ?? 32)) largest = { index, files, offset, file, size };
+		}
+	}
+	if (!largest) return;
+	const { index, files, offset, file, size } = largest;
+	const timestamp = messages[index]!.timestamp;
+	function replace(content: string) {
+		const changed = files.with(offset, { path: file.path, content, reduced: true });
+		return messages.with(index, textFileMessage(timestamp, changed));
+	}
+	return {
+		index,
+		size,
+		reduced: file.reduced,
+		input: textFileMessage(timestamp, [file]),
+		replace,
+		clip(fraction: number) {
+			const length = Math.floor(file.content.length * Math.min(0.75, Math.max(0, 1 - fraction)));
+			return replace(clipUserText(file.content, length > 64 ? length : 0));
+		},
+	};
 }
 
 // Unknown tools may change external state. Only defer known lookups.
@@ -266,10 +367,14 @@ export function completeExchange(messages: Message[], index: number) {
 	if (!pending.size && ordered.length === calls.length) return { calls, ordered };
 }
 
-function fixedCost(messages: Message[], tokenizer: Tokenizer, preserveLast = false): number {
+function fixedCost(messages: Message[], tokenizer: Tokenizer, preserveLast: boolean, canClipFiles = false): number {
 	let fixed = 0;
 	for (const [i, message] of messages.entries()) {
-		if (message.role === "developer" || kActionReceipt in message || (preserveLast && i === messages.length - 1))
+		if (
+			(message.role === "developer" && !(canClipFiles && mentionedTextFiles(message))) ||
+			kActionReceipt in message ||
+			(preserveLast && i === messages.length - 1)
+		)
 			fixed += tokenizer.countMessage(message) + MESSAGE_FRAMING_TOKENS;
 	}
 	return fixed;

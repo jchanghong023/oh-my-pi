@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { createSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
-import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import * as ai from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
@@ -25,7 +26,7 @@ import {
 	runSubagentFollowUpTurn,
 	runSubprocess,
 } from "@oh-my-pi/pi-coding-agent/task/executor";
-import { cfgTaskAgentSoftRequestBudget } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { cfgTaskAgentSoftRequestBudget, cfgTaskSoftRequestBudget } from "@oh-my-pi/pi-coding-agent/task/settings";
 import {
 	type AgentDefinition,
 	type SubagentLifecyclePayload,
@@ -311,9 +312,9 @@ describe("runSubprocess soft request budget", () => {
 		}
 	});
 
-	it("counts executed scan work across a tool-call stream error and six 403s", async () => {
-		const source = "test/scan-budget-recovery";
-		await using kit = new LeanSessionKit("pi-scan-budget-recovery-", { keys: ["mock"] });
+	const codex = getBundledModel("openai-codex", "gpt-6.3-astra")!;
+
+	function boundedWorker(kit: LeanSessionKit) {
 		const settings = Settings.isolated({
 			"advisor.enabled": false,
 			"compaction.enabled": false,
@@ -326,7 +327,52 @@ describe("runSubprocess soft request budget", () => {
 			"todo.reminders": false,
 		});
 		settings.maxContext = 30_000;
+		return {
+			cwd: kit.dir.path(),
+			settings,
+			modelOverride: `${codex.provider}/${codex.id}`,
+			modelRegistry: kit.modelRegistry,
+			authStorage: kit.authStorage,
+			enableMCP: false,
+			enableIrc: false,
+			keepAlive: false,
+		};
+	}
 
+	it("keeps the forced yield choice when a scout's budget wrap-up is retried", async () => {
+		await using kit = new LeanSessionKit("pi-scout-budget-recovery-", { keys: [codex.provider] });
+		const worker = boundedWorker(kit);
+		cfgTaskSoftRequestBudget.set(worker.settings, 2);
+		const input = kit.dir.join("routes.txt");
+		await Bun.write(input, "GET /api/status");
+		const data = { summary: "Found GET /api/status." };
+		const provider = createMockModel({
+			id: codex.id,
+			provider: codex.provider,
+			responses: [
+				...Array.from({ length: 3 }, () => ({
+					content: [{ type: "toolCall" as const, name: "read", arguments: { path: input } }],
+				})),
+				{ stopReason: "error", errorMessage: "HTTP 403 Forbidden" },
+				{ content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data } }] },
+			],
+			handler: { content: ["Unexpected extra turn"] },
+		});
+		vi.spyOn(ai, "streamSimple").mockImplementation(provider.stream);
+		const result = await runSubprocess(
+			budgetOptions("RecoveringScout", {
+				...worker,
+				agent: { ...scoutAgent, tools: ["read"] },
+				outputSchema: reportSchema,
+			}),
+		);
+		const forced = { type: "function", name: "yield" } as const;
+		expect(provider.calls.slice(3).map(call => call.options?.toolChoice)).toEqual([forced, forced]);
+		expect(result).toMatchObject({ exitCode: 0, aborted: false, structuredOutput: { status: "valid", data } });
+	});
+
+	it("counts executed scan work across a tool-call stream error and six 403s", async () => {
+		await using kit = new LeanSessionKit("pi-scan-budget-recovery-", { keys: [codex.provider] });
 		const report = "The route is present in the fixture.";
 		const evidence = "GET /api/status";
 		const inputFile = kit.dir.join("routes.txt");
@@ -345,9 +391,8 @@ describe("runSubprocess soft request budget", () => {
 			responseHeaders: {},
 		} as const;
 		const model = createMockModel({
-			id: "scan-budget-recovery",
-			contextWindow: 128_000,
-			maxTokens: 4_096,
+			id: codex.id,
+			provider: codex.provider,
 			handler(context) {
 				const request = calls.push({
 					tools: (context.tools ?? []).map(tool => tool.name),
@@ -375,7 +420,7 @@ describe("runSubprocess soft request budget", () => {
 				return { content: [{ type: "toolCall", name: "read", arguments: { path: inputFile } }] };
 			},
 		});
-		vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue([model]);
+		vi.spyOn(ai, "streamSimple").mockImplementation(model.stream);
 		const eventBus = new EventBus();
 		const statuses: SubagentLifecyclePayload["status"][] = [];
 		const stopReading = eventBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, data => {
@@ -383,19 +428,12 @@ describe("runSubprocess soft request budget", () => {
 			statuses.push(payload.status);
 		});
 
-		registerMockApi(source);
 		try {
 			const result = await runSubprocess(
 				budgetOptions("RecoveringScan", {
+					...boundedWorker(kit),
 					agent: { ...scanAgent, tools: ["read"] },
-					cwd: kit.dir.path(),
 					description: "Read route evidence",
-					settings,
-					modelOverride: `mock/${model.id}`,
-					modelRegistry: kit.modelRegistry,
-					authStorage: kit.authStorage,
-					enableMCP: false,
-					enableIrc: false,
 					customTools: [
 						{
 							name: "save_route",
@@ -408,7 +446,6 @@ describe("runSubprocess soft request budget", () => {
 							},
 						},
 					],
-					keepAlive: false,
 					onToolResult: ({ text }) => {
 						toolOutput.push(text);
 					},
@@ -434,7 +471,6 @@ describe("runSubprocess soft request budget", () => {
 			expect(statuses).toEqual(["started", "completed"]);
 		} finally {
 			stopReading();
-			unregisterCustomApis(source);
 		}
 	});
 
@@ -563,7 +599,7 @@ describe("runSubprocess soft request budget", () => {
 			}
 		});
 
-		Object.assign(fake.session, { settings });
+		Object.assign(fake.session, { settings, model: codex, boundedRecovery: true });
 		const result = await runScout("RecoveredYield", fake, { settings, outputSchema: reportSchema });
 
 		expect(result).toMatchObject({ exitCode: 0, requests: 7, structuredOutput: { status: "valid", data } });

@@ -74,6 +74,11 @@ describe("stream timeout precedence", () => {
 		expect(getOpenAIStreamFirstEventTimeoutMs(idle, fallback)).toBe(expected);
 	});
 
+	it("honors a generic first-event override ahead of the graded OpenAI idle floor", () => {
+		Object.assign(Bun.env, { [firstEnv]: "500", [openAIIdleEnv]: "150000" });
+		expect(getOpenAIStreamFirstEventTimeoutMs(getOpenAIStreamIdleTimeoutMs(), undefined, 3)).toBe(500);
+	});
+
 	it("floors the tiered budget by an idle env var", () => {
 		Object.assign(Bun.env, { [idleEnv]: "400000" });
 		expect(getStreamFirstEventTimeoutMs(400_000, undefined, 0)).toBe(400_000);

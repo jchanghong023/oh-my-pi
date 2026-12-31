@@ -8,7 +8,9 @@ import { createAgentsHubDeps } from "@oh-my-pi/pi-coding-agent/modes/agents-hub-
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import * as usage from "@oh-my-pi/pi-coding-agent/session/software-usage";
 import * as utils from "@oh-my-pi/pi-utils";
+import { captureFetch, createCodexTestToken, createSseTestModel } from "../../ai/test/helpers/tai5";
 import { useSessionHarness } from "./helpers/agent-session-9";
+import { asGlobalFetch } from "./helpers/fetch-mock";
 import { captureFetchBodies, LeanSessionKit } from "./helpers/sdk-lean-session";
 import { withEnv } from "./helpers/Ucodingagen4";
 
@@ -152,14 +154,11 @@ describe("OMP software usage", () => {
 	it("does not report a local body refusal and counts the first fitting chat request", async () => {
 		await withEnv({ OMP_OFFLINE: undefined }, async () => {
 			const report = vi.spyOn(usage, "reportDailyOmpUsage").mockResolvedValue(false);
-			const model: Model<"openai-completions"> = {
-				...getBundledModel<"openai-completions">("openai", "gpt-4o-mini"),
-				provider: "usage-size-test",
-				baseUrl: "https://usage-size-test.invalid/v1",
-				api: "openai-completions",
-			};
-			await using kit = new LeanSessionKit("usage-size-", { keys: [model.provider] });
-			const requests = captureFetchBodies(undefined, { url: model.baseUrl });
+			const model = createSseTestModel("https://usage-size-test.invalid/v1");
+			await using kit = new LeanSessionKit("usage-size-");
+			kit.authStorage.keys.setRuntime(model.provider, createCodexTestToken());
+			const gateway = captureFetch();
+			vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(gateway));
 			const start = (customSystemPrompt: string) => {
 				const settings = Settings.isolated({ "advisor.enabled": false, "compaction.enabled": false });
 				settings.maxContext = 200_000;
@@ -169,14 +168,16 @@ describe("OMP software usage", () => {
 			await blocked.prompt("Too large to send");
 			await afterImmediate();
 			expect(blocked.messages.at(-1)).toMatchObject({ errorMessage: expect.stringContaining("100000") });
-			expect(requests).toHaveLength(0);
+			expect(gateway.requests).toHaveLength(0);
 			expect(report).not.toHaveBeenCalled();
 
 			const fitting = await start("Keep it short.");
 			await fitting.prompt("Ready?");
 			await afterImmediate();
-			expect(requests).toHaveLength(1);
-			expect(requests[0]).toContain("Ready?");
+			expect(gateway.requests).toHaveLength(1);
+			expect(gateway.requests[0]!.url).toStartWith(model.baseUrl);
+			expect(JSON.stringify(gateway.requests[0]!.body.input)).toContain("Ready?");
+			expect(fitting.getLastAssistantMessage()?.content).toContainEqual(expect.objectContaining({ text: "Hello" }));
 			expect(report).toHaveBeenCalledTimes(1);
 		});
 	});

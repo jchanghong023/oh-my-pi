@@ -25,7 +25,7 @@ import { serverSideFallbackModels } from "@oh-my-pi/pi-catalog/compat/server-sid
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import { type AnthropicSlowModeLanes, anthropicSlowModeLanes } from "./anthropic-slow-mode";
-import { ocrContext } from "./image-ocr";
+import { hasOcrImages, ocrContext } from "./image-ocr";
 
 import {
 	cfgModelLoopGuardCheckAssistantContent,
@@ -153,12 +153,7 @@ export function createSettingsAwareStreamFn(
 		// Fit the original prompt and output budget against each actual target, not the picker row.
 		if (model.resolveRequestModels)
 			return streamRequestModels(model.resolveRequestModels(), context, streamOptions, send);
-		if (
-			settings.maxContext &&
-			context.messages.some(
-				message => Array.isArray(message.content) && message.content.some(part => part.type === "image"),
-			)
-		) {
+		if (settings.maxContext && context.messages.some(hasOcrImages)) {
 			return ocrContext(context, settings, streamOptions?.signal, slowModeContext?.notifyOcr).then(projected =>
 				sendPrepared(model, projected, streamOptions),
 			);
@@ -242,9 +237,12 @@ export function createSettingsAwareStreamFn(
 			tokenizer,
 			settings.maxContext !== undefined,
 		);
-		const requestBudget = streamOptions?.requestBudget ?? (settings.maxContext ? { httpOnly: false } : undefined);
-		// Keep the caller's mutable rejection channel intact.
-		if (requestBudget && settings.maxContext && model.api === "openai-codex-responses") requestBudget.httpOnly = true;
+		// Only Codex gets an implicit upload budget. Explicit gateway budgets carry rejections back to the caller.
+		let requestBudget = streamOptions?.requestBudget;
+		if (settings.maxContext && model.api === "openai-codex-responses") {
+			if (requestBudget) requestBudget.httpOnly = true;
+			else requestBudget = { httpOnly: true };
+		}
 		const merged: SimpleStreamOptions = {
 			...streamOptions,
 			maxTokens,

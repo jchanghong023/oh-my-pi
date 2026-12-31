@@ -14,6 +14,7 @@ import type {
 	TextContent,
 	ThinkingContent,
 	ToolCall,
+	ToolChoice,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
@@ -1976,14 +1977,17 @@ describe("AgentSession retry delay cap", () => {
 	);
 
 	it.each([
-		{ name: "ordinary startup", maxContext: undefined },
-		{ name: "bounded startup", maxContext: 30_000 },
-	])("handles repeated bare 403 responses under $name", async ({ maxContext }) => {
+		{ name: "ordinary startup", model: SONNET, maxContext: undefined },
+		{ name: "ordinary Codex startup", model: CODEX, maxContext: undefined },
+		{ name: "non-Codex window cap", model: SONNET, maxContext: 30_000 },
+		{ name: "bounded Codex startup", model: CODEX, maxContext: 30_000 },
+	])("handles repeated bare 403 responses under $name", async ({ model: selector, maxContext }) => {
 		const failures = 4;
 		const originalTask = "Complete the original task";
 		const recovered = "The original task is complete";
 		const { session, requested, contexts, events } = await run(
 			{
+				model: selector,
 				maxContext,
 				settings: { ...TRANSIENT, "retry.modelFallback": false },
 				replies: ({ model, n }) => {
@@ -1994,8 +1998,9 @@ describe("AgentSession retry delay cap", () => {
 			originalTask,
 		);
 
-		if (maxContext === undefined) {
-			expect(requested).toHaveLength(1);
+		if (maxContext === undefined || selector !== CODEX) {
+			expect(requested).toEqual([selector]);
+			expect(events("auto_retry_start")).toEqual([]);
 			expect(lastAssistant(session)).toMatchObject({ stopReason: "error", errorMessage: "403" });
 			return;
 		}
@@ -2032,6 +2037,7 @@ describe("AgentSession retry delay cap", () => {
 		const outline = "## Changes\n\n### Overview";
 		const { session, requested, contexts } = await run(
 			{
+				model: CODEX,
 				maxContext: 30_000,
 				tools: [
 					{
@@ -2072,6 +2078,7 @@ describe("AgentSession retry delay cap", () => {
 		const headings = "## Changes\n\n### Overview";
 		const { session, requested } = await run(
 			{
+				model: CODEX,
 				maxContext: 30_000,
 				tools: [
 					{
@@ -2098,6 +2105,7 @@ describe("AgentSession retry delay cap", () => {
 		const jobs = new AsyncJobManager({});
 		const job = Promise.withResolvers<string>();
 		const { session, requested, contexts } = retrySession({
+			model: CODEX,
 			maxContext: 30_000,
 			agent: { convertToLlm },
 			session: { agentId: "Main", asyncJobManager: jobs },
@@ -2125,6 +2133,7 @@ describe("AgentSession retry delay cap", () => {
 	it("replaces stale stream-resume reminders while preserving developer rules during bounded recovery", async () => {
 		const contexts: Context[] = [];
 		const { session } = retrySession({
+			model: CODEX,
 			maxContext: 12_000,
 			settings: { ...TRANSIENT, "retry.modelFallback": false },
 			replies: ({ context, model, n }) => {
@@ -2153,6 +2162,7 @@ describe("AgentSession retry delay cap", () => {
 
 	it("recovers a reasoning-only length stop even if compaction is unavailable", async () => {
 		const { session, requested, events } = await run({
+			model: CODEX,
 			maxContext: 30_000,
 			replies: [
 				{ content: [{ type: "thinking", thinking: "not delivered" }], stopReason: "length" },
@@ -2170,6 +2180,7 @@ describe("AgentSession retry delay cap", () => {
 			const stdio = captureStdio();
 			const deadline = Date.now() + 3_000;
 			const { session, requested } = retrySession({
+				model: CODEX,
 				maxContext: 30_000,
 				agent: { deadline },
 				settings: { "retry.baseDelayMs": 6_000, "async.printWake": false },
@@ -2204,6 +2215,7 @@ describe("AgentSession retry delay cap", () => {
 			let elapsed = 0;
 			const deadline = now + 10_000;
 			const { session, requested, events } = retrySession({
+				model: CODEX,
 				maxContext: 30_000,
 				agent: { deadline },
 				settings: {
@@ -2282,6 +2294,115 @@ describe("AgentSession retry delay cap", () => {
 			},
 		);
 
+		it.each([
+			{ mode: "plain", choice: "none", reportOnly: false },
+			{ mode: "structured", choice: { type: "function", name: "yield" }, reportOnly: false },
+			{ mode: "scan", choice: "none", reportOnly: true },
+		] as const)(
+			"keeps the $mode final dispatch constrained through retries and fallback",
+			async ({ choice, reportOnly }) => {
+				const choices: (ToolChoice | undefined)[] = [];
+				let executions = 0;
+				const tool: AgentTool = {
+					name: "yield",
+					label: "Yield",
+					description: "Return the result",
+					parameters: type({}),
+					execute: async () => {
+						executions++;
+						return { content: [{ type: "text", text: "Delivered" }] };
+					},
+				};
+				const { session, requested, contexts, events } = retrySession({
+					model: CODEX,
+					maxContext: 30_000,
+					settings: {
+						...TRANSIENT,
+						"retry.modelFallback": true,
+						"retry.fallbackOn": "any",
+						"retry.fallbackChains": { [CODEX]: [alternate] },
+					},
+					tools: [tool],
+					session: { agentKind: "sub", toolRegistry: new Map([[tool.name, tool]]) },
+					replies: ({ model, n, options }) => {
+						choices.push(options?.toolChoice);
+						if (n <= 3)
+							return scriptedStream(model, [], { errorStatus: 503, errorMessage: "Service unavailable" });
+						const blocks: Block[] = [{ type: "text", text: "Final report" }];
+						if (reportOnly && n === 4)
+							blocks.push({ type: "toolCall", id: "ignored", name: "yield", arguments: {} });
+						return scriptedStream(model, blocks);
+					},
+				});
+
+				await session.prompt("Return the final report", reportOnly ? { reportOnly } : { toolChoice: choice });
+				await session.waitForIdle();
+				expect(requested).toEqual([CODEX, CODEX, CODEX, alternate]);
+				expect(choices).toEqual([choice, choice, choice, choice]);
+				if (reportOnly) expect(contexts.map(context => context.tools)).toEqual([[], [], [], []]);
+				expect(executions).toBe(0);
+				expect(events("retry_fallback_applied")).toHaveLength(1);
+				expect(session.messages.filter(message => message.role === "user")).toHaveLength(1);
+				expect(lastAssistant(session).content).toEqual([{ type: "text", text: "Final report" }]);
+			},
+		);
+
+		it("settles an unsuccessful tool-free report after switching away from Codex", async () => {
+			const { session, requested, contexts, events } = retrySession({
+				model: CODEX,
+				maxContext: 30_000,
+				settings: {
+					...TRANSIENT,
+					"retry.modelFallback": true,
+					"retry.fallbackOn": "any",
+					"retry.fallbackChains": { [CODEX]: [SONNET] },
+				},
+				session: { agentKind: "sub" },
+				replies: ({ model }) => scriptedStream(model, [], { errorStatus: 503, errorMessage: "Report unavailable" }),
+			});
+			await session.prompt("Return the final report", { reportOnly: true });
+			await session.waitForIdle();
+			expect(requested).toEqual([CODEX, CODEX, CODEX, SONNET]);
+			expect(contexts.map(context => context.tools)).toEqual([[], [], [], []]);
+			expect(events("auto_retry_end")).toEqual([
+				expect.objectContaining({ success: false, finalError: "Report unavailable" }),
+			]);
+			expect(lastAssistant(session).stopReason).toBe("error");
+		});
+
+		it("does not carry a previous tool ban into an idle follow-up retry", async () => {
+			const choices: (ToolChoice | undefined)[] = [];
+			const inspect: AgentTool = {
+				name: "inspect",
+				label: "Inspect",
+				description: "Read the report",
+				parameters: type({}),
+				execute: async () => ({ content: [{ type: "text", text: "Release SAGE-411" }] }),
+			};
+			const { session, contexts } = retrySession({
+				model: CODEX,
+				maxContext: 30_000,
+				settings: TRANSIENT,
+				tools: [inspect],
+				replies: ({ model, n, options }) => {
+					choices.push(options?.toolChoice);
+					if (n === 2) return scriptedStream(model, [], BARE_403);
+					if (n === 3 && options?.toolChoice !== "none")
+						return { content: [{ type: "toolCall", id: "report", name: "inspect", arguments: {} }] };
+					return { content: ["Done"] };
+				},
+			});
+			await session.prompt("Answer without tools", { toolChoice: "none" });
+			await session.waitForIdle();
+			await session.followUp("Inspect the report using tools");
+			await session.waitForIdle();
+			expect(choices).toEqual(["none", undefined, undefined, undefined]);
+			expect(contexts.at(-1)?.messages).toContainEqual(
+				expect.objectContaining({ role: "toolResult", toolCallId: "report" }),
+			);
+			expect(lastAssistant(session).stopReason).toBe("stop");
+		});
+
 		it.each([false, true])("keeps a local context failure terminal (already retrying: %s)", async retrying => {
 			let prepared = 0;
 			const { requested, session, events } = await run({
@@ -2343,12 +2464,13 @@ describe("AgentSession retry delay cap", () => {
 	it("uses the configured quota fallback when a continuing 403 changes to a usage limit", async () => {
 		authStorage.keys.setRuntime("openai", "openai-test-key");
 		const { requested, session } = await run({
+			model: CODEX,
 			maxContext: 30_000,
 			settings: {
 				...TRANSIENT,
 				"retry.modelFallback": true,
 				"retry.fallbackOn": "usage-limit",
-				"retry.fallbackChains": { [SONNET]: [MINI] },
+				"retry.fallbackChains": { [CODEX]: [MINI] },
 			},
 			replies: ({ model, n }) => {
 				if (n <= 2) return scriptedStream(model, [], BARE_403);
@@ -2360,7 +2482,7 @@ describe("AgentSession retry delay cap", () => {
 				return { content: ["Recovered"] };
 			},
 		});
-		expect(requested).toEqual([SONNET, SONNET, SONNET, MINI]);
+		expect(requested).toEqual([CODEX, CODEX, CODEX, MINI]);
 		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "Recovered" });
 	});
 
@@ -2368,6 +2490,7 @@ describe("AgentSession retry delay cap", () => {
 		const otherProfile = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		storages.push(otherProfile);
 		const { requested, session } = await run({
+			model: CODEX,
 			maxContext: 30_000,
 			settings: {
 				...CAP,
@@ -2375,7 +2498,7 @@ describe("AgentSession retry delay cap", () => {
 				"retry.modelFallback": true,
 				"retry.fallbackOn": "usage-limit",
 				"retry.usageAwareFallback": false,
-				"retry.fallbackChains": { [SONNET]: [MINI] },
+				"retry.fallbackChains": { [CODEX]: [MINI] },
 			},
 			replies: async ({ model, n }) => {
 				if (sel(model) === MINI || n > 3) return { content: [`Answered by ${sel(model)}`] };
@@ -2391,12 +2514,13 @@ describe("AgentSession retry delay cap", () => {
 				});
 			},
 		});
-		expect(requested).toEqual([SONNET, SONNET, SONNET, MINI]);
+		expect(requested).toEqual([CODEX, CODEX, CODEX, MINI]);
 		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: `Answered by ${MINI}` });
 	});
 
 	it("leaves a tool's HTTP 403 to the model without entering dispatch recovery", async () => {
 		const { events, requested, contexts } = await run({
+			model: CODEX,
 			maxContext: 30_000,
 			tools: [
 				{
@@ -2421,6 +2545,7 @@ describe("AgentSession retry delay cap", () => {
 
 	it("honors a server wait longer than the normal retry ceiling during continuous recovery", async () => {
 		const { events, session } = await run({
+			model: CODEX,
 			maxContext: 30_000,
 			settings: { ...CAP, "retry.enabled": false },
 			replies: ({ model, n }) =>
@@ -2434,6 +2559,7 @@ describe("AgentSession retry delay cap", () => {
 
 	it.each(["stop", "new session"])("cancels bounded recovery during its countdown on %s", async action => {
 		const { session, requested } = retrySession({
+			model: CODEX,
 			maxContext: 30_000,
 			settings: { ...TRANSIENT, "retry.modelFallback": false },
 			replies: ({ model, n }) =>
@@ -2468,6 +2594,7 @@ describe("AgentSession retry delay cap", () => {
 
 	it("does not dispatch a retry if the shared cost cap is reached during the wait", async () => {
 		const { session, requested } = retrySession({
+			model: CODEX,
 			maxContext: 30_000,
 			settings: { ...TRANSIENT, "session.maxCost": 1, "retry.modelFallback": false },
 			replies: ({ model, n }) => (n === 1 ? scriptedStream(model, [], BARE_403) : { content: ["unexpected"] }),
@@ -2485,6 +2612,7 @@ describe("AgentSession retry delay cap", () => {
 		const call: ToolCall = { type: "toolCall", id: "bounded-write", name: "write", arguments: {} };
 		const result = [{ type: "text" as const, text: "Write committed" }];
 		const { session, requested, contexts } = await run({
+			model: CODEX,
 			maxContext: 30_000,
 			settings: { ...TRANSIENT, "retry.modelFallback": false },
 			tools: [
@@ -2590,6 +2718,7 @@ describe("AgentSession retry delay cap", () => {
 
 	it("retries a bounded report service failure without retrying the truncated report", async () => {
 		const { session, requested, contexts } = retrySession({
+			model: CODEX,
 			maxContext: 30_000,
 			replies: ({ model, n }) => {
 				if (n === 1) return scriptedStream(model, [], BARE_403);

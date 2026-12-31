@@ -1,5 +1,5 @@
 import type { AgentMessage, MessageCountOptions, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type { Context, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, ImageContent, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { isUnresolvedBlobRef } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import type { Settings } from "../config/settings";
 import { convertToLlm } from "./messages";
@@ -19,20 +19,37 @@ function localData(image: ImageContent): string | undefined {
 	return image.data && !isUnresolvedBlobRef(image.data) ? image.data : inlineImageFromDataUri(image.url)?.data;
 }
 
+type ContentBlock = UserContentBlock | AssistantMessage["content"][number];
+
+export function ocrSource(part: ContentBlock): ImageContent | undefined {
+	return part.type === "image" ? part : part.type === "video" ? part.preview : undefined;
+}
+
 export function hasOcrImages(message: AgentMessage): boolean {
-	if (message.role === "fileMention") return message.files.some(file => file.image && !file.video);
-	return "content" in message && Array.isArray(message.content) && message.content.some(part => part.type === "image");
+	if (message.role === "fileMention")
+		return message.files.some(file => (file.video ? file.video.preview : file.image));
+	return "content" in message && Array.isArray(message.content) && message.content.some(ocrSource);
 }
 
 /** Use the same recognized text for synchronous estimates and summaries, never changing the transcript. */
 export function withCachedOcr<M extends AgentMessage>(message: M, settings: Settings): M {
 	if (!("content" in message) || !Array.isArray(message.content) || !hasOcrImages(message)) return message;
-	const content = message.content.map(part => {
-		if (part.type !== "image") return part;
-		const data = localData(part);
+	const content: ContentBlock[] = [];
+	for (const part of message.content) {
+		const image = ocrSource(part);
+		if (!image) {
+			content.push(part);
+			continue;
+		}
+		const data = localData(image);
 		const text = data ? results.get(settings)?.get(Bun.SHA256.hash(data, "hex"))?.text : failure;
-		return text === undefined ? part : { type: "text", text };
-	});
+		if (text === undefined) {
+			content.push(part);
+			continue;
+		}
+		if (part.type === "video") content.push({ ...part, preview: undefined });
+		content.push({ type: "text", text });
+	}
 	return { ...message, content };
 }
 
