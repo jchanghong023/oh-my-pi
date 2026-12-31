@@ -2,13 +2,14 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { TaskTool, taskSchema } from "@oh-my-pi/pi-coding-agent/task";
 import { loadBundledAgents } from "@oh-my-pi/pi-coding-agent/task/agents";
 import { cfgTaskPerCallModel, cfgTaskPerCallModelAllow } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { getTaskSchema } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { mockDiscovery, taskSession } from "../helpers/Ucodingagen10";
+import { mockDiscovery, taskSession, testAgent } from "../helpers/Ucodingagen10";
 
 let taskSchemaSessionIndex = 0;
 
@@ -117,6 +118,37 @@ describe("task schema per-call model field", () => {
 	] as const)("advertises model only when task.perCallModel allows task calls (%s)", async (mode, advertised) => {
 		const tool = await toolFor({ "task.perCallModel": mode });
 		expect(JSON.stringify(tool.parameters.toJsonSchema()).includes('"model"')).toBe(advertised);
+	});
+
+	it.each(["on", "off"])("shows PI model choices and agent-specific conflicts (per-call %s)", async mode => {
+		const agent = (name: string, selector: string) => ({ ...testAgent(name), model: [selector] });
+		mockDiscovery([agent("auditor", "@slow"), agent("analyst", "@slow")]);
+		const session = createSession({
+			"task.perCallModel": mode,
+			modelRoles: { slow: "mock/second:high,mock/first" },
+			"task.agentModelOverrides": { auditor: "mock/custom" },
+		});
+		Object.assign(session, {
+			piMode: true,
+			getSessionAgents: () => [
+				{ ...agent("m1", "mock/tagged:high"), thinkingLevel: Effort.High },
+				agent("m2", "mock/plain"),
+				agent("m3", "mock/literal:high"),
+			],
+		});
+		const lines = (await TaskTool.create(session)).description.split("\n");
+		const line = (name: string) => lines.find(entry => entry.startsWith(name)) ?? "";
+		expect(line("auditor")).toContain("mock/custom");
+		expect(line("auditor")).not.toContain("mock/second");
+		expect(line("analyst")).toContain("@slow");
+		expect(line("analyst")).toContain("mock/second:high > mock/first");
+		expect(line("m1")).toContain("mock/tagged:high");
+		expect(line("m2")).toContain("mock/plain");
+		expect(line("m3")).toContain("mock/literal:high");
+		for (const name of ["m1", "m2", "m3"]) expect(line(name)).toMatch(/pinned/i);
+		for (const name of ["auditor", "m1", "analyst", "m2", "m3"]) {
+			expect(line(name).includes("omit `model`")).toBe(mode === "on" && (name === "auditor" || name === "m1"));
+		}
 	});
 
 	afterEach(() => vi.restoreAllMocks());

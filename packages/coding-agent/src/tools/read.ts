@@ -50,6 +50,8 @@ import {
 } from "../internal-urls";
 import { elicitHandler } from "../mcp/elicitation";
 import { isMarkdownPath } from "../utils/lang-from-path";
+import { usePiToolPrompt } from "../fork/prompts/pi/profile";
+import piReadDescription from "../fork/prompts/pi/tools/read.md" with { type: "text" };
 import readDescription from "../prompts/tools/read.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
 import { McpResourceNotFoundError } from "../internal-urls/mcp-protocol";
@@ -1673,7 +1675,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	/** Rendered per access so the hashline guidance follows a live `edit.mode` change. */
 	get description(): string {
 		const displayMode = resolveFileDisplayMode(this.session);
-		return prompt.render(readDescription, {
+		return prompt.render(usePiToolPrompt(this.session) ? piReadDescription : readDescription, {
 			IS_HL_MODE: displayMode.hashLines,
 			HAS_LINE_NUMBERS: displayMode.lineNumbers,
 		});

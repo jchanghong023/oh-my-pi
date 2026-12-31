@@ -1,0 +1,1 @@
+Windows, Bash syntax. Prefer available file tools for inspection. Need a script? Check the interpreter once, e.g. `bun --version || py --version`. Use a confirmed runtime; NEVER assume node/python3 exists. WindowsApps paths may be Store aliases. Single-quote inline scripts to protect `$` and backticks.

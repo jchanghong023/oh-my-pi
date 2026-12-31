@@ -405,6 +405,15 @@ export function invalidModelSelectorReason(
 	return undefined;
 }
 
+export function hasUserTaggedEffort(agent: AgentDefinition, userTagged: boolean): boolean {
+	return (
+		userTagged &&
+		agent.thinkingLevel !== undefined &&
+		agent.thinkingLevel !== AUTO_THINKING &&
+		agent.model?.[0]?.endsWith(`:${agent.thinkingLevel}`) === true
+	);
+}
+
 /** Gate, validate and approve a per-call `model`; returns the grants the running child stays held to. */
 function preflightPerCallModel(
 	request: StructuredSubagentRequest,
@@ -579,11 +588,7 @@ export async function resolveEffectiveSubagentPolicy(
 	const perCallSelector: unknown = request.perCallModel;
 	const parentActiveModel = request.session.getActiveModel?.();
 	const userTagged = sessionAgents.includes(agent);
-	const userTaggedEffort =
-		userTagged &&
-		agent.thinkingLevel !== undefined &&
-		agent.thinkingLevel !== AUTO_THINKING &&
-		agent.model?.[0]?.endsWith(`:${agent.thinkingLevel}`) === true;
+	const userTaggedEffort = hasUserTaggedEffort(agent, userTagged);
 	const perCallModelGrants =
 		perCallSelector === undefined
 			? undefined

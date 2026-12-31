@@ -7,6 +7,8 @@ import {
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core";
 import { formatDuration, logger, prompt } from "@oh-my-pi/pi-utils";
+import { usePiToolPrompt } from "../fork/prompts/pi/profile";
+import piWaitDescription from "../fork/prompts/pi/tools/wait.md" with { type: "text" };
 import { IrcBus } from "../irc/bus";
 import { agentMesh } from "../irc/mesh";
 import { parsePeerAddress } from "../irc/mesh-protocol";
@@ -461,6 +463,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	}
 
 	get description(): string {
+		if (usePiToolPrompt(this.session)) return piWaitDescription.trim();
 		const idleTimeout = waitIdleTimeout.get(this.session.settings);
 		if (idleTimeout !== this.#descriptionFor) {
 			this.#description = prompt.render(waitDescription, {

@@ -14,7 +14,7 @@ interface Message {
 export interface Chat {
 	model: string;
 	messages: Message[];
-	tools?: { function: { name: string } }[];
+	tools?: { function: { name: string; description: string; parameters: unknown } }[];
 }
 
 export function systemText(chat: Chat): string {

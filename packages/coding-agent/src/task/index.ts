@@ -28,6 +28,9 @@ import type { ToolSession } from "..";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { normalizeModelPatternList, resolveEffectiveAgentModelSelection } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
+import { usePiToolPrompt } from "../fork/prompts/pi/profile";
+import { piTaskAgent } from "../fork/prompts/pi/task";
+import piTaskDescriptionTemplate from "../fork/prompts/pi/tools/task.md" with { type: "text" };
 import taskDescriptionTemplate from "../prompts/tools/task.md" with { type: "text" };
 import taskAsyncContractTemplate from "../prompts/tools/task-async-contract.md" with { type: "text" };
 import taskCoordinationAdvisoryTemplate from "../prompts/tools/task-coordination-advisory.md" with { type: "text" };
@@ -58,6 +61,7 @@ import { renderStepsBrief } from "./steps";
 import { repairTaskParams } from "./repair-args";
 import {
 	allocateStructuredSubagentLaunch,
+	hasUserTaggedEffort,
 	invalidModelSelectorReason,
 	normalizeModelSelector,
 	renderSubagentUserPrompt,
@@ -144,6 +148,7 @@ export {
 } from "./types";
 
 interface TaskDescriptionOptions {
+	piMode: boolean;
 	agents: AgentDefinition[];
 	sessionAgents: readonly AgentDefinition[];
 	isolationEnabled: boolean;
@@ -179,29 +184,50 @@ function renderDescription(options: TaskDescriptionOptions): string {
 	}
 	const overrides = cfgTaskAgentModelOverrides.get(options.settings);
 	const renderedAgents = filteredAgents.map(agent => {
+		const hasOverride = Object.hasOwn(overrides, agent.name);
 		const configured = configuredAgentModels(
 			agent,
-			Object.hasOwn(overrides, agent.name) ? overrides[agent.name] : undefined,
+			hasOverride ? overrides[agent.name] : undefined,
 			options.settings,
 		);
+		const userTagged = options.sessionAgents.includes(agent);
+		// A user-tagged model the spawn still dispatches: it runs or the spawn fails, never the caller's model.
+		const pinned = userTagged && configured.models?.length === 1 && configured.models[0] === agent.model?.[0];
 		return {
 			name: agent.name,
-			description: agent.description,
 			...configured,
-			// A user-tagged model the spawn still dispatches: it runs or the spawn fails, never the caller's model.
-			pinned:
-				options.sessionAgents.includes(agent) &&
-				configured.models?.length === 1 &&
-				configured.models[0] === agent.model?.[0],
+			pinned,
 			readOnly: isReadOnlyAgent(agent),
-			// Declared grant so the spawner routes on capability (e.g. no shell); unset = full toolset.
-			// `yield` is internal plumbing, never a capability the spawner routes on.
-			tools: agent.tools?.filter(tool => tool !== "yield"),
 			blocking: agent.blocking === true,
 			// Marked only while `task.structured` is off; with it on, every agent's result is structured.
 			structured: !options.structured && agent.structured === true,
+			...(options.piMode
+				? piTaskAgent(agent, options.perCallModelEnabled && (hasOverride || hasUserTaggedEffort(agent, userTagged)))
+				: {
+						description: agent.description,
+						// `yield` is internal plumbing, never a capability the spawner routes on.
+						tools: agent.tools?.filter(tool => tool !== "yield"),
+					}),
 		};
 	});
+	if (options.piMode) {
+		return prompt.render(piTaskDescriptionTemplate, {
+			agents: renderedAgents,
+			defaultAgent: filteredAgents.some(agent => agent.name === spawnPolicy.defaultAgent)
+				? spawnPolicy.defaultAgent
+				: undefined,
+			hasModelMentions: options.sessionAgents.length > 0,
+			batchEnabled: options.batchEnabled,
+			steps: options.steps,
+			isolationEnabled: options.isolationEnabled,
+			applyIsolatedChanges: options.applyIsolatedChanges,
+			structured: options.structured,
+			strictSchemaDefault: options.strictSchemaDefault,
+			effortEnabled: options.effortEnabled,
+			perCallModelEnabled: options.perCallModelEnabled,
+			perCallModelAdvertisement: options.perCallModelAdvertisement,
+		});
+	}
 	const scoutAvailable = isScoutSpawnable(options.disabledAgents, options.parentSpawns);
 	return prompt.render(taskDescriptionTemplate, {
 		agents: renderedAgents,
@@ -916,6 +942,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const planMode = this.session.getPlanModeState?.()?.enabled === true;
 		const isolationEnabled = cfgTaskIsolationEnabled.get(this.session.settings);
 		const perCallModel = perCallModelEnabled(this.session.settings, "task");
+		const piMode = usePiToolPrompt(this.session);
 		const perCallModelAdvertisement =
 			this.session.advertisedPerCallModel?.() ??
 			(perCallModel
@@ -926,6 +953,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					)
 				: undefined);
 		return renderDescription({
+			piMode,
 			agents,
 			sessionAgents,
 			isolationEnabled: !planMode && isolationEnabled,
@@ -939,7 +967,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			structured: this.#isStructured(),
 			steps: cfgTaskSteps.get(this.session.settings),
 			ircEnabled: isSessionIrcEnabled(this.session),
-			asyncGuidance: this.delegationGuidance,
+			asyncGuidance: piMode ? "" : this.delegationGuidance,
 			parentSpawns: this.session.getSessionSpawns() ?? "*",
 			strictSchemaDefault: this.session.outputSchemaMode === "strict",
 			settings: this.session.settings,

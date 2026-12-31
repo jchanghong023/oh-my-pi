@@ -33,6 +33,8 @@ import {
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { readSnapshot } from "../commit/selective/journal";
 import { detectLineEnding, normalizeToLF, restoreLineEndings } from "../edit/normalize";
+import { usePiToolPrompt } from "../fork/prompts/pi/profile";
+import piWriteDescription from "../fork/prompts/pi/tools/write.md" with { type: "text" };
 import { InternalUrlRouter, sessionResolveContext, sessionWriteContext } from "../internal-urls";
 import {
 	createLspWritethrough,
@@ -448,7 +450,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 	}
 	readonly label = "Write";
 	get description(): string {
-		// The archive/SQLite target grammar lives in `help://read/sources`; inline it when that doc is unreachable.
+		if (usePiToolPrompt(this.session)) return piWriteDescription.trim();
 		return prompt.render(writeDescription, { readActive: docTopicsReadable(this.session) });
 	}
 	readonly parameters = writeSchema;
