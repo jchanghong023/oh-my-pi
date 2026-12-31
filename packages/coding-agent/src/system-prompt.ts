@@ -1268,7 +1268,12 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	// `<project-context>` block after every static block, so sessions in
 	// different directories share the static prefix and the Anthropic head
 	// cache breakpoint lands right before this block.
-	const project = prompt.doc(projectPromptTemplate, { ...data, activeRepoContext: activeRepoContextPrompt });
+	const project = prompt.doc(projectPromptTemplate, {
+		...data,
+		// User templates control whether and where they render the rules themselves.
+		alwaysApplyRules: resolvedSystemPromptTemplate === undefined ? injectedAlwaysApplyRules : [],
+		activeRepoContext: activeRepoContextPrompt,
+	});
 	if (resolvedAppendPrompt) project.block("append").append(resolvedAppendPrompt);
 	for (const text of unplacedInstructions) project.block("append").append(text);
 	const projectPrompt = trimTracked(prompt.renderDocumentTracked(project, sourceItems));

@@ -457,6 +457,8 @@ function delegationTest(title: string, tools?: string[]) {
 			path.join(t.cwd, ".omp", "agents", `${worker}.md`),
 			`---\nname: ${worker}\ndescription: Fixture privacy worker\nmodel: ${model}\n${tools ? `tools: ${tools.join(", ")}\n` : ""}blocking: true\n---\n${role}\n`,
 		);
+		await Bun.write(path.join(t.cwd, "AGENTS.md"), context);
+		await Bun.write(path.join(t.cwd, ".omp", "RULES.md"), "Shared delegation rule canary.");
 		const result = await fixture.prompt("Delegate the fixture review", {
 			args: ["--pi", "--system-prompt", baseOverride, "--no-session"],
 		});
@@ -499,6 +501,12 @@ function delegationTest(title: string, tools?: string[]) {
 		);
 		const child = children[0]!;
 		const childSystem = systemText(child);
+		t.check(
+			!childSystem.includes(context) &&
+				/<project-context>.*Shared delegation rule canary\..*<\/project-context>/s.test(childSystem),
+			"子代理排除 AGENTS.md，仍在项目上下文中收到共用规则",
+			childSystem,
+		);
 		t.check(
 			childSystem.includes("verification is main agent's job") && !verifyAfterResults.test(childSystem),
 			"默认及受限子代理仅在受托时验证，不承担主代理的汇总验证",

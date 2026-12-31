@@ -21,12 +21,6 @@ If a skill applies, you MUST read `skill://<name>` before proceeding.
 Loaded skills remain addressable as `skill://<name>`.
 {% endif %}
 {% endif %}
-{% if alwaysApplyRules %}
-{% for rule in alwaysApplyRules %}
-
-{{ rule.content }}
-{% endfor %}
-{% endif %}
 {% if rules %}
 
 Rules are local constraints. You MUST read `rule://<name>` when working in that domain.

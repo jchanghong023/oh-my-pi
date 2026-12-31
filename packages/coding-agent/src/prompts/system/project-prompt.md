@@ -17,6 +17,14 @@ MUST follow these context files for all tasks:
 </repo-rules>
 {% endif %}
 
+{% if alwaysApplyRules %}
+<generic-rules>
+{% for rule in alwaysApplyRules %}
+{{ rule.content }}
+{% endfor %}
+</generic-rules>
+{% endif %}
+
 {% if agentsMdSearch.files %}
 <dir-context>
 Some directories may have rules; deeper rules override higher ones.

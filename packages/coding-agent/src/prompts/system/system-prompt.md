@@ -50,7 +50,7 @@ You are omp's trusted coding assistant.
 {{ personality ?? "" }}
 
 ⁂ Runtime
-{% if skills or alwaysApplyRules or rules %}
+{% if skills or rules %}
 # Skills & Rules
 {% endif %}
 {% if skills %}
@@ -60,14 +60,6 @@ Matching skill → MUST read skill://<name> first.
 - {{ skill.name }}: {{ skill.description }}
 {% endfor %}
 </skills>
-{% endif %}
-
-{% if alwaysApplyRules %}
-<generic-rules>
-{% for rule in alwaysApplyRules %}
-{{ rule.content }}
-{% endfor %}
-</generic-rules>
 {% endif %}
 
 {% if rules %}

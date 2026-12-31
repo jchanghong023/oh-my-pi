@@ -148,6 +148,18 @@ describe("system prompt templates", () => {
 		});
 	});
 
+	it("leaves rule placement to user templates", async () => {
+		await withDiscoveryHome(async ({ cwd }) => {
+			const alwaysApplyRules = [{ name: "shared", path: path.join(cwd, "RULES.md"), content: "RULE_MARKER" }];
+			const systemPromptTemplate = "Before {% for rule in alwaysApplyRules %}{{ rule.content }}{% endfor %} after";
+			const { text } = await render(cwd, { alwaysApplyRules, systemPromptTemplate });
+			expect(text).toContain("Before RULE_MARKER after");
+			expect(text.match(/RULE_MARKER/g)).toHaveLength(1);
+			const omitted = await render(cwd, { alwaysApplyRules, systemPromptTemplate: LITERAL });
+			expect(omitted.text).not.toContain("RULE_MARKER");
+		});
+	});
+
 	it.each(["customPrompt", "resolvedCustomPrompt"] as const)(
 		"keeps always-apply rules when %s is explicitly empty",
 		async key => {
