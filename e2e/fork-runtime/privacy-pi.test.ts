@@ -6,6 +6,7 @@ import { runtimeProvider, toolCall } from "./state-provider";
 
 const piTools = ["bash", "edit", "eval", "grep", "read", "task", "todo", "wait", "write"];
 const shortPrompt = "You are a coding assistant in OMP.";
+const verifyAtJoin = /verify (?:final edits|changes) once at join/i;
 const skillName = "privacy-local-skill";
 const skillBody = "Manual skill instructions: privacy-body-canary.";
 const context = "Project context privacy-context-canary.";
@@ -61,13 +62,27 @@ export default [
 		checkPi(t, pi!);
 		const main = systemText(pi!);
 		t.check(
-			main.includes("Parallelize independent calls") &&
-				main.includes("Reuse evidence") &&
-				main.includes("all requested outputs"),
-			"主代理并行处理独立操作、复用证据并完整交付",
+			main.includes("Parallelize independent calls") && /all requested outputs/i.test(main),
+			"主代理并行处理独立操作并完整交付",
 			main,
 		);
-		t.check(main.includes("Verify changes once at join"), "主代理汇总后统一验证", main);
+		t.check(
+			/target files\/symbols directly.*prefer file tools.*bash/i.test(main),
+			"从已知目标直接入手，优先使用专用文件工具",
+			main,
+		);
+		t.check(
+			/reuse evidence and calculations/i.test(main) &&
+				/recheck sources only.*gaps.*conflicts.*changes.*required/i.test(main) &&
+				verifyAtJoin.test(main),
+			"主代理复用计算结果，仅按需补查来源，汇总后统一验证改动",
+			main,
+		);
+		t.check(
+			/report checks\/gaps for code changes or if format allows/i.test(main),
+			"代码改动保留验证汇报，非代码交付尊重指定回复格式",
+			main,
+		);
 		for (const tool of pi!.tools!) {
 			const { name, description, parameters } = tool.function;
 			const original = ordinary!.tools?.find(item => item.function.name === name)?.function;
@@ -455,8 +470,7 @@ function delegationTest(title: string, tools?: string[]) {
 		const child = children[0]!;
 		const childSystem = systemText(child);
 		t.check(
-			childSystem.includes("verification is main agent's job") &&
-				!childSystem.includes("Verify changes once at join"),
+			childSystem.includes("verification is main agent's job") && !verifyAtJoin.test(childSystem),
 			"默认及受限子代理仅在受托时验证，不承担主代理的汇总验证",
 			childSystem,
 		);
