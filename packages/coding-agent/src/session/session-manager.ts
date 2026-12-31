@@ -6326,6 +6326,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			tools: entry.tools,
 			mountedTools: entry.mountedTools,
 			agent: entry.agent,
+			...(entry.agentSystemPrompt !== undefined ? { agentSystemPrompt: entry.agentSystemPrompt } : undefined),
 			modelRole: entry.modelRole,
 			resolvedModel: entry.resolvedModel,
 			...(entry.perCallModel ? { perCallModel: true } : undefined),

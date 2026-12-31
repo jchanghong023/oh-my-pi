@@ -103,6 +103,22 @@ describe("bounded conversation transport", () => {
 		expect(fit(source)).toEqual(source);
 	});
 
+	test("ends a reduced handoff with its focus even after accepting a main-turn recovery", () => {
+		const limit = new ContextLimit(8_000);
+		const tokenizer = new Tokenizer(model);
+		const history = prompt("Review the public routes.");
+		history.messages.push(createAssistantMessage(large));
+		const focus = prompt("Summarize only the confirmed routes.").messages[0]!;
+		const handoff = { messages: [...history.messages, focus] };
+		const expected = [history.messages[0], focus];
+		expect(limit.fit(model, handoff, {}, tokenizer, "handoff").messages).toEqual(expected);
+		const main = limit.fit(model, history, {}, tokenizer, "main").messages;
+		expect(main.at(-1)?.role).toBe("developer");
+		limit.accept();
+		expect(limit.fit(model, handoff, {}, tokenizer, "handoff").messages).toEqual(expected);
+		expect(limit.fit(model, history, {}, tokenizer, "main").messages).toEqual(main);
+	});
+
 	test("expires the continuation reminder in the loop's own copy without losing the accepted reduction", () => {
 		const limit = new ContextLimit(8_000);
 		const tokenizer = new Tokenizer(model);
@@ -483,12 +499,38 @@ describe("bounded conversation transport", () => {
 		async summarize => {
 			await using kit = new LeanSessionKit();
 			using socket = wsSession("many-short");
-			const { turn, fetch } = await httpReplay(kit, socket, "short");
+			const { turn, fetch, session } = await httpReplay(kit, socket, "short");
 			const context = prompt("Prepare the reports.");
+			context.messages.push(
+				toolCall("dispatch_review", "task", { agent: "reviewer", task: "Review the reports" }),
+				toolResult("dispatch_review", "task", "Reviewer assigned: agent://ReviewReports"),
+			);
 			for (let i = 0; i < 180; i++) {
 				context.messages.push(
 					toolCall(`write_${i}`, "write", { path: `${i}.txt`, content: " data".repeat(120) }),
 					toolResult(`write_${i}`, "write", `Committed report ${i}`),
+				);
+			}
+			if (!summarize) {
+				const evidence = [
+					...context.messages,
+					toolCall("lookup", "read", { path: "log.txt" }),
+					toolResult("lookup", "read", large),
+				];
+				const retry = new ContextLimit(200_000);
+				retry.failures = 8;
+				const { messages } = retry.fit(model, { messages: evidence }, {}, session.agent.tokenizer, "main");
+				const body = JSON.stringify(messages);
+				for (const marker of ["dispatch_review", "agent://ReviewReports", "write_0", "0.txt", "Committed report 0"])
+					expect(body).toContain(marker);
+				expect(body).not.toContain("log.txt");
+				const calls = messages.flatMap(message =>
+					message.role === "assistant"
+						? message.content.flatMap(part => (part.type === "toolCall" ? [part.id] : []))
+						: [],
+				);
+				expect(messages.flatMap(message => (message.role === "toolResult" ? [message.toolCallId] : []))).toEqual(
+					calls,
 				);
 			}
 			if (summarize) vi.spyOn(compressor, "compressMessages").mockResolvedValue("Reports through 178 saved.");
@@ -500,6 +542,55 @@ describe("bounded conversation transport", () => {
 			expect(body).toContain(summarize ? "Reports through 178 saved." : "Committed report 0");
 		},
 	);
+
+	test("keeps the full instruction alongside completed serial writes after repeated failures", () => {
+		const instruction = `Prepare reports for${" staging".repeat(150)}. Never publish drafts. Include${" metrics".repeat(150)}.`;
+		const context = prompt(instruction);
+		for (let i = 0; i < 20; i++) {
+			context.messages.push(
+				toolCall(`write_${i}`, "write", { path: `report-${i}.txt`, content: "report" }),
+				toolResult(`write_${i}`, "write", `Report ${i} committed`),
+			);
+		}
+		const limit = new ContextLimit(4_096);
+		limit.failures = 8;
+		const { messages } = limit.fit(model, context, {}, new Tokenizer(model), "main");
+		expect(messages).toContainEqual(expect.objectContaining({ role: "user", content: instruction }));
+		const body = JSON.stringify(messages);
+		for (let i = 0; i < 20; i++) {
+			expect(body).toContain(`report-${i}.txt`);
+			expect(body).toContain(`Report ${i} committed`);
+		}
+	});
+
+	test("fits the goal and recent completed writes when serial receipts exceed the whole window", () => {
+		const context = prompt("Prepare the reports.");
+		for (let i = 0; i < 300; i++) {
+			context.messages.push(
+				toolCall(`write_${i}`, "write", { path: `${i}.txt`, content: "report" }),
+				toolResult(`write_${i}`, "write", `Committed report ${i}`),
+			);
+		}
+		const tokenizer = new Tokenizer(model);
+		const limit = new ContextLimit(4_096);
+		limit.failures = 8;
+		const options: SimpleStreamOptions = {};
+		const { messages } = limit.fit(model, context, options, tokenizer, "main");
+		expect(options.maxTokens).toBeGreaterThan(0);
+		expect(tokenizer.countMessages(messages) + options.maxTokens!).toBeLessThanOrEqual(4_096);
+		expect(messages).toContainEqual(context.messages[0]!);
+		const body = JSON.stringify(messages);
+		for (const marker of ["write_299", "299.txt", "Committed report 299"]) expect(body).toContain(marker);
+		const pending = new Set<string>();
+		for (const message of messages) {
+			if (message.role === "assistant") {
+				for (const part of message.content) if (part.type === "toolCall") pending.add(part.id);
+			} else if (message.role === "toolResult") {
+				expect(pending.delete(message.toolCallId)).toBe(true);
+			}
+		}
+		expect(pending.size).toBe(0);
+	});
 
 	test.each([520, 2400])("never replays a bare task after %i parallel writes without a compressor", async count => {
 		await using kit = new LeanSessionKit();
@@ -687,6 +778,46 @@ describe("bounded conversation transport", () => {
 		expect(fetch.requests[4]!.headers.get("content-encoding")).toBe("zstd");
 	});
 
+	test("reduces old serial receipts until a smaller gateway accepts the remaining work", async () => {
+		await using kit = new LeanSessionKit();
+		const gateway = { ...model, baseUrl: "https://small-gateway.invalid/v1" };
+		const limit = 4_000;
+		const fetch = captureFetch(({ body }, index) => {
+			if (Buffer.byteLength(JSON.stringify(body)) <= limit) return sseResponse(createCompletedCodexSse("Done."));
+			// End a stalled retry loop deterministically so the size assertion reports the regression.
+			if (index >= 8) return sseResponse(createCompletedCodexSse("Still too large."));
+			return new Response("Unavailable", { status: 503 });
+		});
+		vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(fetch));
+		const session = await startRetrySession(kit, gateway);
+		const history = prompt("Prepare the release reports.");
+		for (let i = 0; i < 120; i++) {
+			history.messages.push(
+				toolCall(`save_${i}`, "write", { path: `report-${i}.txt`, content: "ready" }),
+				toolResult(`save_${i}`, "write", `Committed report ${i}`),
+			);
+		}
+		session.agent.replaceMessages(history.messages);
+		await session.prompt("Summarize the completed reports.");
+		await session.waitForIdle();
+
+		const bodies = fetch.requests.map(request => request.body);
+		expect(bodies[1]!.input).toEqual(bodies[0]!.input);
+		const sizes = bodies.map(body => Buffer.byteLength(JSON.stringify(body)));
+		for (let i = 2; i < sizes.length; i++) expect(sizes[i]!).toBeLessThan(sizes[i - 1]!);
+		expect(sizes.at(-1)!).toBeLessThanOrEqual(limit);
+		const last = bodies.at(-1)!;
+		const input = JSON.stringify(last.input);
+		expect(input).toContain("Prepare the release reports.");
+		expect(input).toContain("Summarize the completed reports.");
+		expect(input).toContain("Committed report 119");
+		expect(input).not.toContain("Committed report 0");
+		expect(JSON.stringify(session.messages)).toContain("Committed report 0");
+		const reply = session.getLastAssistantMessage()!;
+		expect(reply.stopReason).toBe("stop");
+		expect(textContent(reply.content)).toBe("Done.");
+	});
+
 	test("keeps retrying when the paths and short bodies of attached reports exceed the recovery floor", async () => {
 		await using kit = new LeanSessionKit();
 		const paths = Array.from({ length: 48 }, (_, i) => `incident-report-${i}.txt`);
@@ -705,6 +836,101 @@ describe("bounded conversation transport", () => {
 		const input = JSON.stringify(fetch.requests.at(-1)!.body.input);
 		expect(input).toContain("Compare the reports");
 		for (const path of paths) expect(input).toContain(`<file path=\\"${path}\\">`);
+	});
+
+	function expandingDigest() {
+		const goal = "Review the release report.";
+		const progress = "SAGE-411 already approved.";
+		const log = " report evidence".repeat(2_000);
+		// Keep the receipt outside the short excerpt accompanying a digest.
+		const report = `${goal} ${log} ${denseText(2_000)} ${log} ${progress} ${log.slice(-1_500)}`;
+		const digest = `Extracted identifiers: ${denseText(5_000)}`;
+		return { goal, progress, log, report, digest };
+	}
+
+	const upload = async (body: string) => (await Bun.zstdCompress(Buffer.from(body), { level: 22 })).byteLength;
+
+	async function checkExpansion(tokenizer: Tokenizer, original: string, report: string, digest: string) {
+		expect(original).toContain(report);
+		expect(tokenizer.countTokens(digest, "strict")).toBeLessThan(tokenizer.countTokens(report, "strict"));
+		// Even without the summary wrapper, replacing the report enlarges the HTTP upload.
+		const candidate = original.replace(report, digest);
+		expect(Buffer.byteLength(candidate)).toBeLessThan(Buffer.byteLength(original));
+		const before = await upload(original);
+		expect(await upload(candidate)).toBeGreaterThan(before);
+		return before;
+	}
+
+	test("clips the original before dispatch when both it and a larger Zstd digest exceed the cap", async () => {
+		await using kit = new LeanSessionKit();
+		using socket = wsSession("oversized-digest");
+		const { session, limit, send } = await boundedSession(kit);
+		const cap = 1_500;
+		session.settings.maxUploadBytes = cap;
+		const { goal, progress, report, digest } = expandingDigest();
+		const summarize = vi.spyOn(compressor, "compressMessages").mockResolvedValue(digest);
+		const context = prompt(report);
+		const fetch = captureFetch();
+		const options = { apiKey: socket.apiKey, fetch };
+		const result = await streamBoundedRequest(
+			session,
+			limit,
+			model,
+			context.messages,
+			context,
+			options,
+			send,
+		).result();
+
+		expect(result.stopReason).toBe("stop");
+		expect(summarize).toHaveBeenCalledTimes(1);
+		expect(fetch.requests).toHaveLength(1);
+		const { headers, body } = fetch.requests[0]!;
+		expect(headers.get("content-encoding")).toBe("zstd");
+		expect(await upload(JSON.stringify(body))).toBeLessThanOrEqual(cap);
+		const input = JSON.stringify(body.input);
+		expect(input).toContain(goal);
+		expect(input).toContain(progress);
+		expect(input).not.toContain(report);
+		expect(input).not.toContain("Extracted identifiers:");
+
+		// Measure both alternatives with the same Codex envelope as the sole dispatched request.
+		const original = JSON.stringify(body, (_key, value) =>
+			typeof value === "string" && value.includes(goal) ? report : value,
+		);
+		expect(await checkExpansion(session.agent.tokenizer, original, report, digest)).toBeGreaterThan(cap);
+	});
+
+	test("clips the original after two failures when a shorter digest increases the Zstd upload", async () => {
+		await using kit = new LeanSessionKit();
+		const role = "gpt-6.3-astra";
+		const { goal, progress, log, report, digest } = expandingDigest();
+		const fetch = captureFetch(({ body }, index) => {
+			if (body.model === role) return sseResponse(createCompletedCodexSse(digest));
+			if (index < 2) return new Response("Unavailable", { status: 503 });
+			return sseResponse(createCompletedCodexSse("Report complete."));
+		});
+		vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(fetch));
+		const session = await startRetrySession(kit, model);
+		session.settings.setModelRole("compress", `openai-codex/${role}`);
+		await session.prompt(report);
+		await session.waitForIdle();
+
+		expect(fetch.requests.map(({ body }) => body.model)).toEqual([model.id, model.id, role, model.id]);
+		const [first, retry, summary, last] = fetch.requests;
+		const original = JSON.stringify(first!.body);
+		expect(retry!.body.input).toEqual(first!.body.input);
+		expect(JSON.stringify(summary!.body.input)).toContain(progress);
+		for (const request of [first, retry, last]) expect(request!.headers.get("content-encoding")).toBe("zstd");
+
+		const before = await checkExpansion(session.agent.tokenizer, original, report, digest);
+		expect(await upload(JSON.stringify(last!.body))).toBeLessThan(before);
+		const reduced = JSON.stringify(last!.body.input);
+		expect(reduced).toContain(goal);
+		expect(reduced).toContain(progress);
+		expect(reduced).not.toContain(log);
+		expect(reduced).not.toContain("Extracted identifiers:");
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
 	});
 
 	test("counts a rejected Codex encoding and a failed plain retry before reducing the third upload", async () => {

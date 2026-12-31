@@ -10,6 +10,7 @@
  * Mnemopi calls synchronously while it embeds are marked `rpcSync` on main, so
  * they block this thread, never main, until main answers.
  */
+import "../thread/worker-log-install";
 import { MessagePort, parentPort } from "node:worker_threads";
 import { installGlobalProxyFetch } from "@oh-my-pi/pi-ai/utils/proxy";
 import type { Mnemopi } from "@oh-my-pi/pi-mnemopi";

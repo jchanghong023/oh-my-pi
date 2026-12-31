@@ -1105,6 +1105,7 @@ export async function requestOpenAiRemoteCompaction(
 		 * the child conversation id.
 		 */
 		promptCacheKey?: string;
+		cacheRetention?: SimpleStreamOptions["cacheRetention"];
 		/** Codex cache route of a fork; see `SummaryOptions.cacheAffinitySessionId`. */
 		cacheAffinitySessionId?: string;
 		providerSessionState?: Map<string, ProviderSessionState>;
@@ -1142,9 +1143,10 @@ export async function requestOpenAiRemoteCompaction(
 	// Match the normal turn and V2 compaction, including the optional install-wide Codex route.
 	const isCodexResponses =
 		model.provider === "openai-codex" || (model.remoteCompaction?.api ?? model.api) === "openai-codex-responses";
-	const cacheOptions = { sessionId: opts?.sessionId, promptCacheKey: opts?.promptCacheKey };
+	const cacheRetention = isCodexResponses ? opts?.cacheRetention : undefined;
 	const promptCacheSessionId =
-		(isCodexResponses ? getSharedCodexCacheKey() : undefined) ?? getOpenAIPromptCacheKey(cacheOptions);
+		(isCodexResponses ? getSharedCodexCacheKey(cacheRetention) : undefined) ??
+		getOpenAIPromptCacheKey({ sessionId: opts?.sessionId, promptCacheKey: opts?.promptCacheKey, cacheRetention });
 	const request: OpenAiRemoteCompactionRequest = {
 		model: requestModel,
 		// Preserve the native transcript. Only oversized trailing tool outputs are
@@ -1203,6 +1205,7 @@ export async function requestOpenAiRemoteCompaction(
 			createOpenAICodexCompatibilityMetadata({
 				sessionId: opts?.sessionId,
 				cacheAffinitySessionId: opts?.cacheAffinitySessionId,
+				cacheRetention,
 				providerSessionState: opts?.providerSessionState,
 				requestKind: "compaction",
 				compaction: createOpenAICodexCompactionRequestContext({

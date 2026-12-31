@@ -12,17 +12,18 @@ export function diagnosticIdentity(message: string): string {
 export class DiagnosticsLedger {
 	readonly #seen = new Map<string, Set<string>>();
 
-	reduce(absPath: string, result: FileDiagnosticsResult): FileDiagnosticsResult {
+	reduce(absPath: string, result: FileDiagnosticsResult, remaining = Infinity): FileDiagnosticsResult {
 		const previous = this.#seen.get(absPath);
 		const currentIdentities = new Set<string>();
 		const fresh: string[] = [];
 
 		for (const message of result.messages) {
 			const identity = diagnosticIdentity(message);
-			currentIdentities.add(identity);
-			if (!previous?.has(identity)) {
-				fresh.push(message);
-			}
+			// Retain previously shown issues, but don't acknowledge fresh ones
+			// beyond the batch's visible prefix. They still count in its summary.
+			const seen = previous?.has(identity);
+			if (seen || fresh.length < remaining) currentIdentities.add(identity);
+			if (!seen) fresh.push(message);
 		}
 
 		if (currentIdentities.size === 0) {

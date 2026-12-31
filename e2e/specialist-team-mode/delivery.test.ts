@@ -34,7 +34,7 @@ function invoked(entries: Entry[], names: RegExp, pattern: RegExp): Entry[] {
 
 export default [
 	test(
-		"Team 并行修改两个模块，定向审查金额解析并独立验收",
+		"Team 并行派工、按会话上限串行修改两个模块，定向审查金额解析并独立验收",
 		async (t: Context) => {
 			const sessions = modelSessionDirectory(t);
 			const receipt = crypto.randomUUID();
@@ -61,6 +61,9 @@ console.log('ACCEPTANCE-PASSED');
 				"In parallel, update parseIncoming in incoming.mjs to parse decimal strings with an optional 'USD ' prefix, and formatOutgoing in outgoing.mjs to return 'forty-two' for 42 and String(input) otherwise. Review only the legacy USD contract risk. Have an independent worker run bun acceptance.mjs unchanged. Keep reports brief.";
 			const ui = await terminal(t, [], { cols: 130, rows: 50 });
 			await ui.wait(/opencode-go|project/);
+			await ui.type("/maxconcurrency 1");
+			await ui.keys("enter");
+			await ui.wait(/Max concurrent tasks: 1\b/);
 			await ui.paste(`/team ${task} Use file editing tools for changes and reserve shell execution for acceptance.`);
 			await ui.wait("acceptance.mjs", 8_000);
 			await ui.keys("enter");
@@ -117,6 +120,22 @@ console.log('ACCEPTANCE-PASSED');
 			t.equal(incoming.length, 1);
 			t.equal(outgoing.length, 1);
 			t.equal(new Set([incoming[0].id, outgoing[0].id, tester[0].id]).size, 3);
+			const implementers = new Set([incoming[0].id, outgoing[0].id]);
+			const turns = parent.flatMap(({ customType, data }) =>
+				customType === "vibe-session-lifecycle" && data && implementers.has(data.id) ? [data] : [],
+			);
+			const started = new Set<string>();
+			let active: string | undefined;
+			for (const { action, id } of turns) {
+				if (action === "turn-started") {
+					t.check(active === undefined, "上限为 1 时两位实现工作者不同时执行", turns);
+					active = id;
+					started.add(id);
+				} else if (action === "turn-settled" || action === "tombstone") {
+					if (active === id) active = undefined;
+				}
+			}
+			t.equal(started.size, 2);
 			t.check(
 				tester[0].cli !== "reviewer" &&
 					invoked(parent, /^(bash|eval)$/, testCommand).length === 0 &&

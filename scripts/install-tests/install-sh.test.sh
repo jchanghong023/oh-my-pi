@@ -108,3 +108,72 @@ with open(os.environ["PI_INSTALL_DIR"] + "/omp.lock", "r+") as lock:
 test ! -e "$PI_INSTALL_DIR/omp"
 sh "$installer" --binary
 cmp "$root/1" "$PI_INSTALL_DIR/omp"
+
+# Exercise real ref selection against a local repository. Stand in only for
+# the build tools; the generated executable must survive checkout removal.
+rm "$root/bin/flock" "$root/bin/python" "$root/bin/python3"
+export TMPDIR="$root/tmp" GIT_CONFIG_GLOBAL="$root/gitconfig" GIT_CONFIG_NOSYSTEM=1
+mkdir "$TMPDIR" "$root/repo"
+git init -q "$root/repo"
+git config --global url."file://$root/repo".insteadOf https://github.com/jchanghong023/oh-my-pi.git
+mkdir -p "$root/repo/packages/coding-agent"
+manifest=packages/coding-agent/package.json
+echo '{"version":"19.4.11-canary.1"}' >"$root/repo/$manifest"
+git -C "$root/repo" add "$manifest"
+git -C "$root/repo" -c user.name=test -c user.email=test@example.invalid commit -qm initial
+commit=$(git -C "$root/repo" rev-parse HEAD)
+echo '{"version":"2.2.0"}' >"$root/repo/$manifest"
+git -C "$root/repo" -c user.name=test -c user.email=test@example.invalid commit -qam latest
+git -C "$root/repo" tag latest
+cat >"$root/bin/bun" <<'SH'
+#!/bin/sh
+set -eu
+case "$1" in
+    --version) echo 1.4.4 ;;
+    -e) exit 0 ;;
+    -p) python3 -I -c 'import json; print(json.load(open("packages/coding-agent/package.json"))["version"])' ;;
+    install) mkdir -p packages/natives packages/coding-agent/dist ;;
+    --cwd=packages/natives)
+        [ -z "${fail_native:-}" ] || exit 1
+        bun -p version >packages/natives/built ;;
+    --cwd=packages/coding-agent)
+        version=$(cat packages/natives/built)
+        {
+            printf '#!/bin/sh\nset -eu\ntest ! -d "%s"\nversion=%s\n' "$PWD" "${wrong_version:-$version}"
+            cat <<'CLI'
+case "$1" in
+    --version) echo "omp/$version" ;;
+    grep)
+        case "$OMP_CONFIG_ROOT:$PI_NATIVES_DIR" in "$TMPDIR"/*:"$TMPDIR"/*) ;; *) exit 1 ;; esac
+        case "${fail_probe:-}" in error) exit 1 ;; empty) echo "$2"; exit 0 ;; esac
+        grep "$2" "$3" ;;
+    *) exit 1 ;;
+esac
+CLI
+        } >packages/coding-agent/dist/omp ;;
+    *) exit 1 ;;
+esac
+SH
+for tool in cargo rustc; do ln -s /bin/true "$root/bin/$tool"; done
+# Earlier download scenarios may have retained a verified candidate for retry.
+retained=$(find "$PI_INSTALL_DIR" -name '.omp.tmp.*' | sort)
+sh "$installer" --source --ref "$commit"
+test "$(cd "$root" && omp --version)" = omp/19.4.11-canary.1
+cp "$PI_INSTALL_DIR/omp" "$root/previous"
+assert_preserved() {
+    cmp "$root/previous" "$PI_INSTALL_DIR/omp"
+    test -z "$(ls -A "$TMPDIR")"
+    test "$(find "$PI_INSTALL_DIR" -name '.omp.tmp.*' | sort)" = "$retained"
+}
+if fail_native=1 sh "$installer" --source --ref latest >"$root/build-error" 2>&1; then exit 1; fi
+grep -q Cargo "$root/build-error"
+assert_preserved
+if wrong_version=19.4.11 sh "$installer" --source --ref "$commit"; then exit 1; fi
+assert_preserved
+for failure in error empty; do
+    if fail_probe="$failure" sh "$installer" --source --ref latest; then exit 1; fi
+    assert_preserved
+done
+sh "$installer" --source --ref latest
+test "$(cd "$root" && omp --version)" = omp/2.2.0
+test -z "$(ls -A "$TMPDIR")"

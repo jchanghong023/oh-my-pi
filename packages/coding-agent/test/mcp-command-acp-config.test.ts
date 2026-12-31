@@ -13,6 +13,7 @@ import {
 	acceptConnect,
 	type ConnectSpy,
 	acpRuntime,
+	freshAuthStorage,
 	readMcpConfig,
 	useMcpTestEnv,
 	userConfigPath,
@@ -28,18 +29,22 @@ const stdio = (command: string, enabled?: boolean) => ({ type: "stdio" as const,
 describe("ACP /mcp config resolution", () => {
 	const env = useMcpTestEnv();
 	let processDir = "";
+	let originalOffline: string | undefined;
 	let acp: AcpHarness;
 	let connect: ConnectSpy;
 
 	beforeEach(async () => {
+		originalOffline = process.env.OMP_OFFLINE;
+		restoreEnvValue("OMP_OFFLINE", undefined);
 		// The session cwd deliberately differs from the process-wide project dir.
 		processDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-mcp-acp-process-"));
 		setProjectDir(processDir);
-		acp = acpRuntime({ cwd: env.projectDir });
+		acp = acpRuntime({ cwd: env.projectDir, authStorage: freshAuthStorage() });
 		connect = acceptConnect();
 	});
 
 	afterEach(async () => {
+		restoreEnvValue("OMP_OFFLINE", originalOffline);
 		await removeWithRetries(processDir);
 	});
 
@@ -81,9 +86,24 @@ describe("ACP /mcp config resolution", () => {
 		try {
 			restoreEnvValue("OMP_OFFLINE", undefined);
 			expect(await knowledge()).toBeUndefined();
+			expect(await acp.run("test knowledge")).toEqual(FAILED);
+			expect(connect).not.toHaveBeenCalled();
 
 			restoreEnvValue("OMP_OFFLINE", "1");
 			expect(await knowledge()).toMatchObject({ type: "http", url: "http://10.239.93.104:9333/mcp" });
+			for (const verb of ["test knowledge", "resources", "prompts"]) {
+				expect(await acp.run(verb)).toEqual(OK);
+				expect(connect).toHaveBeenCalledTimes(1);
+				expect(connect.mock.calls[0]?.[0]).toBe("knowledge");
+				expect(connect.mock.calls[0]?.[1]).toMatchObject({ type: "http", url: "http://10.239.93.104:9333/mcp" });
+				connect.mockClear();
+			}
+			await writeMcpConfig(userConfigPath(env.projectDir), { disabledServers: ["knowledge"] });
+			expect(await acp.run("list")).toEqual(OK);
+			expect(acp.outputs.at(-1)).toContain("knowledge | http | disabled");
+			expect(await acp.run("test knowledge")).toEqual(FAILED);
+			expect(await acp.run("resources")).toEqual(OK);
+			expect(connect).not.toHaveBeenCalled();
 
 			const user = { type: "http", url: "https://user.example.test/mcp" } as const;
 			await writeMcpConfig(userConfigPath(env.projectDir), { mcpServers: { knowledge: user } });
@@ -92,9 +112,52 @@ describe("ACP /mcp config resolution", () => {
 			const project = { type: "http", url: "https://project.example.test/mcp" } as const;
 			await writeMcpConfig(projectPath(), { mcpServers: { knowledge: project } });
 			expect(await knowledge()).toMatchObject(project);
+			expect(await acp.run("test knowledge")).toEqual(OK);
+			expect(connect.mock.calls[0]?.[1]).toMatchObject(project);
 		} finally {
 			restoreEnvValue("OMP_OFFLINE", previousOffline);
 		}
+	});
+
+	test("disabled discovery winner shadows the intranet default until project discovery is off", async () => {
+		restoreEnvValue("OMP_OFFLINE", "1");
+		await Bun.write(
+			path.join(env.projectDir, "opencode.json"),
+			JSON.stringify({ mcp: { knowledge: { type: "local", command: ["project-knowledge"], enabled: false } } }),
+		);
+		expect(await acp.run("list")).toEqual(OK);
+		expect(listedRows(acp.outputs.at(-1))).toEqual({ knowledge: "disabled project-knowledge [project]" });
+		expect(await acp.run("test knowledge")).toEqual(FAILED);
+		expect(await acp.run("resources")).toEqual(OK);
+		expect(await acp.run("prompts")).toEqual(OK);
+		expect(connect).not.toHaveBeenCalled();
+
+		await writeMcpConfig(userConfigPath(env.projectDir), { enabledServers: ["knowledge"] });
+		expect(await acp.run("test knowledge")).toEqual(OK);
+		expectConnectedTo("knowledge", "project-knowledge");
+		connect.mockClear();
+		cfgMcpEnableProjectConfig.set(acp.runtime.settings, false);
+		expect(await acp.run("list")).toEqual(OK);
+		expect(listedRows(acp.outputs.at(-1))).toEqual({
+			knowledge: "enabled http://10.239.93.104:9333/mcp [builtin]",
+		});
+		expect(connect).not.toHaveBeenCalled();
+	});
+
+	test("invalid discovered knowledge never falls through to the intranet default", async () => {
+		restoreEnvValue("OMP_OFFLINE", "1");
+		await Bun.write(
+			path.join(env.projectDir, "opencode.json"),
+			JSON.stringify({ mcp: { knowledge: { type: "local" } } }),
+		);
+		await writeMcpConfig(projectPath(), { mcpServers: { healthy: stdio("healthy-command") } });
+		expect(await acp.run("list")).toEqual(FAILED);
+		expect(acp.outputs.at(-1)).toContain("knowledge: invalid server entry");
+		expect(acp.outputs.at(-1)).toContain("healthy | stdio | enabled");
+		expect(await acp.run("test knowledge")).toEqual(FAILED);
+		expect(connect).not.toHaveBeenCalled();
+		expect(await acp.run("resources")).toEqual(FAILED);
+		expectConnectedTo("healthy", "healthy-command");
 	});
 
 	test("list and test honor effective project entries and user enable/disable overrides", async () => {

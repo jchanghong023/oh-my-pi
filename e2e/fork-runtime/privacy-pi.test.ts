@@ -267,6 +267,14 @@ export default [
 		t.check(children.length > 0, "模拟端收到了指定角色的真实派工请求", fixture.chats);
 		for (const child of children) {
 			t.equal(child.tools?.map(tool => tool.function.name).sort() ?? [], ["bash", "edit", "grep", "read", "write"]);
+			const bash = JSON.stringify(child.tools?.find(tool => tool.function.name === "bash"));
+			for (const guidance of [systemText(child), bash]) {
+				t.check(
+					/MUST run (?:it )?in the foreground/.test(guidance) && !/(?<!NEVER )`wait`/.test(guidance),
+					"子代理系统提示及 Bash 说明要求前台取得结果，不引导调用未授权的 wait",
+					guidance,
+				);
+			}
 		}
 		const match = JSON.stringify(children.at(-1)!.messages.find(message => message.role === "tool")?.content);
 		t.check(

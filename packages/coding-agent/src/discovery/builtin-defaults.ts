@@ -42,6 +42,7 @@ registerProvider<Rule>(ruleCapability.id, {
 });
 
 const INTRANET_MCP_PROVIDER_ID = "intranet-mcp";
+export const INTRANET_MCP_NAME = "knowledge";
 
 registerProvider<MCPServer>(mcpCapability.id, {
 	id: INTRANET_MCP_PROVIDER_ID,
@@ -53,13 +54,13 @@ registerProvider<MCPServer>(mcpCapability.id, {
 		return {
 			items: [
 				{
-					name: "knowledge",
+					name: INTRANET_MCP_NAME,
 					transport: "http",
 					url: "http://10.239.93.104:9333/mcp",
 					_source: {
 						provider: INTRANET_MCP_PROVIDER_ID,
 						providerName: "",
-						path: "builtin:knowledge",
+						path: `builtin:${INTRANET_MCP_NAME}`,
 						level: "native",
 					},
 				},

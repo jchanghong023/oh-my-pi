@@ -22,6 +22,7 @@ import { getProxyForProvider, type SystemProxyRequestInit, withProxyInit } from 
 import {
 	checkUploadHandoff,
 	dispatchBudgetedPrompt,
+	measureUpload,
 	rejectOversize,
 	REQUEST_BODY_LIMIT,
 	type RequestBudget,
@@ -107,7 +108,7 @@ export function armPromptDispatch(options?: { fetch?: FetchImpl; beforePromptDis
 }
 
 /** Check the bytes selected for HTTP, including an uncompressed resend. */
-function limitHttpBody(send: FetchImpl, budget: RequestBudget): FetchImpl {
+function limitHttpBody(send: FetchImpl, budget: RequestBudget, codex: boolean): FetchImpl {
 	const limit = budget.maxUploadBytes ?? REQUEST_BODY_LIMIT;
 	const bounded: FetchImpl = async (input, init) => {
 		const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
@@ -125,6 +126,7 @@ function limitHttpBody(send: FetchImpl, budget: RequestBudget): FetchImpl {
 			init = { ...init, headers: request.headers, body: data?.bytes as Uint8Array<ArrayBuffer> | undefined };
 			bytes = data?.bytes.byteLength ?? 0;
 		}
+		if (codex && budget.attempt !== undefined && !budget.upload) measureUpload(budget, bytes);
 		if (bytes > limit) rejectOversize(budget, bytes, false);
 		checkUploadHandoff(budget, bytes);
 		return send(input, init);
@@ -244,7 +246,10 @@ export function transportFetch(
 		return result;
 	};
 	if (direct.preconnect) fetch.preconnect = direct.preconnect;
-	const send = budget && !budget.independentGateway ? limitHttpBody(fetch, budget) : fetch;
+	const send =
+		budget && !budget.independentGateway
+			? limitHttpBody(fetch, budget, model.api === "openai-codex-responses")
+			: fetch;
 	const result: TransportFetch = budget ? wrapFetchForRequestCompression(send, model, budget) : fetch;
 	const stamp: NonNullable<TransportFetch[typeof TRANSPORT_FETCH]> = {
 		source: fetchImpl,

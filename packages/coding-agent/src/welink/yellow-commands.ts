@@ -16,27 +16,41 @@ const help = [
 	"/new 在当前目录新建会话",
 ].join("\n");
 
+export interface YellowCommand {
+	command: string;
+	text: string;
+}
+
+export function parseYellowCommand(record: Message): YellowCommand | undefined {
+	const text = record.text.trim();
+	const command = /^\/(help|pwd|list|move|status|stop|new)(?=\s|$)/.exec(text)?.[0];
+	if (command && attachment(record.files) === undefined) return { command, text };
+}
+
 /** One directory snapshot per takeover. Never pass remote text to the local slash command dispatcher. */
 export class YellowCommands {
 	#directories: string[] = [];
 
 	constructor(readonly cli: string[]) {}
 
+	static busy(mode: InteractiveMode): boolean {
+		const { session } = mode;
+		return mode.hasPendingSubmission() || session.isBashRunning || session.isEvalRunning || !session.isIdleForInput();
+	}
+
 	async run(
 		mode: InteractiveMode,
-		record: Message,
-		pending: boolean,
+		input: YellowCommand | undefined,
+		pending: () => boolean,
 		current: () => boolean,
 		onMoved: () => void = () => {},
 	): Promise<string | null | undefined> {
-		const text = record.text.trim();
-		const command = /^\/(help|pwd|list|move|status|stop|new)(?=\s|$)/.exec(text)?.[0];
-		if (!command || attachment(record.files) !== undefined) return;
+		if (!input) return;
+		const { command, text } = input;
 		if (command !== "/move" && text !== command) return command + " 不接受参数，用法：" + command;
 		const { session, sessionManager } = mode;
 		const cwd = sessionManager.getCwd();
-		const foregroundRunning = () => session.isBashRunning || session.isEvalRunning;
-		const busy = () => pending || mode.hasPendingSubmission() || foregroundRunning() || !session.isIdleForInput();
+		const busy = () => pending() || YellowCommands.busy(mode);
 		switch (command) {
 			case "/help":
 				return help;
@@ -44,7 +58,8 @@ export class YellowCommands {
 				return cwd;
 			case "/list": {
 				const projects = await listRecentProjects(Infinity);
-				if (!current()) return null;
+				if (session.isSessionTransitioning) await session.waitForSessionTransition();
+				if (!current() || cwd !== sessionManager.getCwd()) return null;
 				this.#directories = projects.map(p => p.cwd);
 				return (
 					this.#directories.map((dir, i) => i + 1 + ". " + dir + (dir === cwd ? "（当前）" : "")).join("\n") ||
@@ -58,7 +73,8 @@ export class YellowCommands {
 					"任务：" + (busy() ? "忙碌" : "空闲"),
 				].join("\n");
 			case "/stop": {
-				if (pending) mode.yellowChat?.clear?.();
+				const cancelled = pending();
+				if (cancelled) mode.yellowChat?.clear?.();
 				const withdrewSteer = session.withdrawUndeliveredSteering("yellow-welink");
 				const loopPaused = mode.pauseLoop();
 				if (loopPaused) mode.cancelPendingSubmission();
@@ -72,11 +88,11 @@ export class YellowCommands {
 				} else if (session.isCompacting) {
 					session.abortCompaction();
 					return "已请求停止前台压缩" + paused;
-				} else if (foregroundRunning()) {
+				} else if (session.isBashRunning || session.isEvalRunning) {
 					session.abortBash();
 					session.abortEval();
 				} else {
-					if (pending || withdrewSteer) return "已取消待提交的群消息" + paused;
+					if (cancelled || withdrewSteer) return "已取消待提交的群消息" + paused;
 					return paused.trimStart() || "当前没有运行中的主任务";
 				}
 				return "已中断当前任务" + paused;

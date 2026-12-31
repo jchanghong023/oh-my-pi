@@ -3012,6 +3012,25 @@ describe("Responses Lite remote compaction", () => {
 		expect(v2.body.input?.at(-1)).toEqual({ type: "compaction_trigger" });
 	});
 
+	test.each([undefined, "https://chatgpt.example/custom/responses"])(
+		"V2 respects disabled caching with shared cache enabled (endpoint: %s)",
+		async v2Endpoint => {
+			Bun.env.OMP_CODEX_SHARED_CACHE = "1";
+			const model = makeCodexLiteModel({ remoteCompaction: { ...V2_ON, v2Endpoint } });
+			const { fetch, requests } = recordFetch();
+			const sessionId = "uncached-session";
+			await compact(v2Preparation(), model, CODEX_RESIDENCY_TOKEN, undefined, undefined, {
+				fetch,
+				sessionId,
+				cacheRetention: "none",
+			});
+			const { headers, body } = requests[0]!;
+			expect(body.input?.at(-1)).toEqual({ type: "compaction_trigger" });
+			expect(body.prompt_cache_key).toBeUndefined();
+			expect(headers.get("session-id")).toBe(sessionId);
+		},
+	);
+
 	test.each([false, true])("V1 and V2 preserve the fork's identity with shared cache: %s", async shared => {
 		if (shared) Bun.env.OMP_CODEX_SHARED_CACHE = "1";
 		const model = makeCodexLiteModel();

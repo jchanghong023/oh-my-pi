@@ -7,7 +7,14 @@
  * compaction item as replacement history.
  */
 
-import type { Api, CodexCompactionContext, FetchImpl, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import type {
+	Api,
+	CacheRetention,
+	CodexCompactionContext,
+	FetchImpl,
+	Model,
+	ProviderSessionState,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import {
@@ -95,6 +102,7 @@ export interface CompactionV2Request {
 	promptCacheKey?: string;
 	/** Codex cache route of a fork; see `SummaryOptions.cacheAffinitySessionId`. */
 	cacheAffinitySessionId?: string;
+	cacheRetention?: CacheRetention;
 }
 
 /** Response collected from the V2 stream and converted into replacement history. */
@@ -269,6 +277,7 @@ export function buildCompactionV2Request(
 	options?: {
 		sessionId?: string;
 		promptCacheKey?: string;
+		cacheRetention?: CacheRetention;
 		retainedMessageBudget?: number;
 		retainedUserItems?: unknown[];
 	},
@@ -301,6 +310,7 @@ export function buildCompactionV2RequestFromBody(
 		sessionId?: string;
 		promptCacheKey?: string;
 		cacheAffinitySessionId?: string;
+		cacheRetention?: CacheRetention;
 		retainedMessageBudget?: number;
 		retainedUserItems?: unknown[];
 		responsesLite?: boolean;
@@ -317,6 +327,7 @@ export function buildCompactionV2RequestFromBody(
 		sessionId: options?.sessionId,
 		promptCacheKey: options?.promptCacheKey,
 		cacheAffinitySessionId: options?.cacheAffinitySessionId,
+		cacheRetention: options?.cacheRetention,
 	};
 }
 
@@ -374,6 +385,7 @@ export async function requestCompactionV2Streaming(
 		codexMetadata = createOpenAICodexCompatibilityMetadata({
 			sessionId: request.sessionId,
 			cacheAffinitySessionId: request.cacheAffinitySessionId,
+			cacheRetention: request.cacheRetention,
 			providerSessionState: options?.providerSessionState,
 			requestKind: "compaction",
 			compaction: createOpenAICodexCompactionRequestContext({
@@ -458,6 +470,7 @@ async function attemptCompactionV2Streaming(
 			fetch: fetchImpl,
 			sessionId: request.sessionId,
 			cacheAffinitySessionId: request.cacheAffinitySessionId,
+			cacheRetention: request.cacheRetention,
 			providerSessionState: options.providerSessionState,
 			preferWebsockets: options.preferWebsockets,
 			requestBudget: options.requestBudget,

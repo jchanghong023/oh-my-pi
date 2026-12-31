@@ -162,6 +162,9 @@ function hasLocaleEnvValue(env: Record<string, string | undefined> | undefined, 
 	return false;
 }
 
+// The embedded shell consumes the non-identifier before applying the run overlay.
+export const INTRANET_LOCALE_DEFAULTS = { LANG: "en_US.UTF-8", LC_ALL: "en_US.UTF-8", ".omp-locale-default": "1" };
+
 /** Copy of the base env with `CI` removed, for the `PI_BASH_NO_CI` opt-out. */
 function withoutCI(env: Readonly<Record<string, string>>): Record<string, string> {
 	const { CI: _ci, ...rest } = env;
@@ -175,12 +178,19 @@ export interface NonInteractiveEnvOptions {
 	platform?: NodeJS.Platform;
 	/** Keep the inherited locale instead of pinning {@link AGENT_LOCALE_ENV}: user-typed `!` commands. */
 	inheritLocale?: boolean;
+	/** Leave the locale overlay for the embedded shell in a PTY or service worker. */
+	deferLocaleDefaults?: boolean;
 }
 
 /** Builds the per-command environment for non-interactive child processes. */
 export function buildNonInteractiveEnv(
 	overrides?: Record<string, string>,
-	{ baseEnv = Bun.env, platform = process.platform, inheritLocale = false }: NonInteractiveEnvOptions = {},
+	{
+		baseEnv = Bun.env,
+		platform = process.platform,
+		inheritLocale = false,
+		deferLocaleDefaults,
+	}: NonInteractiveEnvOptions = {},
 ): Record<string, string> {
 	// `PI_BASH_NO_CI` (and its legacy alias) opts out of the automatic `CI=true`
 	// injection. Mirrors the session-env gate in `procmgr.ts` so the opt-out
@@ -195,11 +205,8 @@ export function buildNonInteractiveEnv(
 	const pinLocale = !inheritLocale || (platform === "win32" && !hasLocaleEnvValue(baseEnv, platform));
 	if (pinLocale && !hasLocaleEnvValue(overrides, platform)) {
 		if (platform === "linux" && isCompanyOffline()) {
-			env.LANG = "en_US.UTF-8";
-			env.LC_ALL = "en_US.UTF-8";
-			// Consumed by the embedded shell before applying the run overlay. A
-			// non-identifier cannot collide with a Bash variable or be exported.
-			env[".omp-locale-default"] = "1";
+			if (deferLocaleDefaults) env.OMP_SHELL_LOCALE_DEFAULT = "1";
+			else Object.assign(env, INTRANET_LOCALE_DEFAULTS);
 		} else if (platform === "linux" && process.platform === "linux") {
 			Object.assign(env, (linuxAgentLocale ??= resolveLinuxAgentLocale()));
 		} else {

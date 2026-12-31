@@ -150,6 +150,7 @@ export async function configure(
 
 const startupFlags = ["--no-title", "--no-lsp", "--no-context-files"];
 export const startup = ["--model", mainModel, ...startupFlags];
+export const visionStartup = ["--model", "openai/e2e-vision", ...startupFlags];
 export const lean = ["--no-extensions", "--no-tools"];
 
 export async function command(t: Context, client: Client, args: ObjectFrame): Promise<ObjectFrame> {

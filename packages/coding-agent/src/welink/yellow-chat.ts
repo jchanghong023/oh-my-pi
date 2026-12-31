@@ -15,7 +15,7 @@ import type { AgentSession } from "../session/agent-session";
 import { loadHeifImageInput, loadTranscodedImageInput } from "../utils/image-loading";
 import { imageMime } from "./inbox";
 import { mainChatSender } from "./index";
-import { YellowCommands } from "./yellow-commands";
+import { parseYellowCommand, YellowCommands } from "./yellow-commands";
 import { clientPid, openHistory, TransferError, tryAcquireWeLinkLock, weLinkToolEnv } from "./yellow-history";
 import { findReplyCli, replyFailures, replyPrefix, sendReply } from "./yellow-reply";
 import { type Message, resolveAttachment } from "./yellow-transfer";
@@ -247,6 +247,8 @@ export async function startYellowChat(mode: InteractiveMode) {
 			),
 		);
 		let epoch = 0;
+		let directoryWork: Promise<void> | undefined;
+		let switchWork: Promise<void> | undefined;
 		const status = () => (takeover ? "WeLink 接管中" : "WeLink 仅接收");
 		const refresh = () => mode.setHookStatus("welink", status());
 		const active = (origin: number) =>
@@ -273,6 +275,8 @@ export async function startYellowChat(mode: InteractiveMode) {
 					takeover ??= new YellowCommands(cli);
 				} else if (args === "off") {
 					takeover = null;
+					directoryWork = undefined;
+					switchWork = undefined;
 					epoch++;
 				} else if (args) {
 					mode.showWarning("用法 /welink [on|off]");
@@ -290,6 +294,8 @@ export async function startYellowChat(mode: InteractiveMode) {
 		function pause() {
 			if (!connected) return;
 			connected = false;
+			directoryWork = undefined;
+			switchWork = undefined;
 			epoch++;
 			mode.showWarning("WeLink 已暂停收发，等待原账号和群恢复，可用 /welink off 关闭接管");
 		}
@@ -339,6 +345,8 @@ export async function startYellowChat(mode: InteractiveMode) {
 			refresh();
 		}
 		function resetInput() {
+			directoryWork = undefined;
+			switchWork = undefined;
 			sessionId = mode.sessionManager.getSessionId();
 			cwd = mode.sessionManager.getCwd();
 			batch = new ChatBatch();
@@ -416,31 +424,63 @@ export async function startYellowChat(mode: InteractiveMode) {
 					if (ids.length) {
 						unreadIds = ids;
 						const records = history.messages(ids);
+						const commandOrigin = replyOrigin(session);
 						unreadIds = undefined;
 						for (const record of records) {
 							if (!active(origin) || !connected) break;
 							cursor = record.id;
-							if (takeover && record.text.trimStart().startsWith("/")) {
-								const control = takeover;
-								const current = () =>
-									active(origin) && control === takeover && connected && cwd === mode.sessionManager.getCwd();
-								const result = await control
-									.run(mode, record, batch.pending, current, onMoved)
-									.catch(() => (current() ? "命令执行失败，请检查本机状态" : null));
-								if (result !== undefined) {
-									if (result !== null && control === takeover) reply(result);
-									// A committed session switch baselined at the group tail.
-									if (cursor !== record.id) break;
-									continue;
-								}
-								if (!active(origin)) break;
+							const input = takeover && record.text.trimStart().startsWith("/") && parseYellowCommand(record);
+							if (!takeover || !input) {
+								batch.append([record], Date.now());
+								continue;
 							}
-							batch.append([record], Date.now());
+							const control = takeover;
+							const version = epoch;
+							const switching = input.command === "/new" || input.command === "/move";
+							const pending = batch.pending || (!!directoryWork && switching && YellowCommands.busy(mode));
+							const current = () =>
+								!signal.aborted &&
+								!mode.isShuttingDown &&
+								!session.isSessionTransitioning &&
+								replyBelongsToSession(session, commandOrigin) &&
+								control === takeover &&
+								version === epoch &&
+								connected &&
+								cwd === mode.sessionManager.getCwd();
+							const run = async () => {
+								if (session.isSessionTransitioning)
+									await untilAborted(signal, session.waitForSessionTransition());
+								if (!current()) return;
+								const result = await control
+									.run(mode, input, () => pending, current, onMoved)
+									.catch(() => (current() ? "命令执行失败，请检查本机状态" : null));
+								if (result == null || control !== takeover || version !== epoch) return;
+								if (input.command === "/new" || current()) reply(result);
+							};
+							// Serialize directory snapshots and dependent commands, not polling or interruption.
+							if (input.command === "/list" || (directoryWork && input.command !== "/stop")) {
+								const work: Promise<void> = (directoryWork ?? Promise.resolve())
+									.then(run)
+									.catch(() => {
+										if (current()) mode.showWarning("WeLink 命令执行失败，请检查本机状态");
+									})
+									.finally(() => {
+										if (directoryWork === work) directoryWork = undefined;
+										if (switchWork === work) switchWork = undefined;
+									});
+								directoryWork = work;
+								// Later input can batch and be cleared normally, but cannot run ahead of a switch.
+								if (switching && !pending) switchWork = work;
+							} else {
+								await run();
+								// A committed session switch baselined at the group tail.
+								if (cursor !== record.id) break;
+							}
 						}
 					}
 					warning = undefined;
 					const now = Date.now();
-					if (!batch.ready(now) || (!session.isStreaming && mode.hasPendingSubmission())) continue;
+					if (switchWork || !batch.ready(now) || (!session.isStreaming && mode.hasPendingSubmission())) continue;
 					const pending = batch;
 					const valid = () => active(origin) && connected && pending === batch;
 					void pending.submit(mode, account, valid, now);

@@ -21,6 +21,7 @@ import {
 } from "../task/structured-subagent";
 import type { AgentProgress, SingleResult, StructuredSubagentSchemaMode } from "../task/task-details";
 import type { NestedRepoPatch } from "../task/task-details";
+import { WorkPoolRegistry } from "../task/workpool";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
 import { assertEvalSpawnBudget } from "./budget-bridge";
@@ -299,12 +300,18 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 		if (!manager) {
 			throw new ToolError("agent() needs the session's async job manager; unavailable here");
 		}
-		const launch = await allocateStructuredSubagentLaunch(options.session, parsed.label);
-		const { id } = launch;
-		pendingLaunch = launch;
 		const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
 		const permit = subagentPermit(options.session);
-		manager.register(
+		// Pool aggregates have no agent reservation, and claim their job id only on first push.
+		// Check after the last await so registration can't silently suffix just the job.
+		pendingLaunch = await allocateStructuredSubagentLaunch(options.session, parsed.label);
+		while (manager.getJob(pendingLaunch.id) || WorkPoolRegistry.global().get(ownerId, pendingLaunch.id)) {
+			pendingLaunch.release();
+			pendingLaunch = await allocateStructuredSubagentLaunch(options.session, parsed.label);
+		}
+		const launch = pendingLaunch;
+		const { id } = launch;
+		const jobId = manager.register(
 			"task",
 			id,
 			async ({ signal, reportProgress, markRunning }) => {
@@ -349,17 +356,17 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 			},
 			{ id, agentId: id, ownerId, queued: true },
 		);
-		const registeredJob = manager.getJob(id);
+		const registeredJob = manager.getJob(jobId);
 		if (registeredJob) {
-			const { entries, entry } = createAgentHandleEntry(ownerId, id, manager, registeredJob);
+			const { entries, entry } = createAgentHandleEntry(ownerId, jobId, manager, registeredJob);
 			void registeredJob.promise.finally(() => {
 				permit.release();
-				if (!captureAgentHandleSnapshot(entries, id, entry, manager.getJob(id) ?? registeredJob)) {
-					deleteAgentHandleEntry(entries, id, entry);
+				if (!captureAgentHandleSnapshot(entries, jobId, entry, manager.getJob(jobId) ?? registeredJob)) {
+					deleteAgentHandleEntry(entries, jobId, entry);
 				}
 			});
 		}
-		return { id, agent: policy.agentName };
+		return { id: jobId, agent: policy.agentName };
 	} catch (error) {
 		pendingLaunch?.release();
 		pendingLaunch = undefined;

@@ -47,7 +47,7 @@ On a connected machine, download `omp-linux-x64` from the `omp` release and tran
 ### Other release sources or source install
 
 - To select another public CNB release for standalone installation or update, set `PI_UPDATE_REPOSITORY` to `owner/repository` or `owner/repository@tag` in the terminal. With the installer, `--binary --ref <tag>` (Windows: `-Binary -Ref <tag>`) overrides the tag, not the repository. `PI_BUILD_URL` is not used.
-- To install this fork from Git instead, replace `--binary` with `--source --ref main` (Windows: `-Source -Ref main`). This requires Git and Bun 1.4.4 or newer. Replace `main` with a branch, tag, or commit; rerun with the revision you want to update to. `--source` / `-Source` **without** a ref installs the upstream npm package, not this fork. See [upstream’s installation instructions](https://github.com/can1357/oh-my-pi#install) for its package-manager channels.
+- To build this fork from Git, replace `--binary` with `--source --ref main` (Windows: `-Source -Ref main`). You need Git, Bun 1.4.4 or newer, the project's Rust toolchain including Cargo, and a C/C++ toolchain (MSVC and the Windows SDK on Windows; also install Ninja on macOS). The build goes into the standalone installation directory. Replace `main` with a branch, tag, or commit; rerun with the revision you want to update to. `--source` / `-Source` **without** a ref installs the upstream npm package, not this fork. See [upstream’s installation instructions](https://github.com/can1357/oh-my-pi#install) for its package-manager channels.
 
 ## Update
 

@@ -31,5 +31,5 @@ bun run devNoRust
 ## 启动失败时
 
 - **找不到插件或版本不匹配**：检查终端显示的安装版路径、版本和架构是否正确。
-- **安装了多个 OMP 或找不到安装版**：在当前 PowerShell 中执行 `$env:PI_INSTALL_DIR = 'D:\OMP'`，将示例路径换成目标 `omp.exe` 所在目录，再运行 `bun run devNoRust`。
+- **安装了多个 OMP 或找不到安装版**：找不到安装版时，命令会停止，不会用旧缓存替换项目中的原生插件。在当前 PowerShell 中执行 `$env:PI_INSTALL_DIR = 'D:\OMP'`，将示例路径换成目标 `omp.exe` 所在目录，再运行 `bun run devNoRust`。
 - **无法更新插件**：关闭正在使用项目插件的开发进程，再运行 `bun run devNoRust`。

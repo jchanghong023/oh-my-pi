@@ -1013,6 +1013,26 @@ describe("CompactFileDiff live rendering", () => {
 		},
 	);
 
+	it("keeps an expanded edit through a reminder but closes it when a hidden request starts", () => {
+		initTheme();
+		const messages: AgentMessage[] = [{ role: "user", content: "Edit notes", timestamp: 1 }];
+		const diff = makeDiff(() => 30, messages);
+		deliver(diff, editEvent("notes", "notes.txt"));
+		expect(diff.toggle()).toBe(true);
+		const reminder = { role: "developer", content: "Check the result", timestamp: 2 } as const;
+		messages.push(reminder);
+		deliver(diff, { type: "message_start", message: reminder });
+		expect(text(diff)).toContain("notes.txt");
+		expect(diff.expanded()).toBe(true);
+
+		const kickoff = { role: "developer", content: "Start interview", timestamp: 3, synthetic: true } as const;
+		messages.push(kickoff);
+		deliver(diff, { type: "message_start", message: kickoff });
+		expect(diff.expanded()).toBe(false);
+		expect(diff.toggle()).toBe(false);
+		expect(text(diff)).toBe("");
+	});
+
 	it("restores a recorded background diff only in the turn that launched the job", async () => {
 		initTheme();
 		const session = SessionManager.inMemory(process.cwd());

@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { buildNonInteractiveEnv, NON_INTERACTIVE_ENV } from "@oh-my-pi/pi-coding-agent/exec/non-interactive-env";
 import { Shell } from "@oh-my-pi/pi-natives";
 import * as piUtils from "@oh-my-pi/pi-utils";
+import { shellProcessCommand } from "../src/exec/shell-process";
 
 describe("buildNonInteractiveEnv", () => {
 	const utf8 = { LANG: "C.UTF-8", LC_ALL: "C.UTF-8" };
@@ -51,6 +52,37 @@ describe("buildNonInteractiveEnv", () => {
 		expect(env.LC_CTYPE).toBe("C");
 		expect(env).not.toHaveProperty("LANG");
 		expect(env).not.toHaveProperty("LC_ALL");
+	});
+
+	it.skipIf(process.platform !== "linux")("keeps locale overrides scoped in the PTY and service worker", () => {
+		vi.spyOn(piUtils, "isCompanyOffline").mockReturnValue(true);
+		const env = {
+			...process.env,
+			OMP_OFFLINE: "1",
+			LANG: "POSIX",
+			LC_ALL: undefined,
+			LC_CTYPE: undefined,
+			...buildNonInteractiveEnv(undefined, { deferLocaleDefaults: true }),
+		};
+		const { application, args } = shellProcessCommand({
+			command: [
+				"LANG=C /bin/sh -c 'locale charmap'",
+				"env LC_CTYPE=C /bin/sh -c 'locale charmap'",
+				`env LC_CTYPE=C /bin/sh -c 'echo "$LANG:\${LC_ALL-unset}"'`,
+				'echo "$LANG:$LC_ALL"',
+			].join("\n"),
+		});
+		const worker = Bun.spawnSync([application, ...args], { env });
+		expect(worker.exitCode).toBe(0);
+		const charmap = Bun.spawnSync(["locale", "charmap"], { env: { ...env, LC_ALL: "C" } });
+		expect(charmap.exitCode).toBe(0);
+		const ascii = charmap.stdout.toString().trim();
+		expect(worker.stdout.toString().trim().split("\n")).toEqual([
+			ascii,
+			ascii,
+			"POSIX:unset",
+			"en_US.UTF-8:en_US.UTF-8",
+		]);
 	});
 
 	it("applies an intranet locale prefix to one command without overriding an explicit LC_ALL", async () => {

@@ -2962,6 +2962,7 @@ watch() {
 				r#"show() { echo "$LANG:${LC_ALL-unset}:${LC_CTYPE-unset}"; }
 LC_CTYPE=C show
 LANG=POSIX /bin/sh -c 'echo "$LANG:${LC_ALL-unset}"'
+env LC_CTYPE=C /bin/sh -c 'echo "$LANG:${LC_ALL-unset}:$LC_CTYPE"'
 LC_ALL=C LANG=POSIX show
 local_show() { local LANG=C; LANG=POSIX export LANG; show; }
 local_show
@@ -2977,7 +2978,7 @@ show"#,
 		assert_eq!(
 			c.stdout,
 			concat!(
-				"C:unset:C\nPOSIX:unset\nPOSIX:C:unset\n",
+				"C:unset:C\nPOSIX:unset\nC:unset:C\nPOSIX:C:unset\n",
 				"POSIX:unset:unset\nen_US.UTF-8:en_US.UTF-8:unset\n",
 				"C:unset:unset\nen_US.UTF-8:en_US.UTF-8:unset\n",
 				"POSIX:unset:unset\n",

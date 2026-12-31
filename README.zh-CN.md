@@ -47,7 +47,7 @@ curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 \
 ### 其他发布来源或源码安装
 
 - 要从其他公开 CNB 发布安装或更新独立版，在当前终端将 `PI_UPDATE_REPOSITORY` 设为 `owner/repository` 或 `owner/repository@tag`。运行安装器时，`--binary --ref <tag>`（Windows：`-Binary -Ref <tag>`）只覆盖标签，不切换仓库。`PI_BUILD_URL` 不生效。
-- 要从 Git 安装本派生版，把 `--binary` 换成 `--source --ref main`（Windows：`-Source -Ref main`）。需要 Git 和 Bun 1.4.4 或更高版本。可把 `main` 换成分支、标签或提交；更新时用目标版本重跑命令。只传 `--source` / `-Source` **不带版本**会安装上游 npm 包，不是本派生版。上游包管理器入口见[上游安装说明](https://github.com/can1357/oh-my-pi#install)。
+- 要从 Git 构建本派生版，把 `--binary` 换成 `--source --ref main`（Windows：`-Source -Ref main`）。需要 Git、Bun 1.4.4 或更高版本、项目指定的 Rust 工具链（含 Cargo）和 C/C++ 编译环境（Windows 需要 MSVC 和 Windows SDK，macOS 还需 Ninja）。构建结果安装到独立版目录。可把 `main` 换成分支、标签或提交；更新时用目标版本重跑命令。只传 `--source` / `-Source` **不带版本**会安装上游 npm 包，不是本派生版。上游包管理器入口见[上游安装说明](https://github.com/can1357/oh-my-pi#install)。
 
 ## 更新
 

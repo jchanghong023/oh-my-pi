@@ -9,6 +9,7 @@ import type {
 
 import { prompt } from "@oh-my-pi/pi-utils";
 
+import { isEvalBridgeToolCall } from "../../eval/tool-bridge-policy";
 import goalAutopilotReview from "../../prompts/goals/goal-autopilot-review.md" with { type: "text" };
 import goalDescription from "../../prompts/tools/goal.md" with { type: "text" };
 
@@ -81,7 +82,7 @@ export class GoalTool implements AgentTool<typeof goalSchema, GoalToolDetails> {
 		params: GoalToolInput,
 		_signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<GoalToolDetails>,
-		_context?: AgentToolContext,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<GoalToolDetails>> {
 		const runtime = this.#session.getGoalRuntime?.();
 		if (!runtime) {
@@ -105,7 +106,9 @@ export class GoalTool implements AgentTool<typeof goalSchema, GoalToolDetails> {
 			const dropped = await runtime.dropGoal();
 			response = buildGoalToolResponse(dropped ?? null);
 		} else {
-			const completed = await runtime.completeGoalFromTool();
+			const programmatic =
+				context?.programmatic === true || isEvalBridgeToolCall(this.#session.toolCommands ?? runtime);
+			const completed = await runtime.completeGoalFromTool({ programmatic });
 			response = buildGoalToolResponse(completed, { includeCompletionReport: true });
 		}
 		let text: string;

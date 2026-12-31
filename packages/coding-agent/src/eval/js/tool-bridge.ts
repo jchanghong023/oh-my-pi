@@ -294,7 +294,8 @@ async function withinCallBudget<T>(
 }
 
 export function callSessionTool(name: string, args: unknown, options: ToolBridgeOptions): Promise<ToolValue> {
-	return withEvalBridgeToolCall(options.session.toolCommands, () => dispatchSessionTool(name, args, options));
+	const origin = options.session.toolCommands ?? options.session.getGoalRuntime?.();
+	return withEvalBridgeToolCall(origin, () => dispatchSessionTool(name, args, options));
 }
 
 async function dispatchSessionTool(name: string, args: unknown, options: ToolBridgeOptions): Promise<ToolValue> {

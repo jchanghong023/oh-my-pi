@@ -39,6 +39,7 @@ import { SessionManager, SessionPersistenceIndeterminateError } from "../session
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { getBundledAgent, getBundledSolutionReviewer } from "../task/agents";
 import { isCompletionProbeEnabled } from "../task/completion-probe";
+import { subagentPermit } from "../task/concurrency";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess, softRequestBudgetFor } from "../task/executor";
 import { type AgentLaunch, AgentOutputManager, allocateLaunch } from "../task/output-manager";
 import { spawnRootSessionId } from "../task/root-session";
@@ -1700,7 +1701,8 @@ export class VibeSessionRegistry {
 		const jobId = manager.register(
 			"task",
 			`vibe ${record.cli} ${record.id}: ${firstLine(message, 60)}`,
-			async ({ jobId: ownJobId, signal, reportProgress }) => {
+			async ({ jobId: ownJobId, signal, reportProgress, markRunning }) => {
+				const permit = subagentPermit(session);
 				const onProgress = (progress: AgentProgress): void => {
 					mergeTrace(turn, progress);
 					turn.completionPercent = progress.completionPercent;
@@ -1721,11 +1723,18 @@ export class VibeSessionRegistry {
 					// Job snapshots (`wait`, the jobs dock, extensions) read the estimate from the job's progress record.
 					void reportProgress(gist ? firstLine(gist) : firstLine(message), { progress: [progress] });
 				};
-				record.state = "running";
-				record.turnCount = turnIndex;
-				record.lastActivityAt = Date.now();
 				let pendingCleanup: Promise<void> | undefined;
 				try {
+					const admission = permit.start(signal, markRunning);
+					if (admission) {
+						record.state = "starting";
+						await admission;
+					}
+					signal.throwIfAborted();
+					record.state = "running";
+					record.turnCount = turnIndex;
+					turn.startedAt = Date.now();
+					record.lastActivityAt = turn.startedAt;
 					const turnStartedPersisted = await this.#appendLifecycleEvent(
 						session,
 						{
@@ -1781,10 +1790,12 @@ export class VibeSessionRegistry {
 						`[vibe:${record.id} cli=${record.cli} turn=${turnIndex}] turn failed: ${reason}`,
 					);
 				} finally {
+					if (pendingCleanup) void pendingCleanup.then(permit.release, permit.release);
+					else permit.release();
 					launch?.release(pendingCleanup);
 				}
 			},
-			{ id: `${record.id}-t${turnIndex}`, agentId: record.id, ownerId: record.ownerId },
+			{ id: `${record.id}-t${turnIndex}`, agentId: record.id, ownerId: record.ownerId, queued: true },
 		);
 		turn.jobId = jobId;
 		record.turn = turn;

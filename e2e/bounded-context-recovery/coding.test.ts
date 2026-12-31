@@ -53,7 +53,8 @@ async function review(t: Context) {
 	const knows = (input: string, read: (typeof reads)[number]) =>
 		input.includes(read.evidence) || input.includes(read.finding);
 	t.defer(() => t.capture("逐次上传字节及工具进度", JSON.stringify(trace)));
-	const gateway = await codexGateway(t, (frame, index) => {
+	const verification: string[] = [];
+	const reviewRequest = (frame: RequestFrame, index: number) => {
 		const { body } = frame;
 		const items = body.input as ObjectFrame[];
 		const input = JSON.stringify(items);
@@ -75,6 +76,25 @@ async function review(t: Context) {
 			(last?.role === "user" && !content(last).includes(task) && !JSON.stringify(last).includes("退款"))
 		)
 			return answer("退款审查", index);
+		if (verification.length || (requested.at(-1) === "fixed.ts:raw" && JSON.stringify(last)?.includes(code))) {
+			uploads.push(frame);
+			verification.push(input);
+			if (verification.length <= 3) {
+				const id = `resp_verify_${index}`;
+				return sse([
+					{ type: "response.created", response: { id } },
+					{
+						type: "response.failed",
+						response: { id, status: "failed", error: { code: "server_error", message: "模型服务暂不可用" } },
+					},
+				]);
+			}
+			const written = items.some(
+				item => item.type === "function_call_output" && String(item.call_id).includes("fix"),
+			);
+			const receipt = input.includes("call_fix") && input.includes("write: fixed.ts") && input.includes("completed");
+			return answer(written || receipt ? "退款边界修复完成" : "审查进度丢失", index);
+		}
 		// No simulated server memory: only evidence or its corresponding finding can advance the review.
 		const next = reads.findIndex(read => !knows(input, read));
 		uploads.push(frame);
@@ -92,13 +112,23 @@ async function review(t: Context) {
 			const bytes = targetBytes ? Math.max(0, targetBytes - frame.wireBytes!) : next < 2 ? 20_000 : 11_000;
 			return readEvents(target, index, bytes);
 		}
-		if (items.some(item => item.type === "function_call_output" && String(item.call_id).includes("fix")))
-			return answer("退款边界修复完成", index);
+		if (items.some(item => item.type === "function_call_output" && String(item.call_id).includes("fix"))) {
+			if (requested.includes("fixed.ts:raw")) return answer("审查进度丢失", index);
+			requested.push("fixed.ts:raw");
+			return readEvents("fixed.ts:raw", index, 1024);
+		}
 		if (requested.includes("fixed.ts")) return answer("重复写入", index);
 		requested.push("fixed.ts");
 		return sse(
 			toolEvents("write", JSON.stringify({ path: "fixed.ts", content: code }), `resp_fix_${index}`, "call_fix"),
 		);
+	};
+	const summaryAfter: number[] = [];
+	const gateway = await codexGateway(t, reviewRequest, ({ body }, index) => {
+		summaryAfter.push(verification.length);
+		const input = JSON.stringify(body.input);
+		const findings = reads.filter(read => knows(input, read)).map(read => read.finding);
+		return answer(findings.join("；") || "没有新结论", index);
 	});
 	t.step("只提交一次请求，连续读目录、需求、源码，交接后继续修复并写文件");
 	const ui = await terminal(gateway.context, launch, {
@@ -109,7 +139,16 @@ async function review(t: Context) {
 	const screen = await ui.wait(/退款边界修复完成|审查进度丢失|重复写入/, 20_000);
 	await ui.close();
 	for (const request of [...uploads, ...handoffs]) await checkUpload(t, request, 22, 80_000);
-	t.equal(requested, [...reads.map(read => read.target), "fixed.ts"]);
+	t.equal(requested, [...reads.map(read => read.target), "fixed.ts", "fixed.ts:raw"]);
+	t.step("写入后读回文件，连续失败时原样重试一次、提炼一次，再本地缩小并保留写入凭据");
+	t.equal(verification.length, 4);
+	t.equal(verification[0], verification[1]);
+	t.equal(summaryAfter, [2]);
+	t.check(
+		verification[2]!.length < verification[1]!.length && verification[3]!.length < verification[2]!.length,
+		"提炼后继续缩小请求",
+		verification.map(input => input.length),
+	);
 	t.check(screen.includes("退款边界修复完成"), "无需重复提问或重读源码即可交付", screen);
 	t.equal((await Bun.file(path.join(t.cwd, "fixed.ts")).text()).trim(), code);
 	t.step("首次交接失败时先移除旧推理，不提炼或裁剪刚读到的退款源码");
@@ -130,7 +169,7 @@ async function review(t: Context) {
 		trace,
 	);
 	t.equal(briefs.length, checkpoints.length);
-	t.equal(gateway.summaries.length, 0);
+	t.equal(gateway.summaries.length, 1);
 	t.equal(
 		handoffs.map(frame => frame.body.model),
 		["e2e-main", "e2e-main"],

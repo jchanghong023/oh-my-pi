@@ -66,7 +66,7 @@ describe("vibe turn settlement around a late steer", () => {
 	/** Spawns a worker whose first run returns on `release`, with `live` registered as its session. */
 	async function spawnWorker(live: WorkerSession, status: "running" | "idle") {
 		const release = Promise.withResolvers<void>();
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+		const run = vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
 			await release.promise;
 			return resultFor(options);
 		});
@@ -80,7 +80,7 @@ describe("vibe turn settlement around a late steer", () => {
 			session: live as AgentSessionHandle,
 			status,
 		});
-		return { registry, spawned, release: () => release.resolve() };
+		return { registry, spawned, run, release: () => release.resolve() };
 	}
 
 	it("waits out a continuation still streaming at run end and runs a message sent meanwhile as the next turn", async () => {
@@ -96,7 +96,8 @@ describe("vibe turn settlement around a late steer", () => {
 				return () => {};
 			},
 		};
-		const { registry, spawned, release } = await spawnWorker(live, "running");
+		manager.getTaskConcurrencyOverride = () => 1;
+		const { registry, spawned, run, release } = await spawnWorker(live, "running");
 		const followUp = Promise.withResolvers<FollowUpTurnOptions>();
 		vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async options => {
 			followUp.resolve(options);
@@ -106,12 +107,24 @@ describe("vibe turn settlement around a late steer", () => {
 		const turn = manager.getJob(spawned.jobId)?.promise;
 		// The run has returned; the worker's continuation finishes afterwards.
 		await Promise.race([waiting.promise, turn]);
+		const finishSibling = Promise.withResolvers<void>();
+		const siblingStarted = Promise.withResolvers<void>();
+		run.mockImplementationOnce(async options => {
+			siblingStarted.resolve();
+			await finishSibling.promise;
+			return resultFor(options);
+		});
+		const sibling = await registry.spawn(parent, { cli: "fast", prompt: "independent work" });
+		expect(manager.getJob(sibling.jobId)?.queued).toBe(true);
 		const sent = await registry.send(parent, { session: spawned.id, message: "during settle" });
 		AgentRegistry.global().setStatus(spawned.id, "idle");
 		onRunState?.("idle");
 		await turn;
 
 		expect(sent.mode).toBe("queued");
+		await siblingStarted.promise;
+		expect(registry.screens(parent, [spawned.id])).toMatchObject([{ state: "starting", turns: 1 }]);
+		finishSibling.resolve();
 		expect((await followUp.promise).message).toBe("during settle");
 		expect(steer).not.toHaveBeenCalled();
 	});

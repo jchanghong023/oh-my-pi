@@ -8,7 +8,15 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
-import { $flag, isRecord, logger, postmortem, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
+import {
+	$flag,
+	isCompanyOffline,
+	isRecord,
+	logger,
+	postmortem,
+	sanitizeText,
+	stringifyJsonLine,
+} from "@oh-my-pi/pi-utils";
 import { getSkillSlashCommandName } from "../extensibility/skills";
 import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
 import type { MCPManager } from "../mcp/manager";
@@ -356,7 +364,14 @@ async function runPrintModeCore(
 	// decision; until then `/stats` keeps the historic prompt-the-literal
 	// behavior of every undispatched command.
 	// Matched with the dispatcher's own parser, so `/compact:focus` and
-	// `/compact focus` are treated alike; `/mcp` dispatches only `reauth`.
+	// `/compact focus` are treated alike. Intranet queries are read-only.
+	const dispatchMcp = (args: string): boolean => {
+		const { verb, rest } = parseSubcommand(args);
+		if (verb === "reauth") return true;
+		if (!isCompanyOffline()) return false;
+		if (verb === "test") return rest === "knowledge";
+		return !rest && (verb === "list" || verb === "resources" || verb === "prompts");
+	};
 	const PRINT_DISPATCHED_COMMANDS: Record<string, true> = {
 		compact: true,
 		handoff: true,
@@ -377,9 +392,7 @@ async function runPrintModeCore(
 		const parsed = parseSlashCommand(message);
 		const dispatched =
 			parsed !== null &&
-			(parsed.name === "mcp"
-				? parseSubcommand(parsed.args).verb === "reauth"
-				: Object.hasOwn(PRINT_DISPATCHED_COMMANDS, parsed.name));
+			(parsed.name === "mcp" ? dispatchMcp(parsed.args) : Object.hasOwn(PRINT_DISPATCHED_COMMANDS, parsed.name));
 		if (!dispatched) return false;
 		// `/retry` schedules its model turn outside `promptTurn`
 		// (`session.retry()` posts the continuation as a post-prompt task),

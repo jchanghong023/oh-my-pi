@@ -324,6 +324,14 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const additiveStatic =
 		Boolean(options.modelsDev?.additiveOnly) && (bundledHash !== undefined || cacheStaticModels.length > 0);
 	const dynamicModelsAuthoritative = options.dynamicModelsAuthoritative ?? false;
+	const codeAgentRoster =
+		dynamicModelsAuthoritative && options.providerId === "codeagent" && cacheProviderId === "codeagent";
+	// Older CodeAgent writers marked a successful empty list non-authoritative.
+	// A cold failed discovery instead cached the nonempty bundled template.
+	const cachedCodeAgentRoster =
+		codeAgentRoster &&
+		cache !== null &&
+		(cache.authoritative || cache.payloadAuthoritative || cache.models.length === 0);
 	const isAuthoritativeDynamicCache = dynamicModelsAuthoritative && (cache?.payloadAuthoritative ?? false);
 	const restoredCache = restoreCachedModelHeaders(
 		cache?.models ?? [],
@@ -383,7 +391,8 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		cacheFingerprintMatches &&
 		!cacheHasUnresolvedHeaders
 	) {
-		const source: ModelResolutionSource = restoredCache.models.length > 0 ? "cache" : "bundled";
+		const source: ModelResolutionSource =
+			restoredCache.models.length > 0 || cachedCodeAgentRoster ? "cache" : "bundled";
 		return {
 			models: collapseBuiltVariants(restoredCache.models),
 			stale: false,
@@ -467,14 +476,12 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		? preparedCacheModels.filter(model => !cacheAdditiveStaticModelIds.has(model.id))
 		: preparedCacheModels;
 	const dynamicModels = fetchedDynamicModels?.models ?? [];
-	// A successful empty endpoint result stays authoritative for THIS cycle (so an
-	// intentional catalog emptying still prunes removed models downstream), but
-	// is NOT pinned into the cache as authoritative — that would suppress the
-	// short retry that recovers a transient empty response (#6620). Shared
-	// models.dev snapshots may be empty for one provider and remain authoritative.
+	// Empty endpoint results prune this cycle but normally keep the short
+	// retry (#6620). CodeAgent and shared models.dev snapshots can explicitly
+	// publish an empty catalog that remains authoritative across restarts.
 	const cacheAuthoritative = hasDynamicFetcher
 		? dynamicFetchSucceeded &&
-			dynamicModels.length > 0 &&
+			(dynamicModels.length > 0 || codeAgentRoster) &&
 			(dynamicModelsAuthoritative || !hasModelsDevFetcher || modelsDevFetchSucceeded)
 		: modelsDevFetchSucceeded;
 	const mergedWithCache = await mergeCachedModels(staticModels, cacheModels, {
@@ -499,10 +506,11 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		mergeAuthority,
 		fetchedDynamicModels?.explicitKindModels,
 	);
+	const retainCachedRoster = cachedCodeAgentRoster || (isAuthoritativeDynamicCache && usableCachedModels.length > 0);
 	const models = collapseBuiltVariants(
 		authoritativeDynamicFetchSucceeded
 			? retainModelIds(mergedModels, dynamicModels)
-			: !dynamicFetchSucceeded && isAuthoritativeDynamicCache && usableCachedModels.length > 0
+			: !dynamicFetchSucceeded && retainCachedRoster
 				? retainModelIds(mergedModels, usableCachedModels)
 				: mergedModels,
 	);
@@ -522,7 +530,8 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				restorableHeaderFallback,
 				signal,
 			);
-		} else {
+		} else if (!codeAgentRoster) {
+			// CodeAgent keeps the last successful roster and timestamp intact.
 			// Remote fetch failed. Re-persist any prior catalog as a
 			// non-authoritative snapshot so stale state stays visible while the
 			// retry backoff applies. When there is no prior cache and nothing to
@@ -603,7 +612,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		// A write the signal cancelled stored nothing; the caller has already given up.
 		throwIfAborted(signal);
 	}
-	const cacheContributed = cacheModels.length > 0;
+	const cacheContributed = cacheModels.length > 0 || cachedCodeAgentRoster;
 	const source: ModelResolutionSource = dynamicFetchSucceeded
 		? "provider"
 		: modelsDevFetchSucceeded

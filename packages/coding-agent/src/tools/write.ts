@@ -478,7 +478,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			enableFormat: cfgLspFormatOnWrite.get(settings),
 			enableDiagnostics,
 			transformDiagnostics: dedup
-				? (path, result) => getDiagnosticsLedger(this.session).reduce(path, result)
+				? (path, result, remaining) => getDiagnosticsLedger(this.session).reduce(path, result, remaining)
 				: undefined,
 			requestTimeoutSec: cfgLspRequestTimeout.get(settings),
 			sourcePolicy: cfgOperatorLspSources.get(settings),
@@ -640,22 +640,30 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		if (earlier) await earlier;
 		const batch = getLspBatchRequest(context?.toolCall);
 		const formattedWrites: FormattedWrite[] = [];
-		let result: AgentToolResult<WriteToolDetails>;
+		let result: AgentToolResult<WriteToolDetails> | undefined;
+		let failure: unknown;
 		try {
 			result = await this.#execute(toolCallId, rawPath, content, batch, formattedWrites, signal, onUpdate, context);
 		} catch (error) {
-			if (batch?.flush) {
-				await flushLspWritethroughBatchAfterFailure(batch.id, this.session.cwd, signal, formattedWrites);
-			}
-			if (formattedWrites.length === 0 || signal?.aborted) throw error;
-			return {
-				content: [{ type: "text", text: errorMessage(error) }],
-				details: { formattedWrites },
-				isError: true,
-			};
+			failure = error;
 		}
-		if (result.isError && batch?.flush) {
-			await flushLspWritethroughBatchAfterFailure(batch.id, this.session.cwd, signal, formattedWrites);
+		const diagnostics =
+			batch?.flush && (!result || result.isError)
+				? await flushLspWritethroughBatchAfterFailure(batch.id, this.session.cwd, signal, formattedWrites, dst =>
+						this.#deferredDiagnostics?.begin(dst),
+					)
+				: undefined;
+		if (!result) {
+			if ((!diagnostics && !formattedWrites.length) || signal?.aborted) throw failure;
+			result = { content: [{ type: "text", text: errorMessage(failure) }], isError: true };
+		}
+		if (diagnostics) {
+			result.details ??= {};
+			result.details.diagnostics = diagnostics;
+			result.details.meta = {
+				...result.details.meta,
+				...outputMeta().diagnostics(diagnostics.summary, diagnostics.messages).get(),
+			};
 		}
 		if (formattedWrites.length) (result.details ??= {}).formattedWrites = formattedWrites;
 		return result;
@@ -906,6 +914,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				undefined,
 				batchRequest && {
 					...batchRequest,
+					callerHandlesFailure: true,
 					formattedWrites,
 					previewAfterFormat: text => ({ toolCallId, resolvedPath: absolutePath, filePreview: filePreview(text) }),
 					onFormatted: (formattedFrom, formatted) => {

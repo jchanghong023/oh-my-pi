@@ -710,7 +710,7 @@ async function runInteractiveMode(
 	initialImages?: ImageContent[],
 	initialCommandStart?: number,
 	joinLink?: string,
-	startDeferredStartupWork?: (mode: InteractiveMode) => void,
+	startDeferredStartupWork?: (mode: InteractiveMode, startupReady: () => boolean) => void,
 	startupLease?: ComposerLease,
 	startupGoal?: string,
 	startupRestore?: () => Promise<RestoreOutcome>,
@@ -796,13 +796,16 @@ async function runInteractiveMode(
 			});
 		}
 
+		// Background receivers can persist messages during startup, but the worktree may still change.
+		let startupReady = false;
 		await logger.time("InteractiveMode.init", () =>
 			mode.init({
 				suppressWelcomeIntro: resuming || setupScenes.length > 0 || playStartupSplash,
 				clearInitialTerminalHistory: true,
 				autoStartCollab: joinLink === undefined,
 				beforeSubmitReady: startYellowChat && (() => startYellowChat(mode)),
-				startupBackgroundWork: startDeferredStartupWork && (() => startDeferredStartupWork(mode)),
+				startupBackgroundWork:
+					startDeferredStartupWork && (() => startDeferredStartupWork(mode, () => startupReady)),
 				// Setup scenes, the startup worktree question and the foreign-config offer wait on
 				// the user before any prompt runs, so they keep the boot `idle`.
 				startupRun:
@@ -906,6 +909,7 @@ async function runInteractiveMode(
 			logger.setStartupErrorHandler(undefined);
 			logger.startRuntimeLogging();
 		}
+		startupReady = true;
 	} catch (error) {
 		// Init publishes before startup dialogs: withdraw the room before restoring the terminal.
 		try {
@@ -2637,10 +2641,10 @@ export async function runRootCommand(
 		}
 		// Interactive-only warmup runs after the live composer has had time to handle input; first-turn
 		// dependencies (deferred extensions and MCP) also start on demand.
-		const startDeferredStartupWork = (interactive: InteractiveMode): void => {
+		const startDeferredStartupWork = (interactive: InteractiveMode, startupReady: () => boolean): void => {
 			if (parsedArgs.welink) {
 				const { startWeLink }: typeof WeLink = require("./welink");
-				startWeLink(interactive);
+				startWeLink(interactive, startupReady);
 			}
 			startDeferredInteractiveWork?.();
 			if (showsStartupChangelog) {

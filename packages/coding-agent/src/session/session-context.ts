@@ -550,7 +550,8 @@ export function buildBranchContext(
 
 	for (const entry of path) {
 		if (entry.type === "thinking_level_change") {
-			thinkingLevel = entry.thinkingLevel ?? "off";
+			// A null level on the free selector delegates effort to each serving model.
+			thinkingLevel = entry.thinkingLevel ?? (models.default === "opencode-go/free" ? undefined : "off");
 			configuredThinkingLevel = entry.configured ?? entry.thinkingLevel ?? undefined;
 			thinkingFromFallbackHop = previous?.type === "model_change" && previous.resolvedModelIsFallback === true;
 			if (!thinkingFromFallbackHop) hasSavedThinkingEntry = true;

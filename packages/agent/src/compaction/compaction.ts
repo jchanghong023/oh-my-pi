@@ -803,6 +803,8 @@ export interface SummaryOptions {
 	 * Without it a compaction routes away from the cached prefix and replaces the session's socket.
 	 */
 	cacheAffinitySessionId?: string;
+	/** Explicit retention for native Codex compaction, including its cache route. */
+	cacheRetention?: SimpleStreamOptions["cacheRetention"];
 	/** Mutable provider state used to keep Codex compaction on the live session identity. */
 	providerSessionState?: Map<string, ProviderSessionState>;
 	/** Whether Codex remote compaction should prefer the provider WebSocket transport. */
@@ -2143,6 +2145,7 @@ export async function compact(
 				sessionId: summaryOptions.sessionId,
 				promptCacheKey: summaryOptions.remotePromptCacheKey,
 				cacheAffinitySessionId: summaryOptions.cacheAffinitySessionId,
+				cacheRetention: summaryOptions.cacheRetention,
 				retainedMessageBudget: settings.v2RetainedMessageBudget,
 			};
 			const live = await buildLiveRemoteContext(includeTail, previousReplacementHistory);
@@ -2216,6 +2219,7 @@ export async function compact(
 						responsesLite,
 						sessionId: summaryOptions.sessionId,
 						promptCacheKey: summaryOptions.remotePromptCacheKey,
+						cacheRetention: summaryOptions.cacheRetention,
 						providerSessionState: summaryOptions.providerSessionState,
 						forkEffortControls: true,
 						textVerbosity: summaryOptions.textVerbosity,
@@ -2440,6 +2444,7 @@ export async function compact(
 						sessionId: summaryOptions.sessionId,
 						promptCacheKey: summaryOptions.remotePromptCacheKey,
 						cacheAffinitySessionId: summaryOptions.cacheAffinitySessionId,
+						cacheRetention: summaryOptions.cacheRetention,
 						providerSessionState: summaryOptions.providerSessionState,
 						codexCompaction: summaryOptions.codexCompaction,
 						rewriteOutputs,

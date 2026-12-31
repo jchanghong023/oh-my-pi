@@ -566,7 +566,7 @@ export class GoalRuntime {
 	}
 
 	/** An active result requests self-review; only a later model turn can finish that goal. */
-	async completeGoalFromTool(): Promise<Goal> {
+	async completeGoalFromTool(options?: { programmatic: boolean }): Promise<Goal> {
 		return await this.#withAccounting(async () => {
 			await this.#flushUsageLocked("suppressed");
 			const state = this.#getStateClone();
@@ -581,6 +581,10 @@ export class GoalRuntime {
 			}
 			if (state.goal.origin === "goal-autopilot") {
 				if (state.goal.status !== "active") throw new Error(`Cannot complete a ${state.goal.status} goal.`);
+				// A script can discard the review request instead of delivering it to the model.
+				if (options?.programmatic) {
+					throw new Error("Call the goal tool directly with op=complete to review and finish an autopilot goal.");
+				}
 				if (this.#reviewRequestedFor !== state.goal.id) {
 					this.#reviewRequestedFor = state.goal.id;
 					this.#reviewTurnId = this.#turnSnapshot?.turnId;

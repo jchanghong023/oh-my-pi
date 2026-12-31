@@ -158,6 +158,33 @@ it("continues receiving during a blocked turn, retries a failed head and dedupli
 	expect(sent).toEqual(["A", "B", "C"]);
 });
 
+it("keeps receipts in order when startup stops before the working directory is ready", async () => {
+	await using tmp = await TempDir.create();
+	const db = path.join(tmp.path(), "queue.db");
+	const sent: string[] = [];
+	const ui = host(async ({ text }, delivered) => {
+		sent.push(text);
+		delivered();
+	});
+	ui.ready = () => false;
+	const inbox = new WeLinkInbox(db, ui);
+	inbox.enqueue(await zip("A"));
+	await inbox.poll(async (_, save) => save(await zip("B")));
+	await inbox.deliver();
+	inbox.stop();
+	ui.ready = () => true;
+	await inbox.deliver();
+	expect(sent).toEqual([]);
+	const restarted = new WeLinkInbox(db, ui);
+	try {
+		await restarted.deliver();
+		await restarted.deliver();
+		expect(sent).toEqual(["A", "B"]);
+	} finally {
+		restarted.stop();
+	}
+});
+
 it("retries only the acknowledgement when a SQLite write lock outlasts main acceptance", async () => {
 	await using tmp = await TempDir.create();
 	const file = path.join(tmp.path(), "queue.db");

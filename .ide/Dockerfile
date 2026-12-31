@@ -21,7 +21,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 #    openssh-server -> VSCode / Cursor / CodeBuddy 客户端 Remote-SSH。
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates curl wget git unzip \
+        ca-certificates curl wget git zip unzip \
         build-essential pkg-config libssl-dev \
         clang libclang-dev cmake ninja-build \
         python3 python3-pip sqlite3 \

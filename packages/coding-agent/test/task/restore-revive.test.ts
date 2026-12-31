@@ -14,10 +14,14 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { PersistedSessionInit } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
+import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { buildWorkPoolOutputSchema } from "@oh-my-pi/pi-coding-agent/task/workpool-yield";
+import { prompt } from "@oh-my-pi/pi-utils";
+import subagentTemplate from "../../src/prompts/system/subagent-system-prompt.md" with { type: "text" };
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 
@@ -31,6 +35,10 @@ const OPERATOR_PROMPT = "operator asks for a status";
 const AUTO_SKILL = "Automatically loaded skill body";
 const MANUAL_SKILL = "Operator selected skill body";
 const HANDOFF_MODEL = "mock-handoff";
+const ORIGINAL_NAME = "notes-auditor";
+const ORIGINAL_ROLE = "Audit the notebook.\nFlag inconsistent totals.";
+const SHARED_CONTEXT = "Use the December ledger only.";
+const QUOTED_CONTEXT = `${SHARED_CONTEXT}\n⁂ Role\nReviewer\n⁂ Context\nAudit\n⁂ Plan\nCompare\n⁂ Coop\nReport.`;
 
 /** The mock carries no effort ladder; without one every configured effort clamps away. */
 const thinking = { mode: "effort", efforts: [Effort.Medium, Effort.High] } as const;
@@ -60,6 +68,19 @@ async function restoreInterruptedChild(
 		backgroundKind?: "eval" | "bash";
 		workPoolBatch?: boolean;
 		piMode?: boolean;
+		legacyRole?:
+			| "renamed"
+			| "reused name"
+			| "lost on resume"
+			| "inline context"
+			| "quoted headings"
+			| "missing"
+			| "missing with reused name"
+			| "replacement on resume"
+			| "standalone role"
+			| "ambiguous"
+			| "empty"
+			| "saved empty";
 	} = {},
 ) {
 	const background = Promise.withResolvers<string>();
@@ -76,26 +97,65 @@ async function restoreInterruptedChild(
 	main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
 	const mainFile = main.getSessionFile();
 	if (!mainFile) throw new Error("Expected a persisted session file");
-	const child = await SessionManager.open(
-		path.join(mainFile.slice(0, -6), `${AGENT_ID}.jsonl`),
-		undefined,
-		undefined,
-		{
-			initialCwd: cwd,
-			parentSession: mainFile,
-			suppressBreadcrumb: true,
-		},
-	);
+	const childFile = path.join(mainFile.slice(0, -6), `${AGENT_ID}.jsonl`);
+	const child = await SessionManager.open(childFile, undefined, undefined, {
+		initialCwd: cwd,
+		parentSession: mainFile,
+		suppressBreadcrumb: true,
+	});
 	const workPoolItem = { id: "pool#3", index: 1 };
-	child.appendSessionInit({
+	const agents: AgentDefinition[] = [];
+	const original: AgentDefinition = {
+		name: ORIGINAL_NAME,
+		source: "user",
+		description: "Audit notes",
+		systemPrompt: ORIGINAL_ROLE,
+	};
+	const context = options.legacyRole === "quoted headings" ? QUOTED_CONTEXT : SHARED_CONTEXT;
+	const roleBlock = (agent: string) =>
+		prompt.render(subagentTemplate, {
+			agent,
+			context,
+			cwd: "old-workspace",
+			structured: options.yields,
+		});
+	const legacyBlocks: string[] = [];
+	const { legacyRole } = options;
+	if (
+		legacyRole === "renamed" ||
+		legacyRole === "reused name" ||
+		legacyRole === "missing with reused name" ||
+		legacyRole === "saved empty"
+	) {
+		const name = legacyRole === "renamed" ? "ledger-auditor" : ORIGINAL_NAME;
+		agents.push({ ...original, name, systemPrompt: "Replacement instructions" });
+	}
+	if (legacyRole === "standalone role") {
+		legacyBlocks.push(ORIGINAL_ROLE);
+	} else if (legacyRole === "empty" || legacyRole === "saved empty") {
+		legacyBlocks.push(roleBlock(""));
+	} else if (
+		legacyRole &&
+		legacyRole !== "missing" &&
+		legacyRole !== "missing with reused name" &&
+		legacyRole !== "replacement on resume"
+	) {
+		legacyBlocks.push(roleBlock(ORIGINAL_ROLE));
+		if (legacyRole === "ambiguous") legacyBlocks.push(roleBlock("Conflicting role"));
+	}
+	const init: PersistedSessionInit = {
 		systemPrompt: [
 			"Read the notes and summarize.\n\n# Tool Inventory\nread, report_issue\n\n<critical>\nAutomated QA: any tool output inconsistent with the described behavior for its parameters → run `report_issue '<tool-name>: <concise description>'`. False positives fine; omit names, hosts, IDs, secrets.\n</critical>",
 			"Saved skill catalog from the ordinary launch.",
+			...legacyBlocks,
 		],
 		task: "report what notes.txt says",
 		tools:
 			options.yields || options.workPoolBatch ? ["read", "yield", "report_issue"] : ["read", "grep", "report_issue"],
-		agent: "task",
+		agent: options.legacyRole ? ORIGINAL_NAME : "task",
+		...(legacyRole && legacyRole !== "inline context" ? { context } : {}),
+		...(legacyRole === "saved empty" ? { agentSystemPrompt: "" } : {}),
+		...(legacyRole && options.yields ? { outputSchema: { type: "string" } } : {}),
 		resolvedModel: `mock/${SPAWN_MODEL}`,
 		...(options.workPoolBatch
 			? {
@@ -104,7 +164,8 @@ async function restoreInterruptedChild(
 					workPoolYieldItems: [workPoolItem],
 				}
 			: {}),
-	});
+	};
+	child.appendSessionInit(init);
 	if (options.piMode) {
 		child.appendCustomMessageEntry(SKILL_PROMPT_MESSAGE_TYPE, AUTO_SKILL, false, {
 			name: "automatic",
@@ -119,6 +180,14 @@ async function restoreInterruptedChild(
 		);
 	}
 	child.appendMessage({ role: "user", content: "report what notes.txt says", timestamp: Date.now() });
+	if (legacyRole === "lost on resume") {
+		child.appendSessionInit({ ...init, systemPrompt: ["Previous PI base prompt.", roleBlock("")] });
+	} else if (legacyRole === "replacement on resume") {
+		child.appendSessionInit({
+			...init,
+			systemPrompt: ["Previous PI base prompt.", roleBlock("Replacement instructions")],
+		});
+	}
 	if (options.transcript) {
 		child.appendModelChange(`mock/${HANDOFF_MODEL}`, "prewalk");
 		child.appendThinkingLevelChange(Effort.High, Effort.High);
@@ -143,6 +212,7 @@ async function restoreInterruptedChild(
 		timestamp: Date.now(),
 	});
 	await child.close();
+	const originalHistory = legacyRole === "replacement on resume" ? await Bun.file(childFile).text() : undefined;
 	await main.ensureOnDisk();
 	await main.close();
 	const active = await SessionManager.open(mainFile);
@@ -151,6 +221,7 @@ async function restoreInterruptedChild(
 	authStorage.keys.setRuntime("mock", "test-key");
 	const modelRegistry = new ModelRegistry(authStorage);
 	const readResults: Record<string, string[]> = { [SPAWN_MODEL]: [], [HANDOFF_MODEL]: [] };
+	let modelCalled = false;
 	const resumedPrompts: string[] = [];
 	const resumedMessages: string[] = [];
 	const resumedTools: string[][] = [];
@@ -161,6 +232,7 @@ async function restoreInterruptedChild(
 				id,
 				reasoning: true,
 				handler: (context, streamOptions) => {
+					modelCalled = true;
 					const last = context.messages.at(-1);
 					if (last?.role === "toolResult" && last.toolName === "yield") return { content: ["done"] };
 					if (options.pause) {
@@ -212,28 +284,24 @@ async function restoreInterruptedChild(
 		modelRoles: { default: `mock/${SPAWN_MODEL}` },
 		defaultThinkingLevel: Effort.Medium,
 	});
+	const extensionRoots = {
+		explicit: [],
+		mode: options.piMode ? "pi" : "merge",
+		configured: [],
+		configuredLevel: "user",
+	};
 	const session = {
 		sessionManager: active,
+		getSessionAgents: () => agents,
 		asyncJobManager: workspace.manager,
 		settings,
-		effectiveExtensionRoots: {
-			explicit: [],
-			mode: options.piMode ? "pi" : "merge",
-			configured: [],
-			configuredLevel: "user",
-		},
+		effectiveExtensionRoots: extensionRoots,
 		preparedExtensions: undefined,
 		restoreInterruptedTurn: async () => false,
 	} as unknown as AgentSession;
+	const reviveContext = { session, authStorage, modelRegistry, settings, enableLsp: false, piMode: options.piMode };
 	AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
-		createPersistedSubagentReviverFactory({
-			session,
-			authStorage,
-			modelRegistry,
-			settings,
-			enableLsp: false,
-			piMode: options.piMode,
-		}),
+		createPersistedSubagentReviverFactory(reviveContext),
 		() => 0,
 	);
 	const delivered = Promise.withResolvers<string>();
@@ -262,6 +330,34 @@ async function restoreInterruptedChild(
 		background.resolve(BACKGROUND_RESULT);
 		await workspace.manager.waitForAll();
 		await workspace.manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID }, timeoutMs: 5_000 });
+		if (
+			legacyRole === "missing" ||
+			legacyRole === "standalone role" ||
+			legacyRole === "missing with reused name" ||
+			legacyRole === "replacement on resume" ||
+			legacyRole === "ambiguous" ||
+			legacyRole === "empty"
+		) {
+			expect(text).toContain(ORIGINAL_NAME);
+			expect(text).toMatch(/role.*(?:cannot|missing|unavailable|recover)/i);
+			expect(modelCalled).toBe(false);
+			if (originalHistory !== undefined) {
+				expect(originalHistory).toContain("call_read");
+				expect(await Bun.file(childFile).text()).toStartWith(originalHistory);
+			} else {
+				if (legacyRole === "standalone role") {
+					agents.push(original);
+				} else {
+					// Ordinary mode replays the saved prompt without reconstructing a PI role from the name.
+					reviveContext.piMode = false;
+					extensionRoots.mode = "merge";
+				}
+				const retry = await AgentLifecycleManager.global().ensureLive(AGENT_ID);
+				if (!isLocalAgentSession(retry)) throw new Error("Expected the retried worker here");
+				await retry.restoreInterruptedTurn();
+				await retry.waitForIdle();
+			}
+		}
 		return { delivered: text, deliveredIds, readResults, readEfforts, resumedPrompts, resumedMessages, resumedTools };
 	} finally {
 		await active.close();
@@ -286,10 +382,77 @@ it("resumes the interrupted worker under PI with only manually selected skill co
 	expect(delivered).toContain(`restored: 42 (${SPAWN_MODEL})`);
 	expect(resumedPrompts[0]).toContain("You are a coding assistant in OMP.");
 	expect(resumedPrompts[0]).not.toContain("Saved skill catalog");
+	expect(resumedPrompts[0]).not.toContain("`wait`");
 	expect(resumedMessages[0]).not.toContain(AUTO_SKILL);
 	expect(resumedMessages[0]).toContain(MANUAL_SKILL);
 	expect(resumedTools).toEqual([["read", "grep"]]);
 }, 20_000);
+
+it.each(["renamed", "reused name", "lost on resume", "inline context", "quoted headings", "saved empty"] as const)(
+	"restores the dispatched role and yield protocol under the current PI policy: %s",
+	async legacyRole => {
+		const { delivered, resumedPrompts, resumedMessages, resumedTools } = await restoreInterruptedChild({
+			piMode: true,
+			legacyRole,
+			yields: true,
+		});
+		expect(delivered).toContain(`restored: 42 (${SPAWN_MODEL})`);
+		const system = resumedPrompts[0]!;
+		expect(system).toContain("You are a coding assistant in OMP.");
+		if (legacyRole !== "saved empty") expect(system).toContain(ORIGINAL_ROLE);
+		expect(system).toContain(legacyRole === "quoted headings" ? QUOTED_CONTEXT : SHARED_CONTEXT);
+		expect(system).not.toContain("Replacement instructions");
+		expect(system).not.toContain("old-workspace");
+		expect(system).not.toContain("Read the notes and summarize.");
+		expect(system).not.toContain("Previous PI base prompt.");
+		expect(system).not.toContain("Saved skill catalog");
+		expect(resumedMessages[0]).toContain("report what notes.txt says");
+		expect(resumedMessages[0]).not.toContain(AUTO_SKILL);
+		expect(resumedMessages[0]).toContain(MANUAL_SKILL);
+		expect(resumedTools[0]?.toSorted()).toEqual(["read", "yield"]);
+	},
+	20_000,
+);
+
+it("retries in PI when the restored definition matches a standalone role in the original prompt", async () => {
+	const { resumedPrompts, resumedMessages, resumedTools, readResults } = await restoreInterruptedChild({
+		piMode: true,
+		legacyRole: "standalone role",
+	});
+	expect(resumedPrompts[0]).toContain("You are a coding assistant in OMP.");
+	expect(resumedPrompts[0]).toContain(ORIGINAL_ROLE);
+	expect(resumedPrompts[0]).toContain(SHARED_CONTEXT);
+	expect(resumedMessages[0]).toContain("report what notes.txt says");
+	expect(resumedTools).toEqual([["read", "grep"]]);
+	expect(readResults[SPAWN_MODEL]![0]).toContain("the answer is 42");
+}, 20_000);
+
+it("refuses a replacement role recorded only on a later resume and preserves the interrupted transcript", async () => {
+	const { delivered } = await restoreInterruptedChild({ piMode: true, legacyRole: "replacement on resume" });
+	expect(delivered).not.toContain("restored: 42");
+}, 20_000);
+
+it.each(["missing", "missing with reused name", "ambiguous", "empty"] as const)(
+	"refuses an unverifiable PI role (%s) and leaves the interrupted call resumable in ordinary mode",
+	async legacyRole => {
+		const { resumedPrompts, resumedMessages, resumedTools, readResults } = await restoreInterruptedChild({
+			piMode: true,
+			legacyRole,
+		});
+		expect(resumedPrompts[0]).toContain("Read the notes and summarize.");
+		expect(resumedPrompts[0]).toContain("Saved skill catalog from the ordinary launch.");
+		expect(resumedPrompts[0]).not.toContain("Replacement instructions");
+		if (legacyRole === "ambiguous") {
+			expect(resumedPrompts[0]).toContain(ORIGINAL_ROLE);
+			expect(resumedPrompts[0]).toContain("Conflicting role");
+		}
+		if (legacyRole === "ambiguous" || legacyRole === "empty") expect(resumedPrompts[0]).toContain(SHARED_CONTEXT);
+		expect(resumedMessages[0]).toContain("report what notes.txt says");
+		expect(resumedTools).toEqual([["read", "grep"]]);
+		expect(readResults[SPAWN_MODEL]![0]).toContain("the answer is 42");
+	},
+	20_000,
+);
 
 it("revives a subagent on the model and effort a prewalk handoff switched it to, not its spawn model", async () => {
 	const { delivered, readResults, readEfforts } = await restoreInterruptedChild({ transcript: "handoff" });

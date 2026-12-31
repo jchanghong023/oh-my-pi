@@ -9,6 +9,7 @@ import { $flag, logger } from "@oh-my-pi/pi-utils";
 import type { FetchImpl, Model } from "../types";
 import {
 	checkUploadHandoff,
+	measureUpload,
 	recordSizeRefusal,
 	rejectOversize,
 	REQUEST_BODY_LIMIT,
@@ -299,6 +300,7 @@ export function wrapFetchForRequestCompression(base: FetchImpl, model: Model, bu
 		let plainRetryKey: string | undefined;
 		let originalBytes: number | undefined;
 		let smallestOversizedBody = Infinity;
+		let smallestEncoding: RequestBodyEncoding | undefined;
 		let rejected: { encoding: RequestBodyEncoding; status: number } | undefined;
 		for (const encoding of policy.encodings) {
 			const key = `${origin} ${encoding}`;
@@ -326,11 +328,16 @@ export function wrapFetchForRequestCompression(base: FetchImpl, model: Model, bu
 				return sendPlain(base, input, init);
 			}
 			if (uploadBudget && compressed.byteLength > limit) {
-				smallestOversizedBody = Math.min(smallestOversizedBody, compressed.byteLength);
+				if (compressed.byteLength < smallestOversizedBody) {
+					smallestOversizedBody = compressed.byteLength;
+					smallestEncoding = encoding;
+				}
 				continue;
 			}
 
 			originalBytes ??= typeof body === "string" ? Buffer.byteLength(body) : body.byteLength;
+			if (uploadBudget && boundedCodex && budget.attempt !== undefined)
+				measureUpload(uploadBudget, compressed.byteLength, encoding);
 			if (uploadBudget?.handoffAt !== undefined) {
 				init?.signal?.throwIfAborted();
 				checkUploadHandoff(uploadBudget, compressed.byteLength, originalBytes);
@@ -381,7 +388,10 @@ export function wrapFetchForRequestCompression(base: FetchImpl, model: Model, bu
 			originalBytes ??= typeof body === "string" ? Buffer.byteLength(body) : body.byteLength;
 			if (originalBytes > limit) {
 				init?.signal?.throwIfAborted();
-				rejectOversize(uploadBudget, Math.min(originalBytes, smallestOversizedBody), false, originalBytes);
+				const bytes = Math.min(originalBytes, smallestOversizedBody);
+				if (boundedCodex && budget.attempt !== undefined)
+					measureUpload(uploadBudget, bytes, bytes < originalBytes ? smallestEncoding : undefined);
+				rejectOversize(uploadBudget, bytes, false, originalBytes);
 			}
 		}
 		const plain = await sendPlain(base, input, init, budget);

@@ -5432,6 +5432,8 @@ function buildSubagentSessionOptions(
 				outputSchema: inputs.outputSchema,
 				outputSchemaOverridesAgent: inputs.outputSchemaOverridesAgent,
 				pendingJobs: inputs.pendingJobs,
+				noWait: spec.options.piMode && !spec.options.toolNames?.includes("wait"),
+				hasBash: spec.options.toolNames?.includes("bash"),
 				// Read the live item set through the registry instead of capturing the session, which
 				// would pin its whole graph past park. A revive builds while the registry session is
 				// null, so it renders the cleared set rather than the launch-time pooled instructions.
@@ -6791,6 +6793,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				tools: persistedSubagentTools,
 				mountedTools: session.getMountedToolCommandNames(),
 				agent: agent.name,
+				agentSystemPrompt: sessionSpec.prompt.agentSystemPrompt,
 				modelRole: modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, subagentSettings),
 				resolvedModel: progress.resolvedModel,
 				...(perCallModelGrants

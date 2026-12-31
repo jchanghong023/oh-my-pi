@@ -820,6 +820,39 @@ describe("InteractiveMode goal mode integration", () => {
 			},
 		);
 
+		it.each(["armed", "idle"] as const)(
+			"hands off once when speculative compaction leaves running for %s",
+			async settled => {
+				const requests = recordRequests();
+				await start();
+				const changes = vi.spyOn(session, "subscribeGoalQueueChanges");
+				await command(`/goal-queue ${second}`);
+				await session.prompt(finish);
+				await session.waitForIdle();
+				const speculation = vi.spyOn(session, "compactionSpeculation", "get").mockReturnValue("running");
+				const waiter = await armInputWaiter();
+				try {
+					await nextTurn();
+					await expectQueue(second);
+					expect(session.getGoalModeState()).toBeUndefined();
+					expect(requests.some(request => request.text === second)).toBe(false);
+
+					speculation.mockReturnValue(settled);
+					for (const [notify] of changes.mock.calls) {
+						notify();
+						notify();
+					}
+					await until(() => requests.some(request => request.text === second), "handoff after speculation");
+					await session.waitForIdle();
+					expect(requests.filter(request => request.text === second)).toHaveLength(1);
+					await expectQueue();
+				} finally {
+					submitInput("cleanup");
+					await waiter.done;
+				}
+			},
+		);
+
 		it("waits for a background dependency and post-prompt cleanup after goal exit", async () => {
 			const requests = recordRequests();
 			await start();
@@ -1474,6 +1507,111 @@ describe("InteractiveMode goal mode integration", () => {
 				submitInput("cleanup");
 				await waiter.done;
 			}
+		});
+
+		it("does not send another model request when managing and dropping an idle autopilot goal", async () => {
+			await initMode();
+			vi.spyOn(session, "prewarmModelConnection").mockImplementation(() => {});
+			vi.spyOn(mode, "showHookConfirm").mockResolvedValue(true);
+			installStream("Checking release status.");
+			const requests = vi.spyOn(session.agent, "streamFn");
+			const waiter = mode.getUserInput();
+			await startAutopilotGoal();
+			await submitInteractiveInput(mode, session, await waiter);
+			await session.waitForIdle();
+			for (const command of ["budget 20000", "show", "pause", "resume", "drop"]) {
+				await executeBuiltinSlashCommand(`/goal-autopilot ${command}`, { ctx: mode });
+			}
+			await session.waitForIdle();
+			expect(session.getGoalModeState()).toBeUndefined();
+			expect(requests).toHaveBeenCalledTimes(1);
+		});
+
+		function callGoalFromEval(op: "get" | "complete") {
+			return callSessionTool(
+				"goal",
+				{ op },
+				{
+					session: {
+						...toolSession,
+						getToolByName: name => session.getToolByName(name),
+						getToolForEvalBridge: name => session.getToolForEvalBridge(name),
+					},
+				},
+			);
+		}
+
+		it("allows eval to complete an ordinary goal", async () => {
+			await startGoal();
+			expect(await callGoalFromEval("complete")).toMatchObject({
+				details: { op: "complete", goal: { status: "complete" } },
+				text: expect.stringContaining("Status: complete"),
+			});
+			expect(session.getGoalModeState()?.goal.status).toBe("complete");
+		});
+
+		it("keeps ask disabled through autopilot review and returns one completion report after verification", async () => {
+			await initMode();
+			vi.spyOn(session, "prewarmModelConnection").mockImplementation(() => {});
+			await session.setActiveToolsByName(["read", "ask"]);
+			await Bun.write(path.join(tempDir.path(), "acceptance.txt"), "cobalt acceptance passed");
+			const model = session.model!;
+			const mock = createMockModel({
+				provider: model.provider,
+				id: model.id,
+				responses: [
+					{ content: ["Checking release status."] },
+					{ content: [{ type: "toolCall", id: "review", name: "goal", arguments: { op: "complete" } }] },
+					{ content: [{ type: "toolCall", id: "verify", name: "read", arguments: { path: "acceptance.txt" } }] },
+					{ content: [{ type: "toolCall", id: "complete", name: "goal", arguments: { op: "complete" } }] },
+					{ content: ["Verified."] },
+				],
+			});
+			session.agent.streamFn = (target, context, options) =>
+				mock.stream({ ...target, api: mock.model.api }, context, options);
+			const objective = "Check the release status in acceptance.txt";
+			const waiter = mode.getUserInput();
+			await startAutopilotGoal(objective);
+			await submitInteractiveInput(mode, session, await waiter);
+			await session.waitForIdle();
+			await executeBuiltinSlashCommand("/goal-autopilot budget 20000", { ctx: mode });
+			expect(await callGoalFromEval("get")).toMatchObject({ text: expect.stringContaining(objective) });
+			// The script discards the nested result; the next model turn must still receive the review.
+			await expect(callGoalFromEval("complete")).rejects.toThrow("Call the goal tool directly with op=complete");
+			await runContinuation({ delayMs: AUTOPILOT_DELAY, preserveDetails: true });
+			await session.waitForIdle();
+
+			const contexts = mock.calls.map(call => call.context);
+			expect(contexts.map(context => context.tools?.some(tool => tool.name === "ask"))).toEqual([
+				false,
+				false,
+				false,
+				false,
+				true,
+			]);
+			const latestUser = (index: number) => {
+				const content = contexts[index]!.messages.findLast(message => message.role === "user")?.content;
+				return typeof content === "string"
+					? content
+					: content?.map(block => (block.type === "text" ? block.text : "")).join("");
+			};
+			expect(latestUser(0)?.split("\n").at(-1)).toBe(objective);
+			expect(latestUser(1)).toContain(objective);
+			expect(latestUser(1)).toContain(unattendedBlock.trim());
+			const results = (index: number) => contexts[index]!.messages.filter(message => message.role === "toolResult");
+			const review = JSON.stringify(results(2).find(message => message.toolCallId === "review")?.content);
+			expect(review).toContain(objective);
+			expect(review).toContain("Status: active");
+			expect(review).toContain("逐项核对实际交付物和验证证据");
+			expect(review).toContain("补齐、修复并复验");
+			expect(review).not.toContain("Goal achieved.");
+			expect(JSON.stringify(results(3).find(message => message.toolCallId === "verify")?.content)).toContain(
+				"cobalt acceptance passed",
+			);
+			const reports = results(4).filter(message => JSON.stringify(message.content).includes("Goal achieved."));
+			expect(reports.map(message => message.toolCallId)).toEqual(["complete"]);
+			expect(JSON.stringify(reports[0]?.content)).toContain("Status: complete");
+			expect(JSON.stringify(reports[0]?.content)).toContain("Tokens:");
 		});
 
 		it("records a timer-fired autopilot continuation as visible, user-role, and user-faced", async () => {

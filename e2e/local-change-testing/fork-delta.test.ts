@@ -7,7 +7,16 @@ const silent = { code: 0, stdout: "", stderr: "" };
 
 async function fixture(t: Context) {
 	const cwd = t.cwd;
+	const gitExe = Bun.which("git");
+	if (!gitExe || !process.env.SystemRoot) t.block("需要 Git for Windows 和 Windows 系统目录");
+	const gitRoot = path.resolve(path.dirname(gitExe), "..");
+	const gitBin = (await Bun.file(path.join(gitRoot, "cmd/git.exe")).exists())
+		? path.join(gitRoot, "cmd")
+		: path.dirname(gitExe);
 	const env = {
+		PATH: [gitBin, path.dirname(process.execPath), path.join(process.env.SystemRoot, "System32")].join(
+			path.delimiter,
+		),
 		GIT_CONFIG_NOSYSTEM: "1",
 		GIT_CONFIG_GLOBAL: path.join(t.dir, "gitconfig"),
 		GIT_MERGE_AUTOEDIT: "no",
@@ -19,7 +28,19 @@ async function fixture(t: Context) {
 	};
 	await fs.mkdir(path.join(cwd, "scripts"));
 	await fs.copyFile(path.join(t.root, "scripts/fork-delta.sh"), path.join(cwd, "scripts/fork-delta.sh"));
-	await write("package.json", JSON.stringify({ scripts: { "fork:delta": scripts["fork:delta"] } }));
+	await fs.copyFile(path.join(t.root, "scripts/fork-delta.ts"), path.join(cwd, "scripts/fork-delta.ts"));
+	await write(
+		"package.json",
+		JSON.stringify({
+			scripts: {
+				"fork:delta": scripts["fork:delta"],
+				check: scripts.check,
+				"check:ts": "git ls-files -- scripts",
+				"check:rs": "git diff --cached --check",
+				"check:defaults": "git diff --check",
+			},
+		}),
+	);
 
 	const runGit = (...args: string[]) =>
 		t.run(["git", "-c", "user.name=OMP Acceptance", "-c", "user.email=omp@example.invalid", ...args], { cwd, env });
@@ -41,13 +62,22 @@ async function fixture(t: Context) {
 				: [process.execPath, "run", "fork:delta"],
 			{ cwd, env },
 		);
-	return { write, git, commit, delta };
+	const check = async () => {
+		const result = await t.run([process.execPath, "run", "--silent", "check"], { cwd, env });
+		t.check(
+			result.code === 0 && result.stdout.includes("scripts/fork-delta.ts"),
+			"差异检查后继续执行静态检查",
+			result,
+		);
+		return result.stdout;
+	};
+	return { write, git, commit, delta, check };
 }
 
 export default [
 	test("Fork delta 按真实同步基线报告已提交与暂存差异，并识别重复热点", async (t: Context) => {
 		t.step("建立两个已同步版本，将本地 upstream 分支留在旧版本");
-		const { write, git, commit, delta } = await fixture(t);
+		const { write, git, commit, delta, check } = await fixture(t);
 		const hot = "packages/demo/src/hot.ts";
 		const single = "packages/demo/src/single.ts";
 		const core = (version: number, tail = "") => `// v${version}\n// alpha\n// beta\n// gamma\n// delta\n${tail}`;
@@ -88,6 +118,8 @@ export default [
 			committed.stdout,
 		);
 		t.equal(await delta(true), silent);
+		const normal = await check();
+		t.check(!normal.includes("Fork delta:"), "无合并时 check 不输出差异报告", normal);
 
 		t.step("按完整 SHA 暂存合并，保留默认合并主题，并混入未暂存编辑");
 		await git("switch", "source");
@@ -101,6 +133,8 @@ export default [
 		await git("add", "local.txt");
 		await write("local.txt", "fork\nstaged\nunstaged\n");
 		const pending = await delta(true);
+		const merging = await check();
+		t.check(merging.includes(`Fork delta: staged merge result vs upstream ${v3}`), "check 保留合并差异报告", merging);
 		t.check(
 			pending.code === 0 && pending.stdout.startsWith(`Fork delta: staged merge result vs upstream ${v3}`),
 			"自动模式识别默认主题的上游合并",

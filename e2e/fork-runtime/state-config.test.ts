@@ -1,5 +1,8 @@
 import * as path from "node:path";
+import { PROMPT_NAME, RESOURCE_URI, TOOL_NAME } from "../../packages/coding-agent/test/fixtures/delayed-catalog-mcp";
+import { rpc } from "../helpers/rpc";
 import { test, type Context } from "../helpers/suite";
+import { runtimeProvider } from "./state-provider";
 
 async function configValue(t: Context, profile: string, key: string, env: Record<string, string> = {}) {
 	const result = await t.cli(["--profile", profile, "config", "get", key, "--json"], { env });
@@ -9,7 +12,62 @@ async function configValue(t: Context, profile: string, key: string, env: Record
 	return setting.value;
 }
 
+function knowledgeOverride(source: "user" | "project") {
+	const scenario = source === "user" ? "查询同名覆盖的知识服务" : "使用项目发现的知识服务";
+	return test(`内网打印和 RPC 模式${scenario}`, async (t: Context) => {
+		const fixture = await runtimeProvider(t, () => "Unexpected model request");
+		const server = path.resolve(import.meta.dir, "../../packages/coding-agent/test/fixtures/delayed-catalog-mcp.ts");
+		if (source === "user") {
+			await Bun.write(
+				path.join(t.env.OMP_CONFIG_ROOT!, "profiles", t.profile, "agent", "mcp.json"),
+				JSON.stringify({ mcpServers: { knowledge: { type: "stdio", command: process.execPath, args: [server] } } }),
+			);
+		} else {
+			await Bun.write(
+				path.join(t.cwd, "opencode.json"),
+				JSON.stringify({ mcp: { knowledge: { type: "local", command: [process.execPath, server] } } }),
+			);
+		}
+		const args = [...fixture.args, "--no-session"];
+		const client = await rpc(t, args, { env: fixture.env });
+		for (const [verb, expected] of [
+			["list", "knowledge | stdio | enabled"],
+			["test knowledge", TOOL_NAME],
+			["resources", `knowledge/${RESOURCE_URI}`],
+			["prompts", `knowledge/${PROMPT_NAME}`],
+		] as const) {
+			const message = `/mcp ${verb}`;
+			const start = client.events.length;
+			const response = await client.send({ type: "prompt", message });
+			t.check(response.success === true, `RPC 接纳 ${message}`, response);
+			t.equal(response.data, { agentInvoked: false });
+			const events = client.events.slice(start);
+			t.check(
+				events.some(event => event.type === "command_output" && String(event.text).includes(expected)),
+				`RPC 本地查询 ${message} 返回 ${expected}`,
+				events,
+			);
+			const result = await t.cli([...args, "-p", message], { env: fixture.env });
+			t.check(result.code === 0 && result.stderr.includes(expected), `打印 ${message} 返回 ${expected}`, result);
+		}
+		t.equal(fixture.chats.length, 0);
+	});
+}
+
 export default [
+	test("内网打印模式列出默认知识服务", async (t: Context) => {
+		const fixture = await runtimeProvider(t, () => "Unexpected model request");
+		const result = await t.cli([...fixture.args, "--no-session", "-p", "/mcp list"], { env: fixture.env });
+		t.check(result.code === 0, "打印 MCP 服务列表", result);
+		t.check(
+			result.stderr.includes("knowledge | http | enabled | http://10.239.93.104:9333/mcp [builtin]"),
+			"列出内网默认知识服务及其地址",
+			result.stderr,
+		);
+		t.equal(fixture.chats.length, 0);
+	}),
+	knowledgeOverride("user"),
+	knowledgeOverride("project"),
 	test("绝对配置根保存设置，另一进程读取且其他配置档不受影响", async (t: Context) => {
 		const root = path.join(t.dir, "absolute-config");
 		const env = { OMP_CONFIG_ROOT: root };

@@ -1098,6 +1098,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			// The deadline an omitted `timeout` resolves to, after the `tools.maxTimeout` cap.
 			defaultTimeoutSec: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.session.settings)),
 			strictJobScope: !!this.session.strictJobScope,
+			noWait: this.session.piMode && (this.session.taskDepth ?? 0) > 0 && !this.session.isToolActive?.("wait"),
 			timedPromotion: this.session.timedPromotion !== false,
 			autoBackgroundSeconds: FOREGROUND_WINDOW_MS / 1000,
 			approvalPatternsActive,
@@ -1271,6 +1272,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				// The same shell options as the session's calls, so the copy is of that session's shell.
 				sessionKey: `${sessionKey}:async:service-env:${crypto.randomUUID()}`,
 				seedSessionKey: sessionKey,
+				deferLocaleDefaults: true,
 				minimize: !nativeShapingOff(this.session),
 				gitGuard: cfgBashGitGuard.get(this.session.settings),
 				ovnfs: ovnfsCommand(this.session.settings),

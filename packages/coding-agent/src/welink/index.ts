@@ -8,7 +8,7 @@ import type { PromptInputSource } from "../session/agent-session-types";
 import { weLinkErrorCode, type WeLinkHost, WeLinkInbox } from "./inbox";
 
 /** One receiver per agent directory. Viewing another room never changes the target. */
-export function startWeLink(mode: InteractiveMode): void {
+export function startWeLink(mode: InteractiveMode, startupReady: () => boolean = () => true): void {
 	const { exitSignal: signal, session } = mode;
 	if (signal.aborted) return;
 	let lock: FileLockHandle | null = null;
@@ -27,7 +27,7 @@ export function startWeLink(mode: InteractiveMode): void {
 			mode.showWarning("WeLink 已在其他进程运行");
 			return;
 		}
-		const active = () => !signal.aborted && !mode.isShuttingDown && !session.isSessionTransitioning;
+		const active = () => startupReady() && !signal.aborted && !mode.isShuttingDown && !session.isSessionTransitioning;
 		stage = "queue-open";
 		inbox = new WeLinkInbox(filename, {
 			ready: () => active() && (session.isStreaming || !mode.hasPendingSubmission()),

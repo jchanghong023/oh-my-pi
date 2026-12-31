@@ -268,6 +268,7 @@ export interface OpenAICodexCompactionStreamOptions extends Omit<OpenAICodexResp
 /** Inputs for synthesizing Codex request identity outside the normal stream path. */
 export interface OpenAICodexCompatibilityMetadataOptions {
 	sessionId?: string;
+	cacheRetention?: StreamOptions["cacheRetention"];
 	/** Inherited prompt-cache route of a fork; see {@link OpenAICodexResponsesOptions.cacheAffinitySessionId}. */
 	cacheAffinitySessionId?: string;
 	providerSessionState?: Map<string, ProviderSessionState>;

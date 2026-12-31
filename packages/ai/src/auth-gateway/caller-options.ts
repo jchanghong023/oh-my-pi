@@ -99,6 +99,7 @@ const OPTION_TIERS = {
 	cursorRole: "server",
 	parentProviderSessionState: "server",
 	forkEffortControls: "server",
+	constrainRequestEffort: "server",
 	minimizeEffort: "server",
 	liveSteering: "server",
 	maxInFlightRequests: "server",

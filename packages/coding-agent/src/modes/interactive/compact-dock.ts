@@ -16,7 +16,6 @@ import type { AsyncJobSnapshot, AsyncJobSnapshotItem } from "../../session/agent
 import {
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
-	isUserAuthoredMessage,
 	TAN_RESULT_MESSAGE_TYPE,
 } from "../../session/messages";
 import type { SessionContext } from "../../session/session-context";
@@ -30,13 +29,13 @@ import { keyLabel } from "../../ui/keys/hints";
 import { activityClock, activitySummary } from "../../ui/overlays/pickers/agent-hub-model";
 import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { truncateToWidth } from "../../utils/text-width";
-import { compactDisplayPath, CompactFileDiff } from "../compact-file-diff";
+import { compactDisplayPath, CompactFileDiff, compactTurnPrompt } from "../compact-file-diff";
 import { cleanLine, compactActionTarget, compactBashWork, compactFileSummary } from "../compact-tool-summary";
 import type { CompactDockEvent } from "../controllers/event-controller";
 import { decodeStreamedToolArgs } from "../controllers/tool-args-reveal";
 import type { InteractiveModeContext } from "../types";
 import { toolCallSummary } from "../view-model/overlays/agent-activity";
-import { turnElapsedMs } from "../view-model/overlays/usage-row";
+import { turnElapsedMs, TurnUsageTally } from "../view-model/overlays/usage-row";
 import { COMPACT_TAG_WIDTH, type CompactRow, compactIconWidth, mountCompactDock } from "./compact-dock-view";
 import type { SessionStatusLine } from "./status-line";
 import { canRetryInterruptedTail } from "./working";
@@ -418,7 +417,12 @@ function turnTail(messages: readonly AgentMessage[], start = 0): number {
 	return end;
 }
 
-function completedTurn(messages: readonly AgentMessage[], start = 0, last?: AgentMessage): CompletedTurn | undefined {
+function completedTurn(
+	messages: readonly AgentMessage[],
+	worker: boolean,
+	start = 0,
+	last?: AgentMessage,
+): CompletedTurn | undefined {
 	const end = turnTail(messages, start);
 	const reply = last ?? (end >= start ? messages[end] : undefined);
 	if (reply?.role !== "assistant" || reply.stopReason !== "stop" || !readingAnswer(reply)) return undefined;
@@ -426,9 +430,11 @@ function completedTurn(messages: readonly AgentMessage[], start = 0, last?: Agen
 	let duration = "";
 	for (let i = end; i >= start; i--) {
 		const message = messages[i]!;
-		if (isUserAuthoredMessage(message)) {
-			if (message.role === "user" && message.timestamp > 0) {
-				const elapsed = turnElapsedMs(message.timestamp, reply);
+		const prompt = compactTurnPrompt(message, worker);
+		if (prompt) {
+			const startedAt = TurnUsageTally.promptTime(prompt);
+			if (startedAt !== undefined && startedAt > 0) {
+				const elapsed = turnElapsedMs(startedAt, reply);
 				if (elapsed !== undefined) duration = ` · ${formatDuration(elapsed)}`;
 			}
 			break;
@@ -569,6 +575,7 @@ export class CompactDock {
 	}
 
 	observe(event: CompactDockEvent): void {
+		const worker = this.ctx.focusedAgentId !== undefined;
 		const previousStage = this.#stage;
 		this.#stage = nextModelStage(previousStage, event);
 		if (event.type === "agent_end" && !this.#viewRunActive()) {
@@ -576,9 +583,10 @@ export class CompactDock {
 			this.#completed =
 				!event.stoppedWaiting && last?.role === "assistant"
 					? completedTurn(
-							event.messages.some(isUserAuthoredMessage)
+							event.messages.some(message => compactTurnPrompt(message, worker))
 								? event.messages
 								: this.ctx.viewSession.agent.state.messages,
+							worker,
 							0,
 							last,
 						)
@@ -587,7 +595,7 @@ export class CompactDock {
 		} else if (
 			event.type === "agent_start" ||
 			event.type === "turn_start" ||
-			(event.type === "message_start" && isUserAuthoredMessage(event.message)) ||
+			(event.type === "message_start" && compactTurnPrompt(event.message, worker)) ||
 			event.type === "tool_execution_start"
 		) {
 			this.#completed = undefined;
@@ -662,7 +670,9 @@ export class CompactDock {
 		}
 		this.#reading.set(!this.#outcome && readingAnswer(state.streamMessage ?? last));
 		this.#completed =
-			!state.streamMessage && !runActive && !this.#outcome ? completedTurn(messages, start) : undefined;
+			!state.streamMessage && !runActive && !this.#outcome
+				? completedTurn(messages, this.ctx.focusedAgentId !== undefined, start)
+				: undefined;
 		// A guest can join after the host started but before its first message was persisted.
 		if (last || runActive) this.#started = true;
 		if (replay || !this.#summary) {
@@ -1512,7 +1522,10 @@ export class CompactDock {
 		for (let index = blocks.length - 1; index >= 0; index--) {
 			const entry = this.ctx.transcriptEntry(blocks[index]!);
 			if (entry?.kind !== "tool") {
-				if (entry?.kind === "exec" || (entry?.kind === "message" && isUserAuthoredMessage(entry.message)))
+				if (
+					entry?.kind === "exec" ||
+					(entry?.kind === "message" && compactTurnPrompt(entry.message, this.ctx.focusedAgentId !== undefined))
+				)
 					previous = undefined;
 				continue;
 			}

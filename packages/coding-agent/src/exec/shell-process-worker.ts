@@ -15,7 +15,8 @@
  */
 import * as fs from "node:fs";
 import { Shell } from "@oh-my-pi/pi-natives";
-import { isPidAlive } from "@oh-my-pi/pi-utils";
+import { isCompanyOffline, isPidAlive } from "@oh-my-pi/pi-utils";
+import { INTRANET_LOCALE_DEFAULTS } from "./non-interactive-env";
 import { parseShellProcessArgs } from "./shell-process-protocol";
 
 /**
@@ -47,6 +48,11 @@ export async function runShellProcess(args: readonly string[]): Promise<never> {
 		process.stderr.write("omp: malformed shell process arguments\n");
 		process.exit(2);
 	}
+	// Keep the original exports under the run overlay so a locale assignment
+	// can opt out in just its own scope, as in the persistent shell.
+	const deferLocale =
+		process.platform === "linux" && isCompanyOffline() && process.env.OMP_SHELL_LOCALE_DEFAULT === "1";
+	if (deferLocale) delete process.env.OMP_SHELL_LOCALE_DEFAULT;
 	const shell = new Shell({
 		process: true,
 		// A relaunch may outlive the script its first start was given.
@@ -91,6 +97,7 @@ export async function runShellProcess(args: readonly string[]): Promise<never> {
 	try {
 		const result = await shell.run({
 			command: spec.command,
+			env: deferLocale ? INTRANET_LOCALE_DEFAULTS : undefined,
 			cwd: spec.cwd,
 			signal: abort.signal,
 			termSignal: term?.signal,

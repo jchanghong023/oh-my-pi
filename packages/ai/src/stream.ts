@@ -949,13 +949,20 @@ export function streamRequestModels(
 			options.signal?.throwIfAborted();
 			const key = options.apiKey;
 			const route = { modelId: target.id, baseUrl: target.baseUrl };
-			const reasoning =
+			const effort =
 				options.disableReasoning || options.forceReasoningOff
 					? undefined
 					: clampThinkingLevelForModel(
 							target,
 							options.reasoning ?? (target.thinking?.unverified ? undefined : Effort.Max),
 						);
+			const reasoning = options.constrainRequestEffort ? options.constrainRequestEffort(target, effort) : effort;
+			if (reasoning === null) {
+				if (index + 1 < targets.length) continue;
+				throw new AIError.ConfigurationError(
+					`No remaining model fits the effort ceiling (${target.provider}/${target.id})`,
+				);
+			}
 			let start: Extract<AssistantMessageEvent, { type: "start" }> | undefined;
 			let committed = false;
 			const canRetry = () =>

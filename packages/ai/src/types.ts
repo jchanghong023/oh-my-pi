@@ -1160,6 +1160,8 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 */
 	apiKey?: ApiKey;
 	reasoning?: Effort;
+	/** Apply the session ceiling to a routed target. Null excludes a target whose floor exceeds it. */
+	constrainRequestEffort?: (target: Model, effort: Effort | undefined) => Effort | undefined | null;
 	/**
 	 * Force-disable reasoning for the request even when the model supports it.
 	 * Takes precedence over `reasoning`. Useful for fast utility calls

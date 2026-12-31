@@ -497,6 +497,8 @@ export interface PersistedSessionInit {
 	mountedTools?: string[];
 	/** Agent definition name (for example `scout` or `reviewer`). */
 	agent?: string;
+	/** Role at dispatch, before rendering. An empty role is distinct from an unknown one. */
+	agentSystemPrompt?: string;
 	/** Semantic model role declared by the agent, retained even after concrete model resolution. */
 	modelRole?: string;
 	/** Initially resolved provider/model selector for historical display. */

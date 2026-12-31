@@ -37,6 +37,7 @@ import * as snapcompact from "@oh-my-pi/snapcompact";
 import { captureFetch, createCodexTestToken, createSseTestModel } from "../../ai/test/helpers/tai5";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
+import { IMAGE_ONE } from "./helpers/tcodingagen23";
 import { toolResult } from "./helpers/tcodingagen25";
 import { fileToolSession } from "./helpers/Ucodingagen24";
 
@@ -350,6 +351,73 @@ describe("AgentSession handoff", () => {
 		expect(sends).toBe(sent);
 		expect(sessionManager.getBranch().at(-1)).toEqual(oldLeaf);
 		expect(session.agent.state.messages[2]).toEqual(seed[2]);
+	});
+
+	it("keeps lazy frames available to the native image transport during ordinary fast handoff", async () => {
+		const frame = { type: "image" as const, data: "", mimeType: "image/png", url: "https://frames.invalid/1" };
+		const upload = { ...frame, url: undefined, providerFile: { provider: "anthropic" as const, id: "frame-2" } };
+		const original = { ...IMAGE_ONE, url: "https://frames.invalid/old" };
+		const text = { type: "text" as const, text: "Compare these frames." };
+		const seed: Message[] = [
+			{ role: "user", content: [text, frame, original, upload], timestamp: Date.now() },
+			assistantMessage(model, [{ type: "text", text: "Reviewed." }]),
+		];
+		const side = createMockModel({ responses: [{ content: [HANDOFF_TEXT] }] });
+		let sent: Message[] = [];
+		const sideStreamFn: StreamFn = (model, context, options) => {
+			sent = context.messages;
+			return side.stream(model, context, options);
+		};
+		await rebuild({ seed, config: { sideStreamFn } });
+		session.agent.replaceMessages(seed);
+		await session.compact(undefined, { mode: "handoff", fastHandoff: {} });
+		expect(sent.find(message => message.role === "user")?.content).toEqual([text, frame, IMAGE_ONE, upload]);
+		expect(original.url).toBe("https://frames.invalid/old");
+	});
+
+	it("fits ordinary fast handoff to a smaller active window without rewriting the original exchange", async () => {
+		const contextWindow = 4_096;
+		const log = " test output".repeat(12_000);
+		const seed = [
+			userMessage("Run the test suite."),
+			assistantMessage(model, [{ type: "toolCall", id: "run", name: "test", arguments: {} }]),
+			toolResult("run", "test", log),
+			assistantMessage(model, [{ type: "text", text: "Tests passed." }]),
+		];
+		const side = createMockModel({ responses: [{ content: [HANDOFF_TEXT] }] });
+		let sent: Message[] = [];
+		const sideStreamFn: StreamFn = (active, context, options) => {
+			sent = context.messages;
+			expect(active.contextWindow).toBe(contextWindow);
+			expect(options?.requestBudget).toBeUndefined();
+			expect(options?.maxTokens).toBeGreaterThan(0);
+			expect(session.agent.tokenizer.countMessages(sent) + options!.maxTokens!).toBeLessThan(contextWindow);
+			return side.stream(active, context, options);
+		};
+		await rebuild({
+			seed,
+			agent: { initialState: { model: { ...model, contextWindow } } },
+			config: { sideStreamFn },
+		});
+		session.agent.replaceMessages(seed);
+		await session.compact(undefined, { mode: "handoff", fastHandoff: { focus: "Keep test outcomes." } });
+		expect(sent.at(-1)).toMatchObject({ role: "user", attribution: "agent" });
+		expect(JSON.stringify(sent)).not.toContain(log);
+		expect(JSON.stringify(sent.at(-1))).toContain("Keep test outcomes.");
+		expect(JSON.stringify(sent)).toContain("Run the test suite.");
+		expect(sent.find(message => message.role === "assistant")?.content).toContainEqual(
+			expect.objectContaining({ type: "toolCall", id: "run" }),
+		);
+		expect(sent.find(message => message.role === "toolResult")?.toolCallId).toBe("run");
+		const original = sessionManager
+			.getBranch()
+			.find(entry => entry.type === "message" && entry.message.role === "toolResult");
+		expect(
+			original?.type === "message" && original.message.role === "toolResult" && original.message.content,
+		).toContainEqual({
+			type: "text",
+			text: log,
+		});
 	});
 
 	it("hands off a shaken history with only user-invoked skills in the five recent requests", async () => {

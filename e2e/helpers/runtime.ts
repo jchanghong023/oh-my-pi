@@ -101,6 +101,7 @@ function checkRealArgs(args: string[]) {
 		if (print && i === args.length - 1 && !flag.startsWith("-")) continue;
 		if (
 			[
+				"--pi",
 				"--no-session",
 				"--no-title",
 				"--no-lsp",

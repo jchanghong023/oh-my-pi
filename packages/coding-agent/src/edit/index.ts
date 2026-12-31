@@ -233,7 +233,7 @@ function createEditWritethrough(session: ToolSession): WritethroughCallback {
 				enableFormat,
 				enableDiagnostics,
 				transformDiagnostics: deduplicate
-					? (filePath, result) => getDiagnosticsLedger(session).reduce(filePath, result)
+					? (filePath, result, remaining) => getDiagnosticsLedger(session).reduce(filePath, result, remaining)
 					: undefined,
 				requestTimeoutSec: cfgLspRequestTimeout.get(session.settings),
 				sourcePolicy: cfgOperatorLspSources.get(session.settings),
@@ -862,22 +862,34 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		const batch = getLspBatchRequest(context?.toolCall);
 		// One collector per tool call: Magic may dispatch several native edits before returning one result.
 		const formattedWrites: FormattedWrite[] = [];
-		let result: AgentToolResult<EditToolDetails, TInput>;
+		let result: AgentToolResult<EditToolDetails, TInput> | undefined;
+		let failure: unknown;
 		try {
 			result = await this.#apply(toolCallId, params, batch, formattedWrites, signal);
 		} catch (error) {
-			if (batch?.flush) {
-				await flushLspWritethroughBatchAfterFailure(batch.id, this.session.cwd, signal, formattedWrites);
-			}
-			if (formattedWrites.length === 0 || signal?.aborted) throw error;
-			return {
-				content: [{ type: "text", text: errorMessage(error) }],
-				details: { diff: "", formattedWrites },
-				isError: true,
-			};
+			failure = error;
 		}
-		if (result.isError && batch?.flush) {
-			await flushLspWritethroughBatchAfterFailure(batch.id, this.session.cwd, signal, formattedWrites);
+		const diagnostics =
+			batch?.flush && (!result || result.isError)
+				? await flushLspWritethroughBatchAfterFailure(
+						batch.id,
+						this.session.cwd,
+						signal,
+						formattedWrites,
+						this.session.queueDeferredDiagnostics ? dst => this.#deferredDiagnostics.begin(dst) : undefined,
+					)
+				: undefined;
+		if (!result) {
+			if ((!diagnostics && !formattedWrites.length) || signal?.aborted) throw failure;
+			result = { content: [{ type: "text", text: errorMessage(failure) }], isError: true };
+		}
+		if (diagnostics) {
+			result.details ??= { diff: "" };
+			result.details.diagnostics = diagnostics;
+			result.details.meta = {
+				...result.details.meta,
+				...outputMeta().diagnostics(diagnostics.summary, diagnostics.messages).get(),
+			};
 		}
 		if (formattedWrites.length) (result.details ??= { diff: "" }).formattedWrites = formattedWrites;
 		return result;
@@ -1551,6 +1563,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 				? {
 						id: request.lspBatchId,
 						flush: request.flushLsp,
+						callerHandlesFailure: true,
 						formattedWrites,
 						previewAfterFormat: request.flushLsp
 							? undefined

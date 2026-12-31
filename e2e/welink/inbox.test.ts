@@ -1,4 +1,6 @@
+import * as path from "node:path";
 import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
+import { initGitProject } from "../helpers/project";
 import { type Context, test } from "../helpers/suite";
 import { batch, greenTrans } from "./green-trans";
 import { fixtureModel, isolatedHome, launch } from "./launch";
@@ -31,6 +33,41 @@ async function quit(ui: { paste(text: string): Promise<void>; keys(key: string):
 }
 
 export default [
+	test(
+		"等待启动工作树确认时保存收件，切换后在新目录执行",
+		async (t: Context) => {
+			await initGitProject(t, "main", { "tracked.txt": "source\n" });
+			const ftp = await greenTrans(t);
+			const env = await isolatedHome(t);
+			const model = await fixtureModel(t);
+			const config = Bun.file(path.join(t.env.OMP_CONFIG_ROOT, "profiles", t.profile, "agent", "config.yml"));
+			await Bun.write(
+				config,
+				JSON.stringify({ ...(await config.json()), isolation: { backend: "rcopy" }, worktree: { onStart: "ask" } }),
+			);
+			const base = path.join(t.dir, "welink-worktrees");
+			const ui = await launch(t, { ...env, OMP_WORKTREE_DIR: base });
+			await ui.wait("Create a worktree for this session?", 15_000);
+			t.step("确认前领取并保存消息，不启动主会话");
+			const name = batch("1");
+			ftp.files.set(name, Buffer.from(await encodeArchive("zip", [["task.md", "整理项目说明"]])));
+			await t.wait(() => !ftp.files.has(name), "已保存收件并确认远端文件", 12_000);
+			t.equal(model.requests.length, 0);
+			t.step("确认新建工作树后自动执行已保存的任务");
+			await ui.keys("enter");
+			await ui.wait(/Moved to worktree/, 15_000);
+			await t.wait(() => model.requests.length > 0, "切换目录后收到模型请求", 12_000);
+			const messages = JSON.stringify(model.requests[0]?.messages);
+			t.check(messages.includes("整理项目说明"), "首轮执行已保存的消息", messages);
+			t.check(messages.includes("welink-worktrees"), "主会话使用新工作树目录", messages);
+			model.finishFirst();
+			await ui.wait("模拟回执 1 完成", 12_000);
+			await quit(ui);
+			t.equal(model.rejected, []);
+			t.equal(ftp.errors, []);
+		},
+		{ exclusive: true, timeoutMs: 60_000 },
+	),
 	test(
 		"空闲收件合并文档并启动主会话，附件在首轮完成前进入 Steer",
 		async (t: Context) => {

@@ -5641,6 +5641,7 @@ export class SessionMaintenance {
 		telemetry: SummaryOptions["telemetry"],
 	): SummaryOptions {
 		const preferWebsockets = this.#host.preferWebsockets(candidate);
+		const cacheRetention = configuredCacheRetention(this.#host.settings);
 		const requestBudget =
 			this.#host.settings.maxContext && candidate.api === "openai-codex-responses"
 				? { httpOnly: true, maxUploadBytes: this.#host.settings.maxUploadBytes }
@@ -5673,10 +5674,11 @@ export class SessionMaintenance {
 			// may send a different api/model, so it is gated separately.
 			promptCacheKey: this.#host.getPromptCacheKeyForModel(candidate),
 			remotePromptCacheKey: this.#host.getPromptCacheKeyForModel(remoteCompactionPolicyModel(candidate)),
+			cacheRetention,
 			// The live turns' route, so compaction reads their cache and keeps their socket.
 			cacheAffinitySessionId: resolveCacheAffinitySessionId({
 				cacheAffinitySessionId: this.#host.forkCacheAffinitySessionId(candidate),
-				cacheRetention: configuredCacheRetention(this.#host.settings),
+				cacheRetention,
 			}),
 			providerSessionState: this.#host.providerSessionState,
 			preferWebsockets,

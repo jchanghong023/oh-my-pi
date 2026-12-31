@@ -125,6 +125,67 @@ it.each([
 	}
 });
 
+it("honors a lower Team limit through cancellation and deferred worker cleanup", async () => {
+	const manager = new AsyncJobManager({ maxRunningJobs: 4, onJobComplete: () => {} });
+	let limit = 2;
+	manager.getTaskConcurrencyOverride = () => limit;
+	const parent = vibeParent(manager, { getAgentId: () => "team-limit-parent" });
+	const registry = VibeSessionRegistry.global();
+	const release = Promise.withResolvers<void>();
+	const cleanup = Promise.withResolvers<void>();
+	const bothStarted = Promise.withResolvers<void>();
+	const examplesStarted = Promise.withResolvers<void>();
+	const finishExamples = Promise.withResolvers<void>();
+	const starts: string[] = [];
+	using _run = vi.spyOn(executor, "runSubprocess").mockImplementation(async options => {
+		starts.push(options.task);
+		if (starts.length === 2) bothStarted.resolve();
+		if (options.task === "Imports") options.onCleanupDeferred?.(cleanup.promise);
+		if (options.task === "Examples") {
+			examplesStarted.resolve();
+			await finishExamples.promise;
+		}
+		await release.promise;
+		return finishedVibeRun(options);
+	});
+	try {
+		const spawn = (prompt: string) => registry.spawn(parent, { cli: "fast", prompt });
+		const imports = await spawn("Imports");
+		const exports = await spawn("Exports");
+		await bothStarted.promise;
+		limit = 1;
+		manager.notifyTaskConcurrencyChanged();
+		const cancelled = await spawn("Cancelled");
+		const next = await spawn("Examples");
+		expect(manager.availableSlots).toBe(2);
+		expect((await registry.kill(parent, cancelled.id)).cancelledTurn).toBe(true);
+		release.resolve();
+		for (const worker of [imports, exports]) {
+			await manager.getJob(worker.jobId)!.promise;
+			expect(manager.getJob(worker.jobId)?.status).toBe("completed");
+		}
+		expect(manager.getJob(next.jobId)?.queued).toBe(true);
+		expect(manager.availableSlots).toBe(4);
+		cleanup.resolve();
+		await examplesStarted.promise;
+		const docs = await spawn("Docs");
+		expect(manager.getJob(docs.jobId)?.queued).toBe(true);
+		expect(starts.slice(2)).toEqual(["Examples"]);
+		finishExamples.resolve();
+		await manager.getJob(next.jobId)!.promise;
+		await manager.getJob(docs.jobId)!.promise;
+		expect(starts.slice(0, 2).sort()).toEqual(["Exports", "Imports"]);
+		expect(starts.slice(2)).toEqual(["Examples", "Docs"]);
+	} finally {
+		release.resolve();
+		cleanup.resolve();
+		finishExamples.resolve();
+		await manager.dispose({ timeoutMs: 100 });
+		VibeSessionRegistry.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+	}
+});
+
 describe("Vibe worker reports", () => {
 	const workspace = useMockWorkspace("@omp-vibe-reviewer-", "test/vibe-reviewer", { jobs: true });
 

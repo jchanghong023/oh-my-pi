@@ -1193,6 +1193,57 @@ describe("CompactDock lifecycle", () => {
 		expect(dock.render(120).find(row => row.tag === "omp")?.text).toBe("已完成 · 1 次调用 · 2.0s");
 	});
 
+	it("times a directly invoked skill through a same-turn developer reminder", () => {
+		const { dock } = makeDock({});
+		dock.observe({
+			type: "agent_end",
+			messages: [
+				{
+					role: "custom",
+					customType: "skill-prompt",
+					attribution: "user",
+					display: true,
+					content: "Review the parser",
+					timestamp: 1000,
+				},
+				{ role: "developer", content: "Remember the review criteria", timestamp: 2000 },
+				{ ...assistant, content: [{ type: "text", text: "Reviewed." }], timestamp: 2000, completedAt: 3000 },
+			],
+		});
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toBe("已完成 · 2.0s");
+	});
+
+	it("keeps interview calls across injected reminders without counting the previous turn", () => {
+		const { dock } = makeDock({});
+		dock.observe({
+			type: "agent_end",
+			messages: [
+				{ role: "user", content: "Edit notes", timestamp: 1000 },
+				{ role: "toolResult", toolCallId: "edit", toolName: "edit", content: [], isError: false, timestamp: 1500 },
+				{ role: "developer", synthetic: true, content: "Start interview", timestamp: 2000 },
+				{ role: "toolResult", toolCallId: "notes", toolName: "read", content: [], isError: false, timestamp: 2200 },
+				{ role: "developer", content: "Review criteria", timestamp: 2300 },
+				{ role: "user", synthetic: true, attribution: "agent", content: "Late result", timestamp: 2400 },
+				{ ...assistant, content: [{ type: "text", text: "What next?" }], timestamp: 2500, completedAt: 3000 },
+			],
+		});
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toBe("已完成 · 1 次调用");
+	});
+
+	it("does not borrow a previous clock or calls for an untimed hidden kickoff", () => {
+		const { dock } = makeDock({});
+		dock.observe({
+			type: "agent_end",
+			messages: [
+				{ role: "user", content: "Read notes", timestamp: 1000 },
+				{ role: "toolResult", toolCallId: "notes", toolName: "read", content: [], isError: false, timestamp: 1500 },
+				{ role: "developer", synthetic: true, content: "Start interview", timestamp: 2000 },
+				{ ...assistant, content: [{ type: "text", text: "What next?" }], timestamp: 2500, completedAt: 3000 },
+			],
+		});
+		expect(dock.render(120).find(row => row.tag === "omp")?.text).toBe("已完成");
+	});
+
 	it("mirrors manual maintenance in the OMP row", () => {
 		const { dock, context } = makeDock({});
 		const spec = { label: "Opening worktree on feature…", startedAt: Date.now() };

@@ -7,6 +7,7 @@ import { createDraft } from "@oh-my-pi/pi-coding-agent/commit/selective/draft";
 import { ChangeJournal } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { createLspWritethrough } from "@oh-my-pi/pi-coding-agent/lsp";
 import { FileFormatResult } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
@@ -15,21 +16,18 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { DeferredDiagnosticsEntry, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { addFileWriteFallback } from "@oh-my-pi/pi-coding-agent/tools/file-write-fallback";
+import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { cleanupTempDirs, commitFiles, initRepo, tempDir as repoDir } from "../helpers/tcodingagen38";
 import { resultText } from "../helpers/Ucodingagen27";
 
-function createFormatter(format: (filePath: string, content: string) => Promise<string>): ServerConfig {
+function createFormatter(format: LinterClient["format"], lint: LinterClient["lint"] = async () => []): ServerConfig {
 	return {
 		command: "test-formatter",
 		fileTypes: ["ts"],
 		rootMarkers: [],
-		createClient: () =>
-			({
-				format,
-				lint: async () => [],
-			}) satisfies LinterClient,
+		createClient: () => ({ format, lint }),
 	};
 }
 
@@ -149,6 +147,149 @@ describe("write tool batch flush under lsp.formatOnWrite", () => {
 		await sessionManager.close();
 		await cleanupTempDirs();
 	});
+
+	it("keeps only the errors omitted by the merged display limit fresh after the last write fails", async () => {
+		const cwd = await repoDir("omp-lsp-batch-limit-");
+		const write = wrapToolWithMetaNotice(
+			new WriteTool({
+				cwd,
+				hasUI: false,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				settings: Settings.isolated({
+					"lsp.enabled": true,
+					"lsp.formatOnWrite": false,
+					"lsp.diagnosticsOnWrite": true,
+					"lsp.diagnosticsDeduplicate": true,
+				}),
+				enableLsp: true,
+			}),
+		);
+		// Each file fits by itself; the merged 50-message limit cuts through the second file.
+		const errors = (name: string) => Array.from({ length: 30 }, (_, i) => `${name}-issue-${i}`);
+		const server = createFormatter(
+			async (_path, text) => text,
+			async target =>
+				errors(path.basename(target, ".ts")).map((message, line) => ({
+					message,
+					severity: 1,
+					range: { start: { line, character: 0 }, end: { line, character: 1 } },
+				})),
+		);
+		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["batch-linter", server]]);
+		const batchId = crypto.randomUUID();
+		const toolCalls = ["first", "second", "last"].map(id => ({ id, name: "write" }));
+		const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, ".models.yml"));
+		const params = (id: string) => ({ path: path.join(cwd, `${id}.ts`), content: "invalid();\n".repeat(30) });
+		const run = (id: string, index: number) =>
+			write.execute(id, params(id), undefined, undefined, {
+				sessionManager,
+				modelRegistry,
+				model: undefined,
+				isIdle: () => true,
+				hasQueuedMessages: () => false,
+				abort: () => {},
+				toolCall: { index, batchId, total: toolCalls.length, toolCalls },
+			});
+		await fs.mkdir(params("last").path);
+		await run("first", 0);
+		await run("second", 1);
+		const failed = await run("last", 2);
+		expect(failed.isError).toBe(true);
+		expect(resultText(failed)).toContain("target is a directory");
+		const issues = (text: string) => text.match(/(?:first|second)-issue-\d+/g) ?? [];
+		const shown = issues(resultText(failed));
+		expect(shown).toHaveLength(50);
+		const remaining: string[] = [];
+		for (const id of ["first", "second"]) {
+			const { path, content } = params(id);
+			const next = await write.execute(`again-${id}`, { path, content: `${content}// again\n` });
+			expect(next.isError).not.toBe(true);
+			remaining.push(...issues(resultText(next)));
+		}
+		expect([...shown, ...remaining].sort()).toEqual([...errors("first"), ...errors("second")].sort());
+	});
+
+	for (const failure of ["directory", "commit", "edit"] as const) {
+		it(`delivers earlier diagnostics once alongside the final ${failure} failure`, async () => {
+			const cwd = await repoDir("omp-lsp-batch-failure-");
+			const session: ToolSession = {
+				cwd,
+				hasUI: false,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				settings: Settings.isolated({
+					"lsp.enabled": true,
+					"lsp.formatOnWrite": failure === "commit",
+					"lsp.diagnosticsOnWrite": true,
+					"lsp.diagnosticsDeduplicate": true,
+				}),
+				enableLsp: true,
+			};
+			const server = createFormatter(
+				async (_path, text) => text.replace("=1", " = 1;"),
+				async () => [
+					{
+						message: "invalid earlier value",
+						severity: 1,
+						range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+					},
+				],
+			);
+			vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["batch-linter", server]]);
+			const batchId = crypto.randomUUID();
+			const toolCalls = [
+				{ id: "first", name: "write" },
+				{ id: "last", name: failure === "edit" ? "edit" : "write" },
+			];
+			const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, ".models.yml"));
+			const context = (index: number): AgentToolContext => ({
+				sessionManager,
+				modelRegistry,
+				model: undefined,
+				isIdle: () => true,
+				hasQueuedMessages: () => false,
+				abort: () => {},
+				toolCall: { index, batchId, total: 2, toolCalls },
+			});
+			const first = { path: path.join(cwd, "first.ts"), content: "const first=1\n" };
+			const last = path.join(cwd, "last.ts");
+			const write = wrapToolWithMetaNotice(new WriteTool(session));
+			await write.execute("first", first, undefined, undefined, context(0));
+			if (failure === "directory") await fs.mkdir(last);
+			if (failure === "edit") await Bun.write(last, "const last = 2;\n");
+			if (failure === "commit") {
+				vi.spyOn(fs, "writeFile").mockRejectedValueOnce(new Error("disk full"));
+			}
+			const result =
+				failure === "edit"
+					? await wrapToolWithMetaNotice(new EditTool(session, "replace")).execute(
+							"last",
+							{ path: last, old_string: "missing text", new_string: "replacement" },
+							undefined,
+							undefined,
+							context(1),
+						)
+					: await write.execute(
+							"last",
+							{ path: last, content: "const last = 3;\n" },
+							undefined,
+							undefined,
+							context(1),
+						);
+			expect(result.isError).toBe(true);
+			const text = resultText(result);
+			if (failure === "edit") expect(text).toMatch(/not found|no match|could not find/i);
+			else expect(text).toContain(failure === "directory" ? "target is a directory" : "disk full");
+			expect(text.match(/invalid earlier value/g)).toHaveLength(1);
+			expect(text).toContain("first.ts");
+			if (failure === "commit") {
+				expect(result.details?.formattedWrites).toMatchObject([{ toolCallId: "first" }]);
+			}
+			const again = await write.execute("again", { ...first, content: "const first = 2;\n" });
+			expect(resultText(again)).not.toContain("invalid earlier value");
+		});
+	}
 
 	it("journals the formatting of earlier entries, so commit.draft selects them whole", async () => {
 		const root = await repoDir("omp-lsp-batch-journal-");

@@ -75,16 +75,17 @@ export interface YieldReminderLoop {
 	send(reminder: string, options: PromptOptions, final: boolean): Promise<void>;
 }
 
-/** Remind a model that stopped without yielding, up to {@link MAX_YIELD_RETRIES} times. */
+/** Send up to {@link MAX_YIELD_RETRIES} reminders, plus a tool-less budget report if still owed. */
 export async function remindUntilYield(loop: YieldReminderLoop): Promise<void> {
 	const { session, structured } = loop;
 	// The forced final turn must answer through `yield`, or with no tools at all.
 	const toolChoice = structured ? buildNamedToolChoice("yield", session.model) : "none";
 	let retryCount = 0;
-	while (!loop.yielded() && retryCount < MAX_YIELD_RETRIES && !loop.stopped()) {
-		// A budget stop collapses the ladder to a single forced final yield: wait for the stop's
-		// session abort to settle, then prompt once with the wrap-up reminder + named tool choice.
+	while (!loop.yielded() && !loop.stopped()) {
 		const budgetStop = loop.budgetStop?.requested() ?? false;
+		const reportOnly = budgetStop && (loop.reportOnly?.() ?? false);
+		// The last forced yield can itself hit the budget before the tool-less report was requested.
+		if (retryCount >= MAX_YIELD_RETRIES && !reportOnly) break;
 		if (!structured && !budgetStop) break;
 		if (budgetStop) {
 			retryCount = MAX_YIELD_RETRIES - 1;
@@ -99,7 +100,6 @@ export async function remindUntilYield(loop: YieldReminderLoop): Promise<void> {
 		// caller waits for the run to end before a reminder counts against it.
 		if (!budgetStop && session.isRunActive) break;
 		retryCount++;
-		const reportOnly = budgetStop && (loop.reportOnly?.() ?? false);
 		const final = retryCount >= MAX_YIELD_RETRIES && !reportOnly;
 		const reminder = prompt.render(submitReminderTemplate, {
 			retryCount,
@@ -121,5 +121,6 @@ export async function remindUntilYield(loop: YieldReminderLoop): Promise<void> {
 		} finally {
 			if (final) session.forcedFinalYield = false;
 		}
+		if (budgetStop) break;
 	}
 }

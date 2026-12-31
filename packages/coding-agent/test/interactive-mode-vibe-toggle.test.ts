@@ -1240,6 +1240,21 @@ describe("InteractiveMode vibe mode toggle", () => {
 		);
 	});
 
+	it.each(["solution", "requirements"] as const)("restores the selected tools on rewind before /%s", async command => {
+		const { session, mode } = openMode(["grep", "read", "todo", "write", "edit"]);
+		const manager = session.sessionManager;
+		manager.appendMessage({ role: "user", content: "Check the project", timestamp: Date.now() });
+		const answer = manager.appendMessage(createAssistantMessage("Project checked"));
+		await mode.init({ suppressWelcomeIntro: true });
+		await session.setActiveToolsByName(["grep", "read"]);
+		await submitCommand(`/${command}`, mode);
+		expect(session.getActiveToolNames()).not.toContain("grep");
+
+		expect((await session.navigateTree(answer)).cancelled).toBe(false);
+		expect(session.getVibeModeState()).toBeUndefined();
+		expect(session.getActiveToolNames().toSorted()).toEqual(["grep", "read"]);
+	});
+
 	it.each(["startup", "switch"] as const)("restores the saved pre-Solution tools on %s", async route => {
 		const target = openMode(["read", "todo"]);
 		const file = await persistVibe(target, ["read"], "solution");
@@ -1290,7 +1305,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 		},
 	);
 
-	it("submits a PI Requirements task once, then restores and exits using the ordinary launch tools", async () => {
+	it.each(["ordinary", "team"])("resumes PI Requirements from %s without replay and restores tools", async source => {
 		await using kit = new LeanSessionKit("pi-requirements-", { keys: ["openai"] });
 		const manager = new MCPManager(h.dir, async () => ({ configs: {}, sources: {}, exaApiKeys: [] }));
 		const fixture = await openPiMode(kit, undefined, ["--max-context"], {
@@ -1346,6 +1361,10 @@ describe("InteractiveMode vibe mode toggle", () => {
 		ordinary.session.agent.streamFn = session.agent.streamFn;
 		await ordinary.session.setActiveToolsByName(ordinaryTools);
 		await ordinary.mode.init({ suppressWelcomeIntro: true });
+		if (source === "team") {
+			await submitCommand("/team", ordinary.mode);
+			expect(ordinary.session.getActiveToolNames()).not.toContain("grep");
+		}
 		expect(await ordinary.session.switchSession(file, { keepModel: true })).toBe(true);
 		expect(ordinary.session.getVibeModeState()).toEqual({ enabled: true, workModeId: "requirements" });
 		expect(ordinary.session.getActiveToolNames().toSorted()).toEqual(

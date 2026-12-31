@@ -26,7 +26,11 @@ import {
 	runSubagentFollowUpTurn,
 	runSubprocess,
 } from "@oh-my-pi/pi-coding-agent/task/executor";
-import { cfgTaskAgentSoftRequestBudget, cfgTaskSoftRequestBudget } from "@oh-my-pi/pi-coding-agent/task/settings";
+import {
+	cfgTaskAgentSoftRequestBudget,
+	cfgTaskSoftRequestBudget,
+	cfgTaskSoftRequestBudgetNotice,
+} from "@oh-my-pi/pi-coding-agent/task/settings";
 import {
 	type AgentDefinition,
 	type SubagentLifecyclePayload,
@@ -369,6 +373,42 @@ describe("runSubprocess soft request budget", () => {
 		const forced = { type: "function", name: "yield" } as const;
 		expect(provider.calls.slice(3).map(call => call.options?.toolChoice)).toEqual([forced, forced]);
 		expect(result).toMatchObject({ exitCode: 0, aborted: false, structuredOutput: { status: "valid", data } });
+	});
+
+	it("requests one tool-less scan report when the last yield reminder hits the budget", async () => {
+		await using kit = new LeanSessionKit("pi-scan-last-reminder-", { keys: [codex.provider] });
+		const worker = boundedWorker(kit);
+		// Keep the fourth request's steering notice from starting a turn between reminders.
+		cfgTaskSoftRequestBudgetNotice.set(worker.settings, false);
+		const input = kit.dir.join("routes.txt");
+		await Bun.write(input, "GET /api/status");
+		const data = { summary: "Found GET /api/status." };
+		const provider = createMockModel({
+			id: codex.id,
+			provider: codex.provider,
+			responses: [
+				...Array.from({ length: 2 }, () => ({
+					content: [{ type: "toolCall" as const, name: "read", arguments: { path: input } }],
+				})),
+				{ content: ["Checking the route."] },
+				...Array.from({ length: 3 }, () => ({ content: ["Still checking."] })),
+				{ content: [JSON.stringify(data)] },
+			],
+			handler: { content: ["Unexpected extra turn"] },
+		});
+		vi.spyOn(ai, "streamSimple").mockImplementation(provider.stream);
+		const result = await runSubprocess(
+			budgetOptions("LastReminderScan", {
+				...worker,
+				agent: { ...scanAgent, tools: ["read"] },
+				outputSchema: reportSchema,
+			}),
+		);
+		expect(provider.calls).toHaveLength(7);
+		expect(provider.calls[5]?.options?.toolChoice).toEqual({ type: "function", name: "yield" });
+		expect(provider.calls[6]?.context.tools ?? []).toEqual([]);
+		expect(result).toMatchObject({ exitCode: 0, aborted: false, structuredOutput: { status: "valid", data } });
+		expect(JSON.parse(result.output)).toEqual(data);
 	});
 
 	it("counts executed scan work across a tool-call stream error and six 403s", async () => {

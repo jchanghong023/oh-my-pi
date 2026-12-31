@@ -7,6 +7,7 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import { collapsedExchangeNote, collapsedToolCall } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Context, Message, Model, SimpleStreamOptions, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { UploadMeasurement } from "@oh-my-pi/pi-ai/utils/request-budget";
 import reminder from "../prompts/system/context-limit.md" with { type: "text" };
 import { limitContextWindow } from "./context-settings";
 import { assistantTurnProducedOutput, mentionedTextFiles, type MentionedTextFile, textFileMessage } from "./messages";
@@ -47,6 +48,7 @@ function withoutExpiredBoundedAnswerReminder(messages: Message[]): Message[] {
 export class ContextLimit {
 	failures = 0;
 	rejectedEncodings?: Set<string>;
+	lastUpload?: UploadMeasurement;
 	summaryAttempted = false;
 	handoffAttempted = false;
 	incremental = false;
@@ -73,6 +75,7 @@ export class ContextLimit {
 	}
 
 	clearHistory(): void {
+		this.lastUpload = undefined;
 		this.incremental = this.summaryAttempted = false;
 		this.#accepted = this.#pending = undefined;
 		this.handoff = undefined;
@@ -115,6 +118,7 @@ export class ContextLimit {
 		this.handoffAttempted = false;
 		this.failures = 0;
 		this.rejectedEncodings = undefined;
+		this.lastUpload = undefined;
 		this.incremental = this.summaryAttempted = false;
 		this.compactionFailed = false;
 	}
@@ -149,13 +153,17 @@ export class ContextLimit {
 			if (prior) {
 				// Only append to an unchanged source. Never replay stale content after a rewrite.
 				if (
-					source.length >= prior.source.length &&
+					(main ? source.length >= prior.source.length : source.length > prior.source.length) &&
 					prior.source.every(
 						(m, i) =>
 							m === source[i] ||
 							(!!mentionedTextFiles(m) === !!mentionedTextFiles(source[i]!) && Bun.deepEquals(m, source[i])),
 					)
 				) {
+					// Once a locally reduced request has also failed, the gateway may
+					// accept less than the token floor. Never trim a newly appended action.
+					if (this.failures > 2 && prior === this.#pending && prior.notice)
+						prior.sent = reduceSerialHistory(prior.sent);
 					messages = prior.sent;
 					if (this.failures === 1 && prior === this.#pending && source.length === prior.source.length)
 						retryMaxTokens = prior.maxTokens;
@@ -167,6 +175,10 @@ export class ContextLimit {
 					this.clearHistory();
 				}
 			}
+		}
+		// An accepted main-turn projection may include a directive to resume work.
+		if (mode === "handoff" && messages.some(message => kRecoveryNotice in message)) {
+			messages = messages.filter(message => !(kRecoveryNotice in message));
 		}
 		const latestReminder = messages.findLastIndex(message => kStreamResumeReminder in message);
 		if (latestReminder > 0 && messages.some((message, i) => i < latestReminder && kStreamResumeReminder in message)) {
@@ -193,11 +205,11 @@ export class ContextLimit {
 		if (size > budget) {
 			// A summarizer with its own source slicing must re-plan rather than lose material here.
 			if (mode === "side" || budget <= 0) throw new Error(NO_CONTEXT_ROOM);
-			const notice = (main ? (this.#pending ?? this.#accepted)?.notice : undefined) ?? recoveryNotice();
+			const notice = main ? ((this.#pending ?? this.#accepted)?.notice ?? recoveryNotice()) : undefined;
 			// If old replies and tool output alone can pay the deficit, keep all
 			// the user's evidence. Don't clip a current attachment just to save a log.
 			if (messages.some(m => m.role === "assistant") && messages.some(mentionedTextFiles)) {
-				const replay = project(messages, tokenizer, budget, room - reserve, notice, mode === "handoff");
+				const replay = project(messages, tokenizer, budget, room - reserve, notice);
 				if (replay && messages.every(m => m.role !== "user" || replay.includes(m))) {
 					messages = replay;
 					input = tokenizer.countMessages(messages) + messages.length * MESSAGE_FRAMING_TOKENS;
@@ -229,7 +241,7 @@ export class ContextLimit {
 					? { messages: before, budget, maxTokens: options.maxTokens }
 					: undefined;
 			if (input > budget) {
-				const fitted = project(messages, tokenizer, budget, room - reserve, notice, mode === "handoff");
+				const fitted = project(messages, tokenizer, budget, room - reserve, notice);
 				if (!fitted) throw new Error(NO_CONTEXT_ROOM);
 				messages = fitted;
 				input = tokenizer.countMessages(messages) + messages.length * MESSAGE_FRAMING_TOKENS;
@@ -368,12 +380,36 @@ export function completeExchange(messages: Message[], index: number) {
 	if (!pending.size && ordered.length === calls.length) return { calls, ordered };
 }
 
+/** Halve completed serial actions on each refusal, keeping the newest and all parallel batches. */
+function reduceSerialHistory(messages: Message[]): Message[] {
+	const singles: number[] = [];
+	for (const [index, message] of messages.entries()) {
+		if (message.role !== "assistant") continue;
+		if (kActionReceipt in message) {
+			if (message[kActionReceipt] === "single") singles.push(index);
+		} else if (messages[index + 1]?.role === "toolResult") {
+			const exchange = completeExchange(messages, index);
+			if (exchange?.calls.length === 1 && LOOKUP_TOOLS[exchange.calls[0]!.name] !== true) singles.push(index);
+		}
+	}
+	const drop = Math.floor(singles.length / 2);
+	if (!drop) return messages;
+	let next = 0;
+	return messages.filter((message, index) => {
+		if (next < drop && index === singles[next]) {
+			next++;
+			return false;
+		}
+		return message.role !== "toolResult" || !next || index !== singles[next - 1]! + 1;
+	});
+}
+
 function fixedCost(messages: Message[], tokenizer: Tokenizer, preserveLast: boolean, canClipFiles = false): number {
 	let fixed = 0;
 	for (const [i, message] of messages.entries()) {
 		if (
 			(message.role === "developer" && !(canClipFiles && mentionedTextFiles(message))) ||
-			kActionReceipt in message ||
+			(kActionReceipt in message && message[kActionReceipt] === "parallel") ||
 			(preserveLast && i === messages.length - 1)
 		)
 			fixed += tokenizer.countMessage(message) + MESSAGE_FRAMING_TOKENS;
@@ -388,15 +424,16 @@ export function projectReplay(
 	fraction: number | undefined,
 	preserveLast: boolean,
 ): Message[] | undefined {
-	const notice = messages.find(m => kRecoveryNotice in m) ?? recoveryNotice();
+	const notice = preserveLast ? undefined : (messages.find(m => kRecoveryNotice in m) ?? recoveryNotice());
 	const size = tokenizer.countMessages(messages) + messages.length * MESSAGE_FRAMING_TOKENS;
 	const fixed = fixedCost(messages, tokenizer, preserveLast);
-	const budget =
-		fraction === undefined
-			? fixed + Math.max(MIN_RECOVERY_HISTORY, Math.floor((size - fixed) / 2))
-			: size - Math.ceil((size - fixed) * Math.max(0.1, Math.min(fraction, 0.5)));
+	const afterServiceFailure = fraction === undefined;
+	const budget = afterServiceFailure
+		? fixed + Math.max(MIN_RECOVERY_HISTORY, Math.floor((size - fixed) / 2))
+		: size - Math.ceil((size - fixed) * Math.max(0.1, Math.min(fraction, 0.5)));
 	if (budget >= size) return;
-	return project(messages, tokenizer, budget, size, notice, preserveLast);
+	// A measured refusal must make progress even if only receipts remain.
+	return project(messages, tokenizer, budget, afterServiceFailure ? size : size - 1, notice, afterServiceFailure);
 }
 
 function project(
@@ -404,17 +441,23 @@ function project(
 	tokenizer: Tokenizer,
 	budget: number,
 	windowBudget: number,
-	notice: Message,
-	preserveLast: boolean,
+	notice: Message | undefined,
+	afterServiceFailure = false,
 ): Message[] | undefined {
+	// Main requests end in a recovery notice; handoffs already have a fixed final instruction.
+	const preserveLast = !notice;
 	const kept = new Map<number, Message>();
 	const cost = (message: Message) => tokenizer.countMessage(message) + MESSAGE_FRAMING_TOKENS;
-	const noticeCost = cost(notice);
+	const noticeCost = notice ? cost(notice) : 0;
 	let remaining = budget - noticeCost;
 	const users: number[] = [];
 	for (const [i, message] of messages.entries()) {
 		if (message === notice) continue;
-		if (message.role === "developer" || kActionReceipt in message || (preserveLast && i === messages.length - 1)) {
+		if (
+			message.role === "developer" ||
+			(kActionReceipt in message && message[kActionReceipt] === "parallel") ||
+			(preserveLast && i === messages.length - 1)
+		) {
 			kept.set(i, message);
 			remaining -= cost(message);
 		} else if (message.role === "user") users.push(i);
@@ -450,6 +493,15 @@ function project(
 	const userReserve = Math.min(endpoints + (decision?.cost ?? 0), Math.floor(remaining / 2));
 	const exchanges = new Map<number, number>();
 	const lookups: number[] = [];
+	const singles: number[] = [];
+	function keepReceipt(i: number, record: Message, reserve: number): void {
+		const receiptCost = cost(record);
+		const spill = Math.max(0, receiptCost + reserve - remaining);
+		if (spill > headroom && kActionReceipt in record && record[kActionReceipt] === "single") return;
+		headroom -= spill;
+		kept.set(i, record);
+		remaining += spill - receiptCost;
+	}
 	function keepExchange(i: number, reserve: number): void {
 		const message = messages[i]!;
 		if (message.role !== "assistant") return;
@@ -468,9 +520,8 @@ function project(
 		const compactCost = compact.reduce((sum, item) => sum + cost(item), 0);
 		const minimum = Math.min(originalCost, compactCost);
 		if (minimum > remaining - reserve) {
-			// Parallel actions are atomic on the wire. If their envelopes alone don't fit,
-			// keep one factual receipt per result, never a bare instruction to run them again.
-			if (calls.length < 2 || calls.every(call => LOOKUP_TOOLS[call.name] === true)) return;
+			// When a complete exchange won't fit, retain action receipts but let lookups go.
+			if (calls.every(call => LOOKUP_TOOLS[call.name] === true)) return;
 			const receipts: string[] = [];
 			for (const [offset, call] of ordered.entries()) {
 				const result = compact[offset + 1]!;
@@ -482,14 +533,9 @@ function project(
 				content: [{ type: "text" as const, text: receipts.join("\n") }],
 				providerPayload: undefined,
 				stopReason: "stop" as const,
-				[kActionReceipt]: true,
+				[kActionReceipt]: calls.length === 1 ? "single" : "parallel",
 			};
-			const receiptCost = cost(record);
-			// The retry target is soft; spend real window space only on indispensable evidence.
-			const spill = Math.max(0, receiptCost + reserve - remaining);
-			headroom -= spill;
-			kept.set(i, record);
-			remaining += spill - receiptCost;
+			keepReceipt(i, record, reserve);
 			return;
 		}
 		for (let j = 0; j < compact.length; j++)
@@ -498,10 +544,23 @@ function project(
 		exchanges.set(i, originalCost - minimum);
 	}
 
-	for (let i = messages.length - 2; i >= 0; i--) {
+	for (let i = messages.length - 1; i >= 0; i--) {
 		const message = messages[i]!;
-		if (message.role !== "assistant" || messages[i + 1]!.role !== "toolResult") continue;
-		if (message.content.every(part => part.type !== "toolCall" || LOOKUP_TOOLS[part.name] === true)) lookups.push(i);
+		if (message.role !== "assistant" || kept.has(i)) continue;
+		if (kActionReceipt in message) {
+			singles.push(i);
+			continue;
+		}
+		if (messages[i + 1]?.role !== "toolResult") continue;
+		let calls = 0;
+		let action = false;
+		for (const part of message.content) {
+			if (part.type !== "toolCall") continue;
+			calls++;
+			if (LOOKUP_TOOLS[part.name] !== true) action = true;
+		}
+		if (!action) lookups.push(i);
+		else if (calls === 1) singles.push(i);
 		else keepExchange(i, userReserve);
 	}
 
@@ -510,9 +569,29 @@ function project(
 		const { index } = decision;
 		kept.set(index - 1, messages[index - 1]!);
 		if (index !== latest) kept.set(index, messages[index]!);
-		remaining = Math.max(endpoints, remaining - decision.cost);
+		remaining -= decision.cost;
 	}
-	const endpointsFit = endpoints <= remaining;
+	// Cover the notice before singles claim the spare window. For a complete
+	// instruction alongside actions, share spare space with receipts, bounded
+	// by one recovery floor so long histories still shrink on repeated failures.
+	const shortfall = Math.max(0, endpoints - remaining);
+	const allowance = singles.length && notice ? Math.min(MIN_RECOVERY_HISTORY, Math.floor(headroom / 2)) : 0;
+	const endpointsFit = shortfall <= Math.min(Math.max(noticeCost, allowance), headroom);
+	if (endpointsFit) {
+		headroom -= shortfall;
+		remaining += shortfall;
+	}
+	const reserve = endpointsFit ? endpoints : userReserve;
+	// Reconsider earlier receipts alongside new actions, newest first. Only
+	// parallel batches are indivisible; old singles must not block recovery.
+	for (const index of singles) {
+		const message = messages[index]!;
+		if (kActionReceipt in message) keepReceipt(index, message, reserve);
+		else keepExchange(index, reserve);
+		// On a failed send, borrowing the whole window for old receipts can
+		// make the retry larger than the rejected body. Protect only the newest.
+		if (afterServiceFailure && kept.has(index)) headroom = 0;
+	}
 	// Give both ends a share even when the most recent submission alone is enormous.
 	for (let n = users.length - 1; n >= 0; n--) {
 		const index = users[n]!;
@@ -574,8 +653,7 @@ function project(
 		remaining -= total;
 	}
 	if (!kept.size) return;
-	return [...kept.keys()]
-		.sort((a, b) => a - b)
-		.map(index => kept.get(index)!)
-		.concat(notice);
+	const projected = [...kept.keys()].sort((a, b) => a - b).map(index => kept.get(index)!);
+	if (notice) projected.push(notice);
+	return projected;
 }

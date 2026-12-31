@@ -6,7 +6,8 @@
  * The first message main posts is {@link MnemopiStoreInit}, transferring the
  * reply port a worker blocks on when it calls one of main's synchronous
  * callbacks (the offline and provider policy checks Mnemopi consults while it
- * embeds). Everything after it is an RPC frame of `../thread/rpc`.
+ * embeds). RPC frames share the return channel with one-way log records
+ * from `../thread/worker-log`.
  */
 import type {
 	MemoryFacadeStats,

@@ -116,6 +116,8 @@ export interface BashExecutorOptions {
 	 * (variables, functions, aliases, options); what the run sets stays in the copy.
 	 */
 	seedSessionKey?: string;
+	/** Dump the original locale for a shell process that will apply the defaults itself. */
+	deferLocaleDefaults?: boolean;
 	/** Additional environment variables to inject */
 	env?: Record<string, string>;
 	/** Run through the configured user shell instead of the embedded shell parsing directly. */
@@ -1109,7 +1111,10 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	}
 
 	const [snapshotPath, preflight] = prepared;
-	const commandEnv = buildNonInteractiveEnv(preflight.env, { inheritLocale: options?.useUserShell === true });
+	const commandEnv = buildNonInteractiveEnv(preflight.env, {
+		inheritLocale: options?.useUserShell === true,
+		deferLocaleDefaults: options?.deferLocaleDefaults,
+	});
 	// Never wrap in cmd.exe: it is only the Windows no-bash fallback for spawn
 	// paths, and the embedded shell runs the POSIX line better directly.
 	let finalCommand = useExternalShell ? buildUserShellCommand(shell, args, preflight.command) : preflight.command;

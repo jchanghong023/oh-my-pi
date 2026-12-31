@@ -84,7 +84,8 @@ export default [
 			first.resolve();
 			await waitForObjective(2, MULTILINE);
 			await submit("/goal-queue");
-			await ui.wait(`1. ${C}`);
+			const waiting = await ui.wait(`1. ${C}`);
+			t.check(!waiting.includes(`1. ${B}`), "接力后已启动的目标不再排队", waiting);
 			second.resolve();
 			await waitForObjective(4, C);
 			await ui.wait("GOAL-FINISHED-3");

@@ -6,6 +6,14 @@
 
 ## Requirements
 
+### Requirement: Windows 常规静态检查
+
+Windows 上 `bun run check` MUST 保留合并时的差异检查和原有静态检查，不要求用户额外将 `sh.exe` 加入 PATH。
+
+#### Scenario: 常规安装的 Git for Windows
+- **WHEN** Git 可用但 PATH 中没有 `sh.exe`
+- **THEN** 非合并状态下能直接进入静态检查；合并时仍须完成差异检查，无法执行时明确报错
+
 ### Requirement: 本地全量测试保留完整日志
 本地全量测试入口 `bun run test:ts` 和 `bun run test:rs` MUST 分别将本次运行的标准输出和标准错误实时写入仓库根目录的 `.tmp/test-ts.log` 和 `.tmp/test-rs.log`，包括成功和失败的测试输出、构建诊断及结果汇总。`bun run test` MUST 使用同样的两个路径，按语言分别记录。每次运行只重置实际调用的语言日志，测试开始后不得由后续批次或重试覆盖；取消或异常退出时，已产生的日志仍可读取。终端 MUST 提示日志路径，不要求重复打印日志全文。CI 流程和显式选择 Rust 用例的运行范围保持不变。
 

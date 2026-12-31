@@ -2583,7 +2583,7 @@ export class ModelRegistry {
 				this.#startupDiscoveryHasKey(provider, sources.members.has(namespaces[index]), disabled),
 			);
 			const inputs = [
-				"base-v1",
+				"base-v2",
 				sources.identity,
 				`bundle-${getBundledCatalogHash()}`,
 				`config-${startup.configHash}`,
@@ -3008,10 +3008,10 @@ export class ModelRegistry {
 
 	#loadCachedStandardProviderModels(providerIds: readonly string[]): {
 		modelsByProvider: Map<string, Model<Api>[]>;
-		authoritativeFreshProviders: Set<string>;
+		authoritativeProviders: Set<string>;
 	} {
 		const modelsByProvider = new Map<string, Model<Api>[]>();
-		const authoritativeFreshProviders = new Set<string>();
+		const authoritativeProviders = new Set<string>();
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
 		using _cacheConnection = retainModelCacheConnection(this.#cacheDbPath);
 		const startup = this.#startupCatalog;
@@ -3024,7 +3024,11 @@ export class ModelRegistry {
 		const caches = readModelCaches<Api>(namespaces, STANDARD_MODEL_CACHE_TTL_MS, Date.now, this.#cacheDbPath);
 		for (const [index, providerId] of providerIds.entries()) {
 			const cacheProviderId = namespaces[index];
-			const cache = caches.get(cacheProviderId);
+			const codeAgent = providerId === "codeagent" && cacheProviderId === providerId;
+			const cache =
+				codeAgent && !allowsLoginAt(providerId, this.#descriptorBaseUrl(providerId) ?? providerBaseUrl(providerId))
+					? undefined
+					: caches.get(cacheProviderId);
 			const hasKey = this.#startupDiscoveryHasKey(providerId, cache !== undefined, disabledProviders);
 			if (startup) {
 				for (const model of cache?.models ?? []) {
@@ -3069,8 +3073,12 @@ export class ModelRegistry {
 				}
 				continue;
 			}
-			if (cache.fresh && cache.authoritative) {
-				authoritativeFreshProviders.add(providerId);
+			// Expiry schedules rediscovery; it does not restore retired CodeAgent IDs.
+			if (
+				(cache.fresh && cache.authoritative) ||
+				(codeAgent && (cache.authoritative || cache.payloadAuthoritative || cache.models.length === 0))
+			) {
+				authoritativeProviders.add(providerId);
 			}
 			// The model cache never persists request headers (#5780): restore
 			// them from the bundled static catalog, and drop cached rows whose
@@ -3186,7 +3194,7 @@ export class ModelRegistry {
 				});
 			}
 		}
-		return { modelsByProvider, authoritativeFreshProviders };
+		return { modelsByProvider, authoritativeProviders };
 	}
 
 	/**
@@ -3210,7 +3218,7 @@ export class ModelRegistry {
 			for (const [providerId, models] of loaded.modelsByProvider) {
 				this.#cachedStandardModelsByProvider.set(providerId, models);
 			}
-			for (const providerId of loaded.authoritativeFreshProviders) {
+			for (const providerId of loaded.authoritativeProviders) {
 				const models = loaded.modelsByProvider.get(providerId) ?? [];
 				if (
 					providersWithAuthoritativeProjectCatalog(models).has(providerId) ||
@@ -5112,7 +5120,11 @@ export class ModelRegistry {
 			};
 			this.#providerDiscoveryStates.set(options.providerId, state);
 			const authoritativeProviders = new Set<string>();
-			if (options.dynamicModelsAuthoritative && !result.stale) {
+			const cachedCodeAgentRoster =
+				options.providerId === "codeagent" &&
+				(options.cacheProviderId ?? options.providerId) === "codeagent" &&
+				result.source === "cache";
+			if (options.dynamicModelsAuthoritative && (!result.stale || cachedCodeAgentRoster)) {
 				authoritativeProviders.add(options.providerId);
 			}
 			const replaceRuntimeProviders = new Set<string>();

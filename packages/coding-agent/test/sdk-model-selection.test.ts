@@ -58,6 +58,7 @@ import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/s
 import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import { taskEffortCeiling } from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries, removeWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
@@ -812,6 +813,48 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					? Response.json({ error: { message: "unavailable" } }, { status: 400 })
 					: success(),
 			);
+
+		test("skips a free target whose minimum effort exceeds the task ceiling", async () => {
+			const { authStorage, modelRegistry, data, refresh } = await catalog();
+			data[0].release_date = "2026-04-01";
+			await refresh();
+			const settings = withRoles({ default: free }, { "task.maxEffortByModel": { [b]: "minimal" } });
+			const { session } = await start({
+				authStorage,
+				modelRegistry,
+				settings,
+				thinkingLevelCeiling: taskEffortCeiling(settings),
+			});
+			const { requests, fetch } = captureFetch(() => chatSse());
+			const send = session.agent.streamFn;
+			session.agent.streamFn = (model, context, options) => send(model, context, { ...options, fetch });
+			await session.prompt("Answer briefly.");
+			expect(requests.map(request => request.body)).toMatchObject([{ model: a, reasoning_effort: "high" }]);
+			expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		});
+
+		test("applies the task ceiling of each free target before dispatch", async () => {
+			const { authStorage, modelRegistry } = await catalog();
+			const settings = withRoles(
+				{ default: free },
+				{ "task.maxEffort": "max", "task.maxEffortByModel": { [a]: "medium", [b]: "low" } },
+			);
+			const { session } = await start({
+				authStorage,
+				modelRegistry,
+				settings,
+				thinkingLevelCeiling: taskEffortCeiling(settings),
+			});
+			const { requests, fetch } = failFirst(() => chatSse());
+			const send = session.agent.streamFn;
+			session.agent.streamFn = (model, context, options) => send(model, context, { ...options, fetch });
+			await session.prompt("Answer briefly.");
+			expect(requests.map(request => request.body)).toMatchObject([
+				{ model: a, reasoning_effort: "medium" },
+				{ model: b, reasoning_effort: "low" },
+			]);
+			expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		});
 
 		test("fits the smaller target and applies its own maximum unless an effort was picked", async () => {
 			const { authStorage, modelRegistry, data, refresh } = await catalog();

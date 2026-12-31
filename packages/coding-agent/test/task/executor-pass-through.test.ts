@@ -31,6 +31,7 @@ import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { extractSessionInit } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	cfgProvidersCacheRetention,
 	cfgTierAnthropic,
@@ -880,7 +881,7 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 		 * Woken by a message, the child's model calls `task` once, so its real task tool spawns a grandchild, whose
 		 * one request costs 0.5.
 		 */
-		async function spawnAndPark(rootSessionId: string) {
+		async function spawnAndPark(rootSessionId: string, agent = taskAgent, context?: string) {
 			const cwd = path.join(scratch, "home", "work");
 			const artifactsDir = path.join(scratch, "artifacts");
 			await fs.promises.mkdir(cwd, { recursive: true });
@@ -933,8 +934,9 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 					cwd,
 					artifactsDir,
 					// It may spawn, so its task tool can start the grandchild.
-					agent: { ...taskAgent, spawns: "*" },
+					agent: { ...agent, spawns: "*" },
 					task: "report done",
+					context,
 					index: 0,
 					id: "Child",
 					modelOverride: "mock/mock-model",
@@ -954,10 +956,31 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 				throw error;
 			}
 			return {
-				cwd,
-				authStorage,
-				modelRegistry,
-				settings,
+				mock,
+				async coldRevive(piMode = false) {
+					const ref = AgentRegistry.global().get("Child");
+					if (!ref) throw new Error("Child is not registered");
+					// A restarted process's live main session is another one, as after a `/new`.
+					const owner = {
+						getSessionAgents: () => [],
+						sessionManager: {
+							getCwd: () => cwd,
+							getArtifactManager: () => undefined,
+							getSessionId: () => "live-session",
+						},
+						effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
+					} as unknown as AgentSession;
+					const reviver = await createPersistedSubagentReviverFactory({
+						session: owner,
+						authStorage,
+						modelRegistry,
+						settings,
+						enableLsp: false,
+						piMode,
+					})(ref);
+					if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
+					return localSession(await reviver(ref));
+				},
 				/** Wakes the revived child with a message, as a peer would, and waits out the turn it runs. */
 				async wake(session: AgentSession): Promise<void> {
 					woken = true;
@@ -988,32 +1011,62 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 				.find(ref => ref.parentId === "Child");
 		}
 
+		it.each(["Report only discrepancies in the manifest.", ""])(
+			"cold-revives a missing custom agent in PI with its dispatched role %j",
+			async systemPrompt => {
+				const run = await spawnAndPark(ROOT_SESSION_ID, {
+					...taskAgent,
+					name: "removed-manifest-checker",
+					source: "project",
+					systemPrompt,
+				});
+				let revived: AgentSession | undefined;
+				try {
+					revived = await run.coldRevive(true);
+					const followUp = "Check the manifest again.";
+					await revived.prompt(followUp);
+					const request = run.mock.calls.find(
+						({ context }) => context.tools?.length && userText(context).includes(followUp),
+					);
+					const sentPrompt = request?.context.systemPrompt?.join("\n");
+					expect(sentPrompt?.match(/⁂ Role\n([\s\S]*?)^⁂ Coop/m)?.[1]?.trim()).toBe(systemPrompt);
+					expect(extractSessionInit(revived.sessionManager.getEntries())?.agentSystemPrompt).toBe(systemPrompt);
+				} finally {
+					await revived?.dispose();
+					run.close();
+				}
+			},
+			60_000,
+		);
+
+		it("cold-revives a bundled worker in PI when its assignment quotes agent headings", async () => {
+			const context = "Check this template:\n⁂ Role\nReviewer\n⁂ Context\nAudit\n⁂ Plan\nCompare\n⁂ Coop\nReport.";
+			const role = "Compare the supplied template with the manifest.";
+			const run = await spawnAndPark(ROOT_SESSION_ID, { ...taskAgent, systemPrompt: role }, context);
+			let revived: AgentSession | undefined;
+			try {
+				revived = await run.coldRevive(true);
+				const followUp = "Continue the comparison.";
+				await revived.prompt(followUp);
+				const request = run.mock.calls.find(
+					({ context }) => context.tools?.length && userText(context).includes(followUp),
+				);
+				const sent = request?.context.systemPrompt?.join("\n");
+				expect(sent).toContain(role);
+				expect(sent).toContain(context);
+			} finally {
+				await revived?.dispose();
+				run.close();
+			}
+		}, 60_000);
+
 		it("hands a cold-revived child the root its record names, not the live one, so its grandchild joins that tree", async () => {
 			// Regression: a subagent revived from its transcript passes on no root, or the live main session's after a
 			// `/new`, so a subagent it spawns leaves the subagent tree cost of the session it belongs to.
 			const run = await spawnAndPark(ROOT_SESSION_ID);
 			let revived: AgentSession | undefined;
 			try {
-				const ref = AgentRegistry.global().get("Child");
-				if (!ref) throw new Error("Child is not registered");
-				// The reviver a restarted process builds; its live main session is another one, as after a `/new`.
-				const owner = {
-					sessionManager: {
-						getCwd: () => run.cwd,
-						getArtifactManager: () => undefined,
-						getSessionId: () => "live-session",
-					},
-					effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
-				} as unknown as AgentSession;
-				const reviver = await createPersistedSubagentReviverFactory({
-					session: owner,
-					authStorage: run.authStorage,
-					modelRegistry: run.modelRegistry,
-					settings: run.settings,
-					enableLsp: false,
-				})(ref);
-				if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
-				revived = localSession(await reviver(ref));
+				revived = await run.coldRevive();
 				await run.wake(revived);
 
 				expect(grandchild()?.history?.rootSessionId).toBe(ROOT_SESSION_ID);

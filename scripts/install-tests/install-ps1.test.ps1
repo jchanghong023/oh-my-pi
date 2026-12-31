@@ -63,6 +63,7 @@ $requiredFunctions = @(
     'Clear-InstallAsides'
     'Wait-InstallTargetProcessesExit'
     'Request-InstallForceKill'
+    'Confirm-InstallAction'
     'Invoke-InstallStepWithConfirmation'
     'Request-InstallRetry'
     'Close-RunningOmpBeforeInstall'
@@ -74,6 +75,11 @@ $requiredFunctions = @(
     'Test-InstallProcessDirectory'
     'Stop-InstallTargetProcesses'
     'Install-Binary'
+    'Install-ViaBun'
+    'Invoke-Native'
+    'Test-GitInstalled'
+    'Get-CandidateBinaryVersion'
+    'Assert-SourceCandidate'
     'Move-InstallFile'
     'Move-InstallFileWithRetry'
     'Remove-EmptyInstallDirectory'
@@ -216,8 +222,8 @@ function Test-ForceKillConsentIsPerDirectory {
     Assert-Equal 2 $script:Prompts 'same directory reuses consent; a different directory asks once'
 }
 
-function Test-LateOccupancyRestoresOriginal {
-    param([string]$InstallDir)
+function Test-BinaryInstallOccupancy {
+    param([string]$InstallDir, [string]$ProcessDirectory, [int]$OccupiedAt = 3)
     $old = Join-Path $InstallDir 'omp.exe'
     [IO.File]::WriteAllText($old, 'old release')
     $publishedAt = [DateTimeOffset]::Parse('2026-07-24T02:00:00Z').UtcDateTime
@@ -246,13 +252,25 @@ function Test-LateOccupancyRestoresOriginal {
         [IO.File]::WriteAllText($OutFile, 'new release')
     }
     function Get-CandidateBinaryVersion { return '1.0.0' }
-    function Get-InstallTargetProcesses {
-        if (++$script:Checks -eq 3) {
-            return @{ ProcessId = 12345; ExecutablePath = $script:TestExecutable }
+    function Test-InstallPromptAvailable { return [bool]$ProcessDirectory }
+    function Get-Process { $script:Stops++; throw 'Unexpected process lookup' }
+    function Stop-Process { $script:Stops++ }
+    $prompts = [Collections.Generic.List[string]]::new()
+    function Read-Host { param($Prompt) $prompts.Add($Prompt); return 'n' }
+    if ($ProcessDirectory) {
+        $script:TestExecutable = Join-Path $ProcessDirectory 'omp.exe'
+        $other = Split-Path -Parent $InstallDir
+    }
+    function Get-CimInstance {
+        param($ClassName, $Property, $ErrorAction)
+        if ($ProcessDirectory) {
+            [pscustomobject]@{ ProcessId = 23456; ExecutablePath = (Join-Path $other 'omp.exe') }
+            [pscustomobject]@{ ProcessId = 34567; ExecutablePath = (Join-Path $other 'gone\omp.exe') }
+        }
+        if (++$script:Checks -eq $OccupiedAt) {
+            [pscustomobject]@{ ProcessId = 12345; ExecutablePath = $script:TestExecutable }
         }
     }
-    function Test-InstallPromptAvailable { return $false }
-    function Stop-InstallTargetProcesses { $script:Stops++ }
     function Clear-InstallAsides { throw 'cancelled replacement must not commit or clean up the old image' }
 
     # Use trusted fixture metadata, not a download or an executable probe.
@@ -265,6 +283,15 @@ function Test-LateOccupancyRestoresOriginal {
     } 6>&1
     $output = $output -join "`n"
 
+    if ($ProcessDirectory) {
+        Assert-True ($output.Contains("PID=12345，映像=$script:TestExecutable")) "junction occupancy lists the target image at check $OccupiedAt"
+        Assert-True ($output -notmatch 'PID=(23456|34567)') 'other and vanished directories are not listed'
+        Assert-True ($prompts.Count -eq 1 -and $prompts[0] -match '强制结束') 'only asks whether to stop the target'
+        Assert-True ($output -match '请先正常退出') 'declining gives normal exit instructions'
+        Assert-Equal 0 $script:Stops 'declining stops no process'
+        Assert-Equal 'old release' ([IO.File]::ReadAllText($old)) 'declining keeps the original executable'
+        return
+    }
     Assert-True ($output.Contains("PID=12345，映像=$old")) 'noninteractive cancellation lists the actual PID and image'
     Assert-True ($output -match '请先正常退出') 'noninteractive cancellation explains how to retry'
     Assert-Equal 0 $script:Stops 'late noninteractive cancellation does not attempt to stop processes'
@@ -450,15 +477,142 @@ Test-WaitKeepsRetryingWhileProgressIsMade
 Test-ForceKillConsentIsPerDirectory
 Test-PathFailureReportsCauseAndWorkaround
 Test-RegisteredPathStillNeedsTerminalRestart
+function Test-SourceInstall {
+    param($Sandbox)
+    $InstallDir = Join-Path $Sandbox 'source install'
+    $tools = [IO.Directory]::CreateDirectory((Join-Path $Sandbox 'build tools')).FullName
+    $Repo = 'fixture/repo'
+    $Ref = 'fixture'
+    $VersionPattern = '\d+\.\d+\.\d+'
+    $exe = Join-Path $InstallDir 'omp.exe'
+    $oldPath = $env:Path
+    $oldTemp = $env:TMP
+    $BinaryName = 'omp-windows-x64.exe'
+    $script:InstallForceKillApprovedDirectory = $null
+    function Test-InstallPromptAvailable { return $false }
+    function Configure-BashShell {}
+    function Set-InstallEnvironment { return $false }
+    function Get-CimInstance {}
+    # Limit external commands to disposable tools. Build a real tiny console
+    # executable with the in-box .NET Framework compiler, not a PATH shim.
+    [IO.File]::WriteAllText((Join-Path $tools 'git.cmd'), @'
+@echo off
+if not "%1"=="clone" exit /b 0
+mkdir "%~7\packages\coding-agent"
+echo {"version":"19.4.11-canary.1"}>"%~7\packages\coding-agent\package.json"
+>"%~7\revision" echo %~5
+exit /b 0
+'@)
+    [IO.File]::WriteAllText((Join-Path $tools 'cargo.cmd'), '@exit /b 0')
+    [IO.File]::WriteAllText((Join-Path $tools 'bun.cmd'), @'
+@echo off
+if "%1"=="install" (
+    mkdir packages\natives
+    mkdir packages\coding-agent\dist
+    exit /b 0
+)
+set /p revision=<revision
+if "%*"=="--cwd=packages/natives run build" goto natives
+if not "%*"=="--cwd=packages/coding-agent run build" exit /b 1
+>"%~dp0compile-started-%revision%" echo started
+set "built="
+set /p built=<packages\natives\built
+if not "%built%"=="%revision%" exit /b 1
+copy "%~dp0fixture.exe" packages\coding-agent\dist\omp.exe >nul
+copy revision "%~dp0scenario" >nul
+>"%~dp0checkout" echo %CD%
+exit /b 0
+
+:natives
+if "%revision%"=="build-failure" exit /b 1
+copy revision packages\natives\built >nul
+exit /b
+'@)
+    $fixture = Join-Path $tools 'fixture.cs'
+    [IO.File]::WriteAllText($fixture, @'
+using System;
+using System.IO;
+public class Program {
+    public static int Main(string[] args) {
+        string tools = Path.Combine(Environment.GetEnvironmentVariable("TMP"), "build tools");
+        string scenario = File.ReadAllText(Path.Combine(tools, "scenario")).Trim();
+        if (Directory.Exists(File.ReadAllText(Path.Combine(tools, "checkout")).Trim())) return 2;
+        if (args[0] == "--version") {
+            Console.WriteLine(scenario == "mismatch" ? "omp/19.4.11-Canary.1" : "omp/19.4.11-canary.1");
+            return 0;
+        }
+        if (args[0] != "grep" || scenario == "native-failure") return 3;
+        foreach (string key in new [] {"OMP_CONFIG_ROOT", "PI_NATIVES_DIR"}) {
+            if (Path.GetDirectoryName(Environment.GetEnvironmentVariable(key)) != Environment.CurrentDirectory) return 4;
+        }
+        string text = File.ReadAllText(args[2]);
+        if (text.Contains(args[1]) && scenario != "no-match") Console.WriteLine(text);
+        return 0;
+    }
+}
+'@)
+    $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    & $compiler /nologo "/out:$tools\fixture.exe" $fixture
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to compile isolated source fixture' }
+    try {
+        $env:TMP = $Sandbox
+        $env:Path = $tools
+        [IO.Directory]::CreateDirectory($InstallDir) | Out-Null
+        [IO.File]::WriteAllText($exe, 'previous')
+        $failure = ''
+        try { Install-ViaBun } catch { $failure = $_.Exception.Message }
+        Assert-True ($failure -match 'rustc') 'missing compiler is identified'
+        Assert-Equal 'previous' ([IO.File]::ReadAllText($exe)) 'missing compiler preserves existing install'
+        [IO.File]::WriteAllText((Join-Path $tools 'rustc.cmd'), '@exit /b 0')
+        foreach ($case in @(
+            @{ Ref = 'build-failure'; Error = 'Native build failed' }
+            @{ Ref = 'mismatch'; Error = 'Expected omp/19.4.11-canary.1' }
+            @{ Ref = 'native-failure'; Error = 'native grep check' }
+            @{ Ref = 'no-match'; Error = 'native grep check' }
+        )) {
+            $Ref = $case.Ref
+            $failure = ''
+            try { Install-ViaBun } catch { $failure = $_.Exception.Message }
+            Assert-True ($failure.Contains($case.Error)) "$Ref rejected: $failure"
+            if ($Ref -eq 'build-failure') {
+                Assert-True (-not (Test-Path -LiteralPath (Join-Path $tools "compile-started-$Ref"))) 'native build failure stops before compiling omp'
+            }
+            Assert-Equal 'previous' ([IO.File]::ReadAllText($exe)) "$Ref preserves existing installation"
+            Assert-Equal 0 (@(Get-ChildItem -LiteralPath $Sandbox -Directory -Filter 'omp-*').Count) "$Ref cleans checkout and probe"
+            Assert-Equal 0 (@(Get-ChildItem -LiteralPath $InstallDir -Force -Filter '.omp.tmp.*').Count) "$Ref cleans invalid candidate"
+        }
+        $Ref = 'fixture'
+        Install-ViaBun
+        Assert-Equal 'omp/19.4.11-canary.1' (& $exe --version) 'source build launches outside temporary checkout'
+        Assert-Equal 0 (@(Get-ChildItem -LiteralPath $Sandbox -Directory -Filter 'omp-*').Count) 'successful install cleans checkout and probe'
+        $rejected = $false
+        try { Get-CandidateBinaryVersion -TargetPath $exe } catch { $rejected = $true }
+        Assert-True $rejected 'download verification still rejects a prerelease'
+    } finally {
+        $env:TMP = $oldTemp
+        $env:Path = $oldPath
+    }
+}
+
 $sandbox = Join-Path ([IO.Path]::GetTempPath()) ("omp-install-check-" + [Guid]::NewGuid().ToString("N"))
 try {
     $install = [IO.Directory]::CreateDirectory((Join-Path $sandbox 'install')).FullName
     Assert-True (Test-InstallProcessDirectory $install (Join-Path $sandbox 'INSTALL\omp.exe')) 'case aliases of the same Windows directory still match'
-    Test-LateOccupancyRestoresOriginal $install
+    Test-BinaryInstallOccupancy $install
+    foreach ($check in 1, 3) {
+        $real = [IO.Directory]::CreateDirectory((Join-Path $sandbox "real-$check")).FullName
+        $alias = Join-Path $sandbox "junction-$check"
+        $null = New-Item -ItemType Junction -Path $alias -Target $real
+        try {
+            if ($check -eq 1) { Test-BinaryInstallOccupancy $alias $real $check }
+            else { Test-BinaryInstallOccupancy $real $alias $check }
+        } finally { [IO.Directory]::Delete($alias) }
+    }
     Test-RelativeUninstallUsesPowerShellLocation $sandbox
     Test-UninstallKeepsLinkedState (Join-Path $sandbox 'linked-state')
     Test-UninstallKeepsLinkedState (Join-Path $sandbox 'linked-profile') -LinkedProfile
     Test-MoveFailureReportsLockingProcess $sandbox
+    Test-SourceInstall $sandbox
 } finally { Remove-Item -LiteralPath $sandbox -Recurse -Force }
 
 Write-Host ""

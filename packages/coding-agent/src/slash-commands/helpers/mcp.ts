@@ -1,8 +1,14 @@
-import { errorMessage, getMCPConfigPath, isRecord, logger } from "@oh-my-pi/pi-utils";
-import { loadCapability } from "../../capability";
+import { errorMessage, getMCPConfigPath, isCompanyOffline, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { invalidate, loadCapability } from "../../capability";
 import { type MCPServer, mcpCapability } from "../../capability/mcp";
+import { INTRANET_MCP_NAME } from "../../discovery/builtin-defaults";
 import { connectToServer, disconnectServer, listPrompts, listResources, listTools } from "../../mcp/client";
-import { isMcpServerEnabled, mcpServerOverrideLists, validateServerConfig } from "../../mcp/config";
+import {
+	convertToLegacyConfig,
+	isMcpServerEnabled,
+	mcpServerOverrideLists,
+	validateServerConfig,
+} from "../../mcp/config";
 import {
 	addMCPServer,
 	readDisabledServers,
@@ -43,12 +49,12 @@ const INVALID_SCOPE = "Invalid --scope value. Use project or user.";
 interface McpConfigEntry {
 	name: string;
 	config: MCPServerConfig;
-	scope: ConfigScope;
+	scope: ConfigScope | "builtin";
 	enabled: boolean;
 }
 
 /** Configured servers, project first: a project entry (even a disabled one) shadows a same-named user entry. */
-async function readMcpConfigEntries(runtime: SlashCommandRuntime, onReadError?: (scope: ConfigScope) => void) {
+async function readMcpConfigEntries(runtime: SlashCommandRuntime, failures?: string[]) {
 	const read = (scope: ConfigScope) =>
 		readMCPConfigFile(getMCPConfigPath(scope, runtime.cwd))
 			.then(config => {
@@ -59,16 +65,16 @@ async function readMcpConfigEntries(runtime: SlashCommandRuntime, onReadError?: 
 				return config;
 			})
 			.catch(error => {
-				if (!onReadError) throw error;
-				onReadError(scope);
+				if (!failures) throw error;
+				failures.push(`Could not read all of the ${scope} MCP config.`);
 				return null;
 			});
-	const [userConfig, projectConfig] = await Promise.all([
-		read("user"),
-		cfgMcpEnableProjectConfig.get(runtime.settings) ? read("project") : null,
-	]);
+	const project = cfgMcpEnableProjectConfig.get(runtime.settings);
+	const [userConfig, projectConfig] = await Promise.all([read("user"), project ? read("project") : null]);
 	const overrideLists = mcpServerOverrideLists(userConfig ?? {});
-	const entries = new Map<string, McpConfigEntry>();
+	const entries: McpConfigEntry[] = [];
+	// ACP uses its live manager. Only intranet text queries supplement the writable files.
+	let discoverKnowledge = failures && !runtime.reloadMcpServers && isCompanyOffline();
 	const scopes = [
 		["project", projectConfig?.mcpServers],
 		["user", userConfig?.mcpServers],
@@ -76,24 +82,55 @@ async function readMcpConfigEntries(runtime: SlashCommandRuntime, onReadError?: 
 	for (const [scope, servers] of scopes) {
 		if (!servers) continue;
 		for (const name in servers) {
-			if (entries.has(name)) continue;
+			if (scope === "user" && projectConfig?.mcpServers && Object.hasOwn(projectConfig.mcpServers, name)) continue;
 			const config = servers[name]!;
 			const raw: unknown = config;
-			if (!isRecord(raw)) {
-				if (!onReadError) throw new Error(`Invalid server entry in ${scope} MCP config.`);
-				onReadError(scope);
+			if (!isRecord(raw) || (failures && !runtime.reloadMcpServers && validateServerConfig(name, config).length)) {
+				if (!failures) throw new Error(`Invalid server entry in ${scope} MCP config.`);
+				if (name === INTRANET_MCP_NAME) discoverKnowledge = false;
+				failures.push(`${name}: invalid server entry. Could not read all of the ${scope} MCP config.`);
 				continue;
 			}
-			entries.set(name, { name, config, scope, enabled: isMcpServerEnabled(name, config, overrideLists) });
+			if (discoverKnowledge && name === INTRANET_MCP_NAME) continue;
+			entries.push({ name, config, scope, enabled: isMcpServerEnabled(name, config, overrideLists) });
 		}
 	}
-	return { entries: [...entries.values()], overrideLists };
+	if (failures && discoverKnowledge) {
+		const name = INTRANET_MCP_NAME;
+		// A long-lived RPC session may have cached these files before a writable override changed.
+		invalidate(getMCPConfigPath("user", runtime.cwd));
+		if (project) invalidate(getMCPConfigPath("project", runtime.cwd));
+		const { all } = await loadCapability<MCPServer>(mcpCapability.id, {
+			cwd: runtime.cwd,
+			filter: server => server.name === name && (project || server._source.level !== "project"),
+		});
+		// Discovery is priority ordered; a disabled or invalid winner must not expose the default.
+		const server = all[0];
+		if (server) {
+			const scope = server._source.level === "native" ? "builtin" : server._source.level;
+			const config = convertToLegacyConfig(server);
+			if (mcpCapability.validate?.(server) || validateServerConfig(name, config).length) {
+				failures.push(`${name}: invalid server entry in ${scope} MCP config.`);
+			} else {
+				const enabled =
+					isMcpServerEnabled(name, server, overrideLists) &&
+					(!server.platforms ||
+						server.platforms.includes(process.platform) ||
+						overrideLists.enabledServers.has(name));
+				entries.push({ name, config, scope, enabled });
+			}
+		}
+	}
+	return { entries, overrideLists };
 }
 
 async function getMcpConfiguredServers(
 	runtime: SlashCommandRuntime,
+	failures: string[],
 ): Promise<Pick<McpConfigEntry, "name" | "config">[]> {
-	if (!runtime.reloadMcpServers) return (await readMcpConfigEntries(runtime)).entries.filter(entry => entry.enabled);
+	if (!runtime.reloadMcpServers) {
+		return (await readMcpConfigEntries(runtime, failures)).entries.filter(entry => entry.enabled);
+	}
 	const manager = runtime.mcpManager;
 	return (
 		manager?.getAllServerNames().flatMap(name => {
@@ -200,13 +237,13 @@ async function listFromServers(
 	noun: "resources" | "prompts",
 	collect: (serverName: string, connection: MCPServerConnection) => Promise<string[]>,
 ): Promise<SlashCommandResult> {
-	const servers = await getMcpConfiguredServers(runtime);
-	if (servers.length === 0) {
+	const failures: string[] = [];
+	const servers = await getMcpConfiguredServers(runtime, failures);
+	if (servers.length === 0 && failures.length === 0) {
 		await runtime.output("No MCP servers configured.");
 		return;
 	}
 	const lines: string[] = [];
-	const failures: string[] = [];
 	for (const { name, config } of servers) {
 		try {
 			lines.push(...(await withPreparedMcpConnection(runtime, name, config, c => collect(name, c))));
@@ -237,7 +274,12 @@ async function listFromServers(
 async function handleTestCommand(rest: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
 	const name = rest.trim();
 	if (!name) return usage("Usage: /mcp test <name>", runtime);
-	const server = (await getMcpConfiguredServers(runtime)).find(item => item.name === name);
+	const failures: string[] = [];
+	const server = (await getMcpConfiguredServers(runtime, failures)).find(item => item.name === name);
+	if (failures.length) {
+		if (!server) return usage(failures.join("\n"), runtime);
+		await runtime.output(failures.join("\n"));
+	}
 	if (!server) return usage(`Server "${name}" not found. Run /mcp list to see configured servers.`, runtime);
 	try {
 		await withPreparedMcpConnection(runtime, name, server.config, async connection => {
@@ -283,11 +325,8 @@ function describeServerLocation(config: MCPServerConfig): string | undefined {
 
 async function handleListCommand(runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
 	try {
-		const unreadable = new Set<ConfigScope>();
-		const { entries, overrideLists } = await readMcpConfigEntries(
-			runtime,
-			runtime.reloadMcpServers ? scope => unreadable.add(scope) : undefined,
-		);
+		const warnings: string[] = [];
+		const { entries, overrideLists } = await readMcpConfigEntries(runtime, warnings);
 		const lines = new Map<string, string>();
 		for (const { name, config, scope, enabled } of entries) {
 			const status = enabled ? (runtime.reloadMcpServers ? "not loaded" : "enabled") : "disabled";
@@ -325,8 +364,7 @@ async function handleListCommand(runtime: SlashCommandRuntime): Promise<SlashCom
 				lines.set(name, `${name} | ${transport} | ${status}`);
 			}
 		}
-		if (unreadable.size) {
-			const warnings = [...unreadable].map(scope => `Could not read all of the ${scope} MCP config.`);
+		if (warnings.length) {
 			return usage([...lines.values(), ...warnings].join("\n"), runtime);
 		}
 		await runtime.output(lines.size ? [...lines.values()].join("\n") : "No MCP servers configured.");
@@ -380,7 +418,7 @@ async function handleEnableDisableCommand(
 		runtime.signal?.throwIfAborted();
 		const writable = source?.provider === "native" || source?.provider === "mcp-json";
 		const scope = writable ? source.level : entry?.scope;
-		const sourcePath = entry ? getMCPConfigPath(entry.scope, runtime.cwd) : undefined;
+		const sourcePath = entry && entry.scope !== "builtin" ? getMCPConfigPath(entry.scope, runtime.cwd) : undefined;
 		await setMcpServerEnabled({
 			userPath,
 			projectPath: cfgMcpEnableProjectConfig.get(runtime.settings)

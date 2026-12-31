@@ -1,6 +1,6 @@
 import { test, type Context } from "../helpers/suite";
 import { terminal } from "../helpers/terminal";
-import { fence, jsonl, loopbackFallback, modelArgs, reply, service, settings } from "./fixtures";
+import { fence, headless, jsonl, loopbackFallback, modelArgs, reply, service, settings } from "./fixtures";
 
 const free = "opencode-go/free";
 const a = "step-5-preview-free";
@@ -143,7 +143,7 @@ export default [
 		async (t: Context) => {
 			const { fixture, paid, newest, env, chats, refresh } = await freeService(t);
 			await settings(t, { modelRoles: { default: free } });
-			const run = () => t.cli([...modelArgs, "-p", "Explain Git branches."], { env });
+			const run = () => t.cli([...headless, "--no-tools", "-p", "Explain Git branches."], { env });
 			t.step("目录乱序，较新可确认免费的聊天型号优先");
 			const initial = await refresh();
 			t.check(
@@ -162,6 +162,15 @@ export default [
 				chats().map(r => [r.body.model, r.body.reasoning_effort, r.auth]),
 				[[a, "high", `Bearer ${key}`]],
 			);
+			t.step("继续未指定思考等级的会话，仍使用实际型号的最高常规等级");
+			const resumed = await t.cli([...headless, "--no-tools", "-c", "-p", "Give an example."], { env });
+			t.check(resumed.code === 0 && resumed.stdout.includes(`fixture reply from ${a}`), "继续免费会话", resumed);
+			t.check(
+				JSON.stringify(chats()[1]?.body.messages).includes("Explain Git branches."),
+				"请求带有上轮问题",
+				chats(),
+			);
+			t.equal(chats()[1]?.body.reasoning_effort, "high");
 			t.step("公开刷新切换到新型号，无需改角色设置");
 			fixture.rows.splice(
 				0,
@@ -182,7 +191,7 @@ export default [
 			);
 			t.equal(
 				chats().map(r => r.body.model),
-				[a, replacement],
+				[a, a, replacement],
 			);
 		},
 		{ timeoutMs: 60_000 },

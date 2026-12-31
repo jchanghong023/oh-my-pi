@@ -177,8 +177,15 @@ async function launch(
 			};
 			if (model !== MODEL) return new Response(null, { status: 400 });
 			const names = tools?.flatMap(tool => tool.function?.name ?? []) ?? [];
-			if (!names.includes("bash")) {
-				// A side request (such as title generation) cannot consume the next tool reply.
+			// Ephemeral turns retain the main tool catalog for caching but discard tool calls.
+			const sideTurn = messages?.some(({ role, content }) => {
+				if (role !== "user" && role !== "developer") return false;
+				const marker = "Ephemeral side-channel turn; reuses current conversation context.";
+				return typeof content === "string"
+					? content.includes(marker)
+					: Array.isArray(content) && content.some(block => block.text?.includes(marker));
+			});
+			if (!names.includes("bash") || sideTurn) {
 				const message = { role: "assistant", content: "Compact fixture" };
 				if (stream) return completion("side", message, "stop");
 				return Response.json({
@@ -627,6 +634,24 @@ export default [
 			await ui.wait("Live edit run completed");
 			await ui.keys("escape");
 			await ui.wait(/2 项变更 · 修改 2 ·?\s*\+2\/-2/);
+
+			t.step("从编辑轮进入目标访谈，实时和恢复后都只显示访谈轮的调用，不能展开旧差异");
+			await submit(ui, "/guided-goal Plan the next revision of the project notes");
+			await model.calls([{ name: "read", args: { path: "batch-written.txt", i: "Review the current notes" } }]);
+			await ui.wait("Review the current notes");
+			await model.answer("Which section should the next revision focus on?");
+			const checkInterview = async (currentUi: typeof ui) => {
+				await currentUi.wait("Which section should the next revision focus on?");
+				const result = await currentUi.wait("已完成 · 1 次调用");
+				lacks(t, result, "2 项变更", "Ctrl+O 展开");
+				await currentUi.keys("ctrl+o");
+				await currentUi.type("Focus on documentation");
+				lacks(t, await currentUi.wait("Focus on documentation"), "PgUp/PgDn · Esc", "new-batch-a changed");
+				await currentUi.close();
+			};
+			await checkInterview(ui);
+			const reopened = await launch(t, { file: history.file, rows: 48 });
+			await checkInterview(reopened.ui);
 		},
 		{ timeoutMs: 55_000 },
 	),

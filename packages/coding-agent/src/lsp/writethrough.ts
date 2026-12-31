@@ -16,6 +16,7 @@ import { DEFAULT_LSP_SOURCE_POLICY, getConfig, getServersForFile, type LspSource
 import {
 	captureDiagnosticVersions,
 	captureOpenFileVersions,
+	DIAGNOSTIC_MESSAGE_LIMIT,
 	DIAGNOSTICS_PIPELINE_GRACE_MS,
 	deferredDiagnosticsWaitMs,
 	formatContent,
@@ -95,8 +96,8 @@ export interface WritethroughOptions {
 	onDeferredDiagnostics?: (diagnostics: FileDiagnosticsResult) => void;
 	/** Signal to cancel a pending deferred diagnostics fetch. */
 	deferredSignal?: AbortSignal;
-	/** Transform diagnostics before surfacing them after a successful fetch. */
-	transformDiagnostics?: (absPath: string, result: FileDiagnosticsResult) => FileDiagnosticsResult;
+	/** A batch can surface only the first `remaining` fresh messages for this file. */
+	transformDiagnostics?: (absPath: string, result: FileDiagnosticsResult, remaining?: number) => FileDiagnosticsResult;
 	/** `lsp.requestTimeout` in seconds; raises the late-diagnostics wait for slow (cold-starting) servers. */
 	requestTimeoutSec?: number;
 	/** The writing session's operator LSP source policy (`cfgOperatorLspSources`); defaults to the settings' defaults. */
@@ -107,7 +108,7 @@ export interface WritethroughOptions {
 type ResolvedWritethroughOptions = {
 	enableFormat: boolean;
 	enableDiagnostics: boolean;
-	transformDiagnostics?: (absPath: string, result: FileDiagnosticsResult) => FileDiagnosticsResult;
+	transformDiagnostics?: WritethroughOptions["transformDiagnostics"];
 	/** Per-server wait budget (ms) for diagnostics delivered late through the deferred channel. */
 	deferredWaitMs: number;
 	sourcePolicy: LspSourcePolicy;
@@ -191,6 +192,8 @@ export type WritethroughFormatHook = (before: string, after: string) => void;
 interface LspWritethroughBatchRequest {
 	id: string;
 	flush: boolean;
+	/** The tool owns failure delivery, including failures before the commit starts. */
+	callerHandlesFailure?: boolean;
 	/** Earlier tools provide the preview builder; the flushing call collects only changed previews. */
 	previewAfterFormat?: (text: string) => FormattedWrite | Promise<FormattedWrite>;
 	formattedWrites?: FormattedWrite[];
@@ -254,9 +257,15 @@ export async function flushLspWritethroughBatchAfterFailure(
 	signal?: AbortSignal,
 	formattedWrites?: FormattedWrite[],
 	getDeferred?: (dst: string) => WritethroughDeferredHandle | undefined,
-): Promise<void> {
+	deliver = true,
+): Promise<FileDiagnosticsResult | undefined> {
+	const state = writethroughBatches.get(id);
+	if (!state) return undefined;
+	// A standalone failed commit has no inline result channel.
+	if (!deliver) state.options.transformDiagnostics = undefined;
 	try {
-		await flushLspWritethroughBatch(id, cwd, signal, formattedWrites, getDeferred);
+		const diagnostics = await flushLspWritethroughBatch(id, cwd, signal, formattedWrites, getDeferred);
+		if (!signal?.aborted && diagnostics?.messages.length) return diagnostics;
 	} catch (error) {
 		logger.warn("Failed to flush pending LSP batch after final write or edit failure", {
 			batchId: id,
@@ -266,8 +275,10 @@ export async function flushLspWritethroughBatchAfterFailure(
 }
 
 function mergeDiagnostics(
+	batch: PendingWritethrough[],
 	results: Array<FileDiagnosticsResult | undefined>,
 	options: ResolvedWritethroughOptions,
+	signal?: AbortSignal,
 ): FileDiagnosticsResult | undefined {
 	const messages: string[] = [];
 	const servers = new Set<string>();
@@ -278,8 +289,17 @@ function mergeDiagnostics(
 	let hasUnsupported = false;
 	const unreported = new Set<string>();
 
-	for (const result of results) {
-		if (!result) continue;
+	// Wait until every file and preview succeeded before updating the ledger.
+	for (const [index, raw] of results.entries()) {
+		if (!raw) continue;
+		const result =
+			options.enableDiagnostics && options.transformDiagnostics && !signal?.aborted && !isUnverifiedOnly(raw)
+				? options.transformDiagnostics(
+						batch[index].dst,
+						raw,
+						Math.max(0, DIAGNOSTIC_MESSAGE_LIMIT - messages.length),
+					)
+				: raw;
 		hasResults = true;
 		if (result.server) {
 			for (const server of result.server.split(",")) {
@@ -460,10 +480,7 @@ async function runLspWritethrough(
 	changeType: FileChangeType,
 	signal?: AbortSignal,
 	file?: BunFile,
-	deferred?: {
-		onDeferredDiagnostics: (diagnostics: FileDiagnosticsResult) => void;
-		signal: AbortSignal;
-	},
+	deferred?: WritethroughDeferredHandle,
 	runOptions?: RunLspWritethroughOptions,
 ): Promise<WritethroughResult> {
 	const { enableFormat, enableDiagnostics } = options;
@@ -512,6 +529,7 @@ async function runLspWritethrough(
 	if (!enableFormat && !enableDiagnostics) {
 		await commitFinalWrite();
 		await notifyWriteCommitted();
+		deferred?.finalize(undefined);
 		return { finalContent, diagnostics: undefined };
 	}
 
@@ -522,6 +540,7 @@ async function runLspWritethrough(
 	if (servers.length === 0) {
 		await commitFinalWrite();
 		await notifyWriteCommitted();
+		deferred?.finalize(undefined);
 		return { finalContent, diagnostics: undefined };
 	}
 	const { lspServers, customLinterServers } = splitServers(servers);
@@ -678,13 +697,15 @@ async function runLspWritethrough(
 			servers,
 			minVersions,
 			expectedDocumentVersions,
-			transformDiagnostics: options.transformDiagnostics,
+			// Batched diagnostics are reduced together at merge time.
+			transformDiagnostics: contentAlreadyWritten ? undefined : options.transformDiagnostics,
 			deferredWaitMs: options.deferredWaitMs,
 			deferred,
 			signal,
 		});
 	}
 
+	const fetchedDiagnostics = diagnostics;
 	if (formatter !== undefined) {
 		// Carries the formatter result. With diagnostics requested, none arrived in time
 		// (or they come later through the deferred channel): do not vouch for the file.
@@ -698,6 +719,8 @@ async function runLspWritethrough(
 		};
 		diagnostics.formatter = formatter;
 	}
+	// A formatter-only receipt must not cancel a still-running diagnostics fetch.
+	deferred?.finalize(enableDiagnostics ? fetchedDiagnostics : diagnostics);
 
 	return {
 		finalContent,
@@ -730,6 +753,7 @@ async function flushWritethroughBatch(
 		} catch (error) {
 			if (isEnoent(error)) {
 				bundle?.finalize(undefined);
+				results.push(undefined);
 				continue;
 			}
 			// A brokered write may deny read-back even after the write succeeds.
@@ -737,12 +761,6 @@ async function flushWritethroughBatch(
 			if (!isPermissionDeniedError(error)) throw error;
 			content = entry.content;
 		}
-		const deferredInner =
-			bundle &&
-			({
-				onDeferredDiagnostics: bundle.onDeferredDiagnostics,
-				signal: bundle.signal,
-			} as const);
 		const diag = await runLspWritethrough(
 			entry.dst,
 			content,
@@ -751,7 +769,7 @@ async function flushWritethroughBatch(
 			entry.changeType,
 			signal,
 			entry.file,
-			deferredInner,
+			bundle,
 			// Earlier entries ran their own calls' hooks when those calls wrote them.
 			{ contentAlreadyWritten: true, onCommitted: entry.dst === requestedDst ? onCommitted : undefined },
 		);
@@ -765,7 +783,6 @@ async function flushWritethroughBatch(
 			if (entry.dst === requestedDst) requestedFormatted = true;
 			else entry.onFormatted?.(content, diag.finalContent);
 		}
-		bundle?.finalize(diag.diagnostics);
 		results.push(diag.diagnostics);
 	}
 	const finalContent = requestedDst
@@ -773,7 +790,7 @@ async function flushWritethroughBatch(
 		: "";
 	return {
 		finalContent,
-		diagnostics: mergeDiagnostics(results, options),
+		diagnostics: mergeDiagnostics(batch, results, options, signal),
 		...(requestedFormatted ? { formatted: true } : {}),
 	};
 }
@@ -798,26 +815,9 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 	) => {
 		const changeType = (await Bun.file(dst).exists()) ? FileChangeType.Changed : FileChangeType.Created;
 		if (!batch) {
-			const bundle = getDeferred?.(dst);
-			const deferredInner =
-				bundle &&
-				({
-					onDeferredDiagnostics: bundle.onDeferredDiagnostics,
-					signal: bundle.signal,
-				} as const);
-			const diagnostics = await runLspWritethrough(
-				dst,
-				content,
-				cwd,
-				resolvedOptions,
-				changeType,
-				signal,
-				file,
-				deferredInner,
-				{ onCommitted },
-			);
-			bundle?.finalize(diagnostics.diagnostics);
-			return diagnostics;
+			return runLspWritethrough(dst, content, cwd, resolvedOptions, changeType, signal, file, getDeferred?.(dst), {
+				onCommitted,
+			});
 		}
 
 		// File commits are never deferred: the batch owns only LSP post-processing,
@@ -825,8 +825,15 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 		try {
 			await writethroughNoop(dst, content, signal, file);
 		} catch (error) {
-			if (batch.flush) {
-				await flushLspWritethroughBatchAfterFailure(batch.id, cwd, signal, batch.formattedWrites, getDeferred);
+			if (batch.flush && !batch.callerHandlesFailure) {
+				await flushLspWritethroughBatchAfterFailure(
+					batch.id,
+					cwd,
+					signal,
+					batch.formattedWrites,
+					getDeferred,
+					false,
+				);
 			}
 			throw error;
 		}

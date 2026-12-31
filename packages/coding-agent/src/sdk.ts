@@ -379,7 +379,10 @@ import { isMainThread } from "./thread/identity";
 import type { StructuredSubagentSchemaMode } from "./task/task-details";
 import {
 	AUTO_THINKING,
+	clampThinkingLevelToCeiling,
 	concreteThinkingLevel,
+	effortCeilingFor,
+	modelSupportsEffortCeiling,
 	newSessionThinkingLevel,
 	parseConfiguredThinkingLevel,
 	parseThinkingLevel,
@@ -6002,6 +6005,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// mid-session settings UI toggles take effect without a session recreate.
 		const speculativeToolExecution = createSpeculativeToolExecutionConfig(settings, toolSession, extensionRunner);
 		let mainRequestProvider: string | undefined;
+		const constrainRequestEffort: SimpleStreamOptions["constrainRequestEffort"] = options.thinkingLevelCeiling
+			? (target, effort) => {
+					const ceiling = effortCeilingFor(options.thinkingLevelCeiling, target);
+					if (ceiling && !modelSupportsEffortCeiling(target, ceiling)) return null;
+					return clampThinkingLevelToCeiling(target, effort, ceiling);
+				}
+			: undefined;
 
 		agent = new Agent({
 			initialState: {
@@ -6078,6 +6088,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						...opts,
 						...request.instrument(merged),
 						...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
+						...(model.resolveRequestModels && constrainRequestEffort ? { constrainRequestEffort } : {}),
 						onPayload: (payload, payloadModel, signal) => {
 							session.markPromptCacheDispatched(body);
 							return onPayload?.(payload, payloadModel, signal);

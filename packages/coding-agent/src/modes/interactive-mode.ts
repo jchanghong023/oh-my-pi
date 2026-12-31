@@ -1531,7 +1531,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#goalToolAddedByMode = false;
 	// From `/guided-goal` kickoff until the interview ends; while set, short replies like "c" are answers.
 	#guidedGoalInterviewActive = false;
-	#vibeModePreviousTools: string[] | undefined;
+	#vibeModeTools: { previous: string[]; launch: string[] } | undefined;
 	#vibeModeOwnerScope: VibeOwnerScope | undefined;
 	// Loop resets treat entry as active; a concurrent request for the same mode awaits it.
 	#vibeModeEntry: { workModeId: WorkModeId | undefined; promise: Promise<void> } | undefined;
@@ -5139,6 +5139,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	async #clearTransientModeState(options?: {
 		preserveVibe?: boolean;
+		restoreVibeTools?: string[];
 		preserveDeferredRequirementsTools?: boolean;
 		vibeScopeAlreadySuspended?: boolean;
 		restorePlanModel?: boolean;
@@ -5170,16 +5171,15 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		if (this.vibeModeEnabled && !options?.preserveVibe) {
 			const ownerScope = this.#vibeModeOwnerScope;
-			if (this.session.piMode && this.#vibeModePreviousTools) {
-				// PI never adopts historical tool selections. The pre-mode roster belongs to this launch.
-				await this.session.deactivateVibeTools(this.#vibeModePreviousTools);
+			if (options?.restoreVibeTools) {
+				await this.session.deactivateVibeTools(options.restoreVibeTools);
 			} else {
 				// The target session's tools are already restored; the snapshot belongs to the source.
 				await this.session.removeVibeToolsPreservingActive(options?.preserveDeferredRequirementsTools);
 			}
 			await this.session.setVibeModeState(undefined);
 			this.vibeModeEnabled = false;
-			this.#vibeModePreviousTools = undefined;
+			this.#vibeModeTools = undefined;
 			this.#vibeModeOwnerScope = undefined;
 			if (ownerScope && !options?.vibeScopeAlreadySuspended) {
 				await VibeSessionRegistry.global().suspendScope(ownerScope, this.session.asyncJobManager);
@@ -5232,12 +5232,22 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#vibeModeOwnerScope?.ownerId === targetVibeScope.ownerId &&
 			this.#vibeModeOwnerScope.parentSessionId === targetVibeScope.parentSessionId &&
 			this.#vibeModeOwnerScope.parentSessionFile === targetVibeScope.parentSessionFile;
-		const vibeToolsetLostToTeardown = this.vibeModeEnabled && !preserveVibe;
+		const previousTools =
+			restoresVibe && !preserveVibe && !this.session.piMode && (workModeId !== undefined || this.vibeModeEnabled)
+				? readPersistedToolNames(sessionContext.modeData?.previousTools)
+				: undefined;
+		// A tree rewind leaves the current mode. A resumed mode without a snapshot
+		// (notably PI Requirements) needs this launch's roster, not the reduced live set.
+		const launchTools = this.#vibeModeTools?.launch;
+		let restoreVibeTools: string[] | undefined;
+		if (!options?.resumed) restoreVibeTools = this.#vibeModeTools?.previous;
+		else if (this.session.piMode || (restoresVibe && !previousTools)) restoreVibeTools = launchTools;
 		const outgoingScope = options?.resumed && this.vibeModeEnabled ? this.#vibeModeOwnerScope : undefined;
 		if (outgoingScope) await vibeRegistry.suspendScope(outgoingScope, this.session.asyncJobManager);
 		// A session recording no model keeps the live (transient plan-role) model: restore the pre-plan one.
 		await this.#clearTransientModeState({
 			preserveVibe,
+			restoreVibeTools,
 			preserveDeferredRequirementsTools: restoresVibe,
 			vibeScopeAlreadySuspended: outgoingScope !== undefined,
 			restorePlanModel: Object.keys(sessionContext.models).length === 0,
@@ -5288,10 +5298,8 @@ export class InteractiveMode implements InteractiveModeContext {
 				await this.#enterVibeMode({
 					persistModeChange: false,
 					workModeId,
-					previousTools:
-						!this.session.piMode && (workModeId !== undefined || vibeToolsetLostToTeardown)
-							? readPersistedToolNames(sessionContext.modeData?.previousTools)
-							: undefined,
+					previousTools,
+					launchTools: previousTools ? launchTools : undefined,
 				});
 			}
 			return;
@@ -6385,6 +6393,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	async #enterVibeMode(options?: {
 		persistModeChange?: boolean;
 		previousTools?: string[];
+		launchTools?: string[];
 		workModeId?: WorkModeId;
 	}): Promise<void> {
 		// A concurrent request joins the entry (and its failure) instead of dispatching on stale tools.
@@ -6399,7 +6408,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		const vibeRegistry = VibeSessionRegistry.global();
 		const vibeSession = this.#vibeParentSession();
 		const ownerScope = vibeRegistry.ownerScope(vibeSession);
-		const previousTools = options?.previousTools ?? this.session.getEnabledToolNames();
+		const launchTools = options?.launchTools ?? this.session.getEnabledToolNames();
+		const previousTools = options?.previousTools ?? launchTools;
 		const activate = async () => {
 			// The in-memory mode entry can already say "none" before the atomic exit is durable.
 			if (this.#pendingVibeModeRetirement) await this.#pendingVibeModeRetirement;
@@ -6419,7 +6429,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (this.session.hasBuiltInTool("todo")) baseTools.push("todo");
 			vibeRegistry.activateScope(ownerScope);
 			await this.session.activateVibeTools(baseTools, workModeId);
-			this.#vibeModePreviousTools = previousTools;
+			this.#vibeModeTools = { previous: previousTools, launch: launchTools };
 			this.#vibeModeOwnerScope = ownerScope;
 			this.vibeModeEnabled = true;
 			// The injected context changes: suppress the predictable cache-miss marker on the next turn.
@@ -6479,11 +6489,11 @@ export class InteractiveMode implements InteractiveModeContext {
 				await this.session.abort();
 			killed = await registry.killAll(this.#vibeParentSession(), scope);
 			if (waitForWorkers && scope) await registry.waitForWorkerTeardown(scope);
-			await this.session.deactivateVibeTools(this.#vibeModePreviousTools ?? []);
+			await this.session.deactivateVibeTools(this.#vibeModeTools?.previous ?? []);
 			await this.session.setVibeModeState(undefined);
 		});
 		this.vibeModeEnabled = false;
-		this.#vibeModePreviousTools = undefined;
+		this.#vibeModeTools = undefined;
 		this.#vibeModeOwnerScope = undefined;
 		this.lastAssistantUsage = undefined;
 		this.#updateVibeModeStatus();

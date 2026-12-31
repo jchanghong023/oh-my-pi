@@ -1,9 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { createLspWritethrough } from "@oh-my-pi/pi-coding-agent/lsp";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
+import { DiagnosticsLedger } from "@oh-my-pi/pi-coding-agent/lsp/diagnostics-ledger";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import {
 	formatContent,
@@ -18,22 +22,29 @@ import {
 	type ServerConfig,
 } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import { EquivalentUriMap, fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/uri";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { DeferredDiagnosticsEntry, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { type FileDiagnosticsResult, FileFormatResult } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
+import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { type ptree, TempDir } from "@oh-my-pi/pi-utils";
+import { resultText } from "../helpers/Ucodingagen27";
 
 const TEST_SERVER: ServerConfig = { command: "test-lsp", fileTypes: ["ts"], rootMarkers: [] };
 const FORMATTED = "export const value = 1;\n";
 const UNFORMATTED = "export const value=1\n";
 const TYPE_ERROR = "export const value: number = 'x';\n";
 
-function createFormatter(format: (filePath: string, content: string) => Promise<string>): ServerConfig {
+function createFormatter(
+	format: (filePath: string, content: string) => Promise<string>,
+	lint: LinterClient["lint"] = async () => [],
+): ServerConfig {
 	return {
 		command: "test-formatter",
 		fileTypes: ["ts"],
 		rootMarkers: [],
-		createClient: () => ({ format, lint: async () => [] }) satisfies LinterClient,
+		createClient: () => ({ format, lint }) satisfies LinterClient,
 	};
 }
 
@@ -376,6 +387,34 @@ describe("LSP diagnostics freshness", () => {
 		expect(result?.diagnostics?.summary).not.toBe("OK");
 	});
 
+	it("keeps unseen diagnostics fresh after a standalone batch commit rejects", async () => {
+		mockLspServer(
+			cwd,
+			(client, uri) => {
+				publishDiagnostics(
+					client,
+					uri,
+					[createDiagnostic("still unseen")],
+					client.openFiles.get(uri)?.version ?? null,
+				);
+			},
+			true,
+		);
+		const ledger = new DiagnosticsLedger();
+		const write = createLspWritethrough(cwd, {
+			enableDiagnostics: true,
+			transformDiagnostics: (target, result) => ledger.reduce(target, result),
+		});
+		const id = crypto.randomUUID();
+		const earlier = file("earlier.ts");
+		await write(earlier, TYPE_ERROR, undefined, undefined, { id, flush: false });
+		const directory = file("directory.ts");
+		await fs.mkdir(directory);
+		await expect(write(directory, FORMATTED, undefined, undefined, { id, flush: true })).rejects.toThrow();
+		const next = await write(earlier, TYPE_ERROR);
+		expect(hasMessage(next.diagnostics?.messages, "still unseen")).toBe(true);
+	});
+
 	it("announces batched sibling writes before syncing the diagnostic target", async () => {
 		const tsPath = file("probe.tsx");
 		const events: string[] = [];
@@ -550,11 +589,21 @@ describe("LSP diagnostics freshness", () => {
 	});
 
 	/** A tool session with write-time LSP diagnostics on, queueing late diagnostics into the returned promise. */
-	function lateDiagnosticsSession(setting: "lsp.diagnosticsOnWrite" | "lsp.diagnosticsOnEdit") {
+	function lateDiagnosticsSession(
+		setting: "lsp.diagnosticsOnWrite" | "lsp.diagnosticsOnEdit",
+		formatter?: ServerConfig,
+	) {
 		const clock = installVirtualTime();
 		mockLspServer(cwd, (client, uri) => {
 			clock.in(2000, () => publishDiagnostics(client, uri, [createDiagnostic("tool deferred error")], null));
 		});
+		if (formatter) {
+			vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([
+				["formatter", formatter],
+				["test-lsp", TEST_SERVER],
+			]);
+		}
+		const deliveries: DeferredDiagnosticsEntry[] = [];
 		const queued = Promise.withResolvers<DeferredDiagnosticsEntry>();
 		const mutationVersions = new Map<string, number>();
 		const session: ToolSession = {
@@ -564,12 +613,15 @@ describe("LSP diagnostics freshness", () => {
 			getSessionSpawns: () => "*",
 			settings: Settings.isolated({
 				"lsp.enabled": true,
-				"lsp.formatOnWrite": false,
+				"lsp.formatOnWrite": !!formatter,
 				[setting]: true,
 				"lsp.diagnosticsDeduplicate": true,
 			}),
 			enableLsp: true,
-			queueDeferredDiagnostics: entry => queued.resolve(entry),
+			queueDeferredDiagnostics: entry => {
+				deliveries.push(entry);
+				queued.resolve(entry);
+			},
 			bumpFileMutationVersion: target => {
 				const version = (mutationVersions.get(target) ?? 0) + 1;
 				mutationVersions.set(target, version);
@@ -577,7 +629,83 @@ describe("LSP diagnostics freshness", () => {
 			},
 			getFileMutationVersion: target => mutationVersions.get(target) ?? 0,
 		};
-		return { session, queued: queued.promise };
+		return { session, queued: queued.promise, deliveries };
+	}
+
+	for (const lastTool of ["write", "edit"] as const) {
+		it(`delivers slow diagnostics once after formatting an earlier write and failing the final ${lastTool}`, async () => {
+			const auth = await AuthStorage.create(":memory:");
+			const sessionManager = SessionManager.inMemory(cwd);
+			const release = Promise.withResolvers<void>();
+			try {
+				// Hold the combined report until the failure has returned, even if the virtual clock
+				// has already driven the language server through its delayed publish.
+				const formatter = createFormatter(
+					async () => FORMATTED,
+					async () => {
+						await release.promise;
+						return [];
+					},
+				);
+				const { session, queued, deliveries } = lateDiagnosticsSession("lsp.diagnosticsOnWrite", formatter);
+				const batchId = crypto.randomUUID();
+				const toolCalls = [
+					{ id: "first", name: "write" },
+					{ id: "last", name: lastTool },
+				];
+				const modelRegistry = new ModelRegistry(auth, file(".models.yml"));
+				const context = (index: number): AgentToolContext => ({
+					sessionManager,
+					modelRegistry,
+					model: undefined,
+					isIdle: () => true,
+					hasQueuedMessages: () => false,
+					abort: () => {},
+					toolCall: { index, batchId, total: 2, toolCalls },
+				});
+				const first = file("first.ts");
+				const last = file("last.ts");
+				if (lastTool === "edit") await Bun.write(last, FORMATTED);
+				else await fs.mkdir(last);
+				const write = wrapToolWithMetaNotice(new WriteTool(session));
+				await write.execute("first", { path: first, content: UNFORMATTED }, undefined, undefined, context(0));
+				const result =
+					lastTool === "edit"
+						? await wrapToolWithMetaNotice(new EditTool(session, "replace")).execute(
+								"last",
+								{ path: last, old_string: "missing text", new_string: "replacement" },
+								undefined,
+								undefined,
+								context(1),
+							)
+						: await write.execute("last", { path: last, content: TYPE_ERROR }, undefined, undefined, context(1));
+				expect(result.isError).toBe(true);
+				if (lastTool === "edit") expect(resultText(result)).toMatch(/not found|no match|could not find/i);
+				else expect(resultText(result)).toContain("target is a directory");
+				expect(resultText(result)).not.toContain("tool deferred error");
+				expect(await Bun.file(first).text()).toBe(FORMATTED);
+				expect(deliveries).toHaveLength(0);
+				release.resolve();
+				const late = await queued;
+				expect(late.path).toBe(first);
+				expect(late.isStale()).toBe(false);
+				expect(late.errored).toBe(true);
+				expect(late.messages.filter(message => message.includes("tool deferred error"))).toHaveLength(1);
+				// Recheck through the blocking tool path so the next report is complete before asserting dedup.
+				delete session.queueDeferredDiagnostics;
+				const recheck = await wrapToolWithMetaNotice(new WriteTool(session)).execute("again", {
+					path: first,
+					content: UNFORMATTED,
+				});
+				expect(recheck.isError).not.toBe(true);
+				expect(resultText(recheck)).not.toContain("tool deferred error");
+				expect(deliveries).toHaveLength(1);
+			} finally {
+				release.resolve();
+				auth.close();
+				await sessionManager.close();
+			}
+		});
 	}
 
 	it("returns the write tool result before slow diagnostics and queues them for the agent", async () => {

@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 
-/** Tool-command state of the session whose eval bridge started the current async chain. */
+/** Tool-command state (or goal runtime for commandless sessions) of the originating eval bridge. */
 const evalBridgeCall = new AsyncLocalStorage<object>();
 
 /**

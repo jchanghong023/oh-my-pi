@@ -37,7 +37,7 @@ import type { AuthStorage } from "../session/auth-storage";
 import { revivePersistedPlaced } from "../thread/executor-routing";
 import { rpcSync } from "../thread/rpc";
 import { subagentWorkerPool } from "../thread/subagent-worker";
-import type { PersistedSessionInit } from "../session/session-entries";
+import type { PersistedSessionInit, SessionInitEntry } from "../session/session-entries";
 import { extractSessionInit, hasConversationalHistory, SessionManager } from "../session/session-manager";
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { REPORT_ISSUE_COMMAND_NAME, stripLegacyReportIssuePrompt } from "../tools/report-issue-command";
@@ -144,6 +144,62 @@ export interface PersistedReviveSpec {
 	readonly enableLsp: boolean;
 	readonly eventBus: EventBus | undefined;
 	readonly subagentEventBus: EventBus | undefined;
+}
+
+// Older spawns appended the rendered subagent template as a separate prompt block.
+// Never search a joined prompt: base instructions and skill descriptions can contain headings too.
+function legacyAgentRole(init: SessionInitEntry, configured: AgentDefinition | undefined) {
+	const blocks = typeof init.systemPrompt === "string" ? [init.systemPrompt] : init.systemPrompt;
+	if (!blocks.some(block => /^⁂ Role\r?$/m.test(block))) {
+		// Before the role template, a custom definition is evidence only if its entire
+		// prompt survives as a separate block. A reused name alone proves nothing.
+		if (
+			configured &&
+			(configured.source === "bundled" || !configured.systemPrompt || blocks.includes(configured.systemPrompt))
+		) {
+			return { role: configured.systemPrompt, context: init.context };
+		}
+		return undefined;
+	}
+	if (typeof init.systemPrompt === "string") return undefined;
+	let result: { role: string; context?: string } | undefined;
+	for (const block of init.systemPrompt) {
+		if (!/^⁂ Role(?:\r?\n|$)/.test(block)) continue;
+		if (result) return undefined;
+		// The saved assignment can itself quote a complete agent template. Consume it
+		// verbatim before interpreting any headings in the rest of the block.
+		let template = block;
+		const saved = init.context?.trim();
+		if (saved) {
+			const header = /^⁂ Context\r?\n/m.exec(block);
+			if (!header) return undefined;
+			const body = block.slice(header.index + header[0].length).trimStart();
+			if (!body.startsWith(saved)) return undefined;
+			const tail = body.slice(saved.length);
+			if (!/^\s*\n⁂ (?:Plan|Coop)(?:\r?\n|$)/.test(tail)) return undefined;
+			template = block.slice(0, header.index) + tail;
+		}
+		const sections = template.split(/^⁂ (Role|Context|Plan|Coop)\r?$/m);
+		const role = sections[2]?.trim();
+		// A previous PI revive may itself have rendered a missing definition as an empty role.
+		if (!role) return undefined;
+		let index = 3;
+		let context: string | undefined;
+		if (sections[index] === "Context") {
+			context = sections[index + 1]?.trim();
+			if (init.context !== undefined || !context) return undefined;
+			index += 2;
+		}
+		if (
+			sections[index] === "Plan" &&
+			sections[index + 1]?.trimStart().startsWith("This session is executing an approved plan.")
+		) {
+			index += 2;
+		}
+		if (sections[index] !== "Coop" || sections.length !== index + 2) return undefined;
+		result = { role, context: init.context ?? context };
+	}
+	return result;
 }
 
 /**
@@ -545,6 +601,33 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	try {
 		const cwd = spec.root.sessionManager.getCwd();
 		if (spec.piMode && !init.perCallModel && init.agent) configuredAgent = await findConfiguredAgent(init.agent);
+		let context = init.context;
+		let agentSystemPrompt: string | undefined = "";
+		if (solutionReview) {
+			agentSystemPrompt = getBundledSolutionReviewer().systemPrompt;
+		} else if (spec.piMode) {
+			if (init.agent) {
+				// A later revive may have recorded a replacement definition under the same name.
+				const dispatch = entries.find(entry => entry.type === "session_init");
+				if (!dispatch || dispatch.agent !== init.agent) {
+					agentSystemPrompt = undefined;
+				} else if (dispatch.agentSystemPrompt !== undefined) {
+					agentSystemPrompt = dispatch.agentSystemPrompt;
+					context ??= dispatch.context;
+				} else {
+					const saved = legacyAgentRole(dispatch, configuredAgent);
+					agentSystemPrompt = saved?.role;
+					context ??= saved?.context;
+				}
+			} else {
+				agentSystemPrompt = init.agentSystemPrompt ?? "";
+			}
+		}
+		if (agentSystemPrompt === undefined) {
+			throw new Error(
+				`Cannot restore subagent "${ref.id}": the original role of "${init.agent}" cannot be reliably recovered from history. Review the transcript and dispatch a new task with the intended role.`,
+			);
+		}
 		const crossingIntoPi = spec.piMode === true && init.restrictToolNames !== true;
 		if (bundledScan) {
 			const granted = getBundledAgent("scan")?.tools;
@@ -569,12 +652,12 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				? (base: string[]) => [
 						...base,
 						prompt.render(subagentSystemPromptTemplate, {
-							agent: solutionReview
-								? getBundledSolutionReviewer().systemPrompt
-								: (configuredAgent?.systemPrompt ?? ""),
-							context: init.context,
+							agent: agentSystemPrompt,
+							context,
 							cwd,
 							structured: usesYield(init.outputSchema),
+							noWait: spec.piMode && !toolNames.includes("wait"),
+							hasBash: toolNames.includes("bash"),
 							outputSchema: init.outputSchema,
 							workPoolYieldItems: init.workPoolYieldItems,
 						}),
@@ -672,6 +755,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		session = revived;
 	} catch (error) {
 		mcpFollower?.dispose();
+		await reopened.close();
 		throw error;
 	}
 	// A per-call worker runs only on its exact saved model, never a similarly named survivor.

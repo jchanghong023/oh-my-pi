@@ -109,6 +109,8 @@ export class InteractiveGoalQueue {
 			this.#checkPending = false;
 			const batch = this.#current();
 			if (batch?.phase !== "ready" || !this.hooks.isInputReady() || !this.session.isIdleForInput()) return;
+			// Speculation changes already wake the queue; ordinary input need not wait for them.
+			if (this.session.compactionSpeculation === "running") return;
 			void this.#start(batch);
 		});
 	}
@@ -123,7 +125,7 @@ export class InteractiveGoalQueue {
 		let blocked: string | undefined;
 		const canDeliver = () => {
 			if (!current()) return false;
-			if (!this.hooks.isInputReady()) deferred = true;
+			if (!this.hooks.isInputReady() || this.session.compactionSpeculation === "running") deferred = true;
 			if (deferred) return false;
 			blocked = this.hooks.modeBlock();
 			return !blocked;

@@ -58,16 +58,16 @@ function readEvidence(messages: Message[], target: string, evidence: string): bo
 		call => call.name === "read" && targets(call, target) && text(toolResult(messages, call)).includes(evidence),
 	);
 }
-async function openSession(t: Context) {
+async function openSession(t: Context, args: string[] = []) {
 	const id = crypto.randomUUID();
 	t.step("等待指定 Profile 的终端输入框就绪");
-	const ui = await terminal(t, ["--no-title", "--session-id", id], { cols: 125, rows: 42 });
+	const ui = await terminal(t, ["--no-title", "--session-id", id, ...args], { cols: 125, rows: 42 });
 	await ui.wait(new RegExp(`╭─+ π-${t.profile} >`), 15_000);
 	return { ui, id };
 }
-async function modelTerminal(t: Context) {
+async function modelTerminal(t: Context, args?: string[]) {
 	const sessions = modelSessionDirectory(t);
-	const document = await openSession(t);
+	const document = await openSession(t, args);
 	let turnIndex = 0;
 	const turn = async (prompt: string, { ui, id } = document) => {
 		const label = `turn-${++turnIndex}`;
@@ -130,7 +130,7 @@ async function modelTerminal(t: Context) {
 		await submit(ui, `/${mode}`);
 		await ui.wait(`/${mode} mode disabled.`);
 	}
-	return { turn, resume };
+	return { turn, resume, document };
 }
 function noWrites(t: Context, calls: Block[]) {
 	t.equal(
@@ -143,6 +143,45 @@ function reviewerCalls(calls: Block[]) {
 }
 
 export default [
+	test(
+		"从团队模式恢复 PI 需求访谈，退出后可用普通工具检查项目",
+		async (t: Context) => {
+			const { turn, document } = await modelTerminal(t, ["--pi"]);
+			const interview = "讨论测试报告导出需求。请先问我一个业务问题，不写文档。";
+			await turn(`/requirements ${interview}`);
+			await document.ui.close();
+			const { ui } = await openSession(t);
+			t.step("在普通启动的会话进入团队模式，再按 ID 恢复 PI 需求访谈");
+			async function submitCommand(command: string) {
+				await ui.type(command);
+				await ui.wait(`╰─ ${command}`);
+				await ui.keys("enter");
+			}
+			await submitCommand("/team");
+			await ui.wait("👥 /team");
+			await submitCommand(`/resume ${document.id}`);
+			// The mode badge can change before the resumed transcript is rendered.
+			await t.wait(async () => {
+				const screen = await ui.screen();
+				return screen.includes(interview) && screen.includes("👥 /requirements") && !screen.includes("👥 /team");
+			}, "恢复访谈原文和需求模式输入框后退出团队模式");
+			await submitCommand("/requirements");
+			await ui.wait("/requirements mode disabled.");
+			await Bun.write(nodePath.join(t.cwd, "report.txt"), "EXPORT-READY: CSV\n");
+			const result = await turn("请用 bash 执行 grep EXPORT-READY report.txt，告诉我支持的格式。", {
+				ui,
+				id: document.id,
+			});
+			t.check(
+				result.calls.some(
+					call => call.name === "bash" && text(toolResult(result.messages, call)).includes("EXPORT-READY: CSV"),
+				),
+				"普通会话已恢复 bash 并读取实际报告",
+				result.messages,
+			);
+		},
+		{ kind: "model", timeoutMs: 120_000 },
+	),
 	test(
 		"访谈延续已决事项、用证据检查验收，只有当前正文和路径均确认才保存",
 		async (t: Context) => {

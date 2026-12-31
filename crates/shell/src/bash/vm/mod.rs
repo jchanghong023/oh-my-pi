@@ -3338,6 +3338,9 @@ struct ForkEdits {
 impl ForkEdits {
 	/// Apply the changes to `vp`, a subshell holding its forked state.
 	fn apply(self, vp: &mut Vproc) {
+		let Some(image) = vp.image.as_mut() else {
+			return;
+		};
 		// A locale variable among them: the subshell no longer has its
 		// parent's locale values (`state::locale_token`).
 		if self
@@ -3348,10 +3351,12 @@ impl ForkEdits {
 			.any(|name| state::is_locale_name(name))
 		{
 			vp.locale_gen = None;
+			// Plain `env NAME=value program` edits the image directly, bypassing
+			// the assignment path that normally restores the original locale.
+			if let Some(defaults) = vp.locale_defaults.take() {
+				defaults.restore(|key, var| image.set_var(key, var));
+			}
 		}
-		let Some(image) = vp.image.as_mut() else {
-			return;
-		};
 		if !self.foreign_env.is_empty() {
 			let mut foreign = match image.get(Key::Misc(MiscKey::ForeignEnv)) {
 				Some(Record::Words(entries)) => entries.clone(),

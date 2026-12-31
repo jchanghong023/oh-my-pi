@@ -94,7 +94,7 @@ export function isMcpServerEnabled(
 /**
  * Convert canonical MCPServer to legacy MCPServerConfig.
  */
-function convertToLegacyConfig(server: MCPServer): MCPServerConfig {
+export function convertToLegacyConfig(server: MCPServer): MCPServerConfig {
 	// Determine transport type
 	const transport = server.transport ?? (server.command ? "stdio" : server.url ? "http" : "stdio");
 	const shared = {

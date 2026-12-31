@@ -17,7 +17,7 @@ import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { gitlab } from "@oh-my-pi/pi-coding-agent/utils/gitlab";
 import type { VcsGitRepo, VcsRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { $which, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 import { resourceText } from "../../helpers/resource-text";
 
@@ -174,6 +174,52 @@ describe("ReviewCommand", () => {
 		const menu = selects.find(call => call.title === "Review Mode")?.options ?? [];
 		return { result, selects, notices, editors, menu };
 	}
+
+	const hasJj = Boolean($which("jj"));
+	const jjSource = hasJj ? "real jj" : "external snapshot fixture";
+	it(`reviews live paths in a non-colocated JJ workspace without snapshotting (${jjSource})`, async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-review-jj-"));
+		try {
+			if (hasJj) await $`jj git init --no-colocate .`.cwd(cwd).quiet();
+			else await fs.mkdir(path.join(cwd, ".jj"));
+			await fs.writeFile(path.join(cwd, ".gitignore"), "ignored.txt\n");
+			await fs.writeFile(path.join(cwd, "old.txt"), "before\n");
+			await fs.writeFile(path.join(cwd, "gone.txt"), "gone\n");
+			let before: string | undefined;
+			if (hasJj) {
+				await $`jj status`.cwd(cwd).quiet();
+				before = await $`jj --ignore-working-copy file list`.cwd(cwd).text();
+				expect(before).toContain("old.txt");
+			} else {
+				const repo = {
+					kind: () => "jj",
+					root: () => cwd,
+					lsFiles: async () => [".gitignore", "old.txt", "gone.txt"],
+				} as unknown as VcsRepo;
+				spyOn(vcs, "repo").mockReturnValue(repo);
+				spyOn(vcs, "require").mockReturnValue(repo);
+			}
+			await fs.rename(path.join(cwd, "old.txt"), path.join(cwd, "new.txt"));
+			await fs.unlink(path.join(cwd, "gone.txt"));
+			await fs.writeFile(path.join(cwd, "fresh.txt"), "fresh\n");
+			await fs.writeFile(path.join(cwd, "ignored.txt"), "ignored\n");
+			await fs.writeFile(path.join(cwd, ".jj", "private.txt"), "metadata\n");
+			await fs.mkdir(path.join(cwd, "src", ".git"), { recursive: true });
+			await fs.writeFile(path.join(cwd, "src", ".git", "config"), "metadata\n");
+			await fs.writeFile(path.join(cwd, "src", ".hidden.txt"), "hidden\n");
+
+			const { result } = await review([], { apiCwd: cwd, selectResults: ["6. Review entire repository"] });
+			expect(result?.match(/^\["file",.*\]$/gm)).toEqual([
+				'["file",".gitignore"]',
+				'["file","fresh.txt"]',
+				'["file","new.txt"]',
+				'["file","src/.hidden.txt"]',
+			]);
+			if (before !== undefined) expect(await $`jj --ignore-working-copy file list`.cwd(cwd).text()).toBe(before);
+		} finally {
+			await removeWithRetries(cwd);
+		}
+	});
 
 	it("uses prompt-style input for custom review instructions and skips blank ones", async () => {
 		const { result, editors, notices } = await review([], { editorValue: "Check authentication boundaries" });

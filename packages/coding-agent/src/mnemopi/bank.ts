@@ -20,6 +20,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { MNEMOPI_STORE_WORKER_ARG } from "../cli/worker-selectors";
 import { type RpcFrame, RpcLink, remoteClass } from "../thread/rpc";
+import { isSubagentWorkerLog } from "../thread/worker-log";
 import {
 	MNEMOPI_BANK_KIND,
 	type MnemopiBankProtocol,
@@ -79,6 +80,7 @@ class MnemopiStoreWorker {
 		let frames: ((frame: RpcFrame) => void) | undefined;
 		worker.addEventListener("message", (event: MessageEvent) => {
 			if (isFrame(event.data)) frames?.(event.data);
+			else if (isSubagentWorkerLog(event.data)) logger.emitForeign(event.data.event);
 		});
 		this.link = new RpcLink<MnemopiStoreHostApi, MnemopiStoreApi>(
 			{

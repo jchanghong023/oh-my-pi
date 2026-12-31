@@ -160,6 +160,15 @@ async function dirtyProject(t: Context, fork: boolean) {
 		"yarn.lock": "lock-sentinel\n",
 		...(fork ? { "restore.txt": "previous-sentinel\n" } : {}),
 	});
+	if (!fork) {
+		await git(t, t.cwd, "checkout", "-b", "incoming");
+		await Bun.write(path.join(t.cwd, "conflict.txt"), "incoming-sentinel\n");
+		await git(t, t.cwd, "add", "conflict.txt");
+		await git(t, t.cwd, "commit", "-m", "incoming change");
+		await git(t, t.cwd, "checkout", "topic");
+		await Bun.write(path.join(t.cwd, "conflict.txt"), "local-sentinel\n");
+		await git(t, t.cwd, "add", "conflict.txt");
+	}
 	if (fork) {
 		await git(t, t.cwd, "checkout", "-b", "upstream");
 		await Bun.write(path.join(t.cwd, "upstream.txt"), "upstream-only-sentinel\n");
@@ -171,6 +180,20 @@ async function dirtyProject(t: Context, fork: boolean) {
 	await Bun.write(path.join(t.cwd, "topic.txt"), "committed-sentinel\n");
 	await git(t, t.cwd, "add", "topic.txt");
 	await git(t, t.cwd, "commit", "-m", "topic only");
+	if (!fork) {
+		const merge = await t.run(
+			["git", "-c", "user.name=OMP", "-c", "user.email=omp@example.invalid", "merge", "incoming"],
+			{
+				cwd: t.cwd,
+			},
+		);
+		t.check(
+			merge.code === 1 && !!(await git(t, t.cwd, "ls-files", "-u", "conflict.txt")),
+			"合并后存在未暂存冲突",
+			merge,
+		);
+		await Bun.write(path.join(t.cwd, "conflict.txt"), "resolved-sentinel\n");
+	}
 	await git(t, t.cwd, "mv", "old.txt", "new.txt");
 	await Bun.file(path.join(t.cwd, "gone.txt")).delete();
 	await Bun.write(path.join(t.cwd, "outside.txt"), "staged-sentinel\n");
@@ -349,9 +372,10 @@ export default [
 			["file", "outside.txt"],
 			["file", "topic.txt"],
 			["file", "new.txt"],
+			["file", "conflict.txt"],
 			["untracked", "fresh.txt"],
 		]);
-		for (const value of ["steady", "final", "committed", "renamed", "fresh"])
+		for (const value of ["steady", "final", "committed", "renamed", "fresh", "resolved"])
 			t.check(evidence.includes(`${value}-sentinel`), `读取 ${value} 的工作区内容`, evidence);
 		t.check(
 			!/(staged|original|ignored|vendor|lock|deleted)-sentinel/.test(evidence),

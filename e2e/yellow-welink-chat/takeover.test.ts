@@ -63,12 +63,27 @@ export default [
 				.find(line => line.includes(prior))
 				?.match(/^(\d+)\. /)?.[1];
 			t.check(target, "正常 /list 给历史目录分配编号", list);
-			c.rows(c.yellow(++id, `/move ${target}`), c.yellow(++id, "/pwd"));
+			await fs.writeFile(path.join(prior, "release.txt"), "PRIOR_RELEASE_PLAN");
+			m.plans.push({ tool: { name: "read", args: { path: "release.txt" } } }, { text: "DIALOGUE_SURVIVES_MOVE" });
+			const task = "读取 release.txt，在这个项目里继续制定发布计划";
+			c.rows(
+				c.yellow(++id, "/list"),
+				c.yellow(++id, `/move ${target}`),
+				c.yellow(++id, "/pwd"),
+				c.yellow(++id, task),
+			);
 			await waitReply(`【OMP】\n${prior}`);
-			t.equal((await bodies()).slice(-2), [`【OMP】\n已切换目录\n${prior}`, `【OMP】\n${prior}`]);
-			m.plans.push({ text: "DIALOGUE_SURVIVES_MOVE" });
-			send("在这个项目里继续制定发布计划");
+			const moved = await bodies();
+			const pwd = moved.indexOf(`【OMP】\n${prior}`);
+			t.equal(moved[pwd - 1], `【OMP】\n已切换目录\n${prior}`);
 			await waitReply("DIALOGUE_SURVIVES_MOVE");
+			t.equal(m.requests.length, 4);
+			t.equal(m.requests[3].messages.filter(x => x.role === "user" && textOf(x).includes(task)).length, 1);
+			t.check(
+				textOf(m.requests[3].messages.find(x => x.role === "tool")).includes("PRIOR_RELEASE_PLAN"),
+				"切换后紧随的任务在目标目录读取发布计划",
+				m.requests[3],
+			);
 			t.check(
 				m.requests[2].messages.some(x => x.role === "assistant" && textOf(x).includes("已记录项目计划")),
 				"移动目录后保留之前对话",
@@ -78,8 +93,13 @@ export default [
 			m.plans.push({ gate: held.promise, beforeGate: "ABORTED_PARTIAL_E2E" });
 			send("请生成详细发布报告");
 			await ui.wait("ABORTED_PARTIAL_E2E");
-			send("/stop");
+			const beforeStop = (await bodies()).length;
+			c.rows(c.yellow(++id, "/list"), c.yellow(++id, "/stop"));
 			await waitReply("已中断当前任务");
+			await t.wait(
+				async () => (await bodies()).slice(beforeStop).some(text => text.includes(`${prior}（当前）`)),
+				"生成报告期间查询目录并中断任务，目录列表仍标明移动后的当前目录",
+			);
 			held.resolve();
 			const stopped = await bodies();
 			t.check(!stopped.some(s => s.includes("ABORTED_PARTIAL_E2E")), "/stop 中断且不发送残稿", stopped);
@@ -88,8 +108,8 @@ export default [
 			m.plans.push({ text: "NEW_SESSION_REPLY" });
 			send("介绍当前项目");
 			await waitReply("NEW_SESSION_REPLY");
-			t.equal(m.requests.length, 5);
-			t.equal(m.requests[4].messages.filter(x => x.role === "user").map(textOf), ["介绍当前项目"]);
+			t.equal(m.requests.length, 6);
+			t.equal(m.requests[5].messages.filter(x => x.role === "user").map(textOf), ["介绍当前项目"]);
 			t.equal(
 				(await c.events("reply")).filter(
 					r => r.group !== yellowGroup || !r.text?.startsWith("【OMP】") || r.keyPresent,

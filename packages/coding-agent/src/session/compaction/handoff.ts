@@ -14,6 +14,7 @@ import {
 	resolveTelemetry,
 	type StreamFn,
 	type ThinkingLevel,
+	Tokenizer,
 } from "@oh-my-pi/pi-agent-core";
 import {
 	CompactionCancelledError,
@@ -21,19 +22,20 @@ import {
 	renderHandoffPrompt,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Context, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import { isUnresolvedBlobRef } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import type { RequestBudget } from "@oh-my-pi/pi-ai/utils/request-budget";
 import { assignedHandoffSession } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { logger, prompt, ptree, Snowflake } from "@oh-my-pi/pi-utils";
-import { contextHasImages, inlineContextImages } from "../../blob-broker/context-images";
+import { contextHasImages, mapContextImages } from "../../blob-broker/context-images";
 import type { ModelRegistry } from "../../config/model-registry";
 import type { Settings } from "../../config/settings";
 import fastHandoffPrompt from "../../prompts/session/fast-handoff.md" with { type: "text" };
 import { obfuscateProviderContext } from "../../secrets/message-transform";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { COMPRESS_OUTPUT_TOKENS } from "../compress-role";
-import { NO_CONTEXT_ROOM } from "../context-limit";
+import { ContextLimit, NO_CONTEXT_ROOM } from "../context-limit";
 import { cfgCompactionHandoffSaveToDisk, cfgCompactionHandoffTimeoutSeconds } from "../context-settings";
 import { journalCompletion } from "../model-usage-journal";
 import type { SessionManager } from "../session-manager";
@@ -167,7 +169,16 @@ export class SessionHandoff {
 			});
 			const apiKey = await this.#host.modelRegistry.getApiKey(model, cacheSessionId);
 			if (!apiKey) throw new Error(`No API key for ${model.provider}`);
-			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, signal, model);
+			let history = { messages: await this.#host.convertMessagesToLlm(handoffSnapshot, signal, model) };
+			if (fastHandoff && !this.#host.settings.maxContext && contextHasImages(history)) {
+				// Let the native transport choose fresh references for inline images.
+				// Lazy frames have no local bytes and still need their original reference.
+				history = mapContextImages(history, image => {
+					if ((!image.url && !image.providerFile) || !image.data || isUnresolvedBlobRef(image.data)) return image;
+					const { url: _url, providerFile: _providerFile, ...inline } = image;
+					return inline;
+				});
+			}
 			// The live system prompt and request shaping, as the main turn sends them: the handoff is one
 			// more turn over the same prefix.
 			const onActiveModel = modelsAreEqual(model, this.#host.agent.state.model);
@@ -177,10 +188,7 @@ export class SessionHandoff {
 					? this.#host.agent.sessionId
 					: undefined;
 			const requestSessionId = liveSessionId ?? `${cacheSessionId}:side:${Snowflake.next()}`;
-			let context = await this.#host.agent.buildSideRequestContext(handoffLlmMessages, undefined, signal, model);
-			if (fastHandoff && !this.#host.settings.maxContext && contextHasImages(context)) {
-				context = await inlineContextImages(context, async () => null);
-			}
+			const context = await this.#host.agent.buildSideRequestContext(history.messages, undefined, signal, model);
 			const handoffRequest = this.#host.prepareConversationRequest(
 				model,
 				context,
@@ -197,34 +205,42 @@ export class SessionHandoff {
 			throwIfHandoffAborted(cancelSignal);
 			let handoffText: string;
 			try {
-				handoffText = await generateHandoffFromContext(
-					obfuscateProviderContext(this.#host.obfuscator(), handoffRequest.context),
-					model,
-					{
-						streamOptions: handoffRequest.options,
-						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							if (fastHandoff)
-								requestOptions.maxTokens = Math.min(
-									COMPRESS_OUTPUT_TOKENS,
-									requestModel.maxTokens || COMPRESS_OUTPUT_TOKENS,
-								);
-							const stream = await this.#host.sideStreamFn(fastHandoff)(
-								requestModel,
-								requestContext,
-								requestOptions,
-							);
-							const message = await stream.result();
-							journal?.(message);
-							onAttempt?.(message);
-							return message;
-						},
-						telemetry: resolveTelemetry(this.#host.agent.telemetry, cacheSessionId),
-						thinkingLevel: this.#host.thinkingLevel(),
-						// One more turn over the live conversation: keep its reasoning.
-						conversationShaped: onActiveModel,
-						liveSession: liveSessionId !== undefined,
+				let providerContext = obfuscateProviderContext(this.#host.obfuscator(), handoffRequest.context);
+				const streamOptions = handoffRequest.options;
+				if (fastHandoff) {
+					streamOptions.maxTokens = Math.min(COMPRESS_OUTPUT_TOKENS, model.maxTokens || COMPRESS_OUTPUT_TOKENS);
+					// Fit the outgoing copy before core checks it, using the same tokenizer as that preflight.
+					if (!this.#host.settings.maxContext) {
+						providerContext = new ContextLimit(true).fit(
+							model,
+							providerContext,
+							streamOptions,
+							new Tokenizer(model),
+							"handoff",
+						);
+					}
+				}
+				handoffText = await generateHandoffFromContext(providerContext, model, {
+					streamOptions,
+					completeImpl: async (requestModel, requestContext, requestOptions) => {
+						// Core replaces maxTokens with its native summary cap on every attempt.
+						if (fastHandoff) requestOptions.maxTokens = streamOptions.maxTokens;
+						const stream = await this.#host.sideStreamFn(fastHandoff)(
+							requestModel,
+							requestContext,
+							requestOptions,
+						);
+						const message = await stream.result();
+						journal?.(message);
+						onAttempt?.(message);
+						return message;
 					},
-				);
+					telemetry: resolveTelemetry(this.#host.agent.telemetry, cacheSessionId),
+					thinkingLevel: this.#host.thinkingLevel(),
+					// One more turn over the live conversation: keep its reasoning.
+					conversationShaped: onActiveModel,
+					liveSession: liveSessionId !== undefined,
+				});
 			} finally {
 				// The live session belongs to the conversation: releasing it could delete the host's copy.
 				if (liveSessionId === undefined) this.#host.releaseSideSession(requestSessionId);

@@ -12,9 +12,9 @@ set -e
 #                  `jchanghong/bin`, release `omp`; only Linux glibc x64 is
 #                  supported. Set PI_UPDATE_REPOSITORY=owner/repository[@tag]
 #                  to install from another public CNB source.
-#   --source       Install via bun (installs bun if needed). Pass --ref to
-#                  build this fork from GitHub; without it, bun installs the
-#                  npm package instead.
+#   --source       With --ref, build this fork with Git, Bun, Rust and a C/C++
+#                  toolchain. Without --ref, install the upstream npm package
+#                  via bun (installing bun if needed).
 #   --ref <tag>    Binary mode: a published CNB release tag (default `omp`).
 #                  Source mode: a tag, commit or branch.
 #   -r <tag>       Shorthand for --ref
@@ -257,11 +257,6 @@ require_bun_version() {
     fi
 }
 
-# Check if git is available
-has_git() {
-    command -v git >/dev/null 2>&1
-}
-
 # Install bun
 install_bun() {
     echo "Installing bun..."
@@ -280,30 +275,45 @@ install_bun() {
 install_via_bun() {
     echo "Installing via bun..."
     if [ -n "$REF" ]; then
-        if ! has_git; then
-            echo "git is required for --ref when installing from source"
+        for tool in git cargo rustc; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+                echo "$tool is required for --source --ref (Git, Rust and a C/C++ toolchain)." >&2
+                exit 1
+            fi
+        done
+        case "$REF" in -*) echo "Invalid Git ref: $REF" >&2; exit 1 ;; esac
+        if [ -d "$INSTALL_DIR/omp" ]; then
+            echo "Refusing to replace a directory at $INSTALL_DIR/omp" >&2
             exit 1
         fi
 
         SOURCE_TMP_DIR="$(mktemp -d)"
-        TMP_DIR="$SOURCE_TMP_DIR"
+        TMP_DIR="$SOURCE_TMP_DIR/checkout"
 
         if git clone --depth 1 --branch "$REF" "https://github.com/${REPO}.git" "$TMP_DIR" >/dev/null 2>&1; then
             :
         else
             git clone "https://github.com/${REPO}.git" "$TMP_DIR"
-            (cd "$TMP_DIR" && git checkout "$REF")
+            (cd "$TMP_DIR" && git checkout --detach "$REF" --)
         fi
 
-        if [ ! -d "$TMP_DIR/packages/coding-agent" ]; then
-            echo "Expected package at ${TMP_DIR}/packages/coding-agent"
-            exit 1
-        fi
-
-        bun install -g "$TMP_DIR/packages/coding-agent" || {
-            echo "Failed to install from source"
-            exit 1
-        }
+        SOURCE_VERSION="$(cd "$TMP_DIR" && bun -p 'require("./packages/coding-agent/package.json").version')"
+        (
+            cd "$TMP_DIR"
+            git submodule update --init --recursive
+            bun install --frozen-lockfile
+            bun --cwd=packages/natives run build || {
+                echo "Native build failed. Check the repository's Rust toolchain, Cargo and C/C++ compiler." >&2
+                exit 1
+            }
+            bun --cwd=packages/coding-agent run build
+        )
+        mkdir -p "$INSTALL_DIR"
+        TMP_BINARY="$(mktemp "$INSTALL_DIR/.omp.tmp.XXXXXX")"
+        cp "$TMP_DIR/packages/coding-agent/dist/omp" "$TMP_BINARY"
+        rm -rf "$TMP_DIR"
+        verify_and_install_binary
+        return
     else
         bun install -g "$PACKAGE" || {
             echo "Failed to install $PACKAGE"
@@ -793,16 +803,29 @@ install_binary() {
         echo "SHA-256 verification failed for ${BINARY}; the existing installation was not changed." >&2
         exit 1
     fi
+    verify_and_install_binary
+}
+
+run_candidate() (
+    if [ "$MODE" = source ]; then
+        case "$TMP_BINARY" in /*) ;; *) TMP_BINARY="$PWD/$TMP_BINARY" ;; esac
+        cd "$SOURCE_TMP_DIR" || exit 1
+        export HOME="$PWD" OMP_CONFIG_ROOT="$PWD/config" PI_NATIVES_DIR="$PWD/natives" OMP_OFFLINE=1
+    fi
+    exec "$TMP_BINARY" "$@"
+)
+
+verify_and_install_binary() {
     retry_install_step "Could not make $TMP_BINARY executable." chmod +rx "$TMP_BINARY"
 
     # Keep stdout separate for the version check, but include stderr in the
     # failure details (e.g. if the dynamic loader cannot start the binary).
     SMOKE_STDERR="$(mktemp "$TMP_BINARY.stderr.XXXXXX")"
-    if SMOKE_OUTPUT="$("$TMP_BINARY" --version 2>"$SMOKE_STDERR")"; then
+    if SMOKE_OUTPUT="$(run_candidate --version 2>"$SMOKE_STDERR")"; then
         cat "$SMOKE_STDERR" >&2
     else
         {
-            printf '\n%s\n' '✗ The downloaded omp binary cannot start:'
+            printf '\n%s\n' '✗ The candidate omp binary cannot start:'
             {
                 if [ -n "$SMOKE_OUTPUT" ]; then printf '%s\n' "$SMOKE_OUTPUT"; fi
                 cat "$SMOKE_STDERR"
@@ -810,14 +833,35 @@ install_binary() {
         } >&2
         exit 1
     fi
-    if [ "${SMOKE_OUTPUT#*'
+    if [ "$MODE" = source ]; then
+        if [ -z "$SOURCE_VERSION" ] || [ "$SMOKE_OUTPUT" != "omp/$SOURCE_VERSION" ]; then
+            echo "Expected omp/$SOURCE_VERSION from $REF, got: $SMOKE_OUTPUT" >&2
+            exit 1
+        fi
+        # --version does not load the native addon. Require actual file content, not the echoed pattern.
+        echo omp-native-ready >"$SOURCE_TMP_DIR/probe.txt"
+        if ! probe="$(run_candidate grep omp-native probe.txt)" || ! printf '%s\n' "$probe" | grep -Fq omp-native-ready; then
+            echo "The candidate omp binary failed the native grep check." >&2
+            exit 1
+        fi
+    elif [ "${SMOKE_OUTPUT#*'
 '}" != "$SMOKE_OUTPUT" ] || ! printf '%s\n' "$SMOKE_OUTPUT" | grep -Exq "omp/($VERSION_PATTERN)"; then
-        echo "The downloaded binary did not report a stable OMP version." >&2
+        echo "The candidate binary did not report a stable OMP version." >&2
         exit 1
     fi
     CANDIDATE_VERIFIED=true
-    retry_install_step "Could not set the release timestamp on $TMP_BINARY." touch -m -d "@$UPDATED_EPOCH" -- "$TMP_BINARY"
-    CANDIDATE_ID="$(installed_binary_identity "$TMP_BINARY" 2>/dev/null)" || CANDIDATE_ID=""
+    CANDIDATE_ID=""
+    if [ "$MODE" = binary ]; then
+        retry_install_step "Could not set the release timestamp on $TMP_BINARY." touch -m -d "@$UPDATED_EPOCH" -- "$TMP_BINARY"
+        CANDIDATE_ID="$(installed_binary_identity "$TMP_BINARY" 2>/dev/null)" || CANDIDATE_ID=""
+    elif [ "$(uname -s)" = Darwin ]; then
+        # BSD mv has no -T and macOS has no Linux update lock.
+        mv -fh "$TMP_BINARY" "$INSTALL_DIR/omp"
+        TMP_BINARY=""
+        echo "✓ Installed omp to $INSTALL_DIR/omp"
+        report_path_hint
+        return
+    fi
 
     # Publish without clobbering a concurrent install; only a swap needs a helper.
     warn_running_omp
@@ -850,7 +894,10 @@ SWAP
             report_path_hint
             return
         fi
-        printf '%s\n' "Failed to lock or replace ${INSTALL_DIR}/omp." "Verified download retained: ${REUSED_CANDIDATE:-$TMP_BINARY}" "A later install reuses it when this release's digest still matches; delete it after a successful install." >&2
+        printf '%s\n' "Failed to lock or replace ${INSTALL_DIR}/omp." "Verified candidate retained: ${REUSED_CANDIDATE:-$TMP_BINARY}" >&2
+        if [ "$MODE" = binary ]; then
+            echo "A later install reuses it when this release's digest still matches; delete it after a successful install." >&2
+        fi
         if ! confirm_install_retry; then
             exit "$replace_exit"
         fi
@@ -1208,6 +1255,10 @@ trap 'exit 143' TERM
 case "$MODE" in
     source)
         if ! has_bun; then
+            if [ -n "$REF" ]; then
+                echo "Bun $MIN_BUN_VERSION or newer is required for --source --ref." >&2
+                exit 1
+            fi
             install_bun
         fi
         require_bun_version

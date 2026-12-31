@@ -35,6 +35,18 @@ OMP MUST 提供从公开 CNB 来源安装 Linux glibc x64 或 Windows x64 独立
 - **WHEN** Windows 上的 `omp update` 请求 CNB 元数据、附件重定向或 CNB 下载地址，且未配置显式代理、静态系统代理未命中、目标不在绕过范围内
 - **THEN** 向 Windows 查询该目标的系统自动代理，使用解析得到的 HTTP(S) 代理。查询不可用时继续按已有请求路由处理。
 
+### Requirement: 从指定 Git 版本安装 Fork
+
+使用 `--source --ref <版本>`（Windows：`-Source -Ref <版本>`）时，安装器 MUST 从指定分支、标签或提交构建并安装本 Fork 及匹配的运行依赖。未指定版本的源码安装仍使用上游 npm 包。
+
+#### Scenario: 安装指定版本
+- **WHEN** 安装成功，临时源码已清理
+- **THEN** 从其他目录运行 `omp` 能启动所选版本的 Fork
+
+#### Scenario: 缺少构建工具
+- **WHEN** 本机缺少必要编译工具
+- **THEN** 明确指出所缺工具并报告失败，不替换可用安装、不改装其他版本
+
 ### Requirement: 安装占用与部分失败
 
 安装和更新 MUST 在占用或替换失败时保护可用安装。Linux 安装器检查 PATH，缺少安装目录时提供手动指引，不修改 Shell 启动文件；Windows 安装器写入 PATH 失败时须报告部分完成。Windows 上独立安装脚本和 `omp update` 在候选产物校验通过后、移动文件前 MUST 检查目标安装目录内的 OMP 进程（不含更新器自身）。只要有符合范围的进程，就 MUST 先列出并询问，即使旧文件可以直接改名；只有用户明确同意并结束这些进程后，才继续替换。

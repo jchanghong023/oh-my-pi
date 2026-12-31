@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
+import { FileType, glob, type VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
 import { mapWithConcurrencyLimit } from "../../../../task/parallel";
@@ -30,9 +30,23 @@ async function workspaceKind(root: string, file: string) {
 async function entireRepository(cwd: string) {
 	const repo = vcs.require(cwd);
 	const root = repo.root();
-	const [tracked, others] = await Promise.all([repo.lsFiles(false, false), repo.lsFiles(true, true)]);
-	const paths = new Set(tracked);
-	for (const file of others) paths.add(file);
+	const paths = new Set(await repo.lsFiles(false, false));
+	if (repo.kind() === "jj") {
+		// JJ lists the last snapshot of @. Walk the live workspace without taking a new snapshot.
+		const { matches } = await glob({ path: root, pattern: "**/*", hidden: true, exclude: [".jj", ".git"] });
+		for (const entry of matches) {
+			if (entry.fileType !== FileType.Dir) paths.add(entry.path);
+		}
+	} else {
+		// The native index listing omits unmerged stages. Porcelain also supplies non-ignored new files.
+		const records = (await repo.statusPorcelain({ untracked: "all", nulTerminated: true })).split("\0");
+		for (let i = 0; i < records.length; i++) {
+			const record = records[i];
+			const xy = record.slice(0, 2);
+			if (xy === "??" || xy.includes("U") || xy === "AA" || xy === "DD") paths.add(record.slice(3));
+			if (xy.includes("R") || xy.includes("C")) i++; // skip the separate source path
+		}
+	}
 	const { results } = await mapWithConcurrencyLimit(
 		[...paths],
 		16,

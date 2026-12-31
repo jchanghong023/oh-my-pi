@@ -1,9 +1,51 @@
 import * as path from "node:path";
 import { test, type Context } from "../helpers/suite";
 import { terminal } from "../helpers/terminal";
-import { fence, modelArgs, service } from "./fixtures";
+import { fence, jsonl, modelArgs, service } from "./fixtures";
 
 export default [
+	test("CodeAgent 刷新后重启只列出共享中心当前提供和手工添加的型号", async (t: Context) => {
+		const server = service(t, wire =>
+			wire.path === "/codeagent/v1/models"
+				? Response.json({ data: [{ id: "fixture-current" }] })
+				: new Response(null, { status: 404 }),
+		);
+		const env = await fence(t, server.origin, { "http://10.242.201.214:8317": "/codeagent" });
+		const imported = await t.cli(["auth", "import", "-"], {
+			env,
+			stdin: JSON.stringify({
+				version: 1,
+				credentials: [{ provider: "codeagent", credential: { type: "api_key", key: "fixture-employee" } }],
+			}),
+		});
+		t.check(imported.code === 0, "导入隔离测试工号", imported);
+		const refresh = await t.cli(["models", "refresh", "codeagent", "--json", "--no-extensions"], { env });
+		t.check(refresh.code === 0, "刷新 CodeAgent 目录", refresh);
+		await Bun.write(
+			path.join(t.env.OMP_CONFIG_ROOT, "profiles", t.profile, "agent", "models.yml"),
+			JSON.stringify({
+				providers: {
+					codeagent: {
+						api: "openai-completions",
+						baseUrl: "http://10.242.201.214:8317/v1",
+						apiKey: "fixture-employee",
+						models: [{ id: "fixture-manual" }],
+					},
+				},
+			}),
+		);
+		const listing = await t.cli(["models", "ls", "codeagent", "--json", "--no-extensions"], { env });
+		t.check(listing.code === 0, "重启后读取目录", listing);
+		const models = jsonl(listing.stdout).find(row => Array.isArray(row.models))?.models as Record<string, unknown>[];
+		t.equal(
+			models
+				.filter(row => row.provider === "codeagent")
+				.map(row => row.id)
+				.sort(),
+			["fixture-current", "fixture-manual"],
+		);
+		t.equal(server.requests.filter(r => r.path === "/codeagent/v1/models").length, 1);
+	}),
 	test("F5 刷新所选服务商的命令凭据和模型列表，不额外探测接口类型", async (t: Context) => {
 		const server = service(t, wire => {
 			if (wire.path !== "/tenant/v1/models") return new Response(null, { status: 404 });

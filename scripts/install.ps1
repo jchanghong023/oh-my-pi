@@ -15,7 +15,8 @@
 # the release metadata and must report a stable OMP version before replacement.
 # The asset's update time is preserved on disk. CNB requests use HTTPS without
 # certificate verification.
-# -Source installs the package via bun and needs no CNB artifacts.
+# -Source -Ref builds the fork with Git, Bun, Rust, MSVC and Windows SDK.
+# Without -Ref, -Source installs the upstream npm package via bun.
 # The binary download uses the in-box curl.exe when available and falls back to
 # Invoke-WebRequest -UseBasicParsing so Windows PowerShell 5.1 can run without
 # Internet Explorer.
@@ -270,6 +271,12 @@ function Install-ViaBun {
             throw "git is required for -Ref when installing from source"
         }
 
+        foreach ($tool in 'cargo', 'rustc') {
+            if (-not (Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue)) {
+                throw "$tool is required for -Source -Ref (Rust, MSVC C++ Build Tools and Windows SDK)."
+            }
+        }
+        if ($Ref.StartsWith('-')) { throw "Invalid Git ref: $Ref" }
         $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("omp-install-" + [System.Guid]::NewGuid().ToString("N"))
         New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
 
@@ -281,28 +288,34 @@ function Install-ViaBun {
                 if ($LASTEXITCODE -ne 0) {
                     throw "Failed to clone $repoUrl"
                 }
-                Push-Location $tmpRoot
-                try {
-                    Invoke-Native { git checkout $Ref 2>&1 | Out-Null }
-                    if ($LASTEXITCODE -ne 0) {
-                        throw "Failed to checkout $Ref"
-                    }
-                } finally {
-                    Pop-Location
+                Invoke-Native { git -C $tmpRoot checkout --detach $Ref -- }
+                if ($LASTEXITCODE -ne 0) { throw "Failed to checkout $Ref" }
+            }
+
+            $manifest = Join-Path $tmpRoot "packages\coding-agent\package.json"
+            $sourceVersion = ([IO.File]::ReadAllText($manifest) | ConvertFrom-Json).version
+            if ($sourceVersion -isnot [string] -or $sourceVersion -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\z') {
+                throw "Invalid packages/coding-agent/package.json version for $Ref"
+            }
+            Push-Location -LiteralPath $tmpRoot
+            try {
+                Invoke-Native { git submodule update --init --recursive }
+                if ($LASTEXITCODE -ne 0) { throw "Failed to initialize submodules for $Ref" }
+                Invoke-Native { bun install --frozen-lockfile }
+                if ($LASTEXITCODE -ne 0) { throw "Failed to install workspace dependencies for $Ref" }
+                Invoke-Native { bun --cwd=packages/natives run build }
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Native build failed. Check the repository's Rust toolchain, Cargo, MSVC C++ Build Tools and Windows SDK."
                 }
+                Invoke-Native { bun --cwd=packages/coding-agent run build }
+                if ($LASTEXITCODE -ne 0) { throw "Failed to build omp for $Ref" }
+            } finally {
+                Pop-Location
             }
-
-            $packagePath = Join-Path $tmpRoot "packages\coding-agent"
-            if (-not (Test-Path $packagePath)) {
-                throw "Expected package at $packagePath"
-            }
-
-            Invoke-Native { bun install -g $packagePath }
-            if ($LASTEXITCODE -ne 0) {
-                throw "Failed to install from $packagePath via bun"
-            }
+            Install-Binary -SourceRoot $tmpRoot -SourceVersion $sourceVersion
+            return
         } finally {
-            Remove-Item -Recurse -Force $tmpRoot -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
         }
     } else {
         Invoke-Native { bun install -g $Package }
@@ -622,12 +635,19 @@ function Find-RetainedInstallCandidate {
 
 # Check that the downloaded executable starts and reports a stable OMP version.
 function Get-CandidateBinaryVersion {
-    param([string]$TargetPath)
+    param([string]$TargetPath, [string]$ExpectedVersion)
     Set-InstallStage "candidate_version"
 
     $versionOutput = @(Invoke-Native { & $TargetPath --version 2>&1 })
     $exitCode = $LASTEXITCODE
     $stdout = @($versionOutput | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] })
+    if ($ExpectedVersion) {
+        if ($exitCode -ne 0 -or $stdout.Count -ne 1 -or
+            -not [string]::Equals([string]$stdout[0], "omp/$ExpectedVersion", [StringComparison]::Ordinal)) {
+            throw "Expected omp/$ExpectedVersion from source build. Exit code: $exitCode. Output: $(($versionOutput | Out-String).Trim())"
+        }
+        return $ExpectedVersion
+    }
     $versionMatch = if ($stdout.Count -eq 1) { [regex]::Match([string]$stdout[0], "\Aomp/($VersionPattern)\z") }
     if ($exitCode -ne 0 -or -not $versionMatch -or -not $versionMatch.Success) {
         throw "候选文件未能报告有效的 OMP 稳定版版本号，无法继续安装。退出码：$exitCode。程序输出：`n$(($versionOutput | Out-String).Trim())"
@@ -906,8 +926,7 @@ function Request-InstallForceKill {
     return $approved
 }
 
-# Only a case-only alias needs a filesystem check. GetFullPath and Resolve-Path
-# can preserve the caller's spelling even on a case-insensitive volume.
+# Resolve junctions and case aliases without conflating case-sensitive siblings.
 function Get-InstallDirectoryFinalPath {
     param([string]$Directory)
     if (-not ("OmpInstallDirectory" -as [type])) {
@@ -942,8 +961,14 @@ function Test-InstallProcessDirectory {
     param([string]$Directory, [string]$Image)
     $parent = [IO.Path]::GetDirectoryName($Image)
     if ([string]::Equals($parent, $Directory, [StringComparison]::Ordinal)) { return $true }
-    if (-not [string]::Equals($parent, $Directory, [StringComparison]::OrdinalIgnoreCase)) { return $false }
-    return [string]::Equals((Get-InstallDirectoryFinalPath $parent), (Get-InstallDirectoryFinalPath $Directory), [StringComparison]::Ordinal)
+    try {
+        $imageDirectory = Get-InstallDirectoryFinalPath $parent
+    } catch [ComponentModel.Win32Exception] {
+        # A process snapshot can refer to a directory that no longer exists.
+        if ($_.Exception.GetBaseException().NativeErrorCode -in 2, 3) { return $false }
+        throw
+    }
+    return [string]::Equals($imageDirectory, (Get-InstallDirectoryFinalPath $Directory), [StringComparison]::Ordinal)
 }
 
 # Match launchers (including the published asset name), retained candidates,
@@ -1195,7 +1220,40 @@ function Clear-InstallAsides {
     }
 }
 
+function Assert-SourceCandidate {
+    param([string]$TargetPath, [string]$ExpectedVersion)
+    $probe = Join-Path ([IO.Path]::GetTempPath()) ("omp-probe-" + [Guid]::NewGuid().ToString("N"))
+    $oldConfig = $env:OMP_CONFIG_ROOT
+    $oldNatives = $env:PI_NATIVES_DIR
+    $oldOffline = $env:OMP_OFFLINE
+    New-Item -ItemType Directory -Path $probe | Out-Null
+    try {
+        $env:OMP_CONFIG_ROOT = Join-Path $probe "config"
+        $env:PI_NATIVES_DIR = Join-Path $probe "natives"
+        $env:OMP_OFFLINE = "1"
+        Push-Location -LiteralPath $probe
+        try {
+            $null = Get-CandidateBinaryVersion -TargetPath $TargetPath -ExpectedVersion $ExpectedVersion
+            # --version alone does not load the embedded native module.
+            Set-InstallStage "candidate_natives"
+            [IO.File]::WriteAllText((Join-Path $probe "probe.txt"), "omp-native-probe-ok")
+            $result = @(Invoke-Native { & $TargetPath grep omp-native-probe probe.txt --no-gitignore 2>&1 })
+            if ($LASTEXITCODE -ne 0 -or -not ($result -cmatch 'omp-native-probe-ok')) {
+                throw "Source build failed native grep check: $(($result | Out-String).Trim())"
+            }
+        } finally {
+            Pop-Location
+        }
+    } finally {
+        $env:OMP_CONFIG_ROOT = $oldConfig
+        $env:PI_NATIVES_DIR = $oldNatives
+        $env:OMP_OFFLINE = $oldOffline
+        Remove-Item -LiteralPath $probe -Recurse -Force
+    }
+}
+
 function Install-Binary {
+    param([string]$SourceRoot, [string]$SourceVersion)
     $candidateAvailable = $false
     $reusedCandidate = $false
     $verified = $false
@@ -1212,7 +1270,7 @@ function Install-Binary {
     if (-not $RawArchitecture) {
         throw "Unable to determine Windows architecture"
     }
-    if ($RawArchitecture.ToUpperInvariant() -ne "AMD64") {
+    if (-not $SourceRoot -and $RawArchitecture.ToUpperInvariant() -ne "AMD64") {
         throw "Unsupported Windows architecture: $RawArchitecture. Only x64 is supported for the standalone binary; use -Source instead."
     }
 
@@ -1221,61 +1279,71 @@ function Install-Binary {
     if (Test-Path -LiteralPath $OutPath -PathType Container) {
         throw "Refusing to replace a directory at $OutPath"
     }
-    $releaseSource = Get-CnbReleaseSource
-    $ReleaseBase = "https://$CnbHost/$($releaseSource.repo)/-/releases"
-    $ReleaseTag = if ($Ref) { $Ref } else { $releaseSource.tag }
-    if (-not (Test-CnbReleaseTag $ReleaseTag)) { throw "Invalid release tag: $ReleaseTag" }
-    $refPath = [Uri]::EscapeDataString($ReleaseTag)
-    $releaseIdentity = "$ReleaseBase/tags/$refPath"
-    Write-Host "The Windows standalone build requires x86-64-v3 (including AVX2). If your CPU or VM does not support it, cancel and use -Source instead."
-    Set-InstallStage "release_metadata"
-    Write-Host "Fetching CNB release $ReleaseTag..."
-    try {
-        $Release = Invoke-InstallWebRequest -Uri $releaseIdentity -TimeoutSec 60 -Headers @{ Accept = "application/vnd.cnb.api+json" }
-    } catch {
-        $failureFields = Get-InstallFailureFields $_
-        if ($failureFields.http_status -eq 404) {
-            throw "Release tag not found: $ReleaseTag`nOnly published CNB release tags are supported."
+    if ($SourceRoot) {
+        $ReleaseTag = $Ref
+        $builtPath = Join-Path $SourceRoot "packages\coding-agent\dist\omp.exe"
+        if (-not (Test-Path -LiteralPath $builtPath -PathType Leaf)) {
+            $builtPath = Join-Path $SourceRoot "packages\coding-agent\dist\omp"
         }
-        throw
-    }
+        $expectedSize = (Get-Item -LiteralPath $builtPath).Length
+        $expectedHash = Get-InstallFileSha256 -Path $builtPath
+    } else {
+        $releaseSource = Get-CnbReleaseSource
+        $ReleaseBase = "https://$CnbHost/$($releaseSource.repo)/-/releases"
+        $ReleaseTag = if ($Ref) { $Ref } else { $releaseSource.tag }
+        if (-not (Test-CnbReleaseTag $ReleaseTag)) { throw "Invalid release tag: $ReleaseTag" }
+        $refPath = [Uri]::EscapeDataString($ReleaseTag)
+        $releaseIdentity = "$ReleaseBase/tags/$refPath"
+        Write-Host "The Windows standalone build requires x86-64-v3 (including AVX2). If your CPU or VM does not support it, cancel and use -Source instead."
+        Set-InstallStage "release_metadata"
+        Write-Host "Fetching CNB release $ReleaseTag..."
+        try {
+            $Release = Invoke-InstallWebRequest -Uri $releaseIdentity -TimeoutSec 60 -Headers @{ Accept = "application/vnd.cnb.api+json" }
+        } catch {
+            $failureFields = Get-InstallFailureFields $_
+            if ($failureFields.http_status -eq 404) {
+                throw "Release tag not found: $ReleaseTag`nOnly published CNB release tags are supported."
+            }
+            throw
+        }
 
-    if ($Release.tag_name -isnot [string] -or $Release.tag_name -cne $ReleaseTag) {
-        throw "CNB metadata did not match the requested release tag."
-    }
-    if (($Release.draft -is [bool] -and $Release.draft) -or
-        ($Release.prerelease -is [bool] -and $Release.prerelease)) {
-        throw "CNB release $ReleaseTag is a draft or prerelease. Only published stable releases are supported."
-    }
-    Set-InstallStage "release_asset_metadata"
-    $assets = @($Release.assets | Where-Object { $_.name -is [string] -and [string]::Equals($_.name, $BinaryName, [StringComparison]::Ordinal) })
-    if ($assets.Count -ne 1) {
-        throw "Expected exactly one $BinaryName asset in release $ReleaseTag."
-    }
-    $asset = $assets[0]
-    $expectedSize = $asset.size
-    if (($expectedSize -isnot [int] -and $expectedSize -isnot [long]) -or $expectedSize -le 0 -or $expectedSize -gt 9007199254740991L) {
-        throw "Release $ReleaseTag does not provide a valid size for $BinaryName."
-    }
-    $expectedHash = $asset.hash_value
-    if ($asset.hash_algo -isnot [string] -or $asset.hash_algo -notmatch '\Asha-?256\z' -or
-        $expectedHash -isnot [string] -or $expectedHash -cnotmatch '\A[0-9a-fA-F]{64}\z') {
-        throw "Release $ReleaseTag does not provide a valid SHA-256 digest for $BinaryName."
-    }
+        if ($Release.tag_name -isnot [string] -or $Release.tag_name -cne $ReleaseTag) {
+            throw "CNB metadata did not match the requested release tag."
+        }
+        if (($Release.draft -is [bool] -and $Release.draft) -or
+            ($Release.prerelease -is [bool] -and $Release.prerelease)) {
+            throw "CNB release $ReleaseTag is a draft or prerelease. Only published stable releases are supported."
+        }
+        Set-InstallStage "release_asset_metadata"
+        $assets = @($Release.assets | Where-Object { $_.name -is [string] -and [string]::Equals($_.name, $BinaryName, [StringComparison]::Ordinal) })
+        if ($assets.Count -ne 1) {
+            throw "Expected exactly one $BinaryName asset in release $ReleaseTag."
+        }
+        $asset = $assets[0]
+        $expectedSize = $asset.size
+        if (($expectedSize -isnot [int] -and $expectedSize -isnot [long]) -or $expectedSize -le 0 -or $expectedSize -gt 9007199254740991L) {
+            throw "Release $ReleaseTag does not provide a valid size for $BinaryName."
+        }
+        $expectedHash = $asset.hash_value
+        if ($asset.hash_algo -isnot [string] -or $asset.hash_algo -notmatch '\Asha-?256\z' -or
+            $expectedHash -isnot [string] -or $expectedHash -cnotmatch '\A[0-9a-fA-F]{64}\z') {
+            throw "Release $ReleaseTag does not provide a valid SHA-256 digest for $BinaryName."
+        }
 
-    $updatedAt = [DateTime]::MinValue
-    $timeFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
-    $dateStyles = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
-    # Newer ConvertFrom-Json versions may have already converted the ISO value.
-    if ($asset.updated_at -is [DateTime]) {
-        $updatedAt = $asset.updated_at.ToUniversalTime()
-    } elseif ($asset.updated_at -isnot [string] -or -not [DateTime]::TryParseExact(
-        $asset.updated_at, $timeFormat, [Globalization.CultureInfo]::InvariantCulture, $dateStyles, [ref]$updatedAt
-    )) {
-        throw "Release $ReleaseTag does not provide a valid update time for $BinaryName."
+        $updatedAt = [DateTime]::MinValue
+        $timeFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        $dateStyles = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
+        # Newer ConvertFrom-Json versions may have already converted the ISO value.
+        if ($asset.updated_at -is [DateTime]) {
+            $updatedAt = $asset.updated_at.ToUniversalTime()
+        } elseif ($asset.updated_at -isnot [string] -or -not [DateTime]::TryParseExact(
+            $asset.updated_at, $timeFormat, [Globalization.CultureInfo]::InvariantCulture, $dateStyles, [ref]$updatedAt
+        )) {
+            throw "Release $ReleaseTag does not provide a valid update time for $BinaryName."
+        }
+        $beijingTime = $updatedAt.AddHours(8).ToString("yyyy-MM-dd HH:mm:ss", [Globalization.CultureInfo]::InvariantCulture)
+        Write-Host "Published binary time: $beijingTime (Beijing time, UTC+08:00)"
     }
-    $beijingTime = $updatedAt.AddHours(8).ToString("yyyy-MM-dd HH:mm:ss", [Globalization.CultureInfo]::InvariantCulture)
-    Write-Host "Published binary time: $beijingTime (Beijing time, UTC+08:00)"
 
     Set-InstallStage "install_lock"
     $lockPath = Join-Path $InstallDir ".omp.install.lock"
@@ -1304,30 +1372,34 @@ function Install-Binary {
         }
     }
 
-    if (Test-InstalledBinaryCurrent -Path $OutPath -ReleaseIdentity $releaseIdentity -ExpectedHash $expectedHash -PublishedAt $updatedAt -Exact:([bool]$Ref)) {
-        Write-Host "omp is already up to date at $OutPath"
-        # A previous update can leave its old image locked by a live session.
-        # Retry cleanup even when no new download is needed.
-        Clear-InstallAsides
-        Complete-InstallEnvironment -InstalledPath $OutPath | Out-Null
-        return
-    }
-
-    Set-InstallStage "candidate_reuse"
-    $TmpPath = Find-RetainedInstallCandidate -Directory $InstallDir -ExpectedHash $expectedHash -PublishedAt $updatedAt
-    if ($TmpPath) {
-        $candidateAvailable = $true
-        $reusedCandidate = $true
-        Write-Host "复用上次保留且 SHA-256 校验通过的二进制文件。"
-    } else {
-        Set-InstallStage "download_url"
-        $redirect = Invoke-InstallWebRequest -Uri "$ReleaseBase/download/$refPath/$BinaryName" -TimeoutSec 60 -Redirect
-        $BinaryUrl = $null
-        if ($redirect.status -ne 302 -or -not [Uri]::TryCreate($redirect.location, [UriKind]::Absolute, [ref]$BinaryUrl) -or
-            $BinaryUrl.Scheme -ne "https" -or -not $BinaryUrl.Host -or $BinaryUrl.UserInfo) {
-            throw "CNB 没有返回有效的 HTTPS 下载地址。请稍后重新运行安装命令。"
-        }
+    if ($SourceRoot) {
         $TmpPath = Join-Path $InstallDir (".omp.tmp.{0}.{1}.exe" -f $PID, [System.Guid]::NewGuid().ToString("N"))
+    } else {
+        if (Test-InstalledBinaryCurrent -Path $OutPath -ReleaseIdentity $releaseIdentity -ExpectedHash $expectedHash -PublishedAt $updatedAt -Exact:([bool]$Ref)) {
+            Write-Host "omp is already up to date at $OutPath"
+            # A previous update can leave its old image locked by a live session.
+            # Retry cleanup even when no new download is needed.
+            Clear-InstallAsides
+            Complete-InstallEnvironment -InstalledPath $OutPath | Out-Null
+            return
+        }
+
+        Set-InstallStage "candidate_reuse"
+        $TmpPath = Find-RetainedInstallCandidate -Directory $InstallDir -ExpectedHash $expectedHash -PublishedAt $updatedAt
+        if ($TmpPath) {
+            $candidateAvailable = $true
+            $reusedCandidate = $true
+            Write-Host "复用上次保留且 SHA-256 校验通过的二进制文件。"
+        } else {
+            Set-InstallStage "download_url"
+            $redirect = Invoke-InstallWebRequest -Uri "$ReleaseBase/download/$refPath/$BinaryName" -TimeoutSec 60 -Redirect
+            $BinaryUrl = $null
+            if ($redirect.status -ne 302 -or -not [Uri]::TryCreate($redirect.location, [UriKind]::Absolute, [ref]$BinaryUrl) -or
+                $BinaryUrl.Scheme -ne "https" -or -not $BinaryUrl.Host -or $BinaryUrl.UserInfo) {
+                throw "CNB 没有返回有效的 HTTPS 下载地址。请稍后重新运行安装命令。"
+            }
+            $TmpPath = Join-Path $InstallDir (".omp.tmp.{0}.{1}.exe" -f $PID, [System.Guid]::NewGuid().ToString("N"))
+        }
     }
 
     # Keep the old binary available until the verified candidate moves into
@@ -1338,7 +1410,12 @@ function Install-Binary {
     $OldPath = Join-Path $InstallDir (".omp.old.{0}.exe" -f [System.Guid]::NewGuid().ToString("N"))
     $rollbackGuard = "$OldPath.rollback"
     try {
-        if (-not $candidateAvailable) {
+        if ($SourceRoot) {
+            Set-InstallStage "stage_build"
+            [IO.File]::Copy($builtPath, $TmpPath)
+            Remove-Item -LiteralPath $SourceRoot -Recurse -Force
+            $candidateAvailable = $true
+        } elseif (-not $candidateAvailable) {
             Write-Host "Downloading $BinaryName..."
             Save-InstallBinary -Uri $BinaryUrl -OutFile $TmpPath
             $candidateAvailable = $true
@@ -1355,19 +1432,24 @@ function Install-Binary {
             }
         }
 
-        $null = Get-CandidateBinaryVersion -TargetPath $TmpPath
+        if ($SourceRoot) {
+            Assert-SourceCandidate -TargetPath $TmpPath -ExpectedVersion $SourceVersion
+        } else {
+            $null = Get-CandidateBinaryVersion -TargetPath $TmpPath
+        }
         $verified = $true
-        try {
-            Set-Content -LiteralPath $TmpPath -Stream OmpCnbRelease -Value $releaseIdentity -Encoding Ascii -ErrorAction Stop
-        } catch {
-            if ($_.Exception -is [System.Management.Automation.PipelineStoppedException]) { throw }
-            Write-Host "[WARN] Could not record the release on $TmpPath; use -Binary -Ref <tag> to request an older attachment." -ForegroundColor Yellow
+        if (-not $SourceRoot) {
+            try {
+                Set-Content -LiteralPath $TmpPath -Stream OmpCnbRelease -Value $releaseIdentity -Encoding Ascii -ErrorAction Stop
+            } catch {
+                if ($_.Exception -is [System.Management.Automation.PipelineStoppedException]) { throw }
+                Write-Host "[WARN] Could not record the release on $TmpPath; use -Binary -Ref <tag> to request an older attachment." -ForegroundColor Yellow
+            }
+            if ([IO.File]::GetLastWriteTimeUtc($TmpPath) -ne $updatedAt) {
+                Set-InstallStage "candidate_timestamp"
+                Invoke-InstallStepWithConfirmation { [IO.File]::SetLastWriteTimeUtc($TmpPath, $updatedAt) } "设置临时文件 '$TmpPath' 的发布时间"
+            }
         }
-        if ([IO.File]::GetLastWriteTimeUtc($TmpPath) -ne $updatedAt) {
-            Set-InstallStage "candidate_timestamp"
-            Invoke-InstallStepWithConfirmation { [IO.File]::SetLastWriteTimeUtc($TmpPath, $updatedAt) } "设置临时文件 '$TmpPath' 的发布时间"
-        }
-
         Set-InstallStage "close_running_omp"
         Close-RunningOmpBeforeInstall -InstallDirectory $InstallDir -Destination $OutPath
         Set-InstallStage "old_binary_rename"
@@ -1460,7 +1542,7 @@ function Install-Binary {
                 } elseif ($verified -and (Test-Path -LiteralPath $TmpPath -PathType Leaf)) {
                     $candidateLiteral = "'" + $TmpPath.Replace("'", "''") + "'"
                     Write-Host "已保留校验通过的文件：$TmpPath"
-                    Write-Host "重新运行相同的安装命令时，若 CNB 附件未变，安装器会复用该文件。也可先用完整路径运行："
+                    if (-not $SourceRoot) { Write-Host "重新运行相同的安装命令时，若 CNB 附件未变，安装器会复用该文件。也可先用完整路径运行：" }
                     Write-Host "& $candidateLiteral --version"
                     Write-Host "& $candidateLiteral"
                 } elseif ($reusedCandidate -and (Test-Path -LiteralPath $TmpPath -PathType Leaf)) {
@@ -1486,9 +1568,10 @@ function Install-Binary {
                 if ($InstallerSourcePath) {
                     $retryLiteral = "'" + $InstallerSourcePath.Replace("'", "''") + "'"
                     Write-Host "解决上述问题后，用以下命令重试："
-                    Write-Host "`$env:PI_INSTALL_DIR = $installLiteral; & $retryLiteral -Binary -Ref $releaseLiteral"
+                    $mode = if ($SourceRoot) { "-Source" } else { "-Binary" }
+                    Write-Host "`$env:PI_INSTALL_DIR = $installLiteral; & $retryLiteral $mode -Ref $releaseLiteral"
                 } else {
-                    Write-Host "解决上述问题后，重新执行刚才的安装命令，并使用同一安装目录及 CNB 发布标签。"
+                    Write-Host "解决上述问题后，重新执行刚才的安装命令，并使用同一安装目录及版本。"
                 }
                 Write-Host "重试成功后，检查已安装文件及 PATH 中实际运行的 OMP："
                 Write-Host "& $targetLiteral --version; Get-Command omp; omp --version"
@@ -1811,6 +1894,7 @@ if ($Ref -and -not $Binary) {
 if ($Source) {
     Set-InstallStage "source"
     if (-not (Test-BunInstalled)) {
+        if ($Ref) { throw "Bun $MinimumBunVersion or newer is required for -Source -Ref." }
         Install-Bun
     }
     Assert-BunVersion $MinimumBunVersion

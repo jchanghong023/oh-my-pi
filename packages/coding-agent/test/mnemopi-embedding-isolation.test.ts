@@ -10,7 +10,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { available, embed, resetEmbeddingProviderForTests } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
 import { withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { rpcSync } from "../src/thread/rpc";
 
 const ENV_KEYS = [
@@ -188,6 +188,7 @@ describe("mnemopi embedding isolation", () => {
 				"mnemopi.scoping": "per-project-tagged",
 				"mnemopi.bank": "project-alpha",
 				"mnemopi.dbPath": dir.join("mnemopi.db"),
+				"mnemopi.debug": true,
 				"mnemopi.llmMode": "none",
 				"mnemopi.autoRecall": false,
 				"mnemopi.recallRelevance": "off",
@@ -213,6 +214,12 @@ describe("mnemopi embedding isolation", () => {
 				},
 			});
 			const vectorBase = `http://127.0.0.1:${server.port}/v1`;
+			const rejections: unknown[] = [];
+			const unsubscribe = logger.registerLogSink(event => {
+				if (event.level === "warn" && event.message === "mnemopi embedding request rejected") {
+					rejections.push(event.context?.status);
+				}
+			});
 			try {
 				await Promise.all([loadMnemopi(), loadMnemopiCore()]);
 				await withEnv(cleanEmbeddingEnv, async () => {
@@ -252,9 +259,11 @@ describe("mnemopi embedding isolation", () => {
 					await opened.recallResultsScoped("project alpha espresso launch checklist");
 				});
 				expect(requests).toHaveLength(recovers ? 5 : 4);
+				expect(rejections).toEqual([503]);
 				expect(inputs.every(count => count === 1)).toBe(true);
 				expect(requests.every(url => url === `${vectorBase}/embeddings`)).toBe(true);
 			} finally {
+				unsubscribe();
 				await state?.dispose({ consolidate: false });
 				server.stop(true);
 				await dir.remove();

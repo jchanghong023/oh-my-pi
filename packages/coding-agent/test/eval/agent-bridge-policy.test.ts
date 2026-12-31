@@ -24,6 +24,7 @@ import { IdleTimeout } from "../../src/eval/idle-timeout";
 import { disposeAllVmContexts } from "../../src/eval/js/context-manager";
 import { executeJs } from "../../src/eval/js/executor";
 import { disposeAllKernelSessions, executePython } from "../../src/eval/py/executor";
+import { runEvalWorkpool } from "../../src/eval/workpool-bridge";
 import { AgentProtocolHandler } from "../../src/internal-urls/agent-protocol";
 import { resetRegisteredArtifactDirsForTests } from "../../src/internal-urls/registry-helpers";
 import type { PlanModeState } from "../../src/plan-mode/state";
@@ -38,6 +39,7 @@ import * as taskExecutor from "../../src/task/executor";
 import * as isolationRunner from "../../src/task/isolation-runner";
 import { AgentOutputManager } from "../../src/task/output-manager";
 import type { AgentDefinition } from "../../src/task/types";
+import { WorkPoolRegistry } from "../../src/task/workpool";
 import type { ToolSession } from "../../src/tools";
 
 const taskAgent = {
@@ -65,6 +67,7 @@ afterEach(async () => {
 	vi.restoreAllMocks();
 	vi.useRealTimers();
 	AgentRegistry.resetGlobalForTests();
+	WorkPoolRegistry.resetForTests();
 	resetRegisteredArtifactDirsForTests();
 	await Promise.all([...jobManagers].map(manager => manager.dispose()));
 	jobManagers.clear();
@@ -265,6 +268,63 @@ describe("runEvalAgent", () => {
 		await manager.getJob(second!)!.promise;
 		expect(manager.getJob(second!)?.status).toBe("completed");
 	});
+
+	it.each(["completed", "failed", "cancelled"])(
+		"keeps a same-name pool draining at concurrency one after an agent is %s",
+		async status => {
+			mockAgents();
+			const session = makeSession({ settings: settings({ "task.maxConcurrency": 1 }) });
+			const manager = session.asyncJobManager!;
+			const firstBatch = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const started = Promise.withResolvers<void>();
+			spyRun(async options => {
+				if (options.workPoolYieldItems) {
+					firstBatch.resolve();
+					await release.promise;
+					return singleResult(options, { output: `pool result ${options.workPoolYieldItems[0]!.id}` });
+				}
+				started.resolve();
+				if (status === "cancelled") {
+					const aborted = Promise.withResolvers<void>();
+					options.signal!.addEventListener("abort", () => aborted.resolve(), { once: true });
+					await aborted.promise;
+					return singleResult(options, { exitCode: 1, aborted: true });
+				}
+				if (status === "failed") return singleResult(options, { exitCode: 1, error: "agent failed" });
+				await Bun.write(path.join(options.artifactsDir!, `${options.id}.md`), "agent result");
+				return singleResult(options, { output: "agent result" });
+			});
+			await runEvalWorkpool({ op: "create", name: "audit", freshAgents: true }, { session });
+			await runEvalWorkpool({ op: "push", name: "audit", items: ["one", "two"] }, { session });
+			await firstBatch.promise;
+			const pool = manager.getJob("audit")!;
+			try {
+				const handle = await runEvalAgent({ prompt: "standalone", label: "audit" }, { session });
+				expect(handle.id).toBe("audit-2");
+				expect(manager.getJob(handle.id)).toMatchObject({ agentId: handle.id, queued: true });
+				release.resolve();
+				const item = { kind: "agent", id: handle.id };
+				if (status === "cancelled") {
+					await started.promise;
+					expect(runEvalCancel({ item }, { session })).toEqual({ cancelled: true });
+				}
+				const [result] = (await runEvalWait({ items: [item], timeoutMs: 2_000 }, { session })).items;
+				expect(result).toMatchObject({ status, id: handle.id });
+				if (status === "completed") {
+					expect(result?.text).toBe("agent result");
+					const resource = await new AgentProtocolHandler().resolve(new URL(`agent://${handle.id}`) as never);
+					expect(resource.content).toBe("agent result");
+				}
+				if (status === "failed") expect(result?.error).toContain("agent failed");
+				await pool.promise;
+				expect(pool.status).toBe("completed");
+				expect(pool.resultText).toContain("pool result audit#2");
+			} finally {
+				release.resolve();
+			}
+		},
+	);
 
 	it("resolves the default agent, overrides, and the first allowed spawn", async () => {
 		mockAgents();

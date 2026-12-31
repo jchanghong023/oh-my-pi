@@ -13,7 +13,6 @@ import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import { normalizeToLF, stripBom } from "../edit/normalize";
 import { InternalUrlRouter } from "../internal-urls";
 import type { AgentSessionEvent } from "../session/agent-session-events";
-import { isUserAuthoredMessage } from "../session/messages";
 import {
 	asyncJobId,
 	asyncJobState,
@@ -40,6 +39,7 @@ import "../ui/styles/tools/edit";
 import "../ui/styles/tools/write";
 import { shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import type { InteractiveModeContext } from "./types";
+import { TurnUsageTally } from "./view-model/overlays/usage-row";
 
 /** A file change reported by a successful tool call in the current turn. */
 interface TurnToolDiff {
@@ -121,15 +121,18 @@ function isToolDiffResultError(result: unknown): boolean {
 	return isRecord(result) && result.isError === true;
 }
 
-/** A typed/`/skill:` prompt, or an assignment starting a focused worker's turn. */
-function isTurnPrompt(message: AgentMessage, worker: boolean): boolean {
-	if (!isUserAuthoredMessage(message)) return false;
-	return message.role !== "user" || (message.synthetic !== true && (worker || message.attribution !== "agent"));
+/** A fresh run, including an assignment when viewing the worker that received it. */
+export function compactTurnPrompt(message: AgentMessage, worker: boolean) {
+	if (message.role === "user") {
+		if (message.synthetic) return;
+		if (worker) return message;
+	}
+	return TurnUsageTally.prompt(message);
 }
 
 function turnStart(messages: readonly AgentMessage[], worker: boolean, first = 0): number {
 	for (let index = messages.length - 1; index >= first; index--) {
-		if (isTurnPrompt(messages[index]!, worker)) return index;
+		if (compactTurnPrompt(messages[index]!, worker)) return index;
 	}
 	return -1;
 }
@@ -212,7 +215,7 @@ export class CompactFileDiff {
 
 	/** Assign results to the original call, not to the batch that happens to be visible. */
 	observe(event: AgentSessionEvent): void {
-		if (event.type === "message_start" && isTurnPrompt(event.message, this.ctx.focusedAgentId !== undefined)) {
+		if (event.type === "message_start" && compactTurnPrompt(event.message, this.ctx.focusedAgentId !== undefined)) {
 			this.#enterTurn(this.#turnOwner(event.message));
 			return;
 		}
@@ -466,7 +469,7 @@ export class CompactFileDiff {
 		const messages = this.ctx.viewSession.agent.state.messages;
 		for (let index = messages.length - 1; index >= 0; index--) {
 			const message = messages[index]!;
-			if (isTurnPrompt(message, this.ctx.focusedAgentId !== undefined)) return false;
+			if (compactTurnPrompt(message, this.ctx.focusedAgentId !== undefined)) return false;
 			if (
 				message.role === "toolResult" &&
 				message.toolName === toolName &&
@@ -487,7 +490,7 @@ export class CompactFileDiff {
 			if (entry.type !== "message" && entry.type !== "custom_message") continue;
 			const message = transcriptEntryMessage(entry);
 			if (!message) continue;
-			if (isTurnPrompt(message, this.ctx.focusedAgentId !== undefined)) return message;
+			if (compactTurnPrompt(message, this.ctx.focusedAgentId !== undefined)) return message;
 			if (message.role === "assistant" || message.role === "toolResult") reverseTail?.push(message);
 		}
 	}

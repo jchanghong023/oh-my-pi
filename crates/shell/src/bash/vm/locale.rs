@@ -25,6 +25,16 @@ impl Defaults {
 		})
 	}
 
+	pub fn restore(&self, mut set: impl FnMut(&[u8], Option<state::Var>)) {
+		for key in [b"LANG".as_slice(), b"LC_ALL"] {
+			let var = match self.original(key) {
+				Some(Record::Var(v)) => Some(v.clone()),
+				_ => None,
+			};
+			set(key, var);
+		}
+	}
+
 	pub fn original(&self, name: &[u8]) -> Option<&Record> {
 		match name {
 			b"LANG" => self.lang.as_ref(),
@@ -66,13 +76,8 @@ pub fn explicit(
 		return Ok(());
 	}
 	if let Some(defaults) = vp.locale_defaults.take() {
-		for key in [b"LANG".as_slice(), b"LC_ALL"] {
-			let var = match defaults.original(key) {
-				Some(Record::Var(v)) => Some(v.clone()),
-				_ => None,
-			};
-			state::store_var(root, store, vp, key, var, state::Level::Global);
-		}
+		defaults
+			.restore(|key, var| state::store_var(root, store, vp, key, var, state::Level::Global));
 	}
 	Ok(())
 }

@@ -10,6 +10,7 @@ import {
 	refusal,
 	type RequestFrame,
 	startup,
+	visionStartup,
 } from "../bounded-context-recovery/fixture";
 import { type Context, test } from "../helpers/suite";
 import { terminal } from "../helpers/terminal";
@@ -187,7 +188,7 @@ export default [
 		});
 		await configure(t, remote.url, { compaction: { enabled: false, idleEnabled: false } }, remote.url);
 		const args = [
-			...startup,
+			...visionStartup,
 			"--no-extensions",
 			"--tools",
 			"read",
@@ -196,13 +197,35 @@ export default [
 			"-p",
 		];
 		const tail = "完成后列出需更新的路由。";
-		const seed = await t.cli(args, { stdin: `${original}\n${routes}\n${tail}` });
+		await Bun.write(
+			path.join(t.cwd, "routes.png"),
+			Buffer.from(
+				"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+evZkAAAAASUVORK5CYII=",
+				"base64",
+			),
+		);
+		// Piped text precedes the attachment's <file> line, keeping the question first in the excerpt.
+		const seed = await t.cli([...args, "@routes.png", `${routes}\n${tail}`], { stdin: original });
 		t.equal(seed.code, 0);
 		t.equal(
 			remote.requests.map(r => r.body.model),
-			["e2e-main"],
+			["e2e-vision"],
 		);
 		t.check(input(remote.requests[0]!).includes(original), "主模型收到接口核对请求", original);
+		// The CLI can transcode the attachment before the first turn. Compare the actual model inputs.
+		function images(request: RequestFrame) {
+			const items = request.body.input as ObjectFrame[];
+			return items.flatMap(item => {
+				if (!Array.isArray(item.content)) return [];
+				return (item.content as ObjectFrame[]).filter(part => part.type === "input_image");
+			});
+		}
+		const sentImages = images(remote.requests[0]!);
+		t.check(
+			sentImages.length === 1 && /^data:image\/[^;]+;base64,.+/.test(String(sentImages[0]?.image_url)),
+			"主模型直接收到路由图片",
+			seed.stderr,
+		);
 		t.step("工具已返回但下一次请求失败，手动交接不把未读结果算作已处理历史");
 		const failed = await t.cli([...args, "-c", pending]);
 		t.check(
@@ -214,9 +237,12 @@ export default [
 		t.equal(handoff.code, 0);
 		t.equal(
 			remote.requests.map(r => r.body.model),
-			Array(4).fill("e2e-main"),
+			Array(4).fill("e2e-vision"),
 		);
 		const digest = remote.requests[3]!;
+		t.step("普通快速交接保留主模型收到的完整路由图片");
+		t.equal(images(digest), sentImages);
+		t.check(input(digest).includes("GET /api/v1/resources/59"), "窗口充足时保留完整路由清单", digest.body.model);
 		t.equal(input(digest).includes("extra.txt"), false);
 		t.equal(input(digest).includes(unread), false);
 		t.equal(digest.body.tools, remote.requests[0]!.body.tools);
@@ -228,7 +254,7 @@ export default [
 		t.equal(next.code, 0);
 		t.equal(
 			remote.requests.map(r => r.body.model),
-			Array(5).fill("e2e-main"),
+			Array(5).fill("e2e-vision"),
 		);
 		const continued = remote.requests[4]!;
 		const resumed = checkHandoff(t, continued, summary, [original, tail], pending, question);

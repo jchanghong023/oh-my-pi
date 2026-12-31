@@ -131,10 +131,14 @@ export class TurnUsageTally {
 		this.#clearSums();
 	}
 
-	protected static prompt(message: AgentMessage) {
+	static prompt(message: AgentMessage) {
 		if (message.role === "user" && message.attribution !== "agent") return message;
 		if (message.role === "developer" && message.synthetic) return message;
 		if (message.role === "custom" && isUserTurnInitiator(message)) return message;
+	}
+
+	static promptTime(prompt: Extract<AgentMessage, { role: "user" | "developer" | "custom" }>): number | undefined {
+		return prompt.role === "developer" && !prompt.userInitiated ? undefined : prompt.timestamp;
 	}
 
 	/**
@@ -147,7 +151,7 @@ export class TurnUsageTally {
 	observe(message: AgentMessage): boolean {
 		const prompt = TurnUsageTally.prompt(message);
 		if (!prompt) return false;
-		this.#startedAt = prompt.role === "developer" && !prompt.userInitiated ? undefined : prompt.timestamp;
+		this.#startedAt = TurnUsageTally.promptTime(prompt);
 		this.#clearSums();
 		return true;
 	}

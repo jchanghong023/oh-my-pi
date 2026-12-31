@@ -3,6 +3,7 @@ import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import type { Context } from "./suite";
 
 type Frame = Record<string, unknown>;
+type RpcContext = Pick<Context, "cwd" | "env" | "signal" | "cliArgs" | "capture" | "defer">;
 type Options = { cwd?: string; env?: Record<string, string> };
 
 interface RpcClient {
@@ -15,7 +16,7 @@ interface RpcClient {
 
 const shutdownGraceMs = 5_000;
 
-export async function rpc(t: Context, args: string[] = [], options: Options = {}): Promise<RpcClient> {
+export async function rpc(t: RpcContext, args: string[] = [], options: Options = {}): Promise<RpcClient> {
 	const child = spawn(t.cliArgs(["--mode", "rpc", ...args]), {
 		cwd: options.cwd ?? t.cwd,
 		env: { ...t.env, ...options.env },
@@ -39,6 +40,7 @@ export async function rpc(t: Context, args: string[] = [], options: Options = {}
 	let disconnected: Error | undefined;
 	let streamError: Error | undefined;
 	let stopping: Promise<number | null> | undefined;
+	let assistantError: string | undefined;
 
 	function disconnect(error: Error) {
 		disconnected ??= error;
@@ -53,6 +55,26 @@ export async function rpc(t: Context, args: string[] = [], options: Options = {}
 		}
 		if (frame.type !== "response") {
 			events.push(frame);
+			// Only a settled turn's final assistant error can classify a failed case.
+			// A retry or a later prompt must not inherit an earlier provider failure.
+			if (frame.type === "agent_start") {
+				assistantError = undefined;
+				t.capture("RPC 最终助手错误", "");
+			} else if (frame.type === "message_end" && "message" in frame) {
+				const message = frame.message;
+				if (message && typeof message === "object" && "role" in message && message.role === "assistant") {
+					assistantError = undefined;
+					if ("stopReason" in message && message.stopReason === "error") {
+						const { role, stopReason, provider, model, errorMessage } = message as Frame;
+						assistantError = JSON.stringify({
+							type: frame.type,
+							message: { role, stopReason, provider, model, errorMessage },
+						});
+					}
+				}
+			} else if (frame.type === "session_settled" && assistantError) {
+				t.capture("RPC 最终助手错误", assistantError);
+			}
 			return;
 		}
 		const id = "id" in frame ? frame.id : undefined;

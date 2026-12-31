@@ -14,13 +14,14 @@ const STEP_BYTES = 5_000;
 export default class ProbeUpload extends Command {
 	static description = probeUploadHelp.description;
 	static flags = {
-		count: Flags.integer({ description: "Maximum requests (default: continue until the first failure)" }),
+		count: Flags.string({ description: "Maximum requests (default: continue until the first failure)" }),
 	};
 	static examples = ["omp probe-upload", "omp probe-upload --count 3"];
 
 	async run(): Promise<void> {
 		const { flags } = await this.parse(ProbeUpload);
-		if (flags.count !== undefined && (!Number.isSafeInteger(flags.count) || flags.count <= 0)) {
+		const count = flags.count === undefined ? Infinity : Number(flags.count);
+		if (flags.count !== undefined && (!/^\d+$/.test(flags.count) || !Number.isSafeInteger(count) || count <= 0)) {
 			throw new CliUsageError("--count requires a positive integer, e.g. --count 3");
 		}
 
@@ -40,7 +41,7 @@ export default class ProbeUpload extends Command {
 				if (!apiKey) throw new Error("请先使用 /login 登录 OpenAI Codex");
 				const send = transportFetch(model, undefined);
 				process.stdout.write(`openai-codex/${MODEL} · medium · 每次请求都会消耗模型额度，按 Ctrl+C 停止。\n`);
-				for (let i = 0; i < (flags.count ?? Infinity); i++) {
+				for (let i = 0; i < count; i++) {
 					controller.signal.throwIfAborted();
 					const bytes = FIRST_BYTES + i * STEP_BYTES;
 					let status: number | undefined;

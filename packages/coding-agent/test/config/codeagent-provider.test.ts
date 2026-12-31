@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { expect, mock, test } from "bun:test";
 import { AuthStorage, Effort, type Context, type FetchImpl, streamSimple } from "@oh-my-pi/pi-ai";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
@@ -141,6 +142,54 @@ test("CodeAgent refresh replaces IDs without importing gateway capabilities or f
 		await Bun.write(file, JSON.stringify({ providers: { codeagent: { baseUrl: "https://other.invalid/v1" } } }));
 		await registry.refreshProvider(PROVIDER, "online");
 		expect(requests).toEqual([`${template.baseUrl}/models`, `${template.baseUrl}/models`]);
+		const other = new ModelRegistry(auth, file, {
+			settings: Settings.isolated(),
+			cacheDbPath: dir.join("models.db"),
+		});
+		expect(other.find(PROVIDER, MODEL_ID)?.baseUrl).toBe("https://other.invalid/v1");
+		expect(other.find(PROVIDER, "replacement")).toBeUndefined();
+	} finally {
+		auth.close();
+	}
+});
+
+test("CodeAgent keeps expired and empty rosters across a failed refresh and restart", async () => {
+	using dir = TempDir.createSync("codeagent-cache-");
+	const auth = await AuthStorage.create(":memory:");
+	try {
+		await auth.credentials.set(PROVIDER, { type: "api_key", key: ACCOUNT, source: "login" });
+		const cacheDbPath = dir.join("models.db");
+		let ids: string[] | undefined;
+		const open = () =>
+			new ModelRegistry(auth, dir.join("models.yml"), {
+				settings: Settings.isolated(),
+				cacheDbPath,
+				fetch: async () =>
+					ids ? Response.json({ data: ids.map(id => ({ id })) }) : new Response(null, { status: 503 }),
+			});
+		const available = (registry: ModelRegistry) =>
+			registry.getAvailableForProviders(new Set([PROVIDER])).map(model => model.id);
+		const first = open();
+		await first.refreshProvider(PROVIDER, "online");
+		expect(available(first)).toEqual([MODEL_ID]);
+		if (isCompanyOffline()) return;
+		for (const roster of [["replacement"], []]) {
+			ids = roster;
+			const synced = open();
+			await synced.refreshProvider(PROVIDER, "online");
+			expect(available(synced)).toEqual(roster);
+			expect(available(open())).toEqual(roster);
+			{
+				using db = new Database(cacheDbPath);
+				db.run("UPDATE model_cache SET updated_at = 1 WHERE provider_id = ?", [PROVIDER]);
+			}
+			ids = undefined;
+			const restarted = open();
+			expect(available(restarted)).toEqual(roster);
+			await restarted.refreshProvider(PROVIDER, "online");
+			expect(available(restarted)).toEqual(roster);
+			expect(available(open())).toEqual(roster);
+		}
 	} finally {
 		auth.close();
 	}
