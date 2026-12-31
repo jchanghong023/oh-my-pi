@@ -114,6 +114,17 @@ async function modelTerminal(t: Context, args?: string[]) {
 		});
 		return { answer: text(response), calls: calls(messages), messages };
 	};
+	async function checkOrdinaryTools(session: typeof document) {
+		await Bun.write(nodePath.join(t.cwd, "report.txt"), "EXPORT-READY: CSV\n");
+		const result = await turn("请用 bash 执行 grep EXPORT-READY report.txt，告诉我支持的格式。", session);
+		t.check(
+			result.calls.some(
+				call => call.name === "bash" && text(toolResult(result.messages, call)).includes("EXPORT-READY: CSV"),
+			),
+			"普通会话已恢复 bash 并读取实际报告",
+			result.messages,
+		);
+	}
 	async function resume(mode: "requirements" | "solution") {
 		const { ui, id } = document;
 		const ordinary = await openSession(t);
@@ -124,13 +135,14 @@ async function modelTerminal(t: Context, args?: string[]) {
 		await submit(ui, `/resume ${ordinary.id}`);
 		await ui.wait(question);
 		await t.wait(async () => !(await ui.screen()).includes(`👥 /${mode}`), "普通会话未启用文档模式");
+		await checkOrdinaryTools({ ui, id: ordinary.id });
 		t.step(`恢复 /${mode} 会话并主动退出模式`);
 		await submit(ui, `/resume ${id}`);
 		await ui.wait(`👥 /${mode}`);
 		await submit(ui, `/${mode}`);
 		await ui.wait(`/${mode} mode disabled.`);
 	}
-	return { turn, resume, document };
+	return { turn, resume, document, checkOrdinaryTools };
 }
 function noWrites(t: Context, calls: Block[]) {
 	t.equal(
@@ -146,7 +158,7 @@ export default [
 	test(
 		"从团队模式恢复 PI 需求访谈，退出后可用普通工具检查项目",
 		async (t: Context) => {
-			const { turn, document } = await modelTerminal(t, ["--pi"]);
+			const { turn, document, checkOrdinaryTools } = await modelTerminal(t, ["--pi"]);
 			const interview = "讨论测试报告导出需求。请先问我一个业务问题，不写文档。";
 			await turn(`/requirements ${interview}`);
 			await document.ui.close();
@@ -167,18 +179,7 @@ export default [
 			}, "恢复访谈原文和需求模式输入框后退出团队模式");
 			await submitCommand("/requirements");
 			await ui.wait("/requirements mode disabled.");
-			await Bun.write(nodePath.join(t.cwd, "report.txt"), "EXPORT-READY: CSV\n");
-			const result = await turn("请用 bash 执行 grep EXPORT-READY report.txt，告诉我支持的格式。", {
-				ui,
-				id: document.id,
-			});
-			t.check(
-				result.calls.some(
-					call => call.name === "bash" && text(toolResult(result.messages, call)).includes("EXPORT-READY: CSV"),
-				),
-				"普通会话已恢复 bash 并读取实际报告",
-				result.messages,
-			);
+			await checkOrdinaryTools({ ui, id: document.id });
 		},
 		{ kind: "model", timeoutMs: 120_000 },
 	),

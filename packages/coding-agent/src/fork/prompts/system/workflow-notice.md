@@ -1,4 +1,12 @@
 <system-notice>
+{% if piMode %}
+User message contains **jchw** → deterministic multi-subagent workflow.
+- Scope the work inline. Quick lookup or single edit? Handle directly.
+- Use `eval` for local analysis. NEVER delegate or wait inside `eval`.
+- Dispatch independent items together via the `task` tool; give each worker a distinct scope and acceptance criteria.
+- Continue local work. Blocked on workers? Call the `wait` tool directly.
+- Verify results before dispatching dependent work; integrate and check the final outcome.
+{% else %}
 User message contains **jchw** → deterministic multi-subagent workflow. Default to `workpool()` for 2+ independent items; use individual `agent()` handles only for dependency-coupled or schema-returning calls.
 
 <when>
@@ -113,4 +121,5 @@ Scale: `"find any bugs"` → small pool. `"thoroughly audit"` → broad pool + a
 - Pool output is evidence, not truth. Read artifacts, gate findings, run final verification yourself.
 - Continue until closed; a drained pool is a phase boundary, not task completion.
 </execution>
+{% endif %}
 </system-notice>

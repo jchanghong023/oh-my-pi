@@ -85,13 +85,24 @@ async function readMcpConfigEntries(runtime: SlashCommandRuntime, failures?: str
 			if (scope === "user" && projectConfig?.mcpServers && Object.hasOwn(projectConfig.mcpServers, name)) continue;
 			const config = servers[name]!;
 			const raw: unknown = config;
+			const knowledge = discoverKnowledge && name === INTRANET_MCP_NAME;
+			// Discovery infers HTTP for URL-only overrides; legacy validation defaults to stdio.
+			if (
+				knowledge &&
+				isRecord(raw) &&
+				raw.type === undefined &&
+				!raw.command &&
+				typeof raw.url === "string" &&
+				raw.url
+			)
+				continue;
 			if (!isRecord(raw) || (failures && !runtime.reloadMcpServers && validateServerConfig(name, config).length)) {
 				if (!failures) throw new Error(`Invalid server entry in ${scope} MCP config.`);
 				if (name === INTRANET_MCP_NAME) discoverKnowledge = false;
 				failures.push(`${name}: invalid server entry. Could not read all of the ${scope} MCP config.`);
 				continue;
 			}
-			if (discoverKnowledge && name === INTRANET_MCP_NAME) continue;
+			if (knowledge) continue;
 			entries.push({ name, config, scope, enabled: isMcpServerEnabled(name, config, overrideLists) });
 		}
 	}

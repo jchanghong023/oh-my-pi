@@ -788,7 +788,16 @@ export class SessionStatusLine implements StatusLineModel {
 		);
 		const vcsFacts = this.#vcsFacts(segments);
 		const goal = modes.goal ? session.getGoalModeState()?.goal : undefined;
-		const thinkingLevel = session.state.thinkingLevel;
+		// The view's wire model omits resolveRequestModels. Only an unpinned selection delegates
+		// effort to the candidate; explicit Off also has no loop effort but has a session level.
+		const thinkingLevel =
+			session.state.thinkingLevel ??
+			(session.thinkingLevel === undefined &&
+			model?.provider === "opencode-go" &&
+			model.id === "free" &&
+			!model.thinking?.unverified
+				? model.thinking?.defaultLevel
+				: undefined);
 		const sessionManager = session.sessionManager;
 		const forkBaseline = sessionManager.getForkBaseline();
 		const subagents = this.#subagents();

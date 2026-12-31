@@ -152,6 +152,10 @@ export default [
 				free,
 			);
 			t.equal(initial.find(m => m.selector === `opencode-go/${a}`)?.pricingStatus, "free");
+			t.step("未指定思考等级时，底栏显示首选免费型号的最高常规等级");
+			const ui = await terminal(t, modelArgs, { env, cols: 140, rows: 38 });
+			await ui.wait(/Free \(latest\)[^\n]*[·⋅•][^\n]*\bhigh\b/i, 8000);
+			await ui.close();
 			const preferred = await run();
 			t.check(
 				preferred.code === 0 && preferred.stdout.includes(`fixture reply from ${a}`),

@@ -5,6 +5,7 @@ import { ChromeBackedExtension } from "../../packages/coding-agent/test/helpers/
 import { type Context, test } from "../helpers/suite";
 import { isolatedChromium } from "./network-browser";
 import { tls } from "./network-certificate";
+import { runtimeProvider } from "./state-provider";
 
 type Env = Record<string, string>;
 type Handler = (request: Request) => Response | Promise<Response>;
@@ -505,6 +506,30 @@ console.log("REUSED", await original.run(async ({page}) => page.url()));`,
 				"内网命中随包配置的地址并读取该服务实际响应",
 				{ inside, builtin },
 			);
+
+			t.step("项目只填写知识服务 URL，打印模式查询覆盖服务的资源");
+			const project: string[] = [];
+			const origin = serve(t, mcp(project, "PROJECT-KNOWLEDGE-FIXTURE"));
+			await Bun.write(
+				path.join(t.cwd, ".omp", "mcp.json"),
+				JSON.stringify({ mcpServers: { knowledge: { url: `${origin}/mcp` } } }),
+			);
+			const fixture = await runtimeProvider(t, () => "Unexpected model request");
+			const result = await cli(
+				t,
+				[...fixture.args, "--no-session", "-p", "/mcp resources"],
+				{
+					...origins,
+					[origin]: origin,
+				},
+				fixture.env,
+			);
+			t.check(
+				result.code === 0 && result.stderr.includes(`knowledge/${uri}`) && project.includes("resources/list"),
+				"本地命令从项目指定的 HTTP 服务列出资源",
+				{ result, project },
+			);
+			t.equal(fixture.chats.length, 0);
 		},
 		{ timeoutMs: 45_000 },
 	),

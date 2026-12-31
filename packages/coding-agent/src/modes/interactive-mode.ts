@@ -5169,7 +5169,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (options?.restoreVibeTools) {
 				await this.session.deactivateVibeTools(options.restoreVibeTools);
 			} else {
-				// The target session's tools are already restored; the snapshot belongs to the source.
+				// Keep the live selection rather than applying the source session's snapshot.
 				await this.session.removeVibeToolsPreservingActive(options?.preserveDeferredRequirementsTools);
 			}
 			await this.session.setVibeModeState(undefined);
@@ -5231,12 +5231,14 @@ export class InteractiveMode implements InteractiveModeContext {
 			restoresVibe && !preserveVibe && !this.session.piMode && (workModeId !== undefined || this.vibeModeEnabled)
 				? readPersistedToolNames(sessionContext.modeData?.previousTools)
 				: undefined;
-		// A tree rewind leaves the current mode. A resumed mode without a snapshot
-		// (notably PI Requirements) needs this launch's roster, not the reduced live set.
+		// Rewinds restore the mode's own snapshot. Switching sessions keeps the live
+		// roster, which in a document mode is masked and must come from this launch.
 		const launchTools = this.#vibeModeTools?.launch;
 		let restoreVibeTools: string[] | undefined;
 		if (!options?.resumed) restoreVibeTools = this.#vibeModeTools?.previous;
-		else if (this.session.piMode || (restoresVibe && !previousTools)) restoreVibeTools = launchTools;
+		else if (this.session.piMode || (restoresVibe ? !previousTools : this.session.getDocumentToolModeState())) {
+			restoreVibeTools = launchTools;
+		}
 		const outgoingScope = options?.resumed && this.vibeModeEnabled ? this.#vibeModeOwnerScope : undefined;
 		if (outgoingScope) await vibeRegistry.suspendScope(outgoingScope, this.session.asyncJobManager);
 		// A session recording no model keeps the live (transient plan-role) model: restore the pre-plan one.

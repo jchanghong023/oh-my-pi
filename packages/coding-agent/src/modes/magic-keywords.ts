@@ -20,6 +20,8 @@ import ultrathinkNotice from "../prompts/system/ultrathink-notice.md" with { typ
 export interface MagicKeywordContext {
 	/** Enabled tool names for the turn. */
 	tools: readonly string[];
+	/** PI requires direct task and wait calls outside eval. */
+	piMode?: boolean;
 	/** Whether the `scout` agent can be dispatched. */
 	scoutAvailable: boolean;
 	/** `eval.tools.enabled`: whether `@tool`-defined kernel tools exist. */
@@ -69,19 +71,8 @@ export function renderOrchestrateNotice({ tools }: Pick<MagicKeywordContext, "to
 }
 
 /** Hidden notice for "jchw", shaped by the active tools and task/eval capabilities. */
-export function renderWorkflowNotice({
-	tools,
-	scoutAvailable,
-	evalTools,
-	py,
-	js,
-	freshAgents,
-	perCallModel,
-}: Pick<
-	MagicKeywordContext,
-	"tools" | "scoutAvailable" | "evalTools" | "py" | "js" | "freshAgents" | "perCallModel"
->): string {
-	return prompt.render(workflowNotice, { tools, scoutAvailable, evalTools, py, js, freshAgents, perCallModel }).trim();
+export function renderWorkflowNotice(context: MagicKeywordContext): string {
+	return prompt.render(workflowNotice, { piMode: false, ...context }).trim();
 }
 
 export const MAGIC_KEYWORDS = [
