@@ -78,6 +78,7 @@
 - 使用 `--max-context` 时，Codex 对话请求出错只原样重试一次，再失败就用 `@compress` 提炼或在本地缩减。同一段历史只尝试提炼一次，仍失败则按配置尝试备用模型或逐步缩小并间隔重试，可随时停止。
 - 受限 Codex 会话每次发送完整有效上下文，复用交接摘要和已确认的进度；单次新输入本身放不下时只提炼必要的新增内容。
 - `/goal-autopilot` now asks the main agent to check its work against the original goal once before marking it complete. Regular `/goal` is unchanged.
++- `/review` 审查增删合计至少 5,000 行的普通差异时，审查代理数量上限从 16 提高到 31，会话并发上限不变。
 - `/review` keeps diff text and previews out of the main model’s request. Reviewers read their assigned changes directly.
 - `jch-web-api` 盘点网站接口时默认列出 JSON 和 JSONP 接口，并区分触发操作、已确认用途和抓包未覆盖的范围。
 - Windows standalone updates still check CNB, but download `omp.exe` directly from the company file server by default and verify it against CNB. With `JCHTOOLS_UPDATE_SOURCE=CNB`, downloads continue to use CNB.

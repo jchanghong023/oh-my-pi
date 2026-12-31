@@ -155,7 +155,7 @@ export function getRecommendedReviewAgentCount(snapshot: ReviewDiffSnapshot): nu
 	if (totalLines < 500) return Math.min(2, fileCount);
 	if (totalLines < 2000) return Math.min(4, Math.ceil(fileCount / 3));
 	if (totalLines < 5000) return Math.min(8, Math.ceil(fileCount / 2));
-	return Math.min(16, fileCount);
+	return Math.min(31, fileCount);
 }
 
 /** Returns content rows only, preserving the patch's original row ordering. */

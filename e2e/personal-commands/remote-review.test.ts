@@ -18,7 +18,10 @@ export default [
 			"-original-remote-line",
 			"+updated-remote-line",
 			"+second-remote-line",
-			"",
+			Array.from({ length: 36 }, (_, i) => {
+				const file = `data/${i}.txt`;
+				return `diff --git a/${file} b/${file}\nnew file mode 100644\n--- /dev/null\n+++ b/${file}\n@@ -0,0 +1,150 @@\n${"+row\n".repeat(150)}`;
+			}).join(""),
 		].join("\n");
 		const bin = await windowsExecutableFixture(
 			t,
@@ -92,6 +95,7 @@ class FixtureGh {
 		const ui = await openEditor(t, ["--session-dir", path.join(t.dir, "sessions")], env);
 		await ui.wait("Plain Fixture");
 		await submit(ui, "/review fixture-owner/isolated-repo#42");
+		await ui.wait("Spawn 31 reviewer agents in parallel.");
 		await ui.wait(response);
 		t.check(
 			/pr diff 42.*--repo fixture-owner\/isolated-repo/.test(await Bun.file(log).text()),
