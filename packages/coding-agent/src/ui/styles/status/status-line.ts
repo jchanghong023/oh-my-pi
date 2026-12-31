@@ -166,7 +166,7 @@ class LookPainter {
 		}
 		if (visibleWidth(full) <= width) return full;
 		if (look.truncate !== "start") return truncate(full, width, ellipsis);
-		// Start-cut: the leading icons stay while they fit, and the text keeps its tail (in its own style).
+		// Start-cut: the leading icons stay, the text keeps its tail (in its own style).
 		let lead = 0;
 		while (lead < look.pieces.length && "icon" in look.pieces[lead]!) lead++;
 		const prefix = look.pieces
@@ -177,11 +177,9 @@ class LookPainter {
 		const first = rest[0];
 		if (!first || !("t" in first)) return truncate(full, width, ellipsis);
 		const plain = rest.map(piece => ("t" in piece ? piece.t : "")).join("");
-		// A narrow row prefers the path's tail: keep the icons whole only while they fit.
-		const prefixWidth = visibleWidth(prefix);
-		const head = prefixWidth <= width ? prefix : "";
-		const room = Math.max(0, width - (head ? prefixWidth : 0));
-		return head + this.link(this.style(first.s, truncateStart(plain, room, ellipsis)), first.href);
+		const room = width - visibleWidth(prefix);
+		const tail = truncateStart(plain, room < 0 ? width : room, ellipsis);
+		return (room < 0 ? "" : prefix) + this.link(this.style(first.s, tail), first.href);
 	}
 }
 
@@ -233,9 +231,10 @@ function paintBar(node: UiNode, cx: PaintContext): Block {
 		shrinkAcrossGroups: props.term?.compactDefaults,
 	});
 	const { row, hits } = statusRow(cx, fitted, { separator, fit });
-	const overflow = props.term?.compact ? [] : statusOverflow(cx, fitted, fit, sep);
-	if (!row && overflow.length === 0) return EMPTY_BLOCK;
-	return { rows: row ? [row, ...overflow] : overflow, ...(hits.length > 0 ? { hits } : {}) };
+	const rows = props.term?.compact ? [] : statusOverflow(cx, fitted, fit, sep);
+	if (row) rows.unshift(row);
+	if (!rows.length) return EMPTY_BLOCK;
+	return hits.length > 0 ? { rows, hits } : { rows };
 }
 
 function paintPanel(node: UiNode, cx: PaintContext): Block {

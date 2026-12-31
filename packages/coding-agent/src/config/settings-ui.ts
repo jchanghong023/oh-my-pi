@@ -18,6 +18,7 @@ import {
 	cfgDisplayToolActivity,
 	cfgDisplayUsageEnabled,
 	cfgTuiVimMode,
+	isDisplayMode,
 	resolveDisplayMode,
 	usageItems,
 } from "../modes/settings";
@@ -94,7 +95,7 @@ export function createSettingsHost(): SettingsHost {
 			let ui: SettingsDisplayEntry["ui"] = setting.ui;
 			if (ui?.tab !== tab) continue;
 			if (setting.id === cfgDisplayToolActivity.id && nativeRendering() && ui.options && ui.options !== "runtime") {
-				ui = { ...ui, options: ui.options.filter(option => option.value !== "compact") };
+				ui = { ...ui, options: ui.options.filter(({ value }) => value === "auto" || isDisplayMode(value, true)) };
 			}
 			const note = envNote(setting);
 			entries.push({

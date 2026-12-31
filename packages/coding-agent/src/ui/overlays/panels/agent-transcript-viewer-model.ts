@@ -42,7 +42,7 @@ import { fileChangeToolCall, ToolCall, type ToolCallOptions, type ToolCallResult
 import type { LineValue } from "./common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { sendOperatorMessage } from "../../../registry/agent-chat";
-import { isSubmittedYield } from "../../../task/yield-sections";
+import { isYieldAnswer } from "../../../fork/tui/transcript/visibility";
 
 export type ViewerAgentStatus = "running" | "idle" | "parked" | "aborted";
 
@@ -646,8 +646,7 @@ export class AgentTranscriptViewerModel {
 						false,
 					);
 					call.seal();
-					if (message.toolName === "yield" && !message.isError && isSubmittedYield(message.details))
-						call.setExpanded(true);
+					if (message.toolName === "yield" && isYieldAnswer(message)) call.setExpanded(true);
 					this.#addFileChanges(added, message.toolCallId, message.toolName, message.details, message.timestamp);
 					break;
 				}
@@ -697,8 +696,7 @@ export class AgentTranscriptViewerModel {
 		const expanded = !untrack(this.expanded);
 		this.expanded.set(expanded);
 		for (const call of this.#tools.values()) {
-			const result = call.name === "yield" ? untrack(call.facts.result) : undefined;
-			call.setExpanded(expanded || (!!result && !result.isError && isSubmittedYield(result.details)));
+			call.setExpanded(expanded || (call.name === "yield" && isYieldAnswer(untrack(call.facts.result))));
 		}
 		this.touch();
 	}

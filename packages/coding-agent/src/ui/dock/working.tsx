@@ -64,7 +64,7 @@ export interface WorkingSpec {
 	/** Epoch ms the work started: the elapsed origin and the retry countdown's start. */
 	readonly startedAt: number;
 	readonly variant?: WorkingVariant;
-	/** The bound key that stops this run, if any. */
+	/** Key that interrupts (`escape`); undefined hides the key and the cancel hint, and the stop control unless {@link stoppable}. */
 	readonly interruptKey?: string;
 	/** Offer the stop control to the pointer even with no {@link interruptKey}. */
 	readonly stoppable?: boolean;

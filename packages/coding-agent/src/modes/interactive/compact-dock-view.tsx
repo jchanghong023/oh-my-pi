@@ -5,6 +5,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import type { Dock } from "../../ui/shell/dock";
+import "../../ui/styles/dock/compact";
 
 export interface CompactToolLine {
 	readonly clock: string;
@@ -106,21 +107,14 @@ export function mountCompactDock(
 											tool: row.tool,
 											head: headText || undefined,
 										};
+										const glyph = !row.iconRunning && row.icon ? theme.symbols.symbol(row.icon) : undefined;
 										const icon = row.iconRunning ? (
 											<spinner key="icon" style="starburst" tone={row.tone as TspTone} />
-										) : row.icon ? (
-											<text
-												key="icon"
-												spans={[{ t: theme.symbols.symbol(row.icon), s: row.tone }]}
-												wrap="none"
-											/>
+										) : glyph !== undefined ? (
+											<text key="icon" spans={[{ t: glyph, s: row.tone }]} wrap="none" />
 										) : null;
 										// The spinner draws one cell here; a static glyph may be narrower than the cell.
-										const iconCells = row.iconRunning
-											? 1
-											: row.icon
-												? visibleWidth(theme.symbols.symbol(row.icon))
-												: 0;
+										const iconCells = row.iconRunning ? 1 : glyph ? visibleWidth(glyph) : 0;
 										const iconPad = " ".repeat(Math.max(0, iconWidth - iconCells));
 										const tool = row.tool;
 										return (

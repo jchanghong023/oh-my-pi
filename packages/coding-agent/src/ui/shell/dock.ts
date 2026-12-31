@@ -19,8 +19,6 @@ export type DockSlot =
 	/** `!`/`$` runs started while the agent streams, until they move into the transcript. */
 	| "pendingShell"
 	| "pendingMessages"
-	/** Compact mode's turn diff in the text terminal, before the todo HUD. */
-	| "compactDiff"
 	| "todo"
 	| "subagents"
 	| "btw"
@@ -45,6 +43,8 @@ export type DockSlot =
 	| "editorGap"
 	/** Compact activity in the text terminal. */
 	| "compact"
+	/** Compact mode's turn diff in the text terminal, before the todo HUD. */
+	| "compactDiff"
 	| "widgetsAbove"
 	/** The tool-approval prompt: no dock position of its own, the composer's column leads with it. */
 	| "approval"
@@ -137,11 +137,13 @@ export class Dock {
 		return order.map(name => this.slot(name).view);
 	}
 
-	/** Resolve each slot once so layout and row measurement share the painted nodes. */
-	readonly terminalViews = TERMINAL_DOCK.map(name => {
-		const view = this.slot(name).view;
-		return resolveChildren(
-			COVERING.includes(name) ? jsx("col", { role: "omp.dock.covering", children: view }, name) : view,
-		);
-	});
+	/** The terminal dock as a region template: {@link TERMINAL_DOCK}, the {@link COVERING} slots drawn over the transcript. */
+	terminalViews() {
+		return TERMINAL_DOCK.map(name => {
+			const view = COVERING.includes(name)
+				? jsx("col", { role: "omp.dock.covering", children: this.slot(name).view }, name)
+				: this.slot(name).view;
+			return resolveChildren(view);
+		});
+	}
 }

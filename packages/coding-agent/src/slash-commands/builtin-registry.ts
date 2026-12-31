@@ -23,7 +23,7 @@ import {
 import { BUILTIN_CONTROL_SLASH_COMMANDS } from "./builtin-control";
 import { BUILTIN_LIFECYCLE_SLASH_COMMANDS } from "./builtin-lifecycle";
 import { BUILTIN_MARKETPLACE_SLASH_COMMANDS, reloadTuiPluginState } from "./builtin-marketplace";
-import { BUILTIN_MODE_SLASH_COMMANDS } from "./builtin-modes";
+import { BUILTIN_MODE_SLASH_COMMANDS, NATIVE_DISPLAY_OPTIONS } from "./builtin-modes";
 import { personalCommands } from "./builtin-personal";
 import { BUILTIN_SESSION_SLASH_COMMANDS } from "./builtin-session";
 import { BUILTIN_SKILLS_SLASH_COMMANDS } from "./builtin-skills";
@@ -133,10 +133,7 @@ function materializeTuiBuiltinSlashCommand(
 	runtime?: TuiSlashCommandRuntime,
 ): TuiBuiltinSlashCommand {
 	const materialized: TuiBuiltinSlashCommand = { ...cmd };
-	if (cmd.name === "display" && runtime?.ctx.shell?.native()) {
-		materialized.description = "Cycle detailed, concise, and clean display modes";
-		materialized.subcommands = cmd.subcommands?.filter(mode => mode.name !== "compact");
-	}
+	if (cmd.name === "display" && runtime?.ctx.shell?.native()) Object.assign(materialized, NATIVE_DISPLAY_OPTIONS);
 	const { subcommands, inlineHint } = materialized;
 	// `/mcp`, `/effort`, and `/compact` narrow their declarative lists to live
 	// session state so the dropdown never offers a value the session cannot use.

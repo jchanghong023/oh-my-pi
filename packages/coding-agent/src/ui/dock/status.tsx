@@ -93,7 +93,6 @@ export class StatusHudModel {
 /** See the module docs. */
 export function StatusHud(props: { readonly model: StatusHudModel; readonly now?: () => number }): JSXNode {
 	const model = props.model;
-	/** Compact mode draws its own activity block; the dock's status rows and caption stay out of the way. */
 	const current = () => (model.compact() ? undefined : model.current());
 	const status = (
 		<col key="status" role="omp.hud.status">

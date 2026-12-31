@@ -6,7 +6,7 @@
  */
 import { adjustHsv } from "@oh-my-pi/pi-utils";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import type { StatusHudModel, WorkingAccent, WorkingSpec } from "../../ui/dock";
+import type { StatusHudModel, StatusRow, WorkingAccent, WorkingSpec } from "../../ui/dock";
 import { sessionAccentHex } from "../../ui/status/accent";
 import type { InteractiveModeContext, WorkingKind } from "../types";
 
@@ -24,7 +24,7 @@ export function canRetryInterruptedTail({
 /** What the working rows read from the app. */
 export interface WorkingHost {
 	readonly status: StatusHudModel;
-	/** The bound key the stop control names, undefined when the interrupt would not stop the viewed run. */
+	/** The interrupt key id the row's stop control names, undefined when Esc would not cancel. */
 	interruptKey(): string | undefined;
 	/** The session title seeding the accent, undefined when accents are off or the session is unnamed. */
 	accentTitle(): string | undefined;
@@ -44,9 +44,8 @@ export class WorkingRows {
 	readonly #host: WorkingHost;
 	#kind: WorkingKind | undefined;
 	#message: string | (() => string) = DEFAULT_WORKING_MESSAGE;
-	/** The non-turn rows' spec, kept so a display-mode change can hide/show the turn row. */
-	#spec: WorkingSpec | undefined;
-	#compact = false;
+	/** Keep the turn intact while compact releases its slot for background compaction. */
+	#turnRow: StatusRow | undefined;
 	/** A message set before the turn row exists; applied when it shows. */
 	#pending: string | (() => string) | undefined;
 
@@ -59,20 +58,15 @@ export class WorkingRows {
 		return this.#kind;
 	}
 
-	/**
-	 * Compact mode draws the turn's live activity in its own dock; hiding the
-	 * regular turn row avoids a second, stale "Working…" line above it.
-	 */
 	setDisplay(compact: boolean): void {
-		if (this.#compact === compact) return;
-		this.#compact = compact;
-		this.#syncRow();
+		this.#host.status.compact.set(compact);
+		if (this.#turnRow) this.#setRow(this.#turnRow);
 	}
 
-	#syncRow(): void {
-		if (this.#kind === undefined || this.#spec === undefined) return;
-		const hidden = this.#compact && this.#kind === "turn";
-		this.#host.status.row.set(hidden ? undefined : { kind: "working", spec: this.#spec });
+	#setRow(row: StatusRow | undefined): void {
+		const status = this.#host.status;
+		this.#turnRow = this.#kind === "turn" ? row : undefined;
+		status.row.set(this.#turnRow && status.compact.peek() ? undefined : row);
 	}
 
 	/** Put `spec` in the status row as `kind`, filling the app's defaults. */
@@ -81,15 +75,18 @@ export class WorkingRows {
 		const accent = spec.accent ?? (() => this.#accent());
 		const shimmer = spec.shimmer ?? this.#host.shimmer();
 		const trailer = spec.trailer ?? (kind === "turn" ? () => this.#host.trailer() : undefined);
-		this.#spec = {
-			// The viewed session's runs can stop by click without a key; other maintenance opts in.
-			stoppable: kind !== "maintenance",
-			...spec,
-			...(accent ? { accent } : {}),
-			...(shimmer ? { shimmer } : {}),
-			...(trailer ? { trailer } : {}),
-		};
-		this.#syncRow();
+		this.#setRow({
+			kind: "working",
+			spec: {
+				// The viewed session's own runs stop by click even where Esc does not stop them (a focused
+				// subagent's). Maintenance runs opt in with a key or an explicit stop control.
+				stoppable: kind !== "maintenance",
+				...spec,
+				...(accent ? { accent } : {}),
+				...(shimmer ? { shimmer } : {}),
+				...(trailer ? { trailer } : {}),
+			},
+		});
 	}
 
 	/** Take the row down (only when `kind` holds it, when given); the idle retry hint may take its place. */
@@ -97,8 +94,7 @@ export class WorkingRows {
 		if (this.#kind === undefined || (kind !== undefined && this.#kind !== kind)) return false;
 		const wasTurn = this.#kind === "turn";
 		this.#kind = undefined;
-		this.#spec = undefined;
-		this.#host.status.row.set(undefined);
+		this.#setRow(undefined);
 		if (wasTurn) this.#message = DEFAULT_WORKING_MESSAGE;
 		this.syncRetryHint();
 		return true;

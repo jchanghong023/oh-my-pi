@@ -34,7 +34,7 @@ import {
 } from "../config/model-presets";
 import { describeLoopCondition } from "../modes/loop-condition";
 import { describeLoopLimitRuntime } from "../modes/loop-limit";
-import { isDisplayMode, nextDisplayMode } from "../modes/settings";
+import { displayModes, isDisplayMode, nextDisplayMode } from "../modes/settings";
 import type { InteractiveModeContext } from "../modes/types";
 import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
@@ -393,6 +393,24 @@ function protectedCommand(command: ParsedSlashCommand, runtime: TuiSlashCommandR
 	return parsed?.name === command.name ? parsed : command;
 }
 
+const DISPLAY_DESCRIPTIONS = {
+	detailed: "Show full tool cards",
+	concise: "Show one status row per tool call",
+	clean: "Hide thinking and tool activity",
+	compact:
+		"Hide tool history cards; show live activity, single-line tool summaries, and file diffs above the composer",
+};
+
+function displayCommandOptions(native: boolean) {
+	const modes = displayModes(native);
+	return {
+		description: `Cycle ${modes.slice(0, -1).join(", ")}, and ${modes.at(-1)} display modes`,
+		subcommands: modes.map(name => ({ name, description: DISPLAY_DESCRIPTIONS[name] })),
+	};
+}
+
+export const NATIVE_DISPLAY_OPTIONS = displayCommandOptions(true);
+
 export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "security",
@@ -425,31 +443,15 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "display",
 		icon: "settings",
-		description: "Cycle detailed, concise, clean, and compact display modes",
+		...displayCommandOptions(false),
 		allowArgs: true,
 		subcommandOptional: true,
-		subcommands: [
-			{ name: "detailed", description: "Show full tool cards" },
-			{ name: "concise", description: "Show one status row per tool call" },
-			{ name: "clean", description: "Hide thinking and tool activity" },
-			{
-				name: "compact",
-				description:
-					"Hide tool history cards; show live activity, single-line tool summaries, and file diffs above the composer",
-			},
-		],
 		handleTui: (command, runtime) => {
 			if (refuseImages(command, runtime)) return;
 			const native = runtime.ctx.shell.native();
 			const mode = command.args.trim() || nextDisplayMode(runtime.ctx.displayMode, native);
-			if (!isDisplayMode(mode)) {
-				runtime.ctx.showWarning(
-					native ? "Usage: /display [detailed|concise|clean]" : "Usage: /display [detailed|concise|clean|compact]",
-				);
-				clearSubmittedText(runtime);
-				return;
-			}
-			runtime.ctx.setToolActivity(mode);
+			if (isDisplayMode(mode)) runtime.ctx.setToolActivity(mode);
+			else runtime.ctx.showWarning(`Usage: /display [${displayModes(native).join("|")}]`);
 			clearSubmittedText(runtime);
 		},
 	},

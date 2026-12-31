@@ -103,6 +103,8 @@ export interface TerminalSize {
 export class Shell {
 	readonly transcript = new Transcript();
 	readonly dock = new Dock();
+	/** Measure the same resolved nodes the terminal paints, sharing its render cache. */
+	readonly #terminalDock = this.dock.terminalViews();
 	readonly overlays: Overlays;
 	readonly surface: Surface;
 	readonly #native: Signal<boolean> = signal(false);
@@ -135,7 +137,7 @@ export class Shell {
 		const nativeTail = this.dock.views(NATIVE_TAIL);
 		this.surface = createSurface(() => ({
 			main: () => (this.#native() ? [this.transcript.nativeNodes, nativeTail] : this.transcript.nodes),
-			dock: () => (this.#native() ? nativeDock : this.dock.terminalViews),
+			dock: () => (this.#native() ? nativeDock : this.#terminalDock),
 			layer: this.overlays.nodes,
 			coverInline: this.transcript.parked,
 			holdDock: () => this.dock.held(),
@@ -287,7 +289,7 @@ export class Shell {
 		let rows = 0;
 		const end = before ? TERMINAL_DOCK.indexOf(before) : TERMINAL_DOCK.length;
 		for (let i = TERMINAL_DOCK.indexOf(slot) + 1; i < end; i++) {
-			for (const node of this.dock.terminalViews[i]!()) rows += host.measureRows(node, columns) ?? 0;
+			for (const node of this.#terminalDock[i]!()) rows += host.measureRows(node, columns) ?? 0;
 		}
 		return rows;
 	}

@@ -1027,22 +1027,23 @@ export const cfgDisplaySmoothStreaming = register({
 	},
 });
 
-/** Selectable display modes, in Ctrl+Shift+O cycle order. */
-export const TOOL_ACTIVITY_MODES = ["detailed", "concise", "clean", "compact"] as const;
-/** One of the four selectable {@link TOOL_ACTIVITY_MODES}. */
+const NATIVE_DISPLAY_MODES = ["detailed", "concise", "clean"] as const;
+export const TOOL_ACTIVITY_MODES = [...NATIVE_DISPLAY_MODES, "compact"] as const;
 export type DisplayMode = (typeof TOOL_ACTIVITY_MODES)[number];
 
-export function isDisplayMode(value: unknown): value is DisplayMode {
-	return TOOL_ACTIVITY_MODES.some(mode => mode === value);
+/** Selectable display modes, in Ctrl+Shift+O cycle order. */
+export function displayModes(native: boolean): readonly DisplayMode[] {
+	return native ? NATIVE_DISPLAY_MODES : TOOL_ACTIVITY_MODES;
 }
 
-/** Persisted by older builds in place of `clean`; accepted on load, never offered or cycled. */
-const LEGACY_HIDDEN_MODE = "hidden";
+export function isDisplayMode(value: unknown, native = false): value is DisplayMode {
+	return displayModes(native).includes(value as DisplayMode);
+}
 
 export const cfgDisplayToolActivity = register({
 	id: "display.toolActivity",
 	type: "enum",
-	values: ["auto", ...TOOL_ACTIVITY_MODES, LEGACY_HIDDEN_MODE] as const,
+	values: ["auto", ...TOOL_ACTIVITY_MODES, "hidden"] as const,
 	default: "auto",
 	ui: {
 		tab: "appearance",
@@ -1070,15 +1071,14 @@ export const cfgDisplayToolActivity = register({
 
 /** Tern displays stored compact preferences as detailed without rewriting them. */
 export function resolveDisplayMode(value: unknown, native = false): DisplayMode {
-	if (native && value === "compact") return "detailed";
-	if (isDisplayMode(value)) return value;
-	if (value === LEGACY_HIDDEN_MODE) return "clean";
+	if (value === "hidden") return "clean";
+	if (isDisplayMode(value, native)) return value;
 	return native ? "detailed" : "compact";
 }
 
 export function nextDisplayMode(mode: DisplayMode, native: boolean): DisplayMode {
-	const next = TOOL_ACTIVITY_MODES[(TOOL_ACTIVITY_MODES.indexOf(mode) + 1) % TOOL_ACTIVITY_MODES.length];
-	return resolveDisplayMode(next, native);
+	const modes = displayModes(native);
+	return modes[modes.indexOf(mode) + 1] ?? modes[0]!;
 }
 
 /** The transcript projection shared by `clean` and `compact`; only compact mounts live activity. */

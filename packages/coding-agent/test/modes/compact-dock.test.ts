@@ -616,7 +616,7 @@ describe("CompactDock tool summaries", () => {
 
 	it("switches a grouped read from pending to a running glyph at execution start", async () => {
 		const { dock, context } = makeDock({});
-		const controller = new EventController(context, event => dock.observe(event));
+		const controller = new EventController(context, dock);
 		const row = () => dock.render(120).find(candidate => candidate.tool?.name === "read");
 		const args = { path: "slow.ts" };
 		const toolCallId = "read-slow";

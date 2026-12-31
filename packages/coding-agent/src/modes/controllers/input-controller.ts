@@ -222,8 +222,8 @@ interface PasteHold {
 	chipReady(): void;
 	/** File-path pastes land cancellation fallback before replay; batches also hold through loading chips. */
 	setPathCount(count: number): void;
-	/** Remove an abandoned chip only after a batch's plain-text fallback lands. */
-	cleanUpAbortedAttachment(cleanup: () => void): void;
+	/** A failed chip may unblock submission, so land its fallback first. */
+	fail(load: Pick<AttachmentLoad, "fail">, error: unknown, fallbackPath?: string): false;
 	/** Aborted when the user cancels the paste; the hold releases once the draft is ready. */
 	readonly signal: AbortSignal;
 }
@@ -454,8 +454,10 @@ export class InputController {
 		| undefined;
 	#invalidateSecretsAutocomplete: (() => void) | undefined;
 	/**
-	 * Keys, bracketed and enhanced pastes, and direct submits held while a paste lands or
-	 * a submission waits for its attachments, replayed in arrival order.
+	 * Keys and pastes that arrived while an image paste was not yet in the draft, or while a
+	 * submission waits for the draft's attachments, replayed in order once they are. A completed
+	 * enhanced (OSC 5522) paste waits here as its handover, in arrival order with the keys.
+	 * Direct submits wait here too.
 	 */
 	readonly #heldInput: (InputEvent | (() => void))[] = [];
 	#replayingHeldInput = false;
@@ -468,19 +470,19 @@ export class InputController {
 	 * Main-editor destination of one paste: a loading chip can release the hold on later input
 	 * unless more parts of the same paste still need to take their places in the draft.
 	 */
-	#editorImageSink(hold?: PasteHold): ImagePasteSink {
+	#editorImageSink(hold: PasteHold): ImagePasteSink {
 		return {
 			attach: (image, unsupportedMessage, sourcePath) =>
 				this.#loadComposerAttachment("image", hold, async (load, signal) => {
 					const content = await image;
-					signal?.throwIfAborted();
+					signal.throwIfAborted();
 					if (!content) return null;
 					load.progress(0.1);
 					return this.#preparePastedImage(content, unsupportedMessage, sourcePath, signal, load.progress);
 				}),
 			pasteText: text => this.#pasteIntoComposer(text),
-			releaseAfterFallback: hold?.release,
-			signal: hold?.signal,
+			releaseAfterFallback: hold.release,
+			signal: hold.signal,
 			attachVideo: path => this.#attachPastedVideo(path, hold),
 			attachAudio: path => this.#attachPastedAudio(path, hold),
 		};
@@ -898,8 +900,7 @@ export class InputController {
 			return true;
 		}
 		if (km.matches(key, "app.thinking.cycle")) {
-			// An open completion popup owns its navigation/accept keys even when a user
-			// remaps thinking cycle onto one of them; unrelated chords still cycle.
+			// Only chords the open completion uses take precedence over thinking.
 			if (
 				this.ctx.composer.completing() &&
 				(km.matches(key, "tui.input.tab") ||
@@ -912,9 +913,8 @@ export class InputController {
 					km.matches(key, "tui.select.cancel") ||
 					km.matches(key, "tui.editor.cursorRight") ||
 					this.ctx.composer.completionEffort(key) !== undefined)
-			) {
+			)
 				return false;
-			}
 			this.cycleThinkingFromComposer();
 			return true;
 		}
@@ -986,17 +986,10 @@ export class InputController {
 	}
 
 	#onPlanKey(key: KeyEvent): boolean {
-		const bindings = this.ctx.keybindings;
-		const matchesPlan = bindings.matches(key, "app.plan.toggle");
+		if (!this.ctx.keybindings.matches(key, "app.plan.toggle")) return false;
 		// An empty mention can use Shift+Tab only while it is the effective Plan chord.
-		if (
-			key.id === "shift+tab" &&
-			matchesPlan &&
-			this.#composerFocused() &&
-			this.ctx.composer.cycleMentionScopeBackward()
-		)
+		if (key.id === "shift+tab" && this.#composerFocused() && this.ctx.composer.cycleMentionScopeBackward())
 			return true;
-		if (!matchesPlan) return false;
 		void this.ctx.handlePlanModeCommand();
 		return true;
 	}
@@ -1230,33 +1223,38 @@ export class InputController {
 		let afterFallback: (() => void)[] | undefined;
 		const abort = new AbortController();
 		this.#imagePasteAborts.add(abort);
-		const release = () => {
-			if (!holding) return;
-			holding = false;
-			abort.signal.removeEventListener("abort", release);
-			this.#imagePasteAborts.delete(abort);
-			if (afterFallback) for (const cleanup of afterFallback) cleanup();
-			// Replayed after the rest of the paste lands in the draft (an HTML paste's text).
-			if (--this.#imagePastes === 0) queueMicrotask(() => this.#replayHeldInput());
-		};
 		const hold: PasteHold = {
-			release,
+			release: () => {
+				if (!holding) return;
+				holding = false;
+				abort.signal.removeEventListener("abort", hold.release);
+				this.#imagePasteAborts.delete(abort);
+				if (afterFallback) for (const cleanup of afterFallback) cleanup();
+				// Replayed after the rest of the paste lands in the draft (an HTML paste's text).
+				if (--this.#imagePastes === 0) queueMicrotask(() => this.#replayHeldInput());
+			},
 			chipReady: () => {
-				if (pathCount <= 1) release();
+				if (pathCount <= 1) hold.release();
 			},
 			setPathCount: count => {
 				pathCount = count;
-				if (count > 0) abort.signal.removeEventListener("abort", release);
+				if (count > 0) abort.signal.removeEventListener("abort", hold.release);
 			},
-			cleanUpAbortedAttachment: cleanup => {
-				if (holding && pathCount > 1) (afterFallback ??= []).push(cleanup);
-				else cleanup();
+			fail: (load, error, fallbackPath) => {
+				if (abort.signal.aborted && holding && pathCount > 1) (afterFallback ??= []).push(load.fail);
+				else if (!abort.signal.aborted && fallbackPath !== undefined && error instanceof Error) {
+					this.ctx.composer.insertText(fallbackPath);
+					load.fail();
+					this.ctx.showStatus(error.message);
+					return false;
+				} else load.fail();
+				throw error;
 			},
 			signal: abort.signal,
 		};
-		abort.signal.addEventListener("abort", release, { once: true });
+		abort.signal.addEventListener("abort", hold.release, { once: true });
 		const pasted = paste(hold);
-		pasted.then(release, release);
+		pasted.then(hold.release, hold.release);
 		return pasted;
 	}
 
@@ -1271,10 +1269,10 @@ export class InputController {
 				void composer.whenAttached().then(() => this.#replayHeldInput());
 				return;
 			}
-			const input = this.#heldInput.shift()!;
-			if (typeof input === "function") {
-				input();
-				// Let a large paste open its menu before replaying the input after it.
+			const held = this.#heldInput.shift()!;
+			if (typeof held === "function") {
+				held();
+				// A large paste opens its menu in a microtask: the input after it goes to that menu.
 				if (this.#pendingLargePaste) {
 					queueMicrotask(() => this.#replayHeldInput());
 					return;
@@ -1282,7 +1280,7 @@ export class InputController {
 			} else {
 				this.#replayingHeldInput = true;
 				try {
-					this.ctx.shell.input(input, { after: this.#holdInput });
+					this.ctx.shell.input(held, { after: this.#holdInput });
 				} finally {
 					this.#replayingHeldInput = false;
 				}
@@ -3649,30 +3647,30 @@ export class InputController {
 	 */
 	async #loadComposerAttachment(
 		kind: "image" | "video",
-		hold: PasteHold | undefined,
-		prepare: (load: AttachmentLoad, signal?: AbortSignal) => Promise<PreparedPasteImage | null>,
+		hold: PasteHold,
+		prepare: (load: AttachmentLoad, signal: AbortSignal) => Promise<PreparedPasteImage | null>,
 		videoPath?: string,
 	): Promise<boolean> {
-		const signal = hold?.signal;
-		signal?.throwIfAborted();
+		const { signal } = hold;
+		signal.throwIfAborted();
 		const load = this.ctx.composer.beginAttachment(kind);
-		hold?.chipReady();
+		hold.chipReady();
 		try {
 			const attachment = await untilAborted(signal, async () => {
 				const prepared = await prepare(load, signal);
-				signal?.throwIfAborted();
+				signal.throwIfAborted();
 				if (!prepared) return null;
 				const image: ImageContent = prepared.source
 					? tagImageAttachmentSource(prepared.image, prepared.source.path, prepared.source.kind, prepared.source)
 					: { type: "image", data: prepared.image.data, mimeType: prepared.image.mimeType };
 				// Keep the source URL on the image, but use a local file or stable blob for the chip.
 				const [link] = await materializeImageChipLinks([image], this.ctx.sessionManager);
-				signal?.throwIfAborted();
+				signal.throwIfAborted();
 				load.progress(0.95);
 				const dims = await this.#imageDimensions(prepared.image);
 				return { image, link, size: dims && { w: dims.width, h: dims.height } };
 			});
-			signal?.throwIfAborted();
+			signal.throwIfAborted();
 			if (!attachment) {
 				load.fail();
 				return false;
@@ -3680,16 +3678,7 @@ export class InputController {
 			load.land(attachment.image, attachment.size, attachment.link);
 			return true;
 		} catch (error) {
-			if (!signal?.aborted && videoPath !== undefined && error instanceof VideoError) {
-				// Failing the last load can synchronously submit this draft.
-				this.ctx.composer.insertText(videoPath);
-				load.fail();
-				this.ctx.showStatus(error.message);
-				return false;
-			}
-			if (hold?.signal.aborted) hold.cleanUpAbortedAttachment(load.fail);
-			else load.fail();
-			throw error;
+			return hold.fail(load, error, error instanceof VideoError ? videoPath : undefined);
 		}
 	}
 
@@ -3840,75 +3829,68 @@ export class InputController {
 	 * failure) degrades to a text paste with an actionable status; ENOENT
 	 * propagates to the caller's clipboard-fallback handling.
 	 */
-	async #attachPastedVideo(pastedPath: string, hold?: PasteHold): Promise<void> {
+	async #attachPastedVideo(pastedPath: string, hold: PasteHold): Promise<void> {
 		const sessionId = this.ctx.sessionManager.getSessionId();
-		const absolutePath = await untilAborted(hold?.signal, () =>
+		const absolutePath = await untilAborted(hold.signal, () =>
 			resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd()),
 		);
-		await this.#loadComposerAttachment(
-			"video",
-			hold,
-			async (load, signal) => {
-				const timeout = AbortSignal.timeout(VIDEO_PASTE_TIMEOUT_MS);
-				const probeSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-				const meta = await probeVideo(absolutePath, probeSignal);
-				if (!meta.videoCodec && meta.audioCodec) {
-					// Audio-only WebM container: drop the video chip and attach through the audio pipeline.
-					await this.#attachPastedAudio(pastedPath, hold, audioMimeForPath(absolutePath), sessionId);
-					return null;
-				}
-				signal?.throwIfAborted();
-				load.progress(0.2);
-				const sessionManager = this.ctx.sessionManager;
-				const kept = await untilAborted(probeSignal, () =>
-					persistSessionMediaFile(absolutePath, "video", sessionManager),
-				).catch(error => {
-					if (timeout.aborted && !signal?.aborted) throw new VideoError("Timed out saving the pasted video.");
-					throw error;
-				});
-				if (!kept && sessionManager.getArtifactsDir()) {
-					throw new VideoError("Couldn't save the pasted video; kept its path as text.");
-				}
-				const sheet = await buildVideoContactSheetPng(kept?.filePath ?? absolutePath, meta, probeSignal);
-				signal?.throwIfAborted();
-				load.progress(0.6);
-				const preview = await this.#normalizePastedImage(
-					{ type: "image", data: sheet.png.data, mimeType: sheet.png.mimeType },
-					"Unsupported pasted video preview format",
-					signal,
-				);
-				return preview
-					? { image: preview, source: { path: absolutePath, kind: "video", keptPath: kept?.url } }
-					: null;
-			},
-			pastedPath,
-		);
+		const prepare = async (load: AttachmentLoad, pasteSignal: AbortSignal): Promise<PreparedPasteImage | null> => {
+			const timeout = AbortSignal.timeout(VIDEO_PASTE_TIMEOUT_MS);
+			const signal = AbortSignal.any([pasteSignal, timeout]);
+			const meta = await probeVideo(absolutePath, signal);
+			if (!meta.videoCodec && meta.audioCodec) {
+				// Audio-only WebM container: drop the video chip and attach through the audio pipeline.
+				await this.#attachPastedAudio(pastedPath, hold, audioMimeForPath(absolutePath), sessionId);
+				return null;
+			}
+			pasteSignal.throwIfAborted();
+			load.progress(0.2);
+			const sessionManager = this.ctx.sessionManager;
+			const kept = await untilAborted(signal, () =>
+				persistSessionMediaFile(absolutePath, "video", sessionManager),
+			).catch(error => {
+				if (timeout.aborted && !pasteSignal.aborted) throw new VideoError("Timed out saving the pasted video.");
+				throw error;
+			});
+			if (!kept && sessionManager.getArtifactsDir()) {
+				throw new VideoError("Couldn't save the pasted video; kept its path as text.");
+			}
+			const sheet = await buildVideoContactSheetPng(kept?.filePath ?? absolutePath, meta, signal);
+			pasteSignal.throwIfAborted();
+			load.progress(0.6);
+			const preview = await this.#normalizePastedImage(
+				{ type: "image", data: sheet.png.data, mimeType: sheet.png.mimeType },
+				"Unsupported pasted video preview format",
+				pasteSignal,
+			);
+			return preview ? { image: preview, source: { path: absolutePath, kind: "video", keptPath: kept?.url } } : null;
+		};
+		await this.#loadComposerAttachment("video", hold, prepare, pastedPath);
 	}
 
 	async #attachPastedAudio(
 		pastedPath: string,
-		hold?: PasteHold,
+		hold: PasteHold,
 		mimeOverride?: string,
 		sessionId = this.ctx.sessionManager.getSessionId(),
 	): Promise<void> {
 		if (this.ctx.sessionManager.getSessionId() !== sessionId) return;
-		const pasteSignal = hold?.signal;
+		const { signal: pasteSignal } = hold;
 		const absolutePath = await untilAborted(pasteSignal, () =>
 			resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd()),
 		);
-		pasteSignal?.throwIfAborted();
+		pasteSignal.throwIfAborted();
 		if (this.ctx.sessionManager.getSessionId() !== sessionId) return;
 		const load = this.ctx.composer.beginAudioAttachment();
-		// A batch keeps its hold until every path lands; a lone audio paste releases at its chip.
-		hold?.chipReady();
+		hold.chipReady();
 		const timeout = AbortSignal.timeout(VIDEO_PASTE_TIMEOUT_MS);
-		const signal = pasteSignal ? AbortSignal.any([pasteSignal, timeout]) : timeout;
+		const signal = AbortSignal.any([pasteSignal, timeout]);
 		try {
 			load.progress(0.2);
 			const prepared = await untilAborted(pasteSignal, () =>
 				prepareAudioContent(absolutePath, { signal, mimeType: mimeOverride, waveform: true }),
 			);
-			pasteSignal?.throwIfAborted();
+			pasteSignal.throwIfAborted();
 			// Skip persistence and landing if /new or a session switch happened while preparing.
 			if (this.ctx.sessionManager.getSessionId() !== sessionId) {
 				load.fail();
@@ -3918,7 +3900,7 @@ export class InputController {
 			const kept = await untilAborted(pasteSignal, () =>
 				persistSessionMediaFile(absolutePath, "audio", this.ctx.sessionManager),
 			);
-			pasteSignal?.throwIfAborted();
+			pasteSignal.throwIfAborted();
 			if (this.ctx.sessionManager.getSessionId() !== sessionId) {
 				load.fail();
 				return;
@@ -3927,19 +3909,13 @@ export class InputController {
 			load.progress(0.95);
 			load.land(prepared.audio, prepared.meta.durationSec, absolutePath, prepared.waveform);
 		} catch (error) {
-			if (!pasteSignal?.aborted && error instanceof AudioError) {
+			if (!pasteSignal.aborted && error instanceof AudioError) {
 				if (this.ctx.sessionManager.getSessionId() !== sessionId) {
 					load.fail();
 					return;
 				}
-				this.ctx.composer.insertText(pastedPath);
-				load.fail();
-				this.ctx.showStatus(error.message);
-				return;
-			}
-			if (hold?.signal.aborted) hold.cleanUpAbortedAttachment(load.fail);
-			else load.fail();
-			throw error;
+				hold.fail(load, error, pastedPath);
+			} else hold.fail(load, error);
 		}
 	}
 
@@ -4758,9 +4734,8 @@ export class InputController {
 
 	toggleToolOutputExpansion(): void {
 		if (this.ctx.displayMode === "compact") {
-			if (!this.ctx.toggleCompactDetails()) {
-				this.ctx.showStatus("No diff to expand in this turn — compact already shows the tool summary");
-			}
+			if (this.ctx.toggleCompactDetails()) return;
+			this.ctx.showStatus("No diff to expand in this turn — compact already shows the tool summary");
 			return;
 		}
 		if (this.ctx.hideToolActivity) {

@@ -91,14 +91,11 @@ function embeddedWidth(context: StatusContext): number {
 	return (percent === null ? 0 : embeddedPercent(percent).length + 2) + windowLabelOf(context).length + 2;
 }
 
-/**
- * Wrap the segments the fitted row could not hold at their natural width,
- * joined by each segment's group separator and cut only when one fills a row alone.
- * Their own looks keep their colors and start-cut path tails.
- */
+/** Append dropped segments at natural width, cutting only those too wide for a row of their own. */
 export function statusOverflow(cx: PaintContext, segs: readonly UiNode[], fit: StatusFit, sep: Separator): string[] {
 	const { theme, width } = cx;
-	if (width < 1 || fit.left.length + fit.right.length === segs.length) return [];
+	const rows: string[] = [];
+	if (width < 1 || fit.left.length + fit.right.length === segs.length) return rows;
 	const shown = new Set<UiNode>();
 	for (const { node } of fit.left) shown.add(node);
 	for (const { node } of fit.right) shown.add(node);
@@ -109,15 +106,12 @@ export function statusOverflow(cx: PaintContext, segs: readonly UiNode[], fit: S
 	};
 	const leftJoin = joinOf(sep.left);
 	const rightJoin = sep.left === sep.right ? leftJoin : joinOf(sep.right);
-	const rows: string[] = [];
 	let row = "";
 	let used = 0;
 	for (const seg of segs) {
 		if (shown.has(seg)) continue;
 		let text = cx.paint(seg, width).rows[0] ?? "";
 		if (!text) continue;
-		// A look that cannot fit the row (a wide icon, a path prefix) is cut here,
-		// so an overflow row never spends more cells than the bar offers.
 		let cells = visibleWidth(text);
 		if (cells > width) {
 			text = truncate(text, width, theme.symbols.ellipsis);
@@ -126,14 +120,12 @@ export function statusOverflow(cx: PaintContext, segs: readonly UiNode[], fit: S
 		}
 		const props = seg.props();
 		const join = "side" in props && props.side === "right" ? rightJoin : leftJoin;
-		if (row && used + join.width + cells <= width) {
-			row += join.text + text;
-			used += join.width + cells;
-		} else {
-			if (row) rows.push(`${row}\x1b[39m`);
-			row = fg + text;
-			used = cells;
+		if (row && used + join.width + cells > width) {
+			rows.push(`${row}\x1b[39m`);
+			row = "";
 		}
+		used = row ? used + join.width + cells : cells;
+		row += (row ? join.text : fg) + text;
 	}
 	if (row) rows.push(`${row}\x1b[39m`);
 	return rows;
@@ -296,11 +288,11 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 	});
 	const gap = Math.max(0, width - fit.leftWidth - fit.rightWidth);
 	// A boxed bar keeps its context labels and then wraps what the row could not hold.
-	const overflow =
+	const rows =
 		look.attachment === "top-border" && !look.compact
 			? statusOverflow(cx, embedded && gap < gaugeWidth ? look.segs : segs, fit, sep)
 			: [];
-	if (fit.left.length === 0 && fit.right.length === 0 && overflow.length === 0) return EMPTY_BLOCK;
+	if (fit.left.length === 0 && fit.right.length === 0 && !rows.length) return EMPTY_BLOCK;
 
 	const fg = theme.fgSgr("text");
 	const sepSgr = theme.fgSgr("statusLineSep");
@@ -325,10 +317,11 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 	let row: string;
 	if (width === 0 || (chip && (!leftRow || !rightRow))) row = leftRow + (leftRow && rightRow ? " " : "") + rightRow;
 	else row = leftRow + gauge(look, Math.max(1, gap), embedded, cx) + rightRow;
-	const rows = overflow.length > 0 ? [row, ...overflow] : [row];
-	return {
-		rows: look.faint ? rows.map(line => `\x1b[2m${line.replaceAll(RESET, `${RESET}\x1b[2m`)}\x1b[22m`) : rows,
-	};
+	rows.unshift(row);
+	if (look.faint) {
+		for (const [i, line] of rows.entries()) rows[i] = `\x1b[2m${line.replaceAll(RESET, `${RESET}\x1b[2m`)}\x1b[22m`;
+	}
+	return { rows };
 }
 
 defineRolePainter("status", "omp.status.top", paintTop);

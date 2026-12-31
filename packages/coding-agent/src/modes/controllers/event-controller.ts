@@ -243,6 +243,12 @@ function exposesRawPartialJson(toolName: string, rawInput: boolean, tool: unknow
 /** The viewed run can be stopped during a wait without an aborted assistant message. */
 export type CompactDockEvent = AgentSessionEvent & { readonly stoppedWaiting?: true };
 
+interface CompactDockObserver {
+	observe(event: CompactDockEvent): void;
+	readonly invalidate: () => void;
+	noteDiffArrival(event: AgentSessionEvent): void;
+}
+
 type AgentSessionEventHandlers = {
 	[E in AgentSessionEventKind]: (event: Extract<AgentSessionEvent, { type: E }>) => Promise<void>;
 };
@@ -302,12 +308,12 @@ function latestThinkingTitle(thinking: string): string | undefined {
 /** Ids per kind the awaiting working row lists before collapsing the rest to `+N`. */
 const ASYNC_WAIT_LISTED_IDS = 3;
 
-function describeWaitedIds(ids: readonly string[], noun: string, compactNoun?: string): string | undefined {
+function describeWaitedIds(ids: readonly string[], noun: string, compact = false): string | undefined {
 	if (ids.length === 0) return undefined;
-	if (ids.length === 1) return `${compactNoun ?? noun} ${ids[0]}`;
+	if (ids.length === 1) return `${noun} ${ids[0]}`;
 	const listed = ids.slice(0, ASYNC_WAIT_LISTED_IDS).join(", ");
 	const more = ids.length > ASYNC_WAIT_LISTED_IDS ? ` +${ids.length - ASYNC_WAIT_LISTED_IDS}` : "";
-	if (compactNoun) return `${compactNoun} ${listed}${more}`;
+	if (compact) return `${noun} ${listed}${more}`;
 	return `${ids.length} ${noun}s: ${listed}${more}`;
 }
 
@@ -318,8 +324,8 @@ function describeWaitedIds(ids: readonly string[], noun: string, compactNoun?: s
  */
 function formatAsyncWaitLabel(sources: WakeSources | undefined, compact = false): string {
 	const parts = [
-		describeWaitedIds(sources?.jobs ?? [], "background job", compact ? "后台任务" : undefined),
-		describeWaitedIds(sources?.agents ?? [], "agent", compact ? "子代理" : undefined),
+		describeWaitedIds(sources?.jobs ?? [], compact ? "后台任务" : "background job", compact),
+		describeWaitedIds(sources?.agents ?? [], compact ? "子代理" : "agent", compact),
 	].filter(part => part !== undefined);
 	if (compact) return parts.length ? `等待${parts.join("；")}` : sources?.queued ? "正在接收排队结果" : "等待后台任务";
 	if (parts.length > 0) return `Waiting for ${parts.join("; ")}`;
@@ -328,7 +334,7 @@ function formatAsyncWaitLabel(sources: WakeSources | undefined, compact = false)
 
 /** Working-row text while the primary loop is parked until its advisors catch up on review. */
 function formatAdvisorWaitLabel(advisors: readonly string[], compact = false): string {
-	if (compact) return describeWaitedIds(advisors, "advisor", "等待顾问审查 ·") ?? "等待顾问审查";
+	if (compact) return describeWaitedIds(advisors, "等待顾问审查 ·", true) ?? "等待顾问审查";
 	const named = describeWaitedIds(advisors, "advisor");
 	return named ? `Waiting for review by ${named}` : "Waiting for advisor review";
 }
@@ -611,9 +617,7 @@ export class EventController {
 
 	constructor(
 		private ctx: InteractiveModeContext,
-		private readonly observeCompact?: (event: CompactDockEvent) => void,
-		private readonly refreshCompact?: () => void,
-		readonly noteCompactDiffArrival?: (event: AgentSessionEvent) => void,
+		readonly compact?: CompactDockObserver,
 	) {
 		// Enhanced speech (`speech.enhanced`) rewrites blocks through the
 		// tiny/smol role with this session's registry and credentials; the
@@ -1714,9 +1718,7 @@ export class EventController {
 				return;
 			}
 		}
-		if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
-			this.noteCompactDiffArrival?.(event);
-		}
+		this.compact?.noteDiffArrival(event);
 		await this.runSerialized(async () => {
 			if (subscription && !subscription.live) return;
 			await this.handleEvent(event);
@@ -1936,9 +1938,7 @@ export class EventController {
 	}
 
 	async handleEvent(event: AgentSessionEvent): Promise<void> {
-		if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
-			this.noteCompactDiffArrival?.(event);
-		}
+		this.compact?.noteDiffArrival(event);
 		if (!this.ctx.isInitialized) {
 			await this.ctx.init();
 		}
@@ -1947,9 +1947,9 @@ export class EventController {
 			event.type === "agent_end" && this.ctx.viewSession === this.ctx.session && this.#stoppedWaiting
 				? { ...event, stoppedWaiting: true }
 				: event;
-		const run = this.#handlers[event.type] as (e: CompactDockEvent) => Promise<void>;
+		const run = this.#handlers[event.type] as (e: AgentSessionEvent) => Promise<void>;
 		await run(viewedEvent);
-		this.observeCompact?.(viewedEvent);
+		this.compact?.observe(viewedEvent);
 	}
 
 	#setTerminalProgress(active: boolean): void {
@@ -3495,8 +3495,8 @@ export class EventController {
 		this.#waitPhase = "async";
 		this.ctx.ensureWorkingRow();
 		this.ctx.setWorkingMessage(() => this.asyncWaitLabel ?? formatAsyncWaitLabel(undefined));
-		if (this.refreshCompact && isLocalAgentSession(session)) {
-			this.#unsubscribeAsyncWait ??= session.subscribeWakeState(this.refreshCompact);
+		if (this.compact && isLocalAgentSession(session)) {
+			this.#unsubscribeAsyncWait ??= session.subscribeWakeState(this.compact.invalidate);
 		}
 	}
 
@@ -3583,8 +3583,7 @@ export class EventController {
 		const compact = this.ctx.displayMode === "compact";
 		if (this.#waitPhase === "advisor") return formatAdvisorWaitLabel(this.#waitingAdvisors, compact);
 		if (!this.#viewAwaitingAsyncWork()) return undefined;
-		if (viewSession === session)
-			return this.#waitPhase === "async" ? formatAsyncWaitLabel(session.wakeSources, compact) : undefined;
+		if (viewSession === session && this.#waitPhase !== "async") return undefined;
 		return formatAsyncWaitLabel(viewSession.wakeSources, compact);
 	}
 

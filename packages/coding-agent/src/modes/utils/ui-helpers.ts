@@ -376,7 +376,7 @@ export class UiHelpers {
 	 * Show a status message in the chat.
 	 *
 	 * Native results and actions survive unrelated confirmations. State echoes never
-	 * enter the native transcript, so they cannot move the composer or retire an action.
+	 * enter the native transcript, so they cannot move the composer or retire an Undo.
 	 * ANSI lines still coalesce at the live tail, never in terminal scrollback.
 	 */
 	showStatus(message: string, options?: ShowStatusOptions): void {
@@ -1013,7 +1013,7 @@ export class UiHelpers {
 					resolveWaitingPoll();
 					resolveTodoSnapshot();
 				}
-				// A turn's prompt (see TranscriptUsage.observe) starts its clock, as live; a run starting in view
+				// A turn's prompt (see TurnUsageTally.observe) starts its clock, as live; a run starting in view
 				// is counted whole.
 				if (turnUsage.observe(message)) runStartUnseen = false;
 				if (!waitingPoll || !joinNotify(waitingPoll, message, transcript)) {
@@ -1048,7 +1048,6 @@ export class UiHelpers {
 		}
 		// Same mid-turn handoff for the prompt→yield delta (see inheritDisplaceableTodo).
 		// The tally carries the turn's clock; an idle rebuild hands no clock on to the next run.
-		// An open run keeps its replayed prompt anchor; only an idle rebuild drops it.
 		if (!resume && !openTurn) turnUsage.dropStaleStart(Number.POSITIVE_INFINITY);
 		if (!resume) ctx.eventController?.inheritTurnUsage(turnUsage);
 		// Re-register parked background cards with the controller: focus attach

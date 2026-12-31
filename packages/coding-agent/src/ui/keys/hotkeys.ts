@@ -3,11 +3,11 @@
  * action with the keys the user's bindings give it, as markdown tables
  * (Navigation, Editing, Other). Unbound actions read `Disabled`.
  */
-import { keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
 import type { KeybindingsManager } from "../../config/keybindings/keybindings";
-import type { DisplayMode } from "../../modes/settings";
+import { keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
+import { type DisplayMode, displayModes } from "../../modes/settings";
 import { formatKeyHint, formatKeyHints } from "./hints";
 
 /** One piece of a shortcut cell: key alternatives (ids like `ctrl+r`; none: unbound), a typed token (`#<number>`), or prose. */
@@ -32,7 +32,7 @@ function cell(part: HotkeyPart): string {
 }
 
 /** The shortcut groups (Navigation, Editing, Other), built from the effective bindings. */
-export function hotkeyGroups(keybindings: KeybindingsManager, mode: DisplayMode | "native"): HotkeyGroup[] {
+export function hotkeyGroups(keybindings: KeybindingsManager, mode: DisplayMode | "native" = "native"): HotkeyGroup[] {
 	const isMac = keyHintPlatform() === "darwin";
 	const act = (action: Keybinding): HotkeyPart => ({ keys: keybindings.keysFor(action) });
 	const keys = (...ids: string[]): HotkeyPart => ({ keys: ids });
@@ -117,10 +117,7 @@ export function hotkeyGroups(keybindings: KeybindingsManager, mode: DisplayMode 
 				{ keys: [keys("tab")], action: "Fold the newest open aside (empty prompt, Steering Target: aside)" },
 				{
 					keys: [act("app.tools.toggleVisibility")],
-					action:
-						mode === "native"
-							? "Cycle display mode (detailed, concise, clean)"
-							: "Cycle display mode (detailed, concise, clean, compact)",
+					action: `Cycle display mode (${displayModes(mode === "native").join(", ")})`,
 				},
 				{
 					keys: [act("app.links.hint")],

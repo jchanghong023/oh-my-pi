@@ -845,7 +845,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#programStatusProbeStarted = false;
 	/** Drops the pending query's reply interceptor when reporting is disabled mid-probe. */
 	#programStatusProbeStop: (() => void) | undefined;
-	/** The view's display flags as signals the blocks read (the fields below write them). */
+	/** The view's display flags as signals the blocks read. */
 	readonly #display: DisplayFlags = {
 		toolOutputExpanded: signal(false),
 		toolActivity: signal<ToolActivityMode>("detailed"),
@@ -2147,18 +2147,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#omfgController = new OmfgController(this);
 		this.#cleanseController = new CleanseCommandController(this);
 		this.#extensionUiController = new ExtensionUiController(this);
-		this.#eventController = new EventController(
-			this,
-			event => this.#compactDock.observe(event),
-			() => this.#compactDock.invalidate(),
-			event => this.#compactDock.noteDiffArrival(event),
-		);
 		this.#compactDock = new CompactDock(
 			this,
 			() => this.#eventController.asyncWaitLabel,
 			() => this.#workingTitleTrailer(),
 			() => this.#extensionUiController.compactPrompt,
 		);
+		this.#eventController = new EventController(this, this.#compactDock);
 		this.#commandController = new CommandController(this);
 		this.#todoCommandController = new TodoCommandController(this);
 		this.#liveCommandController = new LiveCommandController(this);
@@ -8019,13 +8014,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	syncDisplayMode(mode: DisplayMode): boolean {
 		if (this.#displayMode() === mode) return false;
 		this.#displayMode.set(mode);
-		this.#display.toolActivity.set(transcriptToolActivity(mode));
+		this.toolActivity = transcriptToolActivity(mode);
 		this.toolOutputExpanded = false;
-		// Compact owns the activity area; other modes keep the normal working rows.
-		this.hud.status.compact.set(mode === "compact");
-		this.#working.setDisplay(mode === "compact");
+		const compact = mode === "compact";
+		this.#working.setDisplay(compact);
 		if (this.approvalOwnsComposer) this.#extensionUiController.syncPromptIndicator();
-		this.#compactDock.setActive(mode === "compact");
+		this.#compactDock.setActive(compact);
 		this.#eventController.resyncThinkingVisibility();
 		return true;
 	}
@@ -8252,9 +8246,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.#uiHelpers.renderInitialMessages({
 			...options,
 			onCommit: context => {
-				if (options?.resetCompactActivity)
-					this.#compactDock.resetActivity(options.resetCompactActivity === "branch");
-				this.#compactDock.restore(context);
+				this.#compactDock.restore(context, options?.resetCompactActivity);
 				options?.onCommit?.(context);
 			},
 		});
@@ -8276,8 +8268,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	truncateTranscriptFromMessage(message: AgentMessage): boolean {
 		const context = this.#uiHelpers.truncateTranscriptFromMessage(message);
 		if (!context) return false;
-		this.#compactDock.resetActivity(true);
-		this.#compactDock.restore(context);
+		this.#compactDock.restore(context, "branch");
 		this.#reconcileWithTranscript();
 		return true;
 	}
@@ -8293,8 +8284,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	keepTranscriptPrefix(shown: readonly AgentMessage[]): boolean {
 		const context = this.#uiHelpers.keepTranscriptPrefix(shown);
 		if (!context) return false;
-		this.#compactDock.resetActivity();
-		this.#compactDock.restore(context);
+		this.#compactDock.restore(context, "session");
 		this.#reconcileWithTranscript();
 		return true;
 	}

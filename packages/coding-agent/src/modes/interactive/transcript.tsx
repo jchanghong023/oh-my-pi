@@ -41,6 +41,7 @@ import type {
 	TranscriptPresenter as PresenterFn,
 } from "../../extensibility/extensions/render-types";
 import { buildWireReferenceResolver, type WireReferenceResolver } from "../../atoms";
+import { hasAstEditProposal, isYieldAnswer } from "../../fork/tui/transcript/visibility";
 import { type AgentViewSession, isLocalAgentSession, localObfuscator } from "../../session/agent-session-handle";
 import type { RequestTrace } from "../../session/request-trace";
 import {
@@ -50,12 +51,10 @@ import {
 } from "../../session/transcript/messages";
 import { type DisplayMode, isCleanTranscript, type ToolActivityMode } from "../settings";
 import { messageBlock, readTranscriptPresentation } from "../../session/transcript/transcript-presentation";
-import { isSubmittedYield } from "../../task/yield-sections";
 import { capturePage } from "../../tools/browser/page-shot";
 import { type SpotlightDetails, spotlightDetails } from "../../tools/details/spotlight";
 import { TODO_STRIKE_FRAME_MS, TODO_STRIKE_TOTAL_FRAMES } from "../../tools/details/todo";
 import { isOpenWaitDetails } from "../../tools/details/wait";
-import { toolCommandDispatches } from "../../tools/tool-commands";
 import { presentShellInspector } from "../../ui/apps/shell-visualizer";
 import "../../ui/tools";
 // The terminal looks of what the presenter mounts (tool presenters register their own).
@@ -866,30 +865,17 @@ export class TranscriptPresenter {
 		const striking = spec.name === "todo" ? signal(false) : undefined;
 		// A submitted subagent answer occupies its own tool slot, even when activity is hidden.
 		const subagentYield = builtIn && spec.name === "yield" && this.#host.focusedSubagent;
-		const submitted = () => {
-			if (!subagentYield || call.facts.partial()) return false;
-			const result = call.facts.result();
-			return !!result && !result.isError && isSubmittedYield(result.details);
-		};
 		let strikeEnd: Timer | undefined;
 		const factory = () => {
 			// The call is made outside the block's scope: it goes when the block does.
 			onCleanup(() => call.dispose());
-			const proposedAstEdit = computed(() => {
-				if (!builtIn || display.mode() !== "compact" || call.facts.partial()) return false;
-				const result = call.facts.result();
-				if (spec.name === "ast_edit") return !!result && !result.isError && isAstEditProposal(result.details);
-				return (
-					spec.name === "bash" &&
-					toolCommandDispatches(spec.name, result).some(
-						dispatch =>
-							dispatch.tool === "ast_edit" &&
-							dispatch.mode === "execute" &&
-							dispatch.exitCode === 0 &&
-							isAstEditProposal(dispatch.inner),
-					)
-				);
-			});
+			const { partial, result } = call.facts;
+			const submitted = () => subagentYield && !partial() && isYieldAnswer(result());
+			const proposedAstEdit = computed(
+				() => builtIn && display.mode() === "compact" && !partial() && hasAstEditProposal(spec.name, result()),
+			);
+			const activity = (): ToolActivityMode =>
+				submitted() || proposedAstEdit() ? "detailed" : display.toolActivity();
 			if (striking) {
 				const facts = call.facts;
 				holdSettle(() => striking() && facts.activityVisible() && facts.presentation() === "full");
@@ -900,7 +886,7 @@ export class TranscriptPresenter {
 				untrack(() => call.setExpanded(value));
 			});
 			effect(() => {
-				const value = submitted() || proposedAstEdit() || display.toolActivity() !== "hidden";
+				const value = activity() !== "hidden";
 				untrack(() => call.setActivityVisible(value));
 			});
 			effect(() => {
@@ -922,10 +908,7 @@ export class TranscriptPresenter {
 				});
 			});
 			effect(() => {
-				const presentation = toolPresentation(
-					answer(),
-					submitted() || proposedAstEdit() ? "detailed" : display.toolActivity(),
-				);
+				const presentation = toolPresentation(answer(), activity());
 				untrack(() => call.setPresentation(presentation));
 			});
 			this.#watchPresentation(() => block, answer);
@@ -1370,15 +1353,6 @@ function eventFace(
 			onToggle={expanded => fold.toggle(!expanded)}
 			visible={visible}
 		/>
-	);
-}
-
-function isAstEditProposal(details: unknown): details is { applied: false; totalReplacements: number } {
-	return (
-		isRecord(details) &&
-		details.applied === false &&
-		typeof details.totalReplacements === "number" &&
-		details.totalReplacements > 0
 	);
 }
 

@@ -33,7 +33,7 @@ import { compactDisplayPath, CompactFileDiff, compactTurnPrompt } from "../compa
 import { cleanLine, compactActionTarget, compactBashWork, compactFileSummary } from "../compact-tool-summary";
 import type { CompactDockEvent } from "../controllers/event-controller";
 import { decodeStreamedToolArgs } from "../controllers/tool-args-reveal";
-import type { InteractiveModeContext } from "../types";
+import type { InteractiveModeContext, RenderInitialMessagesOptions } from "../types";
 import { toolCallSummary } from "../view-model/overlays/agent-activity";
 import { turnElapsedMs, TurnUsageTally } from "../view-model/overlays/usage-row";
 import { COMPACT_TAG_WIDTH, type CompactRow, compactIconWidth, mountCompactDock } from "./compact-dock-view";
@@ -639,7 +639,9 @@ export class CompactDock {
 		this.invalidate();
 	}
 
-	restore(replay?: CompactTranscript): void {
+	restore(replay?: CompactTranscript, reset?: RenderInitialMessagesOptions["resetCompactActivity"]): void {
+		// A committed branch or session change also retires activity held while compact is hidden.
+		if (reset) this.resetActivity(reset === "branch");
 		if (!this.#active.peek() || this.ctx.shell.transcript.staged) return;
 		this.#syncJobs();
 		this.#seedPendingCalls();
