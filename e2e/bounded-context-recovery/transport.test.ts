@@ -47,6 +47,28 @@ async function pasteReport(t: Context) {
 }
 
 export default [
+	test(
+		"probe-upload 逐次报告三次实际上传大小，并给出最大成功值",
+		async (t: Context) => {
+			const gateway = await codexGateway(t, (_, index) => answer("OK", index));
+			const run = await t.run(gateway.context.cliArgs(["probe-upload", "--count", "3"]), {
+				env: { ...gateway.context.env, OMP_MAX_UPLOAD_BYTES: "80000" },
+			});
+			t.check(run.code === 0, "完成三次上传探测", run);
+			t.equal(
+				gateway.http.map(frame => frame.wireBytes),
+				[80_000, 85_000, 90_000],
+			);
+			for (const { body } of gateway.http) {
+				t.equal(body.model, "gpt-6-luna");
+				t.equal((body.reasoning as ObjectFrame).effort, "medium");
+			}
+			t.equal(gateway.socket.upgrades.length, 0);
+			t.equal(run.stdout.match(/\d+ 字节 · 成功/g), ["80000 字节 · 成功", "85000 字节 · 成功", "90000 字节 · 成功"]);
+			t.check(run.stdout.includes("OMP_MAX_UPLOAD_BYTES=90000"), "给出最大成功上传值", run.stdout);
+		},
+		{ timeoutMs: 10_000 },
+	),
 	test("普通 --pi 仍可使用 WebSocket，关闭时 HTTP 保持 Zstd 3", async (t: Context) => {
 		const gateway = await codexGateway(t, (_, index) => answer("HTTP-REPLY", index));
 		const ws = await rpc(gateway.context, ["--pi"], { env: { PI_CODEX_WEBSOCKET: "1" } });

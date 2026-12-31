@@ -208,6 +208,11 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.predictHelp,
 	},
 	{
+		name: "probe-upload",
+		load: () => import("./commands/probe-upload").then(m => m.default),
+		help: commandHelp.probeUploadHelp,
+	},
+	{
 		name: "ps",
 		load: () => import("./commands/ps").then(m => m.default),
 		help: commandHelp.psHelp,
@@ -465,7 +470,7 @@ export function leadingSubcommandIndex(argv: readonly string[]): number {
 		// absorbing a token after a removed profile flag. It takes no value itself.
 		if (arg === PROFILE_BOOTSTRAP_BOUNDARY_ARG) continue;
 		// Preserve the preexisting one-shot prompt; management invocations still begin with the verb.
-		if (print && arg === "yellow-welink") return -1;
+		if (print && (arg === "yellow-welink" || arg === "probe-upload")) return -1;
 		if (!arg.startsWith("-")) return isSubcommand(arg) ? index : -1;
 		if (arg === "--print" || arg === "-p") print = true;
 		if (flagConsumesValue(arg, argv[index + 1])) index += 1;

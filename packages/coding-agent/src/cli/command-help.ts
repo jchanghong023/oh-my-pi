@@ -137,6 +137,11 @@ export const predictHelp = {
 	description: "Type a prompt and compare every word-completion engine's ghost text live",
 } satisfies CommandMetadata;
 
+export const probeUploadHelp = {
+	description:
+		"Probe HTTP uploads with GPT-6 Luna medium, starting at 80,000 bytes and increasing by 5,000 until failure. Uses model quota; --count limits requests.",
+} satisfies CommandMetadata;
+
 export const psHelp = {
 	description: "List and control daemon-supervised background processes (logs, stop, kill, restart)",
 } satisfies CommandMetadata;
