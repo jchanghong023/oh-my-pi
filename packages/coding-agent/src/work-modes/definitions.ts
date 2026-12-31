@@ -1,7 +1,7 @@
+import requirementsPrompt from "../fork/prompts/modes/requirements.md" with { type: "text" };
+import solutionPrompt from "../fork/prompts/modes/solution.md" with { type: "text" };
+import teamPrompt from "../fork/prompts/modes/team.md" with { type: "text" };
 import type { VibeCli } from "../tools/details/vibe";
-import requirementsPrompt from "./requirements.md" with { type: "text" };
-import solutionPrompt from "./solution.md" with { type: "text" };
-import teamPrompt from "./team.md" with { type: "text" };
 
 export const WORK_MODE_IDS = ["requirements", "solution", "team"] as const;
 export type WorkModeId = (typeof WORK_MODE_IDS)[number];

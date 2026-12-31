@@ -1,6 +1,6 @@
 import type { UserMessage } from "@oh-my-pi/pi-ai";
 import { prompt, stringifyJson } from "@oh-my-pi/pi-utils";
-import excerptTemplate from "../prompts/session/fast-handoff-excerpts.md" with { type: "text" };
+import excerptTemplate from "../fork/prompts/session/fast-handoff-excerpts.md" with { type: "text" };
 import type { SessionEntry } from "./session-entries";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { transcriptEntryMessage } from "./transcript/transcript-entry";

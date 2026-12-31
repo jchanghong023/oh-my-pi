@@ -1,5 +1,5 @@
 import { escapeXmlText, prompt, Snowflake } from "@oh-my-pi/pi-utils";
-import goalAutopilotUnattendedPrompt from "../prompts/goals/goal-autopilot-unattended.md" with { type: "text" };
+import goalAutopilotUnattendedPrompt from "../fork/prompts/goals/goal-autopilot-unattended.md" with { type: "text" };
 import goalBudgetLimitPrompt from "../prompts/goals/goal-budget-limit.md" with { type: "text" };
 import goalContinuationPrompt from "../prompts/goals/goal-continuation.md" with { type: "text" };
 import goalModeActivePrompt from "../prompts/goals/goal-mode-active.md" with { type: "text" };

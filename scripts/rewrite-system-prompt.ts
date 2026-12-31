@@ -49,6 +49,7 @@ const DEFAULT_BASE_URL = "https://openrouter.ai/api/v1";
 /** Prompt + rule markdown globs for `--all`, repo-root anchored. */
 const PROMPT_GLOBS = [
 	"packages/coding-agent/src/prompts/**/*.md",
+	"packages/coding-agent/src/fork/prompts/**/*.md",
 	"packages/coding-agent/src/commit/prompts/*.md",
 	"packages/coding-agent/src/commit/agentic/prompts/*.md",
 	"packages/coding-agent/src/autoresearch/*.md",

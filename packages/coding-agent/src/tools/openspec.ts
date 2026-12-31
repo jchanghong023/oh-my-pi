@@ -2,7 +2,7 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import openspecDescription from "../prompts/tools/openspec.md" with { type: "text" };
+import openspecDescription from "../fork/prompts/tools/openspec.md" with { type: "text" };
 import { bundledOpenSpecCore, type OpenSpecRequest, runBundledOpenSpec } from "../spec-driven/openspec-core";
 import { approvalDatedChildTreeKey } from "./approval";
 import { approvalCacheKeyForPath } from "./approval-cache";

@@ -84,7 +84,7 @@ import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import { initializeExtensions } from "../modes/runtime-init";
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
 import subagentJobsBlockTemplate from "../prompts/system/subagent-jobs-block.md" with { type: "text" };
-import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
+import { renderSubagentPrompt } from "../fork/prompts/pi/subagent";
 import {
 	AgentIdOwnedError,
 	AgentLifecycleManager,
@@ -5421,7 +5421,7 @@ function buildSubagentSessionOptions(
 					? inputs.ircRoster
 					: (heldIrcRoster(inputs, defaultPrompt) ??
 						collectIrcPeerRoster(AgentRegistry.global(), inputs.id, inputs.ircRoot.sessionFile));
-			const subagentPrompt = prompt.render(subagentSystemPromptTemplate, {
+			const subagentPrompt = renderSubagentPrompt(spec.options.piMode, spec.options.toolNames, {
 				agent: inputs.agentSystemPrompt,
 				context: inputs.context,
 				planReference: inputs.planReference,
@@ -5432,8 +5432,6 @@ function buildSubagentSessionOptions(
 				outputSchema: inputs.outputSchema,
 				outputSchemaOverridesAgent: inputs.outputSchemaOverridesAgent,
 				pendingJobs: inputs.pendingJobs,
-				noWait: spec.options.piMode && !spec.options.toolNames?.includes("wait"),
-				hasBash: spec.options.toolNames?.includes("bash"),
 				// Read the live item set through the registry instead of capturing the session, which
 				// would pin its whole graph past park. A revive builds while the registry session is
 				// null, so it renders the cleared set rather than the launch-time pooled instructions.

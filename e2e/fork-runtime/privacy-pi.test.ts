@@ -31,15 +31,125 @@ function checkPi(t: Context, chat: Chat) {
 }
 
 export default [
+	test("PI 首轮精简指引并保留九工具参数", async (t: Context) => {
+		// Match the isolated prompt capture rather than measuring optional model selectors or project context.
+		const fixture = await privacyFixture(t, {
+			settings: {
+				edit: { mode: "sloppy" },
+				task: { perCallModel: "off", isolation: { enabled: false }, crossInstance: false },
+			},
+		});
+		for (const args of [["--tools", piTools.join(",")], ["--pi"]]) {
+			const result = await fixture.prompt("Reply OK.", {
+				args: [
+					...args,
+					"--no-session",
+					"--no-title",
+					"--untrusted-project",
+					"--no-skills",
+					"--no-context-files",
+					"--no-rules",
+					"--no-judge",
+					"--no-spotlight",
+					"--no-prewalk",
+					"--no-lsp",
+				],
+			});
+			t.equal(result.code, 0);
+		}
+		const [ordinary, pi] = fixture.chats;
+		checkPi(t, pi!);
+		const main = systemText(pi!);
+		t.check(
+			main.includes("Parallelize independent calls") &&
+				main.includes("Reuse evidence") &&
+				main.includes("all requested outputs"),
+			"主代理并行处理独立操作、复用证据并完整交付",
+			main,
+		);
+		t.check(main.includes("Verify changes once at join"), "主代理汇总后统一验证", main);
+		for (const tool of pi!.tools!) {
+			const { name, description, parameters } = tool.function;
+			const original = ordinary!.tools?.find(item => item.function.name === name)?.function;
+			t.equal(parameters, original?.parameters);
+			t.check(description.trim().length > 0, `${name} 保留使用指引`, name);
+			if (name === "bash") {
+				t.check(!description.includes("o2ctl services add"), "打印模式不提示接管后台进程", description);
+			}
+			if (name === "todo") {
+				t.check(
+					/\bcomplex\b/i.test(description) && /\bexplicit/i.test(description) && !/3\+/.test(description),
+					"PI 仅建议为复杂任务或明确要求建立待办，不按固定步数触发",
+					description,
+				);
+			}
+		}
+		const size = Buffer.byteLength(JSON.stringify(pi));
+		t.check(size < 11_000, "隔离项目的 PI 首轮完整请求约 10 KB", {
+			size,
+			system: Buffer.byteLength(systemText(pi!)),
+			tools: pi!.tools!.map(({ function: tool }) => [tool.name, Buffer.byteLength(JSON.stringify(tool))]),
+		});
+	}),
+	test("PI 的搜索和精确读取示例可直接执行并遵守范围", async (t: Context) => {
+		const fixture = await privacyFixture(t, {
+			respond(chat, count) {
+				const name = count === 1 ? "grep" : "read";
+				if (count > 2) return chatReply(reply);
+				const description = chat.tools?.find(tool => tool.function.name === name)?.function.description;
+				const example = description?.match(/`(\{[^`]+\})`/)?.[1];
+				if (!example) throw new Error(`Missing ${name} example`);
+				return chatReply("", { name, args: JSON.parse(example) });
+			},
+		});
+		await Bun.write(path.join(t.cwd, "src", "client", "api.ts"), "fetchUser();\nfetchUserById();\n");
+		await Bun.write(path.join(t.cwd, "src", "api.test.ts"), "fetchUser();\n");
+		await Bun.write(path.join(t.cwd, "notes.txt"), "outside\n".repeat(20) + "one\ntwo\nthree\nfour\noutside\n");
+		const result = await fixture.prompt("Run both examples.", { args: ["--pi", "--no-session"] });
+		t.equal(result.code, 0);
+		const outputs = fixture.chats.at(-1)!.messages.filter(message => message.role === "tool");
+		const hits = JSON.stringify(outputs[0]?.content);
+		t.check(
+			hits.includes("api.ts") &&
+				hits.includes("fetchUser()") &&
+				!hits.includes("fetchUserById") &&
+				!hits.includes("api.test.ts"),
+			"搜索仅匹配范围内的完整标识符",
+			hits,
+		);
+		t.equal(outputs[1]?.content, "one\ntwo\nthree\nfour\n");
+	}),
+	test("PI 写入示例可直接用于创建含换行的文件", async (t: Context) => {
+		const fixture = await privacyFixture(t, {
+			respond(chat, count) {
+				if (count !== 1) return chatReply(reply);
+				const text = chat.tools?.find(tool => tool.function.name === "write")?.function.description;
+				const example = text?.match(/`(\{[^`]+\})`/)?.[1];
+				if (!example) return chatReply("Missing write example");
+				const args = JSON.parse(example);
+				if (args.path !== "a.ts") return chatReply("Unexpected write target");
+				return chatReply("", { name: "write", args });
+			},
+		});
+		const result = await fixture.prompt("Create a.ts using the write example.", { args: ["--pi", "--no-session"] });
+		t.equal(result.code, 0);
+		t.equal(await Bun.file(path.join(t.cwd, "a.ts")).text(), "export const n = 1;\n");
+	}),
 	test("PI 使用九项工具与短基础提示，保留项目上下文并直接搜索代码", async (t: Context) => {
 		const fixture = await privacyFixture(t, {
+			reviewer: true,
+			settings: {
+				task: { perCallModel: "on", agentModelOverrides: { scout: `privacy-loopback/reviewer,${model}` } },
+			},
 			respond(_chat, count) {
 				return count === 1
-					? chatReply("", { name: "grep", args: { pattern: "maxRetries", path: "src" } })
+					? chatReply("", { name: "grep", args: { pattern: "\\bmaxRetries\\b", path: "src/**/*.ts" } })
 					: chatReply(reply);
 			},
 		});
 		await Bun.write(path.join(t.cwd, "src", "config.ts"), "// Request policy\nexport const maxRetries = 3;\n");
+		await Bun.write(path.join(t.cwd, "src", "legacy.ts"), "export const maxRetriesLegacy = 7;\n");
+		await Bun.write(path.join(t.cwd, "src", "old.js"), "export const maxRetries = 9;\n");
 		await Bun.write(path.join(t.cwd, "AGENTS.md"), context);
 		await Bun.write(path.join(t.cwd, ".omp", "APPEND_SYSTEM.md"), append);
 		const skill = path.join(t.cwd, ".omp", "skills", skillName, "SKILL.md");
@@ -57,9 +167,24 @@ export default [
 			"主代理直接用 grep 得到文件名、行号和匹配内容",
 			match,
 		);
+		t.check(!match.includes("legacy.ts") && !match.includes("old.js"), "精确搜索排除同前缀标识符及非 TS 文件", match);
 		const chat = fixture.chats[0]!;
 		t.equal(chat.model, "fixture");
 		checkPi(t, chat);
+		const task = chat.tools?.find(tool => tool.function.name === "task")?.function.description;
+		const agents = task?.split("\n");
+		const scout = agents?.find(line => line.startsWith("scout"));
+		const reviewer = agents?.find(line => line.startsWith("reviewer"));
+		t.check(
+			scout?.includes("grep") && !scout.includes("bash") && reviewer?.includes("bash"),
+			"派工前能区分只用搜索工具的 scout 和能执行命令的 reviewer",
+			task,
+		);
+		t.check(
+			scout?.includes(`privacy-loopback/reviewer > ${model}`) && scout.includes("omit `model`"),
+			"PI 按配置顺序列出 scout 的候选模型，提示派工时省略冲突的 model 参数",
+			task,
+		);
 		const messages = JSON.stringify(chat.messages);
 		t.check(messages.includes(context) && messages.includes(append), "PI 保持项目上下文与追加提示", messages);
 		t.check(
@@ -132,6 +257,7 @@ export default [
 		const refreshName = "privacy-reloaded-skill";
 		const refreshBody = "Privacy reloaded skill instructions canary.";
 		const fixture = await privacyFixture(t, {
+			settings: { launch: { enabled: true } },
 			respond(chat, count) {
 				const last = JSON.stringify(chat.messages.findLast(message => message.role === "user")?.content);
 				if (last?.includes("What is 17 times 23?")) return chatReply("391");
@@ -174,7 +300,10 @@ export default [
 			return fixture.chats[index]!;
 		}
 		await ui.wait(/π-debug[12]/, 7_000);
-		t.equal((await turn("Summarize the project.")).tools?.map(tool => tool.function.name).sort(), piTools);
+		const initial = await turn("Summarize the project.");
+		t.equal(initial.tools?.map(tool => tool.function.name).sort(), piTools);
+		const bash = initial.tools?.find(tool => tool.function.name === "bash")?.function.description;
+		t.check(bash?.includes("o2ctl services add"), "启用服务的交互模式保留后台进程接管指引", bash);
 		await submit("/requirements");
 		await ui.wait("/requirements mode enabled", 6_000);
 		const restricted =
@@ -228,7 +357,12 @@ export default [
 		t.equal(await Bun.file(marker).exists(), false);
 		await ui.close();
 	}),
-	test("PI 子代理默认只得到五个基础工具并能直接搜索代码", async (t: Context) => {
+	delegationTest("PI 子代理默认只得到五个基础工具并能直接搜索代码"),
+	delegationTest("PI 显式只读子代理保留工具限制并与主代理共用工具说明", ["grep", "read"]),
+];
+
+function delegationTest(title: string, tools?: string[]) {
+	return test(title, async (t: Context) => {
 		const worker = "privacy-worker";
 		const assignment = "Find the request timeout in src.";
 		await Bun.write(path.join(t.cwd, "src", "client.ts"), "// Request timeout\nconst timeoutMs = 1500;\n");
@@ -255,7 +389,7 @@ export default [
 		});
 		await Bun.write(
 			path.join(t.cwd, ".omp", "agents", `${worker}.md`),
-			`---\nname: ${worker}\ndescription: Fixture privacy worker\nmodel: ${model}\nblocking: true\n---\n${role}\n`,
+			`---\nname: ${worker}\ndescription: Fixture privacy worker\nmodel: ${model}\n${tools ? `tools: ${tools.join(", ")}\n` : ""}blocking: true\n---\n${role}\n`,
 		);
 		const result = await fixture.prompt("Delegate the fixture review", {
 			args: ["--pi", "--system-prompt", baseOverride, "--no-session"],
@@ -266,15 +400,30 @@ export default [
 		const children = fixture.chats.filter(chat => systemText(chat).includes(role));
 		t.check(children.length > 0, "模拟端收到了指定角色的真实派工请求", fixture.chats);
 		for (const child of children) {
-			t.equal(child.tools?.map(tool => tool.function.name).sort() ?? [], ["bash", "edit", "grep", "read", "write"]);
-			const bash = JSON.stringify(child.tools?.find(tool => tool.function.name === "bash"));
-			for (const guidance of [systemText(child), bash]) {
+			t.equal(
+				child.tools?.map(tool => tool.function.name).sort() ?? [],
+				tools ?? ["bash", "edit", "grep", "read", "write"],
+			);
+			for (const { function: tool } of child.tools!) {
+				const parent = main!.tools!.find(item => item.function.name === tool.name);
+				t.equal(tool.description, parent!.function.description);
+			}
+			if (tools) continue;
+			const system = systemText(child);
+			const bash = child.tools!.find(tool => tool.function.name === "bash")!.function.description;
+			if (process.platform === "win32") {
 				t.check(
-					/MUST run (?:it )?in the foreground/.test(guidance) && !/(?<!NEVER )`wait`/.test(guidance),
-					"子代理系统提示及 Bash 说明要求前台取得结果，不引导调用未授权的 wait",
-					guidance,
+					system.includes("--version") && system.includes("WindowsApps"),
+					"Windows 子代理获知如何排除不可用的解释器别名",
+					system,
 				);
 			}
+			t.check(
+				/MUST run (?:it )?in the foreground/.test(system) && !/(?<!NEVER )`wait`/.test(system),
+				"子代理系统提示要求前台取得结果，不引导调用未授权的 wait",
+				system,
+			);
+			t.check(!/(?<!NEVER )`wait`|\b(?:use|call|invoke) wait\b/i.test(bash), "Bash 说明不要求调用 wait", bash);
 		}
 		const match = JSON.stringify(children.at(-1)!.messages.find(message => message.role === "tool")?.content);
 		t.check(
@@ -285,15 +434,31 @@ export default [
 		const child = children[0]!;
 		const childSystem = systemText(child);
 		t.check(
+			childSystem.includes("verification is main agent's job") &&
+				!childSystem.includes("Verify changes once at join"),
+			"默认及受限子代理仅在受托时验证，不承担主代理的汇总验证",
+			childSystem,
+		);
+		t.check(
 			childSystem.includes(role) && !childSystem.includes(baseOverride),
 			"子代理保留自身角色，不继承主代理显式基础提示",
 			childSystem,
 		);
-		t.check(
-			childSystem.includes(shortPrompt) && !childSystem.includes("Use its `browser` helper"),
-			"默认 PI 子代理收到与获授权工具相符的短提示",
-			childSystem,
-		);
+		if (tools) {
+			t.check(!childSystem.includes(shortPrompt), "显式声明工具的子代理保留原基础提示", childSystem);
+		} else {
+			t.check(
+				childSystem.includes("Verify only if assigned") &&
+					!childSystem.includes("Verify changes with focused checks"),
+				"默认 PI 基础提示不再要求子代理自行验证",
+				childSystem,
+			);
+			t.check(
+				childSystem.includes(shortPrompt) && !childSystem.includes("Use its `browser` helper"),
+				"默认 PI 子代理收到与获授权工具相符的短提示",
+				childSystem,
+			);
+		}
 		const childMessages = JSON.stringify(child.messages);
 		t.check(childMessages.includes(assignment), "子代理收到实际派工任务", childMessages);
 		t.check(
@@ -308,5 +473,5 @@ export default [
 			"主代理收到实际子代理结果",
 			fixture.chats,
 		);
-	}),
-];
+	});
+}

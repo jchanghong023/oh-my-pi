@@ -4,11 +4,17 @@ import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { type Baseline, compare, endpoint, load, model, save, variants } from "./prompt-baseline/records";
-import { extractUpstream, revisions } from "./prompt-baseline/upstream";
+import { inspectDrift } from "./prompt-baseline/drift";
+import { compareEvidence } from "./prompt-baseline/evidence";
+import { extractUpstream, git, revisions } from "./prompt-baseline/upstream";
 
 const root = path.resolve(import.meta.dir, "..");
 const reference = path.join(root, "prompt-baselines");
-const usage = `bun scripts/prompt-baseline.ts diff                         离线：上游 → Fork → PI
+const usage = `bun scripts/prompt-baseline.ts drift [--preview] [--requests <新目录>]
+  离线检查源码：以 prompt-baselines/source.json 的已核对提交为准，对照最近合入的上游和当前工作树。
+  --preview 另列本地 upstream 分支尚未合入的变化；--requests 另对照已采集的脱敏请求，不会调用模型。
+  退出码 0 无需复核、1 有变化待复核、2 检查受阻。确认所有变动后再将 source.json 更新为对应的上游和 Fork 提交。
+bun scripts/prompt-baseline.ts diff                         离线：上游 → Fork → PI
 bun scripts/prompt-baseline.ts diff <基线目录> <新目录>      离线：按版本和场景检查变化，有变化返回 1
 bun scripts/prompt-baseline.ts show <upstream|fork|pi> <场景>  还原完整脱敏请求（含重试）
   场景：baseline、grep、resume、switch（切换普通/PI 后恢复）、child、vibe、team、requirements、solution。
@@ -27,9 +33,45 @@ function report(before: Baseline, after: Baseline) {
 	}
 }
 
+async function drift(args: string[]): Promise<number> {
+	const pending = args[0] === "--merge" ? args[1] : undefined;
+	const preview = args[0] === "--preview";
+	const rest = args.slice(preview ? 1 : 0);
+	if (
+		pending
+			? args.length !== 2 || !/^[a-f0-9]{40}$/.test(pending)
+			: rest.length && (rest[0] !== "--requests" || rest.length !== 2 || !rest[1])
+	) {
+		throw new Error(usage);
+	}
+	const { upstream } = revisions(root, pending);
+	// A merge must not silently move its own comparison point.
+	const base = pending
+		? JSON.parse(git(root, "show", "HEAD:prompt-baselines/source.json"))
+		: await Bun.file(path.join(reference, "source.json")).json();
+	for (const sha of [base?.fork, base?.upstream]) {
+		if (typeof sha !== "string" || !/^[a-f0-9]{40}$/.test(sha)) throw new Error("无效的提示词源码基线");
+	}
+	const next = preview ? git(root, "rev-parse", "--verify", "refs/heads/upstream") : undefined;
+	const review = inspectDrift(root, base, upstream, next, !!pending);
+	if (pending) {
+		if (review) console.log("合并提示：请复核上述提示词差异，未自动更新基线。");
+		return 0;
+	}
+	const requests = rest.length ? compareEvidence(await load(reference), await load(rest[1])) : false;
+	return review || requests ? 1 : 0;
+}
+
 const [action, ...args] = process.argv.slice(2);
 if (!action || action === "--help") console.log(usage);
-else if (action === "diff" && args.length === 0) {
+else if (action === "drift") {
+	try {
+		process.exitCode = await drift(args);
+	} catch (error) {
+		console.error("提示词检查受阻：", error instanceof Error ? error.message : String(error));
+		process.exitCode = 2;
+	}
+} else if (action === "diff" && args.length === 0) {
 	const { samples } = await load(reference);
 	for (const [a, b] of [
 		["upstream", "fork"],
@@ -79,8 +121,13 @@ else if (action === "diff" && args.length === 0) {
 			endpoint,
 			samples: await samplesFile.json(),
 		};
-		await save(out, result);
-		assert.deepStrictEqual(await load(out), result, "保存后请求未能无损还原");
+		try {
+			await save(out, result);
+			assert.deepStrictEqual(await load(out), result, "保存后请求未能无损还原");
+		} catch (error) {
+			await rm(out, { recursive: true, force: true });
+			throw error;
+		}
 		if (exit !== 0) {
 			console.error(`部分场景失败，未发布基线。成功样本：${out}`);
 			process.exitCode = 1;
@@ -89,9 +136,6 @@ else if (action === "diff" && args.length === 0) {
 			console.log(`脱敏基线：${first ? reference : out}`);
 			if (!first && existsSync(reference)) report(await load(reference), result);
 		}
-	} catch (error) {
-		await rm(out, { recursive: true, force: true });
-		throw error;
 	} finally {
 		await rm(tmp, { recursive: true, force: true, maxRetries: 5 });
 	}

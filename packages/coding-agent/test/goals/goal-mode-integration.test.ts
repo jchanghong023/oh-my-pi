@@ -37,7 +37,7 @@ import { createTools, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-ag
 import { signal } from "@oh-my-pi/pi-tui";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 import * as externalEditor from "../../src/utils/external-editor";
-import unattendedBlock from "../../src/prompts/goals/goal-autopilot-unattended.md" with { type: "text" };
+import unattendedBlock from "../../src/fork/prompts/goals/goal-autopilot-unattended.md" with { type: "text" };
 import { initTheme } from "../../src/ui/theme/service";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { createModeTerminal } from "../helpers/mode-terminal";

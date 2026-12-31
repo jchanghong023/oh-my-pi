@@ -17,13 +17,18 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { parseArgs } from "node:util";
-import { countTokens, Encoding } from "@oh-my-pi/pi-natives";
+import { countTokens, Encoding, shellBuiltins } from "@oh-my-pi/pi-natives";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { loadBundledAgents } from "../packages/coding-agent/src/task/agents";
 import { isReadOnlyAgent } from "../packages/coding-agent/src/task/read-only-policy";
+import { evalTemplateContext } from "../packages/coding-agent/src/tools/eval-doc-topics";
+import { TOOL_TIMEOUTS } from "../packages/coding-agent/src/tools/tool-timeouts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
-const TOOL_PROMPT_DIR = path.join(REPO_ROOT, "packages/coding-agent/src/prompts/tools");
+const UPSTREAM_TOOLS = "packages/coding-agent/src/prompts/tools";
+const PI_TOOLS = "packages/coding-agent/src/fork/prompts/pi/tools";
+const FORK_TOOLS = "packages/coding-agent/src/fork/prompts/tools";
+const TOOL_PROMPT_DIRS = [UPSTREAM_TOOLS, FORK_TOOLS, PI_TOOLS];
 const DEFAULT_READ_LIMIT = "300";
 const DEFAULT_MAX_LINES = "3000";
 const DEFAULT_MAX_CONCURRENCY = 32;
@@ -91,15 +96,8 @@ function relativePath(filePath: string): string {
 }
 
 async function collectPromptPaths(positionals: readonly string[]): Promise<string[]> {
-	if (positionals.length === 0) {
-		const files = await Array.fromAsync(
-			new Bun.Glob("*.md").scan({ cwd: TOOL_PROMPT_DIR, absolute: true, onlyFiles: true }),
-		);
-		return files.sort((a, b) => relativePath(a).localeCompare(relativePath(b)));
-	}
-
 	const files: string[] = [];
-	for (const positional of positionals) {
+	for (const positional of positionals.length === 0 ? TOOL_PROMPT_DIRS : positionals) {
 		const resolved = path.resolve(REPO_ROOT, positional);
 		const stat = await fs.stat(resolved);
 		if (stat.isDirectory()) {
@@ -123,7 +121,29 @@ function bundledAgents(): AgentPromptRow[] {
 	}));
 }
 
-function renderContext(): Record<string, unknown> {
+function renderContext(promptPath: string): Record<string, unknown> {
+	if (promptPath === `${FORK_TOOLS}/vibe-spawn.md`) return { specialist: true, team: false };
+	const dir = path.posix.dirname(promptPath);
+	if (dir === UPSTREAM_TOOLS || dir === PI_TOOLS) {
+		const pi = dir === PI_TOOLS;
+		switch (path.posix.basename(promptPath)) {
+			case "bash.md":
+			case "bash-main.md":
+				return {
+					builtins: shellBuiltins(),
+					defaultTimeoutSec: TOOL_TIMEOUTS.bash.default,
+					timedPromotion: false,
+					autoBackgroundSeconds: 60,
+					noWait: pi,
+				};
+			case "eval.md":
+			case "eval-main.md":
+				return {
+					...evalTemplateContext({ timedPromotion: false, completionOnlyWait: pi, spawns: !pi }),
+					preludes: [],
+				};
+		}
+	}
 	return {
 		DEFAULT_LIMIT: DEFAULT_READ_LIMIT,
 		DEFAULT_MAX_LINES,
@@ -178,9 +198,10 @@ function renderContext(): Record<string, unknown> {
 
 async function estimatePrompt(filePath: string, encoding: Encoding): Promise<PromptEstimate> {
 	const template = await Bun.file(filePath).text();
-	const rendered = prompt.render(template, renderContext());
+	const promptPath = relativePath(filePath);
+	const rendered = prompt.render(template, renderContext(promptPath));
 	return {
-		path: relativePath(filePath),
+		path: promptPath,
 		name: path.basename(filePath, ".md"),
 		tokens: countTokens(rendered, encoding),
 		chars: rendered.length,

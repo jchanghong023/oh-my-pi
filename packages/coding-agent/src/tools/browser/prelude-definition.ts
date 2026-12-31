@@ -1,11 +1,13 @@
 import { prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../../config/settings";
 import { evalPreludeSummary, type HostEvalPreludeDefinition } from "../../eval/preludes";
+import { usePiToolPrompt } from "../../fork/prompts/pi/profile";
+import piSessionGuidance from "../../fork/prompts/pi/system/browser-user-session.md" with { type: "text" };
+import userSessionGuidance from "../../fork/prompts/system/browser-user-session.md" with { type: "text" };
+import browserCoreDescription from "../../fork/prompts/tools/browser-core.md" with { type: "text" };
+import browserDescription from "../../fork/prompts/tools/browser.md" with { type: "text" };
 import relayGuidance from "../../prompts/system/browser-relay.md" with { type: "text" };
-import userSessionGuidance from "../../prompts/system/browser-user-session.md" with { type: "text" };
 import x11Guidance from "../../prompts/system/browser-x11.md" with { type: "text" };
-import browserCoreDescription from "../../prompts/tools/browser-core.md" with { type: "text" };
-import browserDescription from "../../prompts/tools/browser.md" with { type: "text" };
 import type { ToolSession } from "../../sdk";
 import { redactUrlForLog } from "../../utils/redact-url";
 import { isActEnabled } from "../act/decide";
@@ -73,7 +75,9 @@ export function createBrowserPreludeDefinition(
 		get guidance() {
 			const mode = host.relay;
 			const fallback = mode?.mode === "default" ? mode.fallback : undefined;
-			const guidance = prompt.doc(userSessionGuidance, {});
+			const guidance = usePiToolPrompt(session)
+				? prompt.doc(piSessionGuidance, {})
+				: prompt.doc(userSessionGuidance, {});
 			if (mode) {
 				guidance.block("relay").append(
 					prompt.fragment(relayGuidance, {

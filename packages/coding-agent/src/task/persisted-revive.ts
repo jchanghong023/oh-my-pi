@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { logger, prompt } from "@oh-my-pi/pi-utils";
+import { logger } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { validateAgentAccountPools } from "../config/account-pools";
@@ -20,7 +20,7 @@ import type { Settings } from "../config/settings";
 import { MCPManager, type MCPManagerApi } from "../mcp/manager";
 import { intersectMCPServers, scopeMCPManager, unscopeMCPManager } from "../mcp/server-scope";
 import { initializeExtensions } from "../modes/runtime-init";
-import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
+import { renderSubagentPrompt } from "../fork/prompts/pi/subagent";
 import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
 import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
@@ -651,13 +651,11 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			solutionReview || spec.piMode
 				? (base: string[]) => [
 						...base,
-						prompt.render(subagentSystemPromptTemplate, {
+						renderSubagentPrompt(spec.piMode, toolNames, {
 							agent: agentSystemPrompt,
 							context,
 							cwd,
 							structured: usesYield(init.outputSchema),
-							noWait: spec.piMode && !toolNames.includes("wait"),
-							hasBash: toolNames.includes("bash"),
 							outputSchema: init.outputSchema,
 							workPoolYieldItems: init.workPoolYieldItems,
 						}),

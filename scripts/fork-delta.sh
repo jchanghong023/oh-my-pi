@@ -157,3 +157,8 @@ report=$(delta_data | awk -F '\t' '
 ')
 printf 'Fork delta: %s vs upstream %s (line counts exclude binary files)\n%s\n' "$target" "$baseline" "$report"
 printf '%s\n' 'Send generic fixes upstream first. Remove local patches only after upstream behavior matches and targeted acceptance checks pass.'
+
+# Only upstream merges in a fork with a recorded prompt baseline need the staged comparison.
+if [[ -n $pending ]] && git cat-file -e HEAD:prompt-baselines/source.json 2>/dev/null; then
+	bun scripts/prompt-baseline.ts drift --merge "$pending"
+fi

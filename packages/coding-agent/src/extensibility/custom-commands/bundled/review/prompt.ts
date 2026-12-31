@@ -1,9 +1,9 @@
 import { prompt, spillUrl } from "@oh-my-pi/pi-utils";
 import type { ReadonlySessionManager } from "../../../../session/session-manager";
-import workspaceReviewTemplate from "../../../../prompts/review-workspace.md" with { type: "text" };
+import workspaceReviewTemplate from "../../../../fork/prompts/commands/review-workspace.md" with { type: "text" };
 import { readWorkspaceReview, type WorkspaceReviewKind } from "./workspace";
 import annotationsTemplate from "./prompts/annotations.md" with { type: "text" };
-import reviewRequestTemplate from "../../../../prompts/review-request.md" with { type: "text" };
+import reviewRequestTemplate from "../../../../fork/prompts/commands/review-request.md" with { type: "text" };
 import type { CodeReviewAnnotation } from "../annotate/annotation-types";
 import { getRecommendedReviewAgentCount, getReviewDiffPreview, type ReviewDiffSnapshot } from "./diff";
 import type { ResolvedReviewTarget } from "./target";

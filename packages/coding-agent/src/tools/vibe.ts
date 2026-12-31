@@ -5,10 +5,10 @@
 import { type, type Type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { prompt } from "@oh-my-pi/pi-utils";
+import { renderVibeSpawnPrompt } from "../fork/prompts/tools/vibe-spawn";
 import vibeKillDescription from "../prompts/tools/vibe-kill.md" with { type: "text" };
 import vibeListDescription from "../prompts/tools/vibe-list.md" with { type: "text" };
 import vibeSendDescription from "../prompts/tools/vibe-send.md" with { type: "text" };
-import vibeSpawnDescription from "../prompts/tools/vibe-spawn.md" with { type: "text" };
 import vibeWaitDescription from "../prompts/tools/vibe-wait.md" with { type: "text" };
 import { VibeSessionRegistry } from "../vibe/runtime";
 import { WORK_MODES, type WorkModeId } from "../work-modes/definitions";
@@ -102,11 +102,9 @@ export class VibeSpawnTool implements AgentTool<typeof vibeSpawnSchema, VibeTool
 		readonly session: ToolSession,
 		mode?: WorkModeId,
 	) {
-		this.description = prompt.render(vibeSpawnDescription, { specialist: mode !== undefined, team: mode === "team" });
-		this.summary =
-			mode === undefined
-				? "Start a persistent fast/good worker session"
-				: "Start a persistent bundled worker session";
+		const { description, summary } = renderVibeSpawnPrompt(mode);
+		this.description = description;
+		this.summary = summary;
 		this.parameters =
 			mode === undefined
 				? vibeSpawnSchema

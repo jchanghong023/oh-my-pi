@@ -82,7 +82,9 @@ import { resolveEditMode, resolveEditToolMode } from "../utils/edit-mode";
 import { attemptEditAutoRepair, type EditAutoRepairOutcome } from "./auto-repair";
 import { type AppliedEditSnapshot, createEditBlackboxRecorder } from "./blackbox";
 import { createCheckoutNotice } from "./checkout-notice";
-import hashlineCompactPrompt from "./hashline-compact.md" with { type: "text" };
+import { usePiToolPrompt } from "../fork/prompts/pi/profile";
+import piEditPrompt from "../fork/prompts/pi/tools/edit.md" with { type: "text" };
+import hashlineCompactPrompt from "../fork/prompts/tools/hashline-compact.md" with { type: "text" };
 import { MAGIC_EDIT_GRAMMAR, magicEditPaths, runMagicEdit } from "./magic";
 import { requireOnePlace } from "./payload-scope";
 import magicEditDescription from "../prompts/tools/magic-edit.md" with { type: "text" };
@@ -628,7 +630,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 
 	get description(): string {
 		if (this.#magic) return prompt.render(magicEditDescription);
-		return resolveEditToolDescription(this.mode, this.session.getActiveModel?.());
+		const mode = this.mode;
+		if (mode === "sloppy" && usePiToolPrompt(this.session)) return prompt.render(piEditPrompt);
+		return resolveEditToolDescription(mode, this.session.getActiveModel?.());
 	}
 
 	get parameters(): TInput {

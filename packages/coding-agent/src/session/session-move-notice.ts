@@ -8,7 +8,7 @@
  * marker in `session-transfer.ts`.
  */
 import { prompt } from "@oh-my-pi/pi-utils";
-import moveNoticeTemplate from "../prompts/session/move.md" with { type: "text" };
+import moveNoticeTemplate from "../fork/prompts/session/move.md" with { type: "text" };
 import type { AgentSession } from "./agent-session";
 
 /** `customType` of the transcript entries that record a session's working-directory move. */

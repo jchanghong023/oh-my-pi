@@ -7,13 +7,14 @@ import { Effort } from "@oh-my-pi/pi-ai";
 import { parseFrontmatter, prompt, SourceParseError } from "@oh-my-pi/pi-utils";
 import { parseAgentFields } from "../discovery/helpers";
 // Embed agent markdown files at build time
+import reviewerMd from "../fork/prompts/agents/reviewer.md" with { type: "text" };
+import scanMd from "../fork/prompts/agents/scan.md" with { type: "text" };
+import scanDescription from "../fork/prompts/agents/scan-description.md" with { type: "text" };
+import testerMd from "../fork/prompts/agents/tester.md" with { type: "text" };
 import agentFrontmatterTemplate from "../prompts/agents/frontmatter.md" with { type: "text" };
-import reviewerMd from "../prompts/agents/reviewer.md" with { type: "text" };
-import scanMd from "../prompts/agents/scan.md" with { type: "text" };
 import scoutMd from "../prompts/agents/scout.md" with { type: "text" };
 import securityReviewerMd from "../prompts/agents/security-reviewer.md" with { type: "text" };
 import taskMd from "../prompts/agents/task.md" with { type: "text" };
-import testerMd from "../prompts/agents/tester.md" with { type: "text" };
 import { AUTO_THINKING } from "../thinking/levels";
 
 import type { AgentSource } from "./task-details";
@@ -125,7 +126,7 @@ export function loadBundledAgents(): AgentDefinition[] {
 		{
 			...scout,
 			name: "scan",
-			description: "Fast read-only exploration for focused questions; returns evidence and gaps for handoff.",
+			description: scanDescription.trim(),
 			systemPrompt: prompt.render(scanMd).trim(),
 			filePath: "embedded:scan.md",
 		},

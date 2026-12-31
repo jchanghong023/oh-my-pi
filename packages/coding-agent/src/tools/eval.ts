@@ -32,7 +32,7 @@ import {
 	recordStatusEvent,
 	type StatusEventLog,
 } from "./details/eval";
-import evalDescription from "../prompts/tools/eval.md" with { type: "text" };
+import { renderEvalDescription } from "../fork/prompts/tools/eval";
 import evalLogOmittedNotice from "../prompts/tools/eval-log-omitted.md" with { type: "text" };
 import { type EvalToolDescriptionOptions, evalTemplateContext, getEvalDocTopics } from "./eval-doc-topics";
 import {
@@ -135,6 +135,10 @@ const LIVE_UPDATE_INTERVAL_MS = 50;
 
 /** Model-facing eval description: core kernel surface plus one pointer per linked doc topic. */
 export function getEvalToolDescription(options: EvalToolDescriptionOptions = {}): string {
+	return describeEval(options);
+}
+
+function describeEval(options: EvalToolDescriptionOptions, session?: ToolSession): string {
 	const preludes: { name: string; summary: string }[] = [];
 	const firstCallPreludes: { name: string; summary: string }[] = [];
 	// An inline listing needs both each summary and its full topic. Read live documentation
@@ -150,15 +154,17 @@ export function getEvalToolDescription(options: EvalToolDescriptionOptions = {})
 		(firstCall ? firstCallPreludes : preludes).push({ name: prelude.name, summary });
 	}
 	const inlineTopics = options.inlineTopics ? getEvalDocTopics({ ...options, preludes: definitions }) : undefined;
-	const description = prompt.doc(evalDescription, {
-		...evalTemplateContext(options),
-		preludes,
-		firstCallPreludes: firstCallPreludes.length > 0 ? firstCallPreludes : undefined,
-		toolNames: options.toolNames,
-		inlineTopics: inlineTopics !== undefined,
-	});
-	for (const name in inlineTopics) description.block("inlineTopics").append(inlineTopics[name]);
-	return description.render();
+	return renderEvalDescription(
+		{
+			...evalTemplateContext(options),
+			preludes,
+			firstCallPreludes: firstCallPreludes.length > 0 ? firstCallPreludes : undefined,
+			toolNames: options.toolNames,
+			inlineTopics: inlineTopics !== undefined,
+		},
+		inlineTopics,
+		session,
+	);
 }
 
 /** The single cell an eval call runs, resolved against its backend. */
@@ -258,7 +264,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 	}
 
 	get description(): string {
-		return getEvalToolDescription(this.#descriptionOptions());
+		return describeEval(this.#descriptionOptions(), this.session ?? undefined);
 	}
 
 	/** `help://eval/<topic>` docs follow the live prelude set, so a newly announced prelude is readable at once. */

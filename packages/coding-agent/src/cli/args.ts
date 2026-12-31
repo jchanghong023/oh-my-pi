@@ -2,11 +2,11 @@
  * CLI argument parsing and validation
  */
 import * as path from "node:path";
-import { $env, APP_NAME, prompt } from "@oh-my-pi/pi-utils";
+import { $env, APP_NAME } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { MotionMode } from "../config/motion-presets";
 import type { ServiceTierOpenAISettingValue } from "../config/service-tier";
-import piSystemPrompt from "../prompts/system/pi.md" with { type: "text" };
+import { renderPiMainPrompt } from "../fork/prompts/pi/system";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ApprovalMode } from "../tools/approval";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
@@ -323,7 +323,7 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 			throw new CliUsageError("--pi cannot be combined with --prewalk or --prewalk-into.");
 		}
 		if (result.systemPrompt === undefined && result.systemPromptTemplate === undefined) {
-			result.systemPrompt = prompt.render(piSystemPrompt, { delegation: true }).trim();
+			result.systemPrompt = renderPiMainPrompt();
 		}
 	}
 	const extensionCount = (result.extensions?.length ?? 0) + (result.hooks?.length ?? 0);

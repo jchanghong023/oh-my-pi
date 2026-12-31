@@ -23,6 +23,8 @@ import {
 } from "@oh-my-pi/pi-utils/ar";
 import { normalizeToLF } from "../edit/normalize";
 import { getEditStore, recordUnseenSnapshot } from "../edit/store";
+import { usePiToolPrompt } from "../fork/prompts/pi/profile";
+import piGrepDescription from "../fork/prompts/pi/tools/grep.md" with { type: "text" };
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlRouter } from "../internal-urls/router";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
@@ -505,6 +507,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 	readonly loadMode = "discoverable";
 	readonly summary = "Search file contents by regex";
 	get description(): string {
+		if (usePiToolPrompt(this.session)) return piGrepDescription;
 		const hasFind = findHintVisible(this.session);
 		const eagerDelegation = sessionDelegationBias(this.session) === "eager";
 		const scoutAvailable = isScoutSpawnable(

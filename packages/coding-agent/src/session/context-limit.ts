@@ -8,7 +8,7 @@ import {
 import { collapsedExchangeNote, collapsedToolCall } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Context, Message, Model, SimpleStreamOptions, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import type { RequestBudget, UploadMeasurement } from "@oh-my-pi/pi-ai/utils/request-budget";
-import reminder from "../prompts/system/context-limit.md" with { type: "text" };
+import reminder from "../fork/prompts/system/context-limit.md" with { type: "text" };
 import { limitContextWindow } from "./context-settings";
 import { assistantTurnProducedOutput, mentionedTextFiles, type MentionedTextFile, textFileMessage } from "./messages";
 import { textContent } from "./transcript/transcript-entry";

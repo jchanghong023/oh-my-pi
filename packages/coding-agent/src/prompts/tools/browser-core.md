@@ -1,4 +1,4 @@
-Drive browser tabs from JavaScript or Python Eval. Options, browser modes and limits: `help://eval/browser`.
+Drive real Chromium tabs from JavaScript or Python Eval with the global `browser` object. This is the core; the full reference has every helper's options, application modes (relay, Tern, CDP, app paths) and platform notes.
 
 <instruction>
 - Static content? Use `read`. Use `browser` for JavaScript execution, authenticated sessions, and interactive actions.
@@ -11,7 +11,7 @@ Drive browser tabs from JavaScript or Python Eval. Options, browser modes and li
 - `open`, `close`, and `run` take `timeout` in seconds; `waitFor*` helpers take it in milliseconds.
 - Tab helpers:
   - Navigation: `url`, `title`, `goto`, `back`, `forward`, `reload`.
-  - Look: `observe({selector?, filter?, viewportOnly?, includeAll?})` → `.elements` with ids. Match by role, name and context, NEVER by position alone.
+  - Look: `observe({selector?, viewportOnly?, includeAll?})` lists interactive elements with ids;
     `text(selector?)`, `extract("markdown"|"text"?, {selector?, outline?, filter?})`, `value`, `attr`, `count`, `isVisible`,
     `form(selector?)` (a form's fields with labels and current values, hidden inputs, submit buttons; no raw HTML),
     `screenshot({selector?, fullPage?})`. `text()` without a selector reads `<body>`.
@@ -20,7 +20,8 @@ Drive browser tabs from JavaScript or Python Eval. Options, browser modes and li
     `fill(selector, text)`, `type(selector, text)`, `press(key, {selector?})`,
     `select(selector, …values)` (for `<select>`; `fill` does not handle them; returns the chosen `{value, label, index}`), `uploadFile(selector, …paths)`,
     `scroll(dx, dy)`, `drag(from, to)`, `clickAt(x, y)`.
-  - Wait for the expected change with `waitForSelector`, `waitForUrl` or `waitForText`, NEVER a fixed sleep. Verify the result before retrying an action.
+  - Wait: `waitFor`, `waitForSelector`, `waitForUrl`, `waitForText`; they resolve as soon as the condition holds.
+    After a click or navigation wait for the expected text, URL or selector instead of a fixed sleep.
   - Frames: `frame(selectorOrNameOrUrl)` (any part of the URL, or a `*` glob) returns a handle with `click`, `fill`, `type`, `press`, `text`, `evaluate`, `waitForSelector`.
   - Dialogs: alerts are accepted automatically; confirms and prompts wait for `handleDialog`.
   - Downloads: start `waitForDownload()` and the click that downloads in one `tab.run`.
@@ -34,18 +35,15 @@ Drive browser tabs from JavaScript or Python Eval. Options, browser modes and li
   in a separate runtime with Puppeteer `page`; it is Node, not the page.
   Python `await tab.run(code, timeout=…)` takes a JavaScript code string only.
 - Selectors: CSS plus `aria/…`, `text/…`, `xpath/…`, `pierce/…`, `label/…`, `placeholder/…`, `role/<role>[name="…"]`. No Playwright selectors.
-- Group known steps in one cell. Navigation and re-renders invalidate ids and refs: re-observe before reusing them.
-- Filter large results in Eval; print only what answers the question.
+- Navigation and re-renders invalidate observed ids. Re-observe, then act in the same cell.
 </instruction>
 
 <examples>
 ```javascript
-// Already open; controls identified from observe().
-const tab = browser.tab("orders");
-await tab.fill("label/Order number", "A123");
-await tab.click('role/button[name="Search" exact]');
-await tab.waitForText("Order A123");
-print(await tab.text("#results"));
+const tab = await browser.open({ name: "docs", url: "https://example.com" });
+const observed = await tab.observe();
+await tab.id(observed.elements[0].id).click();
+print(await tab.title());
 ```
 </examples>
 

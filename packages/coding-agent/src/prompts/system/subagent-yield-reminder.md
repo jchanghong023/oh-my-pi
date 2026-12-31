@@ -1,5 +1,5 @@
 {% if budgetStop %}
-{% if structured and not reportOnly %}
+{% if structured %}
 {% if workPool %}
 <system-reminder>
 Request budget crossed; in-flight turn stopped → forced wrap-up. MUST call `yield` NOW; only one more `yield` is accepted and it ends the run.
@@ -19,11 +19,6 @@ Request budget crossed; in-flight turn stopped → forced wrap-up. MUST call `yi
 {% else %}
 <system-reminder>
 Request budget crossed; in-flight turn stopped → forced wrap-up. Tools disabled. Reply NOW with best final report from completed work; this message is your result.
-{% if reportSchema %}
-
-Return a single JSON value matching this output schema, without Markdown fences:
-{{ reportSchema }}
-{% endif %}
 
 - Consolidate all gathered value; mark remaining gaps incomplete, do not investigate further.
 </system-reminder>

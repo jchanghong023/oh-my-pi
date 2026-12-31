@@ -1,14 +1,18 @@
 #!/usr/bin/env bun
+import * as path from "node:path";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { Glob } from "bun";
 
-const SOURCE_DIR = `${import.meta.dir}/../src`;
+const SOURCE_DIR = path.resolve(import.meta.dir, "../src");
+const FORK_PROMPT_DIR = path.join(SOURCE_DIR, "fork", "prompts") + path.sep;
 
 const PROMPT_FORMAT_OPTIONS = {
 	renderPhase: "pre-render",
 	replaceAsciiSymbols: true,
 	normalizeRfc2119: true,
 } as const;
+
+const FORK_FORMAT_OPTIONS = { ...PROMPT_FORMAT_OPTIONS, normalizeRfc2119: false };
 
 async function main() {
 	const glob = new Glob("**/prompts/**/*.md");
@@ -17,13 +21,15 @@ async function main() {
 
 	for await (const fullPath of glob.scan({ cwd: SOURCE_DIR, absolute: true })) {
 		const original = await Bun.file(fullPath).text();
-		const formatted = prompt.format(original, PROMPT_FORMAT_OPTIONS);
+		const isFork = path.normalize(fullPath).startsWith(FORK_PROMPT_DIR);
+		const formatted = prompt.format(original, isFork ? FORK_FORMAT_OPTIONS : PROMPT_FORMAT_OPTIONS);
+		const output = isFork && !original.endsWith("\n") ? formatted : `${formatted}\n`;
 
-		if (original !== `${formatted}\n`) {
+		if (original !== output) {
 			if (check) {
 				console.log(`Would format: ${fullPath}`);
 			} else {
-				await Bun.write(fullPath, `${formatted}\n`);
+				await Bun.write(fullPath, output);
 				console.log(`Formatted: ${fullPath}`);
 			}
 			changed++;

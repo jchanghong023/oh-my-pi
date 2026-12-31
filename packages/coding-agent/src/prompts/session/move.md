@@ -1,1 +1,1 @@
-This session's working directory changed from `{{fromCwd}}` to `{{cwd}}`. This change did not move project files. Recheck paths from earlier turns before using them in the new directory.
+This session's working directory moved from `{{fromCwd}}` to `{{cwd}}`. Paths from earlier turns under `{{fromCwd}}` now live under `{{cwd}}`.

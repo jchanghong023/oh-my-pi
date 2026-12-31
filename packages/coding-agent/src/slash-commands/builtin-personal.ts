@@ -1,6 +1,6 @@
 import { prompt } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../async/job-manager";
-import jchimePrompt from "../prompts/jchime.md" with { type: "text" };
+import jchimePrompt from "../fork/prompts/commands/jchime.md" with { type: "text" };
 import { taskConcurrencyLimit } from "../task/concurrency";
 import { thenClear } from "./helpers/spec-handlers";
 import type { SlashCommandSpec } from "./types";
