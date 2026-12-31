@@ -323,7 +323,8 @@ const CODEX_WEBSOCKET_MAX_IDLE_REUSE_MS = Number($env.PI_CODEX_WEBSOCKET_MAX_IDL
  * states and trigger the WS→SSE fallback. Only applies AFTER the first event
  * has arrived — slow first-token paths wait as long as the caller permits.
  */
-const CODEX_WEBSOCKET_IDLE_TIMEOUT_MS = 300_000;
+const CODEX_WEBSOCKET_IDLE_TIMEOUT_MS = 120_000;
+const CODEX_WEBSOCKET_RETRY_IDLE_TIMEOUT_MS = 300_000;
 /**
  * Maximum wait for the first WebSocket event before falling back to SSE.
  * Unlike a stream watchdog, this triggers a transport switch (not a request
@@ -1324,7 +1325,6 @@ function createRequestSetup(options: OpenAICodexResponsesOptions | undefined): C
 	const idleTimeoutMs = options?.streamIdleTimeoutMs ?? getOpenAIStreamIdleTimeoutMs();
 	const wsIdleEnv = Number($env.PI_CODEX_WEBSOCKET_IDLE_TIMEOUT_MS || Number.NaN);
 	const explicitWsIdle = options?.streamIdleTimeoutMs ?? (Number.isFinite(wsIdleEnv) ? wsIdleEnv : undefined);
-	const websocketIdleTimeoutMs = explicitWsIdle ?? CODEX_WEBSOCKET_IDLE_TIMEOUT_MS;
 	const firstEventTimeoutMs =
 		options?.streamFirstEventTimeoutMs ??
 		(options?.requestBudget
@@ -1371,7 +1371,7 @@ function createRequestSetup(options: OpenAICodexResponsesOptions | undefined): C
 		requestSignal,
 		wrapCodexSseStream,
 		armSseWatchdog,
-		websocketIdleTimeoutMs,
+		websocketIdleTimeoutMs: explicitWsIdle,
 		websocketFirstEventTimeoutMs,
 	};
 }
@@ -2009,7 +2009,9 @@ async function openCodexWebSocketTransport(
 			? fullInput.slice(0, fullInput.length - (chainedBody.input?.length ?? 0))
 			: [];
 		const timeouts: CodexWebSocketRequestTimeouts = {
-			idleTimeoutMs: requestSetup.websocketIdleTimeoutMs,
+			idleTimeoutMs:
+				requestSetup.websocketIdleTimeoutMs ??
+				(retry === 0 ? CODEX_WEBSOCKET_IDLE_TIMEOUT_MS : CODEX_WEBSOCKET_RETRY_IDLE_TIMEOUT_MS),
 			firstEventTimeoutMs: requestSetup.websocketFirstEventTimeoutMs(retry),
 		};
 		// Steering accepted for the previous response lives only on the socket that

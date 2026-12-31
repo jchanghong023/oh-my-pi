@@ -2782,6 +2782,14 @@ describe("openai-codex streaming", () => {
 		},
 	);
 
+	// With a fake clock, a zero-delay handshake scheduled during a timeout can add a millisecond.
+	const openWithoutTimer = (socket: MockWebSocket): false => {
+		queueMicrotask(() => {
+			socket.readyState = MockWebSocket.OPEN;
+			socket.emit("open", new Event("open"));
+		});
+		return false;
+	};
 	it.each([
 		["default first attempt", 0, undefined, 60_000],
 		["WebSocket idle override", 0, "150000", 150_000],
@@ -2811,15 +2819,7 @@ describe("openai-codex streaming", () => {
 								replyWithAnswer(socket, request, index);
 							}
 						},
-						{
-							onConnect(socket) {
-								queueMicrotask(() => {
-									socket.readyState = MockWebSocket.OPEN;
-									socket.emit("open", new Event("open"));
-								});
-								return false;
-							},
-						},
+						{ onConnect: openWithoutTimer },
 					);
 					using options = wsSession(`ws-graded-${delay}`);
 					const result = runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), options);
@@ -2838,6 +2838,41 @@ describe("openai-codex streaming", () => {
 				}
 			},
 		);
+	});
+
+	it.each([
+		[undefined, 120_000, 300_000],
+		["150000", 150_000, 150_000],
+	] as const)("resets the WebSocket idle budget after a tool result (override: %s)", async (idle, first, retry) => {
+		await withEnv({ PI_CODEX_WEBSOCKET_IDLE_TIMEOUT_MS: idle }, async () => {
+			vi.useFakeTimers();
+			vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+			const ws = installScriptedWebSocket(
+				(socket, request, index) => {
+					if (index === 2) return emitToolCallResponse(socket, "resp_tool");
+					if (index === 4) return replyWithAnswer(socket, request, index);
+					socket.sendJson({ type: "response.in_progress" });
+				},
+				{ onConnect: openWithoutTimer },
+			);
+			const model = createCodexTestModel(CHATGPT_BACKEND);
+			using options = wsSession("ws-idle-retry");
+			const context = createCodexTestContext("Read the file");
+			const expectRetry = async (attempt: number, deadline: number) => {
+				await scheduler.yield();
+				await vi.advanceTimersByTimeAsync(deadline - 1);
+				expect(ws.requests).toHaveLength(attempt);
+				await vi.advanceTimersByTimeAsync(1);
+				expect(ws.requests).toHaveLength(attempt + 1);
+			};
+			const tool = runCodex(model, context, options);
+			await expectRetry(1, first);
+			await expectRetry(2, retry);
+			const answer = runCodex(model, answerToolCall(context, await tool), options);
+			await expectRetry(4, first);
+			expect(ws.requests[3]?.previous_response_id).toBe("resp_tool");
+			expect((await answer).content).toEqual([expect.objectContaining({ text: "Answer 5" })]);
+		});
 	});
 
 	it("waits for caller abort when a prewarmed websocket is silent before its first event", async () => {
