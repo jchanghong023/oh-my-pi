@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 
-function git(root: string, ...args: string[]): string {
+export function git(root: string, ...args: string[]): string {
 	const result = Bun.spawnSync(["git", ...args], {
 		cwd: root,
 		env: { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1", GIT_OPTIONAL_LOCKS: "0" },
@@ -12,14 +12,16 @@ function git(root: string, ...args: string[]): string {
 	return result.stdout.toString().trimEnd();
 }
 
-export function revisions(root: string): { upstream: string; fork: string } {
-	if (
-		existsSync(path.resolve(root, git(root, "rev-parse", "--git-path", "MERGE_HEAD"))) ||
-		git(root, "ls-files", "--unmerged")
-	) {
-		throw new Error("Complete the merge before capturing a prompt baseline.");
-	}
-	if (
+export function revisions(root: string, pending?: string): { upstream: string; fork: string } {
+	const mergeHead = path.resolve(root, git(root, "rev-parse", "--git-path", "MERGE_HEAD"));
+	if (git(root, "ls-files", "--unmerged")) throw new Error("请先解决合并冲突并暂存。");
+	if (pending !== undefined) {
+		if (!/^[a-f0-9]{40}$/.test(pending) || readFileSync(mergeHead, "utf8").trimEnd() !== pending) {
+			throw new Error("上游目标必须与唯一的 MERGE_HEAD 一致。");
+		}
+	} else if (existsSync(mergeHead)) {
+		throw new Error("请先完成合并，再检查或采集提示词基线。");
+	} else if (
 		git(root, "remote", "get-url", "upstream") !== "https://github.com/can1357/oh-my-pi.git" ||
 		git(root, "rev-parse", "--symbolic-full-name", "upstream@{upstream}") !== "refs/remotes/upstream/main"
 	) {
@@ -47,6 +49,10 @@ export function revisions(root: string): { upstream: string; fork: string } {
 		const upstream = parents[1];
 		if (parents.length !== 2 || !upstream || !subject.endsWith(` (can1357/oh-my-pi@${upstream})`)) {
 			throw new Error(`Invalid upstream sync merge: ${subject}`);
+		}
+		if (pending !== undefined) {
+			git(root, "merge-base", "--is-ancestor", upstream, pending);
+			return { upstream: pending, fork };
 		}
 		git(root, "merge-base", "--is-ancestor", upstream, "refs/heads/upstream");
 		git(root, "merge-base", "--is-ancestor", upstream, "refs/remotes/upstream/main");
