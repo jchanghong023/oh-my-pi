@@ -9,7 +9,7 @@ import { goalFromModeData } from "@oh-my-pi/pi-coding-agent/goals/state";
 import type { GoalModeState, GoalRuntimeEvent, GoalTokenUsage } from "@oh-my-pi/pi-coding-agent/goals/state";
 import type { Goal } from "@oh-my-pi/pi-coding-agent/tools/details/goal";
 import { escapeXmlText } from "@oh-my-pi/pi-utils";
-import unattendedBlock from "../../src/prompts/goals/goal-autopilot-unattended.md" with { type: "text" };
+import unattendedBlock from "../../src/fork/prompts/goals/goal-autopilot-unattended.md" with { type: "text" };
 
 function usage(overrides: Partial<GoalTokenUsage> = {}): GoalTokenUsage {
 	return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, ...overrides };

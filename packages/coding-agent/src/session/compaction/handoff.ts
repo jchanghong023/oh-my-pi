@@ -31,7 +31,7 @@ import { logger, prompt, ptree, Snowflake } from "@oh-my-pi/pi-utils";
 import { contextHasImages, mapContextImages } from "../../blob-broker/context-images";
 import type { ModelRegistry } from "../../config/model-registry";
 import type { Settings } from "../../config/settings";
-import fastHandoffPrompt from "../../prompts/session/fast-handoff.md" with { type: "text" };
+import fastHandoffPrompt from "../../fork/prompts/session/fast-handoff.md" with { type: "text" };
 import { obfuscateProviderContext } from "../../secrets/message-transform";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { COMPRESS_OUTPUT_TOKENS } from "../compress-role";

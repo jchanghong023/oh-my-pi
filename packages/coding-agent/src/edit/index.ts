@@ -82,7 +82,7 @@ import { resolveEditMode, resolveEditToolMode } from "../utils/edit-mode";
 import { attemptEditAutoRepair, type EditAutoRepairOutcome } from "./auto-repair";
 import { type AppliedEditSnapshot, createEditBlackboxRecorder } from "./blackbox";
 import { createCheckoutNotice } from "./checkout-notice";
-import hashlineCompactPrompt from "./hashline-compact.md" with { type: "text" };
+import hashlineCompactPrompt from "../fork/prompts/tools/hashline-compact.md" with { type: "text" };
 import { MAGIC_EDIT_GRAMMAR, magicEditPaths, runMagicEdit } from "./magic";
 import { requireOnePlace } from "./payload-scope";
 import magicEditDescription from "../prompts/tools/magic-edit.md" with { type: "text" };

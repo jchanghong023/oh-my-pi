@@ -16,7 +16,7 @@ import { logger, stringifyJson } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
 import { getRoleInfo } from "../config/model-roles";
-import compressPrompt from "../prompts/session/compress-role.md" with { type: "text" };
+import compressPrompt from "../fork/prompts/session/compress-role.md" with { type: "text" };
 import { obfuscateMessages } from "../secrets/message-transform";
 import { concreteThinkingLevel, shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import type { AgentSession } from "./agent-session";

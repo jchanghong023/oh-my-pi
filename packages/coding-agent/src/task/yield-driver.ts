@@ -4,8 +4,8 @@
  * yield it skipped.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { isRecord, prompt } from "@oh-my-pi/pi-utils";
-import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md" with { type: "text" };
+import { isRecord } from "@oh-my-pi/pi-utils";
+import { renderYieldReminder } from "../fork/prompts/system/yield-reminder";
 import type { AgentSession, PromptOptions } from "../session/agent-session";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
 import { isUserInterruptAbort } from "../session/messages";
@@ -101,7 +101,7 @@ export async function remindUntilYield(loop: YieldReminderLoop): Promise<void> {
 		if (!budgetStop && session.isRunActive) break;
 		retryCount++;
 		const final = retryCount >= MAX_YIELD_RETRIES && !reportOnly;
-		const reminder = prompt.render(submitReminderTemplate, {
+		const reminder = renderYieldReminder({
 			retryCount,
 			maxRetries: MAX_YIELD_RETRIES,
 			budgetStop,

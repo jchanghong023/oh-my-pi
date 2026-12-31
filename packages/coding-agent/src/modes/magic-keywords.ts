@@ -1,9 +1,9 @@
 import { prompt } from "@oh-my-pi/pi-utils";
+import workflowNotice from "../fork/prompts/system/workflow-notice.md" with { type: "text" };
 import chillaxNotice from "../prompts/system/chillax-notice.md" with { type: "text" };
 import jevifyNotice from "../prompts/system/jevify-notice.md" with { type: "text" };
 import orchestrateNotice from "../prompts/system/orchestrate-notice.md" with { type: "text" };
 import ultrathinkNotice from "../prompts/system/ultrathink-notice.md" with { type: "text" };
-import workflowNotice from "../prompts/system/workflow-notice.md" with { type: "text" };
 
 /**
  * Magic keywords: standalone lowercase prose words in a user prompt that

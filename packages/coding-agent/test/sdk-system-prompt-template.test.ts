@@ -10,7 +10,7 @@ import { buildSessionContextView } from "@oh-my-pi/pi-coding-agent/session/conte
 import { cfgSystemPromptTemplates } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { providerSystemPrompt } from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { CONFIG_DIR_NAME, getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
-import userRole from "../src/prompts/system/user-role.md" with { type: "text" };
+import userRole from "../src/fork/prompts/system/user-role.md" with { type: "text" };
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 import { withEnv } from "./helpers/Ucodingagen4";
 

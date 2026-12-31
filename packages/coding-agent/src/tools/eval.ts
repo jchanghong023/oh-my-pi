@@ -32,7 +32,7 @@ import {
 	recordStatusEvent,
 	type StatusEventLog,
 } from "./details/eval";
-import evalDescription from "../prompts/tools/eval.md" with { type: "text" };
+import { evalDescriptionDoc } from "../fork/prompts/tools/eval";
 import evalLogOmittedNotice from "../prompts/tools/eval-log-omitted.md" with { type: "text" };
 import { type EvalToolDescriptionOptions, evalTemplateContext, getEvalDocTopics } from "./eval-doc-topics";
 import {
@@ -150,7 +150,7 @@ export function getEvalToolDescription(options: EvalToolDescriptionOptions = {})
 		(firstCall ? firstCallPreludes : preludes).push({ name: prelude.name, summary });
 	}
 	const inlineTopics = options.inlineTopics ? getEvalDocTopics({ ...options, preludes: definitions }) : undefined;
-	const description = prompt.doc(evalDescription, {
+	const description = evalDescriptionDoc({
 		...evalTemplateContext(options),
 		preludes,
 		firstCallPreludes: firstCallPreludes.length > 0 ? firstCallPreludes : undefined,
