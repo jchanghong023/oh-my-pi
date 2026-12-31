@@ -65,8 +65,8 @@ const toolConfig = (tools: string[], builtIns = tools): Partial<AgentSessionConf
 const vibeEntryCount = (manager: SessionManager): number =>
 	manager.getEntries().filter(entry => entry.type === "mode_change" && entry.mode === "vibe").length;
 
-const piTools = ["bash", "edit", "eval", "read", "task", "wait", "write"];
-const piRequirementsTools = ["edit", "read", "write", ...VIBE_TOOL_NAMES].toSorted();
+const piTools = ["bash", "edit", "eval", "grep", "read", "task", "todo", "wait", "write"];
+const piRequirementsTools = ["edit", "read", "todo", "write", ...VIBE_TOOL_NAMES].toSorted();
 
 /** Drain the microtasks in which an unguarded schedule would act. */
 async function ticks(): Promise<void> {
@@ -1261,7 +1261,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 	});
 
 	it.each(["vibe", "team", "solution"] as const)(
-		"keeps the seven --pi tools when restoring or toggling /%s",
+		"keeps the --pi tool set when restoring or toggling /%s",
 		async command => {
 			const target = openMode(["read", "todo"]);
 			const workModeId = command === "vibe" ? undefined : command;
@@ -1348,7 +1348,9 @@ describe("InteractiveMode vibe mode toggle", () => {
 		await ordinary.mode.init({ suppressWelcomeIntro: true });
 		expect(await ordinary.session.switchSession(file, { keepModel: true })).toBe(true);
 		expect(ordinary.session.getVibeModeState()).toEqual({ enabled: true, workModeId: "requirements" });
-		expect(ordinary.session.getActiveToolNames().toSorted()).toEqual(piRequirementsTools);
+		expect(ordinary.session.getActiveToolNames().toSorted()).toEqual(
+			["edit", "read", "write", ...VIBE_TOOL_NAMES].toSorted(),
+		);
 
 		await submitCommand("/requirements", ordinary.mode);
 		expect(ordinary.session.getVibeModeState()).toBeUndefined();

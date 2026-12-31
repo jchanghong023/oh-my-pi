@@ -261,7 +261,7 @@ describe("--pi", () => {
 		expect(() => parseArgs(["--pi=false", "continue"])).toThrow(/--pi does not accept a value.*omit it/);
 	});
 
-	it("selects the shorter base prompt with the seven-tool launch", () => {
+	it("selects the shorter base prompt with the PI tool set", () => {
 		const parsed = parseArgs(["--pi", "continue"]);
 		expect(parsed).toMatchObject({
 			pi: true,
@@ -317,8 +317,8 @@ describe("--pi", () => {
 	});
 
 	it("rejects explicit Prewalk in PI before opening a session", () => {
-		expect(() => parseArgs(["--pi", "--prewalk"])).toThrow(/Prewalk requires todo/);
-		expect(() => parseArgs(["--prewalk-into", "smol", "--pi"])).toThrow(/Prewalk requires todo/);
+		expect(() => parseArgs(["--pi", "--prewalk"])).toThrow(/--pi.*--prewalk/);
+		expect(() => parseArgs(["--prewalk-into", "smol", "--pi"])).toThrow(/--pi.*--prewalk-into/);
 	});
 
 	it.each(["--extension", "-e", "--trusted-extension", "--hook"])(

@@ -2520,7 +2520,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// Only the PI root has a fixed roster that cannot admit `yield`.
 	if (options.piMode === true && options.requireYieldTool === true && !isSubagentSession) {
 		throw new Error(
-			"--pi fixes the main session to read, bash, edit, write, task, wait, and eval; --output-schema also needs the yield tool, so the two cannot be combined. Drop --pi or --output-schema.",
+			"--pi fixes the main session's tool set; --output-schema requires the extra yield tool. Drop --pi or --output-schema.",
 		);
 	}
 	const agentKind: AgentKind = isSubagentSession ? SUB_AGENT_RULE_NAME : MAIN_AGENT_RULE_NAME;
@@ -5355,6 +5355,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 									filterTools: true,
 									bash: toolNames.includes("bash"),
 									read: toolNames.includes("read"),
+									grep: toolNames.includes("grep"),
 									edit: toolNames.includes("edit"),
 									write: toolNames.includes("write"),
 								})

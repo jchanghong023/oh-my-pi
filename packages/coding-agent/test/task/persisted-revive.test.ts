@@ -578,13 +578,13 @@ export default () => ({ name: "revive-probe", description: "Revive fixture", exe
 		);
 		const { revive } = await realReviver(
 			cwd,
-			{ modelRole: "default", tools: ["read", "grep"], mcpServers: [], systemPrompt: ["old skill catalog"] },
+			{ modelRole: "default", tools: ["read", "grep", "glob"], mcpServers: [], systemPrompt: ["old skill catalog"] },
 			{ piMode },
 		);
 
 		const revived = await revive();
 		expect(await Bun.file(marker).exists()).toBe(!piMode);
-		expect(revived.getActiveToolNames()).toEqual(piMode ? ["read"] : ["read", "grep"]);
+		expect(revived.getActiveToolNames()).toEqual(piMode ? ["read", "grep"] : ["read", "grep", "glob"]);
 		const prompt = revived.systemPrompt.join("\n");
 		if (piMode) {
 			expect(prompt).toContain("You are a coding assistant in OMP.");

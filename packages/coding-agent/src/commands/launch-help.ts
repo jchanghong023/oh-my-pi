@@ -102,7 +102,7 @@ export const launchHelp = {
 		}),
 		pi: Flags.boolean({
 			description:
-				"Use a short prompt with read, bash, edit, write, task, wait and eval (including Tern); manual skills only, no extensions. /requirements uses its own restricted tools.",
+				"Use a short prompt with read, bash, edit, write, task, wait, eval (including Tern), todo and grep; manual skills only, no extensions. /requirements uses its own restricted tools.",
 		}),
 		"no-judge": Flags.boolean({ description: "Restrict judge calls to the active model's provider" }),
 		"no-spotlight": Flags.boolean({ description: "Restrict Spotlight calls to the active model's provider" }),

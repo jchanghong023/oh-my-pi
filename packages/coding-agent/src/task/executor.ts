@@ -918,6 +918,11 @@ export const SUBAGENT_WARNING_MISSING_YIELD =
 	"SYSTEM WARNING: Subagent exited without calling yield tool after 3 reminders.";
 export const SUBAGENT_WARNING_EMPTY_MESSAGE = "SYSTEM WARNING: Subagent ended without a final message.";
 
+/** Default grants for both fresh PI workers and workers crossing into PI on resume. */
+export function defaultPiSubagentTools(): string[] {
+	return ["read", "bash", "edit", "write", "grep"];
+}
+
 /** Resolve a worker's configured exec alias before applying tool-name restrictions. */
 export function expandSubagentExecTools(toolNames: string[], settings: Settings): string[] {
 	if (!toolNames.includes("exec")) return toolNames;
@@ -5989,7 +5994,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			toolNames = [...toolNames, "task"];
 		}
 	} else if (piDefaults) {
-		toolNames = ["read", "bash", "edit", "write"];
+		toolNames = defaultPiSubagentTools();
 	}
 
 	if (atMaxDepth && toolNames?.includes("task")) {

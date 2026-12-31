@@ -1773,7 +1773,7 @@ export async function buildSessionOptions(
 	if (parsed.pi) {
 		options.piMode = true;
 		options.restrictToolNames = true;
-		options.toolNames = ["read", "bash", "edit", "write", "task", "wait", "eval"];
+		options.toolNames = ["read", "bash", "edit", "write", "task", "wait", "eval", "todo", "grep"];
 		cfgSkillsManualSkills.override(activeSettings, ["**"]);
 	} else if (parsed.noTools) {
 		options.toolNames = parsed.tools ?? [];

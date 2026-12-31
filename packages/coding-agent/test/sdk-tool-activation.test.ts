@@ -433,7 +433,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const session = await open({
 			piMode: true,
 			restrictToolNames: true,
-			toolNames: ["read", "bash", "edit", "write", "task", "wait", "eval"],
+			toolNames: ["read", "bash", "edit", "write", "task", "wait", "eval", "todo", "grep"],
 			settings: Settings.isolated({
 				"browser.enabled": enabled,
 				"eval.js": true,
@@ -449,12 +449,12 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(toolResultText(result).split("\n").at(-1)).toBe(enabled ? "function" : "absent");
 	});
 
-	it("rejects a --pi root session whose structured result would add an eighth tool", async () => {
+	it("rejects a --pi root session whose structured result would add yield", async () => {
 		await expect(
 			open({
 				piMode: true,
 				restrictToolNames: true,
-				toolNames: ["read", "bash", "edit", "write", "task", "wait", "eval"],
+				toolNames: ["read", "bash", "edit", "write", "task", "wait", "eval", "todo", "grep"],
 				requireYieldTool: true,
 				outputSchema: { type: "object" },
 			}),

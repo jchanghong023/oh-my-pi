@@ -316,11 +316,11 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 	if (result.pi) {
 		if (result.noTools === true || sawToolsFlag || result.planYolo === true || sawOutputSchema) {
 			throw new CliUsageError(
-				"--pi fixes the tool surface to read, bash, edit, write, task, wait, and eval; a structured result also needs the yield tool, so --output-schema cannot be combined with --pi. Drop one of --pi, --no-tools, --tools, --plan-yolo, or --output-schema.",
+				"--pi uses a fixed tool set and cannot be combined with --no-tools, --tools, --plan-yolo, or --output-schema. Structured output requires the extra yield tool.",
 			);
 		}
 		if (result.prewalk || result.prewalkInto !== undefined) {
-			throw new CliUsageError("--pi cannot be combined with --prewalk or --prewalk-into: Prewalk requires todo.");
+			throw new CliUsageError("--pi cannot be combined with --prewalk or --prewalk-into.");
 		}
 		if (result.systemPrompt === undefined && result.systemPromptTemplate === undefined) {
 			result.systemPrompt = prompt.render(piSystemPrompt, { delegation: true }).trim();

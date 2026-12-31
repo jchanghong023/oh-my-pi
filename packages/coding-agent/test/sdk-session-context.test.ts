@@ -1108,6 +1108,7 @@ describe("SDK session context and dispatch", () => {
 		tools?: string[];
 		expectedTools?: string[];
 		shortPrompt?: true;
+		grepEnabled?: false;
 		editMode?: "none";
 		structured?: true;
 		cap?: number;
@@ -1116,7 +1117,7 @@ describe("SDK session context and dispatch", () => {
 	it.each<DispatchCase>([
 		{
 			name: "--pi with omitted tools and a launch cap",
-			expectedTools: ["bash", "edit", "read", "write"],
+			expectedTools: ["bash", "edit", "grep", "read", "write"],
 			shortPrompt: true,
 			cap: 30_000,
 		},
@@ -1127,13 +1128,19 @@ describe("SDK session context and dispatch", () => {
 		{
 			name: "--pi with editing disabled",
 			editMode: "none",
-			expectedTools: ["bash", "read", "write"],
+			expectedTools: ["bash", "grep", "read", "write"],
+			shortPrompt: true,
+		},
+		{
+			name: "--pi with grep disabled",
+			grepEnabled: false,
+			expectedTools: ["bash", "edit", "read", "write"],
 			shortPrompt: true,
 		},
 		{
 			name: "--pi with an explicit structured result",
 			structured: true,
-			expectedTools: ["bash", "edit", "read", "write", "yield"],
+			expectedTools: ["bash", "edit", "grep", "read", "write", "yield"],
 			shortPrompt: true,
 		},
 	])("dispatches the expected child request: $name", async testCase => {
@@ -1219,6 +1226,7 @@ describe("SDK session context and dispatch", () => {
 			"task.structured": testCase.structured ?? false,
 			"tools.commands": false,
 			...(testCase.editMode ? { "edit.mode": testCase.editMode } : {}),
+			...(testCase.grepEnabled === false ? { "grep.enabled": false } : {}),
 		});
 		if (testCase.cap !== undefined) options.settings.maxContext = testCase.cap;
 		const session = await kit.start({
@@ -1265,6 +1273,7 @@ describe("SDK session context and dispatch", () => {
 			expect(systemPrompt).toContain(baseMarker);
 			expect(systemPrompt).not.toContain("`task`: delegate");
 			expect(systemPrompt).not.toContain("`wait`: wait");
+			expect(systemPrompt?.includes("`grep`:")).toBe(toolNames.includes("grep"));
 			if (testCase.editMode === "none") {
 				expect(systemPrompt).not.toContain("`edit`: make targeted changes");
 				expect(systemPrompt).toContain("`write`: create or fully replace files");

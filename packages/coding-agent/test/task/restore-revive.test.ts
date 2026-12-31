@@ -288,7 +288,7 @@ it("resumes the interrupted worker under PI with only manually selected skill co
 	expect(resumedPrompts[0]).not.toContain("Saved skill catalog");
 	expect(resumedMessages[0]).not.toContain(AUTO_SKILL);
 	expect(resumedMessages[0]).toContain(MANUAL_SKILL);
-	expect(resumedTools).toEqual([["read"]]);
+	expect(resumedTools).toEqual([["read", "grep"]]);
 }, 20_000);
 
 it("revives a subagent on the model and effort a prewalk handoff switched it to, not its spawn model", async () => {

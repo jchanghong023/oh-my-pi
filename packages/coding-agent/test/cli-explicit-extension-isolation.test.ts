@@ -77,7 +77,7 @@ test("trusted extension allowlists are canonical and cannot be expanded by retar
 	expect(result.extensions.map(extension => extension.resolvedPath)).toEqual([canonical]);
 });
 
-const piTools = ["read", "bash", "edit", "write", "task", "wait", "eval"];
+const piTools = ["read", "bash", "edit", "write", "task", "wait", "eval", "todo", "grep"];
 
 test("--pi keeps package rules and manual skills without executing extensions or exposing skill bodies to the model", async () => {
 	await using kit = new LeanSessionKit("cli-pi-package-", { keys: ["openai"] });
