@@ -5,7 +5,7 @@ import { type Context, test } from "../helpers/suite";
 import { answer, configure, content, messages, prompt, provider, result, startup } from "./fixture";
 
 export default [
-	test("指定窗口下转写录音片段，时间戳对应原录音", async (t: Context) => {
+	test("启用 --max-context 后转写录音片段，时间戳对应原录音", async (t: Context) => {
 		const ffmpeg = Bun.which("ffmpeg");
 		if (!ffmpeg || !Bun.which("ffprobe")) t.block("录音转写需要 ffmpeg 和 ffprobe");
 		const recording = await t.run([
@@ -37,15 +37,7 @@ export default [
 		// One-shot transcription uses the model's transport preference, not the chat session's.
 		model.preferWebsockets = false;
 		await Bun.write(models, JSON.stringify(config));
-		const client = await rpc(t, [
-			...startup,
-			"--no-extensions",
-			"--tools",
-			"read",
-			"--max-context",
-			"200k",
-			"--no-session",
-		]);
+		const client = await rpc(t, [...startup, "--no-extensions", "--tools", "read", "--max-context", "--no-session"]);
 		await prompt(t, client, "transcribe", "请转写 recording.wav 第 5 到第 6 秒的内容，保留时间戳。");
 		await result(t, client, "transcribe");
 		const tools = (await messages(t, client)).filter(msg => msg.role === "toolResult").map(content);

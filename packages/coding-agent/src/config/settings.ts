@@ -361,7 +361,8 @@ export type OverlayLayers = Readonly<Pick<OwnLayers, "global" | "overrides"> & {
  * is built and kept current ({@link Settings.mirrorState}, {@link Settings.applyMirrorState}).
  */
 export interface SettingsMirrorState {
-	readonly maxContext?: number;
+	readonly maxContext?: number | true;
+	readonly maxUploadBytes?: number;
 	/** Bumped on every own-layer change of the source; a mirror ignores states not newer than its last. */
 	readonly generation: number;
 	readonly cwd: string;
@@ -847,8 +848,9 @@ async function assertSymlinkWalkDirectory(acc: string, filePath: string): Promis
 // ═══════════════════════════════════════════════════════════════════════════
 
 export class Settings {
-	/** CLI-only ceiling. Not a configuration key or part of saved session settings. */
-	maxContext?: number;
+	/** Per-run only. The CLI follows the current model; SDK callers may further cap its window. */
+	maxContext?: number | true;
+	maxUploadBytes?: number;
 	#configPath: string | null;
 	/** A writable root's loaded global layer, or a read-only root's original disk snapshot. */
 	#loadedGlobalSettings?: true | RawSettings;
@@ -1107,6 +1109,7 @@ export class Settings {
 		child.#storage = this.#storage;
 		child.#parent = this;
 		child.maxContext = this.maxContext;
+		child.maxUploadBytes = this.maxUploadBytes;
 		child.#derived = options.derived ?? false;
 		inheritWarnings(child, this);
 		child.#rebuildMerged();
@@ -1229,6 +1232,7 @@ export class Settings {
 		return {
 			generation: this.#layerGeneration,
 			maxContext: this.maxContext,
+			maxUploadBytes: this.maxUploadBytes,
 			cwd: this.#cwd,
 			agentDir: this.#agentDir,
 			configFiles: [...this.#configFiles],
@@ -1256,6 +1260,7 @@ export class Settings {
 		const previous = this.#mirrorGeneration < 0 ? undefined : this.#snapshot();
 		this.#mirrorGeneration = state.generation;
 		this.maxContext = state.maxContext;
+		this.maxUploadBytes = state.maxUploadBytes;
 		this.#cwd = state.cwd;
 		this.#agentDir = state.agentDir;
 		this.#configFiles = [...state.configFiles];
@@ -1824,6 +1829,7 @@ export class Settings {
 			cloned.#overlayShellPathSource = this.#overlayShellPathSource;
 		}
 		cloned.maxContext = this.maxContext;
+		cloned.maxUploadBytes = this.maxUploadBytes;
 		cloned.#global = structuredClone(this.#global);
 		cloned.#configOverlay = structuredClone(this.#configOverlay);
 		cloned.#defaultModelRoles = this.#defaultModelRoles;

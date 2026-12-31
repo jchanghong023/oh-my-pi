@@ -4,7 +4,6 @@
 import * as path from "node:path";
 import { $env, APP_NAME, prompt } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
-import { parseContextLimit } from "../config/compaction-threshold";
 import type { MotionMode } from "../config/motion-presets";
 import type { ServiceTierOpenAISettingValue } from "../config/service-tier";
 import piSystemPrompt from "../prompts/system/pi.md" with { type: "text" };
@@ -37,7 +36,8 @@ export interface Args extends TableFlagFields {
 	/** Objective for a fresh interactive goal session. */
 	goal?: string;
 	maxTime?: number;
-	maxContext?: number;
+	maxContext?: true;
+	maxUploadBytes?: number;
 	warnCost?: number;
 	maxCost?: number;
 	thinking?: ConfiguredThinkingLevel;
@@ -157,7 +157,6 @@ export function validateGoalStartup(
 }
 
 const PARSE_DEPS: ParseDeps = {
-	parseContextLimit,
 	parseThinking: parseCliThinkingLevel,
 	normalizeToolNames,
 	thinkingEfforts: CLI_THINKING_LEVELS,
@@ -232,8 +231,11 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		if ((arg === "--pi" || arg === "--welink") && inlineValue) {
 			throw new CliUsageError(`${arg} does not accept a value. Use ${arg} to enable it or omit it to disable it.`);
 		}
-		if (arg === "--max-context" && !valueLike)
-			throw new CliUsageError("--max-context requires a token limit (e.g. 30k)");
+		if (arg === "--max-context" && (inlineValue || (hasValue && /^\d+k?$/i.test(next.trim())))) {
+			throw new CliUsageError(
+				"--max-context does not accept a value. Use --max-context alone or put -- before a numeric message.",
+			);
+		}
 
 		// Extensions may shadow built-ins except startup options applied before extensions load.
 		const extFlag =
@@ -296,6 +298,15 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		if (inlineValue && i === flagIndex) args.splice(flagIndex + 1, 1);
 	}
 
+	if (result.maxContext) {
+		const raw = process.env.OMP_MAX_UPLOAD_BYTES;
+		if (raw !== undefined) {
+			const bytes = Number(raw);
+			if (!/^\d+$/.test(raw) || !Number.isSafeInteger(bytes) || bytes <= 0)
+				throw new CliUsageError("OMP_MAX_UPLOAD_BYTES requires a positive integer byte count (e.g. 100000).");
+			result.maxUploadBytes = bytes;
+		}
+	}
 	if (result.welink && result.export !== undefined) {
 		throw new CliUsageError("--welink requires interactive mode and cannot be combined with --export");
 	}

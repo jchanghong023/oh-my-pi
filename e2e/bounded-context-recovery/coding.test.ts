@@ -40,8 +40,8 @@ async function review(t: Context) {
 	const code = "export const refund = (amount: number) => amount >= 480;";
 	// The last read at each checkpoint is still pending; only earlier results have been acted on.
 	const checkpoints = [
-		{ processed: 4, bytes: 96_000 },
-		{ processed: 7, bytes: 108_000 },
+		{ processed: 4, bytes: 77_000 },
+		{ processed: 7, bytes: 88_000 },
 	];
 	const requested: string[] = [];
 	const uploads: RequestFrame[] = [];
@@ -87,9 +87,9 @@ async function review(t: Context) {
 			requested.push(target);
 			// First batch approaches the soft limit; the second would exceed the hard limit.
 			// Size the last opaque item against the actual compressed prefix, not a fake token overflow.
-			// The first large read crosses 100 KB because of earlier reasoning, not its source text.
-			const targetBytes = next === 2 ? 108_000 : checkpoints.find(point => point.processed === next)?.bytes;
-			const bytes = targetBytes ? Math.max(0, targetBytes - frame.wireBytes!) : next < 2 ? 26_000 : 14_000;
+			// The first large read crosses 80 KB because of earlier reasoning, not its source text.
+			const targetBytes = next === 2 ? 88_000 : checkpoints.find(point => point.processed === next)?.bytes;
+			const bytes = targetBytes ? Math.max(0, targetBytes - frame.wireBytes!) : next < 2 ? 20_000 : 11_000;
 			return readEvents(target, index, bytes);
 		}
 		if (items.some(item => item.type === "function_call_output" && String(item.call_id).includes("fix")))
@@ -101,12 +101,14 @@ async function review(t: Context) {
 		);
 	});
 	t.step("只提交一次请求，连续读目录、需求、源码，交接后继续修复并写文件");
-	const ui = await terminal(gateway.context, launch, { env: { PI_CODEX_WEBSOCKET: "0" } });
+	const ui = await terminal(gateway.context, launch, {
+		env: { PI_CODEX_WEBSOCKET: "0", OMP_MAX_UPLOAD_BYTES: "80000" },
+	});
 	await ui.wait("e2e-main", 10_000);
 	await submit(ui, task);
 	const screen = await ui.wait(/退款边界修复完成|审查进度丢失|重复写入/, 20_000);
 	await ui.close();
-	for (const request of [...uploads, ...handoffs]) await checkUpload(t, request, 22);
+	for (const request of [...uploads, ...handoffs]) await checkUpload(t, request, 22, 80_000);
 	t.equal(requested, [...reads.map(read => read.target), "fixed.ts"]);
 	t.check(screen.includes("退款边界修复完成"), "无需重复提问或重读源码即可交付", screen);
 	t.equal((await Bun.file(path.join(t.cwd, "fixed.ts")).text()).trim(), code);
@@ -123,8 +125,8 @@ async function review(t: Context) {
 	);
 	t.step("在触及上传上限之前主动交接，第二次交接延续上次核对结论");
 	t.check(
-		uploads.every(frame => frame.wireBytes! < 95_000),
-		"接近 95 KB 时主动交接，不等 100 KB 拒绝",
+		uploads.every(frame => frame.wireBytes! < 76_000),
+		"达到 76 KB 时主动交接，不等 80 KB 拒绝",
 		trace,
 	);
 	t.equal(briefs.length, checkpoints.length);
@@ -145,7 +147,7 @@ async function review(t: Context) {
 	t.check(second.includes(briefs[0]!) && second.includes(files[4][1]), "第二次交接继承摘要和新源码", trace);
 	for (const [i, brief] of briefs.entries()) {
 		const resumed = inputs.findIndex(input => input.includes(brief));
-		t.check(resumed >= 0 && uploads[resumed]!.wireBytes! < 95_000, `第 ${i + 1} 次交接后确实释放上传空间`, trace);
+		t.check(resumed >= 0 && uploads[resumed]!.wireBytes! < 76_000, `第 ${i + 1} 次交接后确实释放上传空间`, trace);
 		const document = checkHandoff(t, uploads[resumed]!, `## Goal\n${brief}`, [task]);
 		const calls = document.split("\n").filter(line => line.includes("read") && line.includes('"path":'));
 		t.equal(calls.length, 1);
@@ -201,7 +203,7 @@ async function reviewAttachments(t: Context) {
 		},
 	);
 	t.step("命令行同时附上两天的退款流水，独立压缩模型提炼，主模型交付审查结论");
-	const args = ["--pi", "--max-context", "300k", "-p", ...files.map(file => `@${file.name}`), task];
+	const args = [...launch, "-p", ...files.map(file => `@${file.name}`), task];
 	const run = await t.run(gateway.context.cliArgs(args), { env: gateway.context.env });
 	t.check(run.code === 0 && run.stdout.includes(verdict), "输出订单和两笔退款流水号", run);
 	t.equal(
@@ -226,6 +228,6 @@ async function reviewAttachments(t: Context) {
 }
 
 export default [
-	test("98k 连续调用工具，上传接近和超过限制时主动交接两次，保留审查进度并写出修复", review),
+	test("自定义 80 KB 上传上限，连续调用工具时主动交接两次，保留审查进度并写出修复", review),
 	test("Codex 提炼多份 @文本附件完成对账审查，恢复会话仍可查看原文", reviewAttachments),
 ];

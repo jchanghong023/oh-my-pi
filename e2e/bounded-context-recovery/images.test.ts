@@ -91,7 +91,7 @@ async function imageTurn(t: Context) {
 				return answer(mentioned ? "文件引用核对成功" : "文件引用没有编号", index);
 			}
 			if (last.includes(intro) || last.includes(again)) {
-				// Just below 78,400: the screenshot would trigger handoff, its OCR text will not.
+				// Just below 80% of 480,000: the screenshot would trigger handoff, its OCR text will not.
 				if (last.includes(again)) turns.push(body);
 				const events = textEvents(
 					last.includes(again)
@@ -102,7 +102,7 @@ async function imageTurn(t: Context) {
 					`resp_${index}`,
 				);
 				const response = events.at(-1)!.response as ObjectFrame;
-				response.usage = { input_tokens: 77_500, output_tokens: 10, total_tokens: 77_510 };
+				response.usage = { input_tokens: 383_100, output_tokens: 10, total_tokens: 383_110 };
 				return sse(events);
 			}
 			if (!last.includes(ask)) return answer("工单核对", index);
@@ -118,7 +118,7 @@ async function imageTurn(t: Context) {
 	await ui.wait("e2e-main", 10_000);
 	await submit(ui, intro);
 	await ui.wait("请发送工单截图。", 10_000);
-	t.step("接近 98k 窗口的交接点时，按工单文字而非整张截图判断用量");
+	t.step("接近模型窗口的交接点时，按工单文字而非整张截图判断用量");
 	await pastePng(ui, data);
 	await submit(ui, ask);
 	const screen = await ui.wait(/已找到编号|没有收到编号/, 15_000);
@@ -227,6 +227,6 @@ async function videoAndSideQuestion(t: Context) {
 }
 
 export default [
-	test("98k 输入框粘贴图片，聊天保留原图，模型只收到 jchocr 文字", imageTurn, { timeoutMs: 55_000 }),
+	test("受限会话输入框粘贴图片，聊天保留原图，模型只收到 jchocr 文字", imageTurn, { timeoutMs: 55_000 }),
 	test("视频 @引用和 /btw 读图仅发送本机 jchocr 识别文字", videoAndSideQuestion, { timeoutMs: 65_000 }),
 ];

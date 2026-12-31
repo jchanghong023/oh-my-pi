@@ -9,7 +9,7 @@ import {
 import type { Context } from "../helpers/suite";
 import { answer, configure, type ObjectFrame, provider, type RequestFrame } from "./fixture";
 
-export const launch = ["--pi", "--max-context", "98k"];
+export const launch = ["--pi", "--max-context"];
 
 type Respond = (frame: RequestFrame, index: number) => Response | Promise<Response>;
 
@@ -85,13 +85,13 @@ export function conversation(body: ObjectFrame) {
 	return Array.isArray(body.tools) && body.tools.length > 0 && body.tool_choice !== "none";
 }
 
-export async function checkUpload(t: Context, frame: RequestFrame, level: 3 | 22) {
+export async function checkUpload(t: Context, frame: RequestFrame, level: 3 | 22, limit = 100_000) {
 	t.equal(frame.encoding, "zstd");
 	const bytes = Buffer.from(JSON.stringify(frame.body));
 	t.equal(frame.bodyBytes, bytes.length);
 	t.equal(frame.wireBytes, (await Bun.zstdCompress(bytes, { level })).byteLength);
 	if (level === 22) {
-		t.check(frame.wireBytes! <= 100_000, "受限请求的实际 HTTP 正文不超过 100000 字节", frame.wireBytes);
+		t.check(frame.wireBytes! <= limit, `受限请求的实际 HTTP 正文不超过 ${limit} 字节`, frame.wireBytes);
 		t.equal(frame.body.previous_response_id, undefined);
 	}
 }

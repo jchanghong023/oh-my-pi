@@ -1293,7 +1293,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 	it("submits a PI Requirements task once, then restores and exits using the ordinary launch tools", async () => {
 		await using kit = new LeanSessionKit("pi-requirements-", { keys: ["openai"] });
 		const manager = new MCPManager(h.dir, async () => ({ configs: {}, sources: {}, exaApiKeys: [] }));
-		const fixture = await openPiMode(kit, undefined, ["--max-context", "30k"], {
+		const fixture = await openPiMode(kit, undefined, ["--max-context"], {
 			mcpManager: manager,
 			enableMCP: true,
 		});
@@ -1368,7 +1368,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 		target.session.sessionManager.appendMessage(createAssistantMessage("Earlier interview reply"));
 		await close(target);
 		await using kit = new LeanSessionKit("pi-requirements-resume-", { keys: ["openai"] });
-		const fixture = await openPiMode(kit, await SessionManager.open(file, h.dir), ["--max-context", "30k"]);
+		const fixture = await openPiMode(kit, await SessionManager.open(file, h.dir), ["--max-context"]);
 		const { mode, session } = fixture;
 		const { calls } = scriptStream();
 		try {
@@ -1382,7 +1382,8 @@ describe("InteractiveMode vibe mode toggle", () => {
 			await session.prompt("Continue outside Requirements.");
 			expect(calls).toHaveLength(1);
 			expect(calls[0]!.tools.toSorted()).toEqual(piTools);
-			expect(session.getContextUsage()?.contextWindow).toBe(30_000);
+			expect(session.settings.maxContext).toBe(true);
+			expect(session.getContextUsage()).toMatchObject({ contextWindow: session.model!.contextWindow });
 		} finally {
 			await close(fixture);
 		}
@@ -1423,7 +1424,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 	it.each(["enter", "exit"] as const)("cancels a pending PI retry when users %s Requirements", async transition => {
 		await using kit = new LeanSessionKit("pi-requirements-retry-", { keys: ["openai-codex"] });
 		const manager = new MCPManager(h.dir, async () => ({ configs: {}, sources: {}, exaApiKeys: [] }));
-		const fixture = await openPiMode(kit, undefined, ["--max-context", "30k"], {
+		const fixture = await openPiMode(kit, undefined, ["--max-context"], {
 			model: getBundledModel("openai-codex", "gpt-6.3-astra"),
 			mcpManager: manager,
 			enableMCP: false,
@@ -1503,7 +1504,8 @@ describe("InteractiveMode vibe mode toggle", () => {
 			expect(provider.calls[1]!.context.tools?.map(tool => tool.name).toSorted()).toEqual(
 				transition === "enter" ? piRequirementsTools : piTools,
 			);
-			expect(session.getContextUsage()?.contextWindow).toBe(30_000);
+			expect(session.settings.maxContext).toBe(true);
+			expect(session.getContextUsage()).toMatchObject({ contextWindow: session.model!.contextWindow });
 		} finally {
 			unsubscribe();
 			release.resolve();

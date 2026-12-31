@@ -29,7 +29,7 @@ const task = (name: string, assignment: string) => ({
 
 export default [false, true].map(codex =>
 	test(
-		`${codex ? "Codex" : "Responses"} 并行与嵌套子代理继承 30k 窗口并汇总两份行程建议`,
+		`${codex ? "Codex" : "Responses"} 并行与嵌套子代理使用各自模型窗口并汇总两份行程建议`,
 		async (t: Context) => {
 			const conversations: RequestFrame[] = [];
 			const labels: string[] = [];
@@ -124,11 +124,12 @@ Complete the delegated assignment and report the result.
 				"--tools",
 				"task,read",
 				"--max-context",
-				"30k",
 			]);
 			await command(t, client, { type: "set_subagent_subscription", level: "events" });
 			await prompt(t, client, "parallel", "请分派两位助手分别规划杭州的景点交通和午餐，汇总成一日游行程。");
 			await result(t, client, "parallel");
+			const state = await command(t, client, { type: "get_state" });
+			t.equal((state.contextUsage as ObjectFrame).contextWindow, 480_000);
 			t.equal(await replies(t, client), ["乘地铁一号线到龙翔桥游西湖，午餐推荐葱包桧。"]);
 			if (gateway) {
 				t.equal(gateway.socket.upgrades.length, 0);
@@ -151,8 +152,8 @@ Complete the delegated assignment and report the result.
 					job => typeof job.id === "string" && job.id.endsWith(suffix) && job.contextWindow !== undefined,
 				);
 				t.check(
-					reported.length > 0 && reported.every(job => job.contextWindow === 30_000),
-					`RPC 工作者 ${suffix} 显示有效窗口 30000`,
+					reported.length > 0 && reported.every(job => job.contextWindow === 128_000),
+					`RPC 工作者 ${suffix} 显示自身模型窗口 128000`,
 					progress.map(job => [job.id, job.contextWindow]),
 				);
 			}

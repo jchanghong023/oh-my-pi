@@ -23,7 +23,7 @@ export interface ProviderDetailsContext {
 	 */
 	credentialSource?: string;
 	preferWebsockets?: boolean;
-	maxContext?: number;
+	maxContext?: number | true;
 	providerSessionState?: Map<string, ProviderSessionState>;
 }
 

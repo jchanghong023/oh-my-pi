@@ -20,7 +20,6 @@ import { CliUsageError } from "./usage-error";
 
 /** Runtime dependencies `args.ts` injects into the setters that validate input. */
 export interface ParseDeps {
-	parseContextLimit: (value: string) => number | undefined;
 	parseThinking: (value: string | null | undefined) => ConfiguredThinkingLevel | undefined;
 	normalizeToolNames: (values: Iterable<string>) => string[];
 	thinkingEfforts: readonly string[];
@@ -100,6 +99,7 @@ const BOOLEAN_FIELDS = {
 	"--no-tools": "noTools",
 	/** Pi-style six-tool launch with a shorter base prompt; no communication tools. */
 	"--pi": "pi",
+	"--max-context": "maxContext",
 	"--no-lsp": "noLsp",
 	"--no-pty": "noPty",
 	"--no-judge": "noJudge",
@@ -226,11 +226,6 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 		return value.trim();
 	}),
 	"--max-time": assign("maxTime", parseMaxTimeSeconds),
-	"--max-context": assign("maxContext", (value, _flag, deps) => {
-		const limit = deps.parseContextLimit(value);
-		if (!limit) throw new CliUsageError("--max-context requires a positive integer token limit (e.g. 30000 or 30k)");
-		return limit;
-	}),
 	"--warn-cost": assign("warnCost", parseCostUsd),
 	"--max-cost": assign("maxCost", parseCostUsd),
 	"--service-tier": assign("serviceTier", value => {
@@ -351,9 +346,10 @@ export function flagConsumesValue(flag: string, next: string | undefined): boole
 	if (next === undefined || (flag.startsWith("--") && flag.includes("="))) return false;
 	const valueLike = !next.startsWith("-");
 	// Checked before STRING_VALUE_FLAGS, which also contains them.
-	if (flag === "--max-context" || EXTENSION_SHADOWABLE_STRING_FLAGS.has(flag)) return valueLike;
+	if (EXTENSION_SHADOWABLE_STRING_FLAGS.has(flag)) return valueLike;
 	// A missing value must not hide a session switch or turn literal messages into options.
-	if ((next === "--" || /^--(?:pi|welink|yellow-welink)(?:=|$)/.test(next)) && hasConstrainedValue(flag)) return false;
+	if ((next === "--" || /^--(?:pi|max-context|welink|yellow-welink)(?:=|$)/.test(next)) && hasConstrainedValue(flag))
+		return false;
 	// Known string flags consume any successor (`--system-prompt --foo` ⇒ the prompt is `--foo`).
 	if (STRING_VALUE_FLAGS.has(flag)) return true;
 	if (OPTIONAL_VALUE_FLAGS.has(flag)) return optionalFlagTakes(OPTIONAL_FLAGS[flag], next);

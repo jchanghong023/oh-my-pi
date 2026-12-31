@@ -139,17 +139,17 @@ describe("--no-tools", () => {
 		}
 	});
 
-	it("applies PI and the context limit independently to each continued launch", async () => {
+	it("applies PI and bounded recovery independently to each continued launch", async () => {
 		const cwd = tempDir.path();
 		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
 		const continued = SessionManager.inMemory(cwd);
 		continued.appendMessage({ role: "user", content: "Earlier conversation", timestamp: 1 });
-		for (const { argv, pi, limit } of [
-			{ argv: ["--pi", "--max-context", "64K"], pi: true, limit: 64_000 },
-			{ argv: [], pi: undefined, limit: undefined },
-			{ argv: ["--pi"], pi: true, limit: undefined },
-			{ argv: ["--max-context", "30k"], pi: undefined, limit: 30_000 },
-		]) {
+		for (const { argv, pi, maxContext } of [
+			{ argv: ["--pi", "--max-context"], pi: true, maxContext: true },
+			{ argv: [], pi: undefined, maxContext: undefined },
+			{ argv: ["--pi"], pi: true, maxContext: undefined },
+			{ argv: ["--max-context"], pi: undefined, maxContext: true },
+		] as const) {
 			const settings = Settings.isolated({});
 			const options = await buildSessionOptions(
 				parseArgs(["-c", "--cwd", cwd, ...argv]),
@@ -159,7 +159,7 @@ describe("--no-tools", () => {
 				settings,
 				() => {},
 			);
-			expect(settings.maxContext).toBe(limit);
+			expect(settings.maxContext).toBe(maxContext);
 			expect(options.piMode).toBe(pi);
 			if (pi) {
 				expect(options.customSystemPrompt).toContain("You are a coding assistant in OMP.");

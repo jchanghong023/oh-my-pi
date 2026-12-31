@@ -189,7 +189,7 @@ export async function compressMessages(
 			signal?.throwIfAborted();
 			const output = Math.min(COMPRESS_OUTPUT_TOKENS, model.maxTokens || COMPRESS_OUTPUT_TOKENS);
 			const requestBudget: RequestBudget | undefined = limit
-				? { httpOnly: true, rejectedEncodings }
+				? { httpOnly: true, maxUploadBytes: settings.maxUploadBytes, rejectedEncodings }
 				: independentCodex
 					? { httpOnly: true, independentGateway: true, rejectedEncodings }
 					: undefined;

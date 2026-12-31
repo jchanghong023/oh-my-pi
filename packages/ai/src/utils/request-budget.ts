@@ -6,6 +6,8 @@ export const REQUEST_SIZE_EXCEEDED = "--max-context: request body exceeds";
 
 export interface RequestBudget {
 	httpOnly: boolean;
+	/** Per-launch HTTP body cap in bytes. Unspecified budgets use REQUEST_BODY_LIMIT. */
+	maxUploadBytes?: number;
 	/** An independent Codex summary endpoint uses bounded compression but not the conversation gateway's byte limits. */
 	independentGateway?: true;
 	/** Pause before dispatch at this many HTTP body bytes until the caller has considered handoff. */
@@ -50,5 +52,7 @@ export function rejectOversize(
 ): never {
 	budget.rejected = { bytes, incremental };
 	if (originalBytes !== bytes) budget.rejected.originalBytes = originalBytes;
-	throw new NonRetryableFetchError(`${REQUEST_SIZE_EXCEEDED} ${REQUEST_BODY_LIMIT} bytes (${bytes} bytes)`);
+	throw new NonRetryableFetchError(
+		`${REQUEST_SIZE_EXCEEDED} ${budget.maxUploadBytes ?? REQUEST_BODY_LIMIT} bytes (${bytes} bytes)`,
+	);
 }

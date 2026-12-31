@@ -104,7 +104,7 @@ export default [
 		const url = `http://127.0.0.1:${server.port}/mcp`;
 		const config = nodePath.join(t.env.OMP_CONFIG_ROOT!, "profiles", t.profile, "agent", "mcp.json");
 		await Bun.write(config, JSON.stringify({ mcpServers: { fixture: { type: "http", url } } }));
-		const ui = await terminal(t, [...model.args, "--pi", "--max-context", "30k"], { env: model.env, cols: 135 });
+		const ui = await terminal(t, [...model.args, "--pi", "--max-context"], { env: model.env, cols: 135 });
 		await ui.wait("Fixture Model", 10_000);
 		await submit(ui, "/requirements");
 		await ui.wait("/requirements mode enabled.");

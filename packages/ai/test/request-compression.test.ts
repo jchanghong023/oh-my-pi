@@ -114,6 +114,24 @@ describe("bounded HTTP transport", () => {
 		expect(sent).toEqual([body, "retry"]);
 	});
 
+	it.each([80_000, 120_000])(
+		"enforces a custom %i-byte limit on the transmitted body, not the source",
+		async maxUploadBytes => {
+			const { calls, fetch } = captureFetch([]);
+			const budget: RequestBudget = { httpOnly: true, maxUploadBytes };
+			const send = transportFetch(codex, fetch, undefined, undefined, budget);
+			const exact = "x".repeat(maxUploadBytes);
+			const above = `${exact}x`;
+			await (await send(codexUrl, { ...post(), body: above })).body?.cancel();
+			const plain = post({ "content-encoding": "identity" });
+			await (await send(codexUrl, { ...plain, body: exact })).body?.cancel();
+			await expect(send(codexUrl, { ...plain, body: above })).rejects.toThrow(`${maxUploadBytes} bytes`);
+			expect(calls.map(encoding)).toEqual(["zstd", "identity"]);
+			expect(decode(calls[0].body, Bun.zstdDecompressSync)).toBe(above);
+			expect(calls[1].body).toBe(exact);
+		},
+	);
+
 	it("sends 94,999 UTF-8 bytes but pauses 95,000 until handoff has been considered", async () => {
 		const { calls, fetch } = captureFetch([]);
 		const budget: RequestBudget = { httpOnly: true, handoffAt: 95_000 };

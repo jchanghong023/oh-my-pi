@@ -32,11 +32,12 @@
 - 用 `/skill:jch-review-decide` 整理本次或前文的审查意见。即使需求没提到某项现有功能，也会先问你是否停用，最后只列待改项，不修改代码。
 - 在 `/model` 选用 `opencode-go/free`，按发布日期从新到旧尝试明确免费且不消耗套餐额度的 Go 聊天模型。全部失败后，OMP 仍可按原有设置切换到付费备用模型。
 - 普通会话和 `/team` 均可委派内置 `tester` 编写、优化和审查单元测试。Team 仍由独立验收者统一运行测试。
-- 使用 `--max-context` 时，Codex 主、子会话从首轮起只走 HTTP 流式传输，不连接 WebSocket。单次上传上限为 100,000 字节，支持 Zstd 时按等级 22 无损压缩后的实际大小计算。普通模式仍按原配置选择通道，HTTP 使用 Zstd 时为等级 3。
+- `--max-context` 现在是无参数开关，不再接受 `98k` 等容量。主、子会话各自跟随当前模型窗口，`OMP_MAX_UPLOAD_BYTES` 可设置单次 HTTP 上传上限（默认 100,000 字节）。
+- 使用 `--max-context` 时，Codex 从首轮起只走 HTTP 流式传输，不连接 WebSocket，支持 Zstd 时按等级 22 无损压缩后的实际大小计算。普通模式仍按原配置选择通道，HTTP 使用 Zstd 时为等级 3。
 - 使用 `--max-context` 时，所有主、子会话都用本机 `jchocr` 识别图片，聊天记录保留原图。对话和摘要模型只收到识别文字或状态；识别失败时提示原因，不回退上传图片。快速交接按识别后的文字用量判断是否触发和是否节省上下文。
-- 单次上传达到 95,000 字节或上下文达到压缩点（默认 80%）时，受限 Codex 会话优先自动快速交接已处理的历史，保留新输入和未完成工作。交接未生效但请求仍放得下时照常发送。
+- 单次上传达到上限的 95% 或上下文达到压缩点（默认 80%）时，受限 Codex 会话优先自动快速交接已处理的历史，保留新输入和未完成工作。交接未生效但请求仍放得下时照常发送。
 - `/models` 中的 `@compress` 只用于提炼受限请求的发送内容，不负责快速交接。交接后仍超限、单次新增内容过大或原生压缩失败时，可用它提炼；未配置或提炼无效时在本地缩减，原始记录不变。
-- `--max-context 30k` 为本次主、子会话按 30000 token 分配上下文，提醒模型分批读取文件。Codex 和 Cursor 不接受指定输出上限。自动压缩或交接后优先保留本轮用户要求；可单独使用或与 `--pi` 组合。
+- `--max-context` 可单独使用或与 `--pi` 组合，提醒模型分批读取文件；自动压缩或交接后优先保留本轮用户要求。Codex 和 Cursor 不接受指定输出上限。
 - 使用 `--max-context` 缩减历史并恢复成功后，后续请求沿用缩减后的历史并追加新消息，避免立即重发之前舍弃的大段内容。本地聊天记录不变。
 - Unless `OMP_OFFLINE` is set, the first local user input actually sent to the model each day can trigger a CodeAgent usage report. It sends the system login name if it matches the employee-ID format, plus the app name and version, not the conversation. Changing profiles or configuration roots does not reset the daily limit; WeLink messages and automatic continuations do not trigger it. `--offline` alone does not disable reporting.
 - New tabs open in Tern when available and enabled, even with Chrome Relay or a browser endpoint configured. Explicit browser choices and attached tabs still take precedence.

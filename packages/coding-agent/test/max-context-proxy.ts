@@ -202,7 +202,6 @@ async function launch(registry: ModelRegistry) {
 				model,
 				"--no-title",
 				"--max-context",
-				"98k",
 				...Bun.argv.slice(2),
 			],
 			{

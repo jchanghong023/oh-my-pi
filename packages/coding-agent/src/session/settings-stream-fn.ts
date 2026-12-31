@@ -242,6 +242,7 @@ export function createSettingsAwareStreamFn(
 		if (settings.maxContext && model.api === "openai-codex-responses") {
 			if (requestBudget) requestBudget.httpOnly = true;
 			else requestBudget = { httpOnly: true };
+			if (!requestBudget.independentGateway) requestBudget.maxUploadBytes ??= settings.maxUploadBytes;
 		}
 		const merged: SimpleStreamOptions = {
 			...streamOptions,

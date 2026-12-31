@@ -193,9 +193,9 @@ export const launchHelp = {
 		}),
 		"print-thoughts": Flags.boolean({ description: "Include thinking blocks in print mode text output" }),
 		"max-time": Flags.string({ description: "Stop the session after this duration (e.g., 600, 10m, 1h)" }),
-		"max-context": Flags.string({
+		"max-context": Flags.boolean({
 			description:
-				"Fit the token window (e.g. 30k), target 100,000 bytes per request and retry model errors until stopped. Services without an output cap (e.g. Codex and Cursor) cannot guarantee the total window. Includes subagents for this launch only",
+				"Use each Codex model's current context window, limit each upload (OMP_MAX_UPLOAD_BYTES, default 100000) and automatically resume after errors. Includes subagents for this launch only",
 		}),
 		"output-schema": Flags.string({
 			description:

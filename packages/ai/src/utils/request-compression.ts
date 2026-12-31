@@ -150,6 +150,7 @@ export function gatewayRefusal(
 	response: { headers: Pick<Headers, "has">; statusText: string },
 	body: string,
 	uploadBytes: number,
+	limit = REQUEST_BODY_LIMIT,
 ): "size" | "encoding" | undefined {
 	const accessOrRateRefusal =
 		/\b(?:access[-_\s]*(?:(?:is\s+)?denied|forbidden)|(?:un|not )authori[sz]ed|authenticat(?:e|ion)|authori[sz]ation|credentials?|api[-_ ]?key|permissions?|(?:insufficient|missing)[-_ ]?scopes?|rate[-_ ]?limit(?:ed|ing)?|too many requests|throttl(?:ed|ing))\b/i;
@@ -172,7 +173,7 @@ export function gatewayRefusal(
 		return "encoding";
 	}
 	if (
-		uploadBytes >= REQUEST_BODY_LIMIT * 0.9 &&
+		uploadBytes >= limit * 0.9 &&
 		/\b(?:blocked|rejected|forbidden)\b/i.test(body || response.statusText) &&
 		(response.headers.has("via") || /\b(?:proxy|gateway)\b/i.test(body)) &&
 		// A proxy can forward a provider's JSON error without changing its meaning.
@@ -211,7 +212,8 @@ async function inspectPlainResponse(
 	const bytes = rejectedUploadBytes.get(response) ?? 0;
 	if (response.status === 403) {
 		const body = await bodyText(response);
-		if (body === undefined || gatewayRefusal(response, body, bytes) !== "size") return response;
+		if (body === undefined || gatewayRefusal(response, body, bytes, budget.maxUploadBytes) !== "size")
+			return response;
 	}
 	recordHttpSizeRefusal(response, input, init, budget, bytes);
 	return response;
@@ -229,13 +231,14 @@ async function inspectCompressedResponse(
 	response: Response,
 	policy: RequestCompressionPolicy,
 	uploadBytes: number | undefined,
+	limit: number,
 ): Promise<RequestRefusal | undefined> {
 	if (response.status === 413 && uploadBytes !== undefined) return "size";
 	if (response.status !== 400 && response.status !== 403 && response.status !== 415) return undefined;
 	const body = await bodyText(response);
 	if (body === undefined) return undefined;
 	if (response.status === 403 && uploadBytes !== undefined) {
-		const refusal = gatewayRefusal(response, body, uploadBytes);
+		const refusal = gatewayRefusal(response, body, uploadBytes, limit);
 		return refusal === "encoding" ? "proxy" : refusal;
 	}
 	if (isJson(body)) {
@@ -267,6 +270,7 @@ async function inspectCompressedResponse(
 export function wrapFetchForRequestCompression(base: FetchImpl, model: Model, budget?: RequestBudget): FetchImpl {
 	if (boundedCompressionFetches.has(base)) return base;
 	const uploadBudget = budget?.independentGateway ? undefined : budget;
+	const limit = uploadBudget?.maxUploadBytes ?? REQUEST_BODY_LIMIT;
 	const wrapped: FetchImpl = async (input, init?: CompressionInit) => {
 		if (init?.[COMPRESSION_HANDLED]) return base(input, init);
 		// In particular, a nested unbounded compressor must not recompress the
@@ -321,7 +325,7 @@ export function wrapFetchForRequestCompression(base: FetchImpl, model: Model, bu
 				if (budget) continue;
 				return sendPlain(base, input, init);
 			}
-			if (uploadBudget && compressed.byteLength > REQUEST_BODY_LIMIT) {
+			if (uploadBudget && compressed.byteLength > limit) {
 				smallestOversizedBody = Math.min(smallestOversizedBody, compressed.byteLength);
 				continue;
 			}
@@ -333,7 +337,12 @@ export function wrapFetchForRequestCompression(base: FetchImpl, model: Model, bu
 			}
 			const headers = withContentEncoding(init?.headers, encoding, budget !== undefined);
 			const response = await base(input, { ...init, body: compressed, headers });
-			const suspect = await inspectCompressedResponse(response, policy, budget ? compressed.byteLength : undefined);
+			const suspect = await inspectCompressedResponse(
+				response,
+				policy,
+				budget ? compressed.byteLength : undefined,
+				limit,
+			);
 			if (suspect === "size" && budget) {
 				recordHttpSizeRefusal(response, input, init, budget, originalBytes);
 				return response;
@@ -353,7 +362,7 @@ export function wrapFetchForRequestCompression(base: FetchImpl, model: Model, bu
 			}
 			await response.body?.cancel().catch(() => {});
 			// A fitting alternate encoding can rescue a body that cannot be resent plain.
-			if (uploadBudget && originalBytes > REQUEST_BODY_LIMIT) {
+			if (uploadBudget && originalBytes > limit) {
 				rejected ??= { encoding, status: response.status };
 				continue;
 			}
@@ -370,7 +379,7 @@ export function wrapFetchForRequestCompression(base: FetchImpl, model: Model, bu
 		}
 		if (uploadBudget && (originalBytes !== undefined || smallestOversizedBody < Infinity)) {
 			originalBytes ??= typeof body === "string" ? Buffer.byteLength(body) : body.byteLength;
-			if (originalBytes > REQUEST_BODY_LIMIT) {
+			if (originalBytes > limit) {
 				init?.signal?.throwIfAborted();
 				rejectOversize(uploadBudget, Math.min(originalBytes, smallestOversizedBody), false, originalBytes);
 			}

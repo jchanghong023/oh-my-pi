@@ -313,7 +313,9 @@ export async function completeMediaRequest(
 				{ telemetry, oneshotKind: request.oneshotKind, completeImpl },
 			);
 		const maxContext = session.settings.maxContext;
-		response = await (maxContext ? completeBoundedAudioRequest(model, context, maxContext, send) : send(context));
+		response = await (maxContext
+			? completeBoundedAudioRequest(model, context, maxContext, send, session.settings.maxUploadBytes)
+			: send(context));
 		session.costGate?.record(response.usage.cost.total);
 		journal?.(response, request.journal.prompt);
 	} catch (error) {

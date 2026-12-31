@@ -2704,7 +2704,10 @@ export async function compact(
 		// reason, still reaches both requests.
 		const splitAbort = new AbortController();
 		const summarySignal = signal ? AbortSignal.any([signal, splitAbort.signal]) : splitAbort.signal;
-		const prefixBudget = summaryOptions.requestBudget && { httpOnly: summaryOptions.requestBudget.httpOnly };
+		const prefixBudget = summaryOptions.requestBudget && {
+			httpOnly: summaryOptions.requestBudget.httpOnly,
+			maxUploadBytes: summaryOptions.requestBudget.maxUploadBytes,
+		};
 		const requests = [
 			messagesToSummarize.length > 0 || previousSummaryForCompaction
 				? generateSummary(

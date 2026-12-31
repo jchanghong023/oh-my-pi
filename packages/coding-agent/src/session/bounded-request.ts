@@ -33,8 +33,6 @@ type Summarize = (messages: Message[]) => Promise<string | undefined>;
 type ReductionReason = { bytes?: number; incremental: boolean; remote?: boolean };
 
 const MIN_CLIP_BYTES = 256;
-const FULL_REPLAY_TARGET = 60_000;
-const HANDOFF_BYTES = 95_000;
 
 /** A full replay can elide large inputs to completed calls, never the evidence that they ran. */
 async function reduceCompletedInputs(
@@ -121,7 +119,8 @@ async function reduceRequest(
 	const start = incremental ? context.messages.findLastIndex(m => m.role === "assistant") + 1 : 0;
 	const messages = start ? context.messages.slice(start) : context.messages;
 	// A refused upload may already measure below the nominal limit. Its actual margin is unknown.
-	const excess = bytes === undefined ? 0 : remote ? Math.ceil(bytes / 4) : bytes - REQUEST_BODY_LIMIT;
+	const limit = session.settings.maxUploadBytes ?? REQUEST_BODY_LIMIT;
+	const excess = bytes === undefined ? 0 : remote ? Math.ceil(bytes / 4) : bytes - limit;
 
 	// A full replay can replace whole exchanges. An append must still answer each outstanding call by ID.
 	const lastUser = messages.findLastIndex(m => m.role === "user");
@@ -230,7 +229,7 @@ async function reduceRequest(
 		// Spend the soft margin only on old tool output, never on the latest evidence or instructions.
 		const target =
 			fullReplay && message.role === "toolResult" && index + 1 < messages.length
-				? bytes - FULL_REPLAY_TARGET
+				? bytes - Math.floor(limit * 0.6)
 				: excess;
 		const fraction = bytes === undefined ? 0.5 : Math.max(0.01, Math.min(0.75, 1 - (target - saved) / size));
 		const replacement = summary ?? clipUserText(text, Math.floor(text.length * fraction));
@@ -270,6 +269,8 @@ export function streamBoundedRequest(
 		let context = initial;
 		const codex = model.api === "openai-codex-responses";
 		let handoff = codex && source ? limit.handoff : undefined;
+		const maxUploadBytes = session.settings.maxUploadBytes ?? REQUEST_BODY_LIMIT;
+		const handoffAt = maxUploadBytes - Math.floor(maxUploadBytes / 20);
 		let lastOriginalBytes = Infinity;
 		let incremental: boolean | undefined;
 		let rejectedEncodings: RequestBudget["rejectedEncodings"] = source && codex ? limit.rejectedEncodings : undefined;
@@ -395,7 +396,8 @@ export function streamBoundedRequest(
 			options.signal?.throwIfAborted();
 			const requestBudget: RequestBudget = {
 				httpOnly,
-				handoffAt: handoff ? HANDOFF_BYTES : undefined,
+				maxUploadBytes,
+				handoffAt: handoff ? handoffAt : undefined,
 				attempt: source ? limit.failures : undefined,
 				rejectedEncodings,
 			};
@@ -443,7 +445,7 @@ export function streamBoundedRequest(
 			}
 			const rejection = requestBudget.rejected;
 			options.signal?.throwIfAborted();
-			if (handoff && !rejection.remote && rejection.bytes >= HANDOFF_BYTES) {
+			if (handoff && !rejection.remote && rejection.bytes >= handoffAt) {
 				// A local preflight did not consume a service attempt. Remeasure even on a no-op:
 				// this time only the hard limit applies, including after an encoding downgrade.
 				await tryHandoff();
@@ -476,7 +478,7 @@ export function streamBoundedRequest(
 		}
 		const error = createProviderErrorMessage(
 			model,
-			`${REQUEST_SIZE_EXCEEDED} ${REQUEST_BODY_LIMIT} bytes even after reduction. Reduce the input or tool definitions.`,
+			`${REQUEST_SIZE_EXCEEDED} ${maxUploadBytes} bytes even after reduction. Reduce the input or tool definitions.`,
 		);
 		output.push({ type: "error", reason: "error", error });
 	}

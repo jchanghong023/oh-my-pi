@@ -2077,6 +2077,11 @@ describe("ModelRegistry", () => {
 			const smaller = row("custom", "smaller", "openai-completions", PROXY, { contextWindow: 16_000 });
 			const unknown = { ...larger, id: "unknown", contextWindow: null };
 			const candidates = [larger, smaller, unknown, larger];
+			const automatic = Settings.isolated();
+			automatic.maxContext = true;
+			expect(candidates.map(model => registry.fitContextWindow(model, automatic).contextWindow)).toEqual([
+				128_000, 16_000, 128_000, 128_000,
+			]);
 			expect(candidates.map(model => registry.fitContextWindow(model, capped).contextWindow)).toEqual([
 				30_000, 16_000, 30_000, 30_000,
 			]);

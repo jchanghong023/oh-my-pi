@@ -13,6 +13,11 @@ describe("resolveCliArgv", () => {
 		],
 		["subcommand-shaped option value", ["--model", "acp"], ["launch", "--model", "acp"]],
 		["POSIX separator", ["--", "acp"], ["launch", "--", "acp"]],
+		[
+			"keeps the prompt after --max-context",
+			["--max-context", "explain the", "update"],
+			["launch", "--max-context", "explain the", "update"],
+		],
 		["tool list before a command", ["--tools", "read,bash", "update"], ["update"]],
 		["inline tool list before a command", ["--tools=read,bash", "update"], ["update"]],
 		["command-shaped tool name", ["--tools", "update"], ["launch", "--tools", "update"]],
@@ -53,7 +58,8 @@ describe("resolveCliArgv", () => {
 	});
 
 	test.each([
-		[["--max-context", "bad", "update", "--check"], "--max-context", "update"],
+		[["--max-context", "update", "--check"], "--max-context", "update"],
+		[["--thinking", "--max-context", "update"], "--max-context", "update"],
 		[["--max-context=30k", "update", "--check"], "--max-context", "update"],
 		[["--pi=false", "update", "--check"], "--pi", "update"],
 		[["--tools", "--pi=false", "update"], "--pi", "update"],

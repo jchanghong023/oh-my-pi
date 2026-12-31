@@ -1787,7 +1787,10 @@ export async function buildSessionOptions(
 		options.outputSchemaMode = parsed.outputSchemaMode ?? "strict";
 		options.requireYieldTool = true;
 	}
-	if (parsed.maxContext !== undefined) activeSettings.maxContext = parsed.maxContext;
+	if (parsed.maxContext) {
+		activeSettings.maxContext = true;
+		activeSettings.maxUploadBytes = parsed.maxUploadBytes;
+	}
 	if (parsed.noLsp) options.enableLsp = false;
 	if (parsed.noSkills) {
 		options.skills = [];

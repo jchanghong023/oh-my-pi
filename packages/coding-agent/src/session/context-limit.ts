@@ -8,6 +8,7 @@ import {
 import { collapsedExchangeNote, collapsedToolCall } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Context, Message, Model, SimpleStreamOptions, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import reminder from "../prompts/system/context-limit.md" with { type: "text" };
+import { limitContextWindow } from "./context-settings";
 import { assistantTurnProducedOutput, mentionedTextFiles, type MentionedTextFile, textFileMessage } from "./messages";
 import { textContent } from "./transcript/transcript-entry";
 
@@ -55,7 +56,7 @@ export class ContextLimit {
 	#accepted?: ReducedHistory;
 	#pending?: ReducedHistory;
 
-	constructor(readonly ceiling: number) {}
+	constructor(readonly ceiling: number | true) {}
 
 	get hasAcceptedReduction(): boolean {
 		return !!this.#accepted;
@@ -128,7 +129,7 @@ export class ContextLimit {
 		fileProjection?: Message[],
 	): Context {
 		const main = mode === "main";
-		const window = Math.min(this.ceiling, model.contextWindow || this.ceiling);
+		const window = limitContextWindow(model.contextWindow, this.ceiling);
 		// Local counts don't include every provider's chat template or tokenizer differences.
 		const headway = Math.max(OUTPUT_FIT_HEADWAY_TOKENS, Math.ceil(window * 0.05));
 		const framing = countFramingTokens(context, tokenizer);

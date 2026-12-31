@@ -15,6 +15,7 @@ import {
 	STRING_VALUE_FLAGS,
 } from "../src/cli/flag-tables";
 import { CliUsageError } from "../src/cli/usage-error";
+import { withEnv } from "./helpers/Ucodingagen4";
 
 describe("flag consumption agrees with the restart tables", () => {
 	for (const flag of STRING_VALUE_FLAGS) {
@@ -219,25 +220,40 @@ it.each([
 });
 
 describe("--max-context", () => {
+	it.each(["", "0", "-1", "1.5", "1e5", "100k", "9007199254740992"])(
+		"rejects invalid upload limit %j only when enabled",
+		async raw => {
+			await withEnv({ OMP_MAX_UPLOAD_BYTES: raw }, () => {
+				expect(() => parseArgs(["--max-context"])).toThrow(/OMP_MAX_UPLOAD_BYTES.*100000/);
+				expect(parseArgs(["--pi", "continue"]).messages).toEqual(["continue"]);
+			});
+		},
+	);
+
 	it.each([
-		[["--max-context", "30k"], 30_000, undefined],
-		[["--pi", "--max-context", "30000"], 30_000, true],
-		[["--max-context", "64K", "--pi"], 64_000, true],
-		[["--max-context", "9007199254740K"], 9_007_199_254_740_000, undefined],
-	] as const)("parses %j independently of PI mode", (argv, maxContext, pi) => {
-		const parsed = parseArgs([...argv, "continue"]);
-		expect(parsed).toMatchObject({ maxContext, messages: ["continue"], unrecognizedFlags: [] });
+		[["--max-context"], undefined, []],
+		[["--pi", "--max-context", "continue"], true, ["continue"]],
+		[["--max-context", "--pi"], true, []],
+		[["--max-context", "98k tokens"], undefined, ["98k tokens"]],
+		[["--max-context", "--", "30000"], undefined, ["30000"]],
+	] as const)("parses %j independently of PI mode", (argv, pi, messages) => {
+		const parsed = parseArgs([...argv]);
+		expect(parsed).toMatchObject({ maxContext: true, messages, unrecognizedFlags: [] });
 		expect(parsed.pi).toBe(pi);
 	});
 
-	it.each([undefined, "0", "-1", "1.5", "30%", "30m", "9007199254740992", "9007199254741K", "--"])(
-		"rejects invalid context limit %j before launch",
-		value => {
-			const parse = () => parseArgs(value === undefined ? ["--max-context"] : ["--max-context", value]);
-			expect(parse).toThrow(CliUsageError);
-			expect(parse).toThrow(/--max-context.*30k/);
-		},
-	);
+	it.each([
+		{ argv: ["--max-context", "0"] },
+		{ argv: ["--max-context", "30000"] },
+		{ argv: ["--max-context", "98k"] },
+		{ argv: ["--max-context", "64K"] },
+		{ argv: ["--max-context", "9007199254741K"] },
+		{ argv: ["--max-context=30k"] },
+		{ argv: ["--max-context=false"] },
+		{ argv: ["--max-context="] },
+	])("rejects a value before launch: $argv", ({ argv }) => {
+		expect(() => parseArgs([...argv])).toThrow(/--max-context does not accept a value/);
+	});
 });
 
 describe("--pi", () => {

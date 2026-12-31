@@ -113,7 +113,7 @@ interface PickerRowKey {
 	readonly pickerNames: boolean;
 	/** Whether rows over the session's context are flagged (the tokens they compare against are kept per row). */
 	readonly markOverContext: boolean;
-	readonly maxContext: number | undefined;
+	readonly maxContext: ModelBrowserSource["maxContext"];
 	/** {@link providerIconsRevision}: rows hold provider marks, which a configured icon changes. */
 	readonly icons: number;
 }

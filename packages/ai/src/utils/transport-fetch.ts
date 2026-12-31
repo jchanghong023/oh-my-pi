@@ -108,6 +108,7 @@ export function armPromptDispatch(options?: { fetch?: FetchImpl; beforePromptDis
 
 /** Check the bytes selected for HTTP, including an uncompressed resend. */
 function limitHttpBody(send: FetchImpl, budget: RequestBudget): FetchImpl {
+	const limit = budget.maxUploadBytes ?? REQUEST_BODY_LIMIT;
 	const bounded: FetchImpl = async (input, init) => {
 		const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
 		signal?.throwIfAborted();
@@ -118,13 +119,13 @@ function limitHttpBody(send: FetchImpl, budget: RequestBudget): FetchImpl {
 			// Preserve native serialization (for example, a multipart boundary) while
 			// retaining at most the budget, even for a streaming body.
 			const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
-			const data = await readBoundedBody(request, REQUEST_BODY_LIMIT, { signal: request.signal });
-			if (data?.truncated) rejectOversize(budget, REQUEST_BODY_LIMIT + 1, false);
+			const data = await readBoundedBody(request, limit, { signal: request.signal });
+			if (data?.truncated) rejectOversize(budget, limit + 1, false);
 			input = request;
 			init = { ...init, headers: request.headers, body: data?.bytes as Uint8Array<ArrayBuffer> | undefined };
 			bytes = data?.bytes.byteLength ?? 0;
 		}
-		if (bytes > REQUEST_BODY_LIMIT) rejectOversize(budget, bytes, false);
+		if (bytes > limit) rejectOversize(budget, bytes, false);
 		checkUploadHandoff(budget, bytes);
 		return send(input, init);
 	};

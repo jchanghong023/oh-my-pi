@@ -89,10 +89,10 @@ it("reports a missing overlay in config list --json without sending startup logs
 
 it.each([
 	{ flag: "--cwd", code: 1, reason: "Cannot change working directory" },
-	{ flag: "--max-context", code: 2, reason: "--max-context requires a positive integer token limit" },
+	{ flag: "--max-context", code: 2, reason: "--max-context does not accept a value" },
 ])("reports a launch option failure only on stderr: $flag", async ({ flag, code, reason }) => {
 	using config = TempDir.createSync("omp-cli-startup-options-");
-	const value = flag === "--cwd" ? config.join("missing-project") : "0";
+	const value = flag === "--cwd" ? config.join("missing-project") : "98k";
 	const stderr = expectStartupFailure(await runCli(config, true, false, ["--prepaint", "force", flag, value]), code);
 	expect(stderr).toContain(reason);
 	expect(stderr).toContain("Startup phase:");

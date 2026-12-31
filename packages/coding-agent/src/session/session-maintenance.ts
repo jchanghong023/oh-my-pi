@@ -206,6 +206,7 @@ import {
 	cfgCompactionV2RetainedMessageBudget,
 	cfgContextPromotionEnabled,
 	cfgSnapcompactShape,
+	limitContextWindow,
 } from "./context-settings";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import { cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgTextVerbosity, configuredCacheRetention } from "./settings";
@@ -2513,7 +2514,7 @@ export class SessionMaintenance {
 		if (!limit) return undefined;
 		const model = this.#model;
 		if (model?.api !== "openai-codex-responses") return undefined;
-		return Math.min(limit, model.contextWindow || limit);
+		return limitContextWindow(model.contextWindow, limit);
 	}
 
 	#boundedThresholdReached(tokens: number, window: number): boolean {
@@ -5641,7 +5642,9 @@ export class SessionMaintenance {
 	): SummaryOptions {
 		const preferWebsockets = this.#host.preferWebsockets(candidate);
 		const requestBudget =
-			this.#host.settings.maxContext && candidate.api === "openai-codex-responses" ? { httpOnly: true } : undefined;
+			this.#host.settings.maxContext && candidate.api === "openai-codex-responses"
+				? { httpOnly: true, maxUploadBytes: this.#host.settings.maxUploadBytes }
+				: undefined;
 		return {
 			...(requestBudget && {
 				requestBudget,
@@ -9042,7 +9045,9 @@ export class SessionMaintenance {
 			onAttempt: message => journal?.(message),
 			...(settings.maxContext && {
 				fitContext: true,
-				...(smolModel.api === "openai-codex-responses" && { requestBudget: { httpOnly: true } }),
+				...(smolModel.api === "openai-codex-responses" && {
+					requestBudget: { httpOnly: true, maxUploadBytes: settings.maxUploadBytes },
+				}),
 				completeImpl: async (model, context, options) => {
 					const stream = await this.#host.sideStreamFn(model, context, options);
 					for await (const _ of stream) {

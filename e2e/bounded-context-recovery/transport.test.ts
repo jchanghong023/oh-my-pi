@@ -66,7 +66,7 @@ export default [
 		await checkUpload(t, gateway.http[0]!, 3);
 		t.equal(gateway.summaries.length, 0);
 	}),
-	test("启用 WebSocket 时 98k 会话从首轮起只走 HTTP，三轮累计超过 100 KB 不交接", async (t: Context) => {
+	test("启用 WebSocket 时受限会话从首轮起只走 HTTP，三轮累计超过 100 KB 不交接", async (t: Context) => {
 		const gateway = await codexGateway(t, ({ body }, index) => {
 			const text = JSON.stringify(body.input);
 			return answer(text.includes("SAMPLE-731") ? `核对完成 ${index}` : "缺少记录", index);

@@ -8,11 +8,16 @@ import {
 	DEFAULT_COMPACTION_METHOD_ORDER,
 	DEFAULT_IDLE_COMPACTION_METHOD_ORDER,
 } from "./compaction/registry";
+import { OPENAI_COMPAT_DISCOVERY_DEFAULT_CONTEXT_WINDOW } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { SHAPE_VARIANT_NAMES } from "@oh-my-pi/snapcompact";
 
-/** The per-run cap narrows known catalog windows and supplies the window when it is unknown. */
-export function limitContextWindow(window: number | null, maxContext: number | undefined): number | null {
-	return maxContext !== undefined && (!window || window < 0 || window > maxContext) ? maxContext : window;
+/** Follow the active model's tier, never a previous model's window or a byte-to-token estimate. */
+export function limitContextWindow(window: number | null, maxContext: number | true): number;
+export function limitContextWindow(window: number | null, maxContext: number | true | undefined): number | null;
+export function limitContextWindow(window: number | null, maxContext: number | true | undefined): number | null {
+	if (maxContext === undefined) return window;
+	if (maxContext === true) return window && window > 0 ? window : OPENAI_COMPAT_DISCOVERY_DEFAULT_CONTEXT_WINDOW;
+	return window && window > 0 ? Math.min(window, maxContext) : maxContext;
 }
 
 const EMPTY_STRING_ARRAY: string[] = [];

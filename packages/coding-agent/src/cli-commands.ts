@@ -469,7 +469,6 @@ export function leadingSubcommandIndex(argv: readonly string[]): number {
 		if (!arg.startsWith("-")) return isSubcommand(arg) ? index : -1;
 		if (arg === "--print" || arg === "-p") print = true;
 		if (flagConsumesValue(arg, argv[index + 1])) index += 1;
-		else if (arg === "--max-context") return -1; // Launch reports the missing required value.
 	}
 	return -1;
 }

@@ -142,7 +142,9 @@ export class SessionHandoff {
 		// Focused handoffs must not silently proceed with history missing from the model's input.
 		const focused = this.#host.settings.maxContext && !fastHandoff && !autoTriggered && customInstructions?.trim();
 		const requestBudget: RequestBudget | undefined =
-			focused && model.api === "openai-codex-responses" ? { httpOnly: true } : undefined;
+			focused && model.api === "openai-codex-responses"
+				? { httpOnly: true, maxUploadBytes: this.#host.settings.maxUploadBytes }
+				: undefined;
 		try {
 			throwIfHandoffAborted(cancelSignal);
 

@@ -155,7 +155,7 @@ export default [
 		);
 		for (const frame of gateway.http) await checkUpload(t, frame, 22);
 	}),
-	test("98k 窗口使用超过 80% 而上传很小时由主模型快速交接，追问仍有目的地", async (t: Context) => {
+	test("模型窗口使用超过 80% 而上传很小时由主模型快速交接，追问仍有目的地", async (t: Context) => {
 		const initialReply = "按步行距离整理好了。";
 		const document = `## Goal\n${digest}`;
 		const gateway = await codexGateway(t, ({ body }, index) => {
@@ -165,7 +165,7 @@ export default [
 			if (input.includes(recall)) return answer(input.includes(digest) ? `目的地是${goal}。` : "缺少目的地", index);
 			const events = textEvents(initialReply, `resp_${index}`);
 			const response = events.at(-1)!.response as ObjectFrame;
-			response.usage = { input_tokens: 82_000, output_tokens: 10, total_tokens: 82_010 };
+			response.usage = { input_tokens: 390_000, output_tokens: 10, total_tokens: 390_010 };
 			return sse(events);
 		});
 		const client = await rpc(gateway.context, launch, { env: { PI_CODEX_WEBSOCKET: "0" } });

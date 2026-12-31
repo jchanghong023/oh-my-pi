@@ -158,6 +158,7 @@ describe("global --profile flag", () => {
 			);
 			expect(exit, stderr).toBe(0);
 			expect(stdout).toContain("--max-context");
+			expect(stdout).toContain("OMP_MAX_UPLOAD_BYTES");
 			expect(stdout).toContain("PROFILE=work");
 		},
 		30_000,

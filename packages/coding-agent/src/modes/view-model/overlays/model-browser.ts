@@ -120,7 +120,7 @@ export interface ModelBrowserSource extends ModelRoleLookup {
 	 */
 	readonly preferences?: object;
 	readonly defaultThinkingLevel: string;
-	readonly maxContext?: number;
+	readonly maxContext?: number | true;
 	readonly modelProviderOrder: readonly string[];
 	readonly knownRoleIds: readonly string[];
 	readonly mruOrder: readonly string[];

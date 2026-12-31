@@ -1092,10 +1092,11 @@ export function fitBoundedContextImages(context: Context, model: Model, totalByt
 export async function completeBoundedAudioRequest(
 	model: Model,
 	context: Context,
-	maxContext: number,
+	maxContext: number | true,
 	send: (context: Context, options?: SimpleStreamOptions) => Promise<AssistantMessage>,
+	maxUploadBytes?: number,
 ): Promise<AssistantMessage> {
-	const contextWindow = limitContextWindow(model.contextWindow, maxContext) ?? maxContext;
+	const contextWindow = limitContextWindow(model.contextWindow, maxContext);
 	const clipHint = " Read a shorter clip with :<start>-<end>:transcript.";
 	const tokenizer = new Tokenizer(model);
 	const input = countFramingTokens(context, tokenizer) + tokenizer.countMessages(context.messages);
@@ -1104,7 +1105,7 @@ export async function completeBoundedAudioRequest(
 	if (room <= 0) {
 		throw new Error(`Audio request does not fit the ${contextWindow}-token context window.${clipHint}`);
 	}
-	const requestBudget: RequestBudget = { httpOnly: model.api === "openai-codex-responses" };
+	const requestBudget: RequestBudget = { httpOnly: model.api === "openai-codex-responses", maxUploadBytes };
 	const response = await send(context, {
 		maxTokens: Math.min(model.maxTokens || room, room),
 		estimatedPromptTokens,
