@@ -557,6 +557,16 @@ function findPendingToolCall<T>(items: readonly T[], messageOf: (item: T) => Age
 	return -1;
 }
 
+/** A returned tool batch is unread until a later successful assistant reply. */
+function isHandoffReply(message: AgentMessage): message is AssistantMessage {
+	return message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted";
+}
+
+function handoffEnd(message: AgentMessage, index: number): number | undefined {
+	if (!isHandoffReply(message)) return;
+	return message.content.some(block => block.type === "toolCall") ? index : index + 1;
+}
+
 interface ReadyCompaction {
 	/** Apply once, from an idle session or a paused turn boundary. */
 	apply(activeMessages?: AgentMessage[]): Promise<boolean>;
@@ -2517,24 +2527,39 @@ export class SessionMaintenance {
 		return limitContextWindow(model.contextWindow, limit);
 	}
 
-	#boundedThresholdReached(tokens: number, window: number): boolean {
+	get #boundedThresholdPercent(): number {
 		const percent = cfgCompactionThresholdPercent.get(this.#host.settings);
-		return tokens >= (window * (percent > 0 ? percent : 80)) / 100;
+		return percent > 0 ? percent : 80;
+	}
+
+	#boundedThresholdReached(tokens: number, window: number): boolean {
+		return tokens >= (window * this.#boundedThresholdPercent) / 100;
+	}
+
+	/** The live loop can lead the journal. Only arm a handoff if the cut includes a reply. */
+	boundedHandoffPercent(messages: readonly AgentMessage[]): number | undefined {
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const end = handoffEnd(messages[i]!, i);
+			if (end === undefined) continue;
+			if (end > i) return this.#boundedThresholdPercent;
+			for (let j = end - 1; j >= 0; j--) {
+				if (isHandoffReply(messages[j]!)) return this.#boundedThresholdPercent;
+			}
+			break;
+		}
+		return undefined;
 	}
 
 	#boundedAttempt?: { sessionId: string; entryId: string };
 	#boundedRun?: { sessionId: string; generation: number; result: Promise<boolean> };
 
-	// A new successful assistant response is evidence that the previous tool
-	// exchange has been read. New user messages and retries are not.
 	#handoffWork(branch: readonly SessionEntry[]): { assistantId: string; end: number } | undefined {
 		for (let i = branch.length - 1; i >= 0; i--) {
 			const entry = branch[i];
 			if (entry.type === "reset_boundary" || entry.type === "compaction") return undefined;
-			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-			const message = entry.message;
-			if (message.stopReason === "error" || message.stopReason === "aborted") continue;
-			return { assistantId: entry.id, end: message.content.some(block => block.type === "toolCall") ? i : i + 1 };
+			if (entry.type !== "message") continue;
+			const end = handoffEnd(entry.message, i);
+			if (end !== undefined) return { assistantId: entry.id, end };
 		}
 		return undefined;
 	}
@@ -2599,14 +2624,7 @@ export class SessionMaintenance {
 		// A retained exchange from before the last handoff, however, can now
 		// be summarized together with that brief.
 		const messages = buildBranchContext(entries, this.#contextBuildOptions).messages;
-		if (
-			!messages.some(
-				message =>
-					message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted",
-			)
-		) {
-			return false;
-		}
+		if (!messages.some(isHandoffReply)) return false;
 
 		const sessionId = manager.getSessionId();
 		this.#boundedAttempt = { sessionId, entryId: work.assistantId };

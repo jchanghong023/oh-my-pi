@@ -187,6 +187,15 @@ export function automaticThinkingLevel<T extends ConfiguredThinkingLevel | undef
  */
 export const AUTO_THINKING = "auto" as const;
 
+/** An unpinned effort belongs to the serving model. Saved history has only the selector, not a live model. */
+export function unpinnedThinkingLevel<T extends string | undefined>(
+	model: Model | string | undefined,
+	fallback: T,
+): T | undefined {
+	const delegated = typeof model === "string" ? model === "opencode-go/free" : model?.resolveRequestModels;
+	return delegated ? undefined : fallback;
+}
+
 /** Maps the session-level `auto` sentinel to `undefined`; concrete levels pass through. */
 export function concreteThinkingLevel(level: ConfiguredThinkingLevel | undefined): ThinkingLevel | undefined {
 	return level === AUTO_THINKING ? undefined : level;
@@ -207,9 +216,7 @@ export function newSessionThinkingLevel(
 	if (configuredDefault === AUTO_THINKING || configuredDefault === Effort.Persistent) {
 		return automaticThinkingLevel(model, configuredDefault);
 	}
-	// Leave an unpinned effort to the serving model, which can change between attempts.
-	if (model?.resolveRequestModels) return undefined;
-	return model?.thinking?.defaultLevel ?? configuredDefault;
+	return unpinnedThinkingLevel(model, model?.thinking?.defaultLevel ?? configuredDefault);
 }
 
 /**

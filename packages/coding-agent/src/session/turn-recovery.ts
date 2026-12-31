@@ -1214,7 +1214,7 @@ export class TurnRecovery {
 		// A switch must not start a fresh series of original-body retries.
 		const dispatch = reportOnly ? { reportOnly } : { toolChoice: this.boundedToolChoice };
 		if (
-			(this.limit?.failures ?? 0) >= 2 &&
+			this.limit?.canFallbackOnFailure &&
 			!this.#host.modelFallbackDisabled?.() &&
 			this.isHardErrorFallbackEligible(message)
 		) {
@@ -3785,7 +3785,7 @@ export class TurnRecovery {
 		const errorMessage = message.errorMessage || "Unknown error";
 		const id = this.#classifyRetryMessage(message);
 		if (options?.continuous && this.limit) {
-			const attempt = ++this.limit.failures;
+			const attempt = this.limit.recordFailure();
 			const delayMs = Math.max(
 				this.#parseRetryAfterMsFromError(errorMessage) ?? 0,
 				Math.ceil(calculateRetryBackoffDelayMs(Math.max(1, retrySettings.baseDelayMs), attempt)),
@@ -4276,7 +4276,7 @@ export class TurnRecovery {
 			if (currentSelector) {
 				this.noteRetryFallbackCooldown(currentSelector, usageLimitWaitMs ?? parsedRetryAfterMs, errorMessage);
 			}
-			if (this.limit) this.limit.failures++;
+			this.limit?.recordFailure();
 		}
 
 		// The provider stopped during reasoning, not before generation. If the configured chain

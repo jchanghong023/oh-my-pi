@@ -1,5 +1,7 @@
 import type { RequestBodyEncoding } from "@oh-my-pi/pi-catalog/compat/request-compression";
 import { NonRetryableFetchError } from "@oh-my-pi/pi-utils";
+import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
+import type { FetchImpl } from "../types";
 
 export const REQUEST_BODY_LIMIT = 100_000;
 export const BOUNDED_ATTEMPT = { callerOwnsRetries: true, maxHttpAttempts: 1, codexSseMaxAttempts: 1 } as const;
@@ -60,12 +62,45 @@ export function recordSizeRefusal(budget: RequestBudget, bytes: number, incremen
 	budget.rejected = { bytes, incremental, remote: true };
 }
 
-/** A local pause is neither a failed send nor evidence that the body needs trimming. */
-export function checkUploadHandoff(budget: RequestBudget, bytes: number, originalBytes = bytes): void {
-	if (budget.handoffAt === undefined || bytes < budget.handoffAt) return;
-	budget.rejected = { bytes, incremental: false };
-	if (originalBytes !== bytes) budget.rejected.originalBytes = originalBytes;
-	throw new NonRetryableFetchError(`--max-context: upload reached handoff threshold (${bytes} bytes)`);
+/** Bytes fetch sends for a body, or undefined when only reading it would tell. */
+export function requestBodyBytes(body: RequestInit["body"]): number | undefined {
+	if (typeof body === "string") return Buffer.byteLength(body);
+	return body instanceof ArrayBuffer || ArrayBuffer.isView(body) ? body.byteLength : undefined;
+}
+
+/** Admit the selected HTTP body before dispatch, including plain retries after an encoding refusal. */
+export function limitHttpBody(send: FetchImpl, budget: RequestBudget, codex: boolean) {
+	const limit = budget.maxUploadBytes ?? REQUEST_BODY_LIMIT;
+	return async (
+		input: string | URL | Request,
+		init?: RequestInit,
+		encoding?: RequestBodyEncoding,
+		originalBytes?: number,
+	): Promise<Response> => {
+		const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
+		signal?.throwIfAborted();
+		const body = init?.body;
+		let bytes = body instanceof Blob ? body.size : requestBodyBytes(body);
+		if (bytes === undefined) {
+			if (body == null && !(input instanceof Request && input.body)) return send(input, init);
+			// Preserve native serialization (e.g. multipart) without buffering more than the limit.
+			const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+			const data = await readBoundedBody(request, limit, { signal: request.signal });
+			if (data?.truncated) rejectOversize(budget, limit + 1, false);
+			input = request;
+			init = { ...init, headers: request.headers, body: data?.bytes as Uint8Array<ArrayBuffer> | undefined };
+			bytes = data?.bytes.byteLength ?? 0;
+		}
+		if (codex && budget.attempt !== undefined && (encoding || !budget.upload)) measureUpload(budget, bytes, encoding);
+		if (bytes > limit) rejectOversize(budget, bytes, false, originalBytes);
+		if (budget.handoffAt !== undefined && bytes >= budget.handoffAt) {
+			// A local pause is neither a failed send nor evidence that the body needs trimming.
+			budget.rejected = { bytes, incremental: false };
+			if (originalBytes !== undefined && originalBytes !== bytes) budget.rejected.originalBytes = originalBytes;
+			throw new NonRetryableFetchError(`--max-context: upload reached handoff threshold (${bytes} bytes)`);
+		}
+		return send(input, init);
+	};
 }
 
 export function rejectOversize(

@@ -47,6 +47,10 @@ function prompt(text: string): Context {
 	return { messages: [{ role: "user", content: text, timestamp: 1 }] };
 }
 
+function recordFailures(limit: ContextLimit, count: number) {
+	for (let i = 0; i < count; i++) limit.recordFailure();
+}
+
 async function boundedSession(kit: LeanSessionKit, maxContext = 200_000, settings = Settings.isolated()) {
 	settings.maxContext = maxContext;
 	const session = await kit.start({ settings, model });
@@ -180,7 +184,7 @@ describe("bounded conversation transport", () => {
 
 	test("keeps the latest decision and its question before older replies during recovery", () => {
 		const limit = new ContextLimit(4_096);
-		limit.failures = 8;
+		recordFailures(limit, 8);
 		const goal = prompt("Inventory public routes.").messages[0]!;
 		const olderReply = createAssistantMessage(" old".repeat(350));
 		const olderFollowUp = prompt("Continue investigating.").messages[0]!;
@@ -229,12 +233,13 @@ describe("bounded conversation transport", () => {
 		const fetch = captureFetch(() => new Response("Unavailable", { status: 503 }));
 		const summarize = vi.spyOn(compressor, "compressMessages").mockResolvedValue("No anomalies found.");
 		const budgets: number[] = [];
-		for (limit.failures = 0; limit.failures < 2; limit.failures++) {
+		for (let attempt = 0; attempt < 2; attempt++) {
 			const options: SimpleStreamOptions = { apiKey: socket.apiKey, fetch, preferWebsockets: false };
 			const fitted = limit.fit(gateway, context, options, session.agent.tokenizer, "main");
 			const stream = streamBoundedRequest(session, limit, gateway, context.messages, fitted, options, send);
 			const result = await stream.result();
 			expect(result.stopReason).toBe("error");
+			limit.recordFailure();
 			budgets.push(options.maxTokens!);
 		}
 		expect(summarize).toHaveBeenCalledTimes(1);
@@ -273,7 +278,7 @@ describe("bounded conversation transport", () => {
 			const fetch = captureFetch(() => new Response("Unavailable", { status: 503 }));
 			const summarize = vi.spyOn(compressor, "compressMessages").mockResolvedValue(undefined);
 			const ws = installScriptedWebSocket();
-			for (limit.failures = 0; limit.failures < 2; limit.failures++) {
+			for (let attempt = 0; attempt < 2; attempt++) {
 				const options = { apiKey: socket.apiKey, fetch, preferWebsockets };
 				const fitted = limit.fit(codex, context, options, session.agent.tokenizer, "main");
 				const reply = await streamBoundedRequest(
@@ -286,6 +291,7 @@ describe("bounded conversation transport", () => {
 					send,
 				).result();
 				expect(reply.stopReason).toBe("error");
+				limit.recordFailure();
 			}
 			expect(ws.sockets).toHaveLength(0);
 			expect(fetch.requests).toHaveLength(2);
@@ -320,7 +326,7 @@ describe("bounded conversation transport", () => {
 			const context = prompt(`Inspect ${evidence} for errors`);
 			const dense = "A4-f9:73!".repeat(1600);
 			const summarize = vi.spyOn(compressor, "compressMessages").mockResolvedValue(dense);
-			limit.failures = 2;
+			recordFailures(limit, 2);
 			expect((await turn(context, "main")).stopReason).toBe("stop");
 			const body = singleBoundedBody(fetch);
 			expect(body).toContain("Inspect");
@@ -518,7 +524,7 @@ describe("bounded conversation transport", () => {
 					toolResult("lookup", "read", large),
 				];
 				const retry = new ContextLimit(200_000);
-				retry.failures = 8;
+				recordFailures(retry, 8);
 				const { messages } = retry.fit(model, { messages: evidence }, {}, session.agent.tokenizer, "main");
 				const body = JSON.stringify(messages);
 				for (const marker of ["dispatch_review", "agent://ReviewReports", "write_0", "0.txt", "Committed report 0"])
@@ -553,7 +559,7 @@ describe("bounded conversation transport", () => {
 			);
 		}
 		const limit = new ContextLimit(4_096);
-		limit.failures = 8;
+		recordFailures(limit, 8);
 		const { messages } = limit.fit(model, context, {}, new Tokenizer(model), "main");
 		expect(messages).toContainEqual(expect.objectContaining({ role: "user", content: instruction }));
 		const body = JSON.stringify(messages);
@@ -573,7 +579,7 @@ describe("bounded conversation transport", () => {
 		}
 		const tokenizer = new Tokenizer(model);
 		const limit = new ContextLimit(4_096);
-		limit.failures = 8;
+		recordFailures(limit, 8);
 		const options: SimpleStreamOptions = {};
 		const { messages } = limit.fit(model, context, options, tokenizer, "main");
 		expect(options.maxTokens).toBeGreaterThan(0);
@@ -603,7 +609,7 @@ describe("bounded conversation transport", () => {
 			batch.content.push(...toolCall(`write_${i}`, "write", { path: `${i}.txt` }).content);
 		for (let i = count - 1; i >= 0; i--)
 			context.messages.push(toolResult(`write_${i}`, "write", i === 1 ? "Denied" : "Saved", { isError: i === 1 }));
-		limit.failures = 8;
+		recordFailures(limit, 8);
 		const retry = JSON.stringify(limit.fit(model, context, {}, session.agent.tokenizer, "main").messages);
 		for (const marker of ["Write all reports", "0.txt", `${count - 1}.txt`, "Denied", "Saved"])
 			expect(retry).toContain(marker);

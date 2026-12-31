@@ -7,7 +7,7 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import { collapsedExchangeNote, collapsedToolCall } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Context, Message, Model, SimpleStreamOptions, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
-import type { UploadMeasurement } from "@oh-my-pi/pi-ai/utils/request-budget";
+import type { RequestBudget, UploadMeasurement } from "@oh-my-pi/pi-ai/utils/request-budget";
 import reminder from "../prompts/system/context-limit.md" with { type: "text" };
 import { limitContextWindow } from "./context-settings";
 import { assistantTurnProducedOutput, mentionedTextFiles, type MentionedTextFile, textFileMessage } from "./messages";
@@ -46,12 +46,12 @@ function withoutExpiredBoundedAnswerReminder(messages: Message[]): Message[] {
 
 /** One session, not one model. Only the wire projection is shortened. */
 export class ContextLimit {
-	failures = 0;
+	#failures = 0;
+	#lastUpload?: UploadMeasurement;
+	#incremental = false;
 	rejectedEncodings?: Set<string>;
-	lastUpload?: UploadMeasurement;
 	summaryAttempted = false;
 	handoffAttempted = false;
-	incremental = false;
 	/** The original output cap, before fitting the history a handoff may replace. */
 	handoff?: { due: boolean; maxTokens?: number };
 	compactionFailed = false;
@@ -59,6 +59,45 @@ export class ContextLimit {
 	#pending?: ReducedHistory;
 
 	constructor(readonly ceiling: number | true) {}
+
+	get failures(): number {
+		return this.#failures;
+	}
+
+	/** Only failed sends advance recovery. Local fitting passes reuse the same attempt. */
+	recordFailure(): number {
+		return ++this.#failures;
+	}
+
+	/** Replay once, then try a digest before progressively trimming the saved copy. */
+	get #reductionLevel(): number {
+		return Math.max(0, this.#failures - 1);
+	}
+
+	/** Consulted before counting the failure of the request that just ran. */
+	get canFallbackOnFailure(): boolean {
+		return this.#reductionLevel > 0;
+	}
+
+	get canCheckHandoff(): boolean {
+		// An encoding downgrade changes upload size even on an otherwise unchanged retry.
+		return !this.#failures || !!this.rejectedEncodings?.size;
+	}
+
+	retryReduction(codex: boolean) {
+		const level = this.#reductionLevel;
+		const incremental = !codex && this.#incremental;
+		// Full replays after the first reduction are trimmed in fit(). Appends can only trim their suffix.
+		if (!level || (level > 1 && !incremental)) return;
+		return { incremental, upload: codex ? this.#lastUpload : undefined };
+	}
+
+	noteUpload(budget: RequestBudget, codex: boolean): void {
+		this.#incremental = !codex && budget.incremental === true;
+		if (!codex) return;
+		this.rejectedEncodings = budget.rejectedEncodings;
+		if (!budget.rejected || budget.rejected.remote) this.#lastUpload = budget.upload;
+	}
 
 	get hasAcceptedReduction(): boolean {
 		return !!this.#accepted;
@@ -75,8 +114,8 @@ export class ContextLimit {
 	}
 
 	clearHistory(): void {
-		this.lastUpload = undefined;
-		this.incremental = this.summaryAttempted = false;
+		this.#lastUpload = undefined;
+		this.#incremental = this.summaryAttempted = false;
 		this.#accepted = this.#pending = undefined;
 		this.handoff = undefined;
 		this.handoffAttempted = false;
@@ -116,10 +155,10 @@ export class ContextLimit {
 		this.#pending = undefined;
 		this.handoff = undefined;
 		this.handoffAttempted = false;
-		this.failures = 0;
+		this.#failures = 0;
 		this.rejectedEncodings = undefined;
-		this.lastUpload = undefined;
-		this.incremental = this.summaryAttempted = false;
+		this.#lastUpload = undefined;
+		this.#incremental = this.summaryAttempted = false;
 		this.compactionFailed = false;
 	}
 
@@ -133,6 +172,7 @@ export class ContextLimit {
 		fileProjection?: Message[],
 	): Context {
 		const main = mode === "main";
+		const reductionLevel = main ? this.#reductionLevel : 0;
 		const window = limitContextWindow(model.contextWindow, this.ceiling);
 		// Local counts don't include every provider's chat template or tokenizer differences.
 		const headway = Math.max(OUTPUT_FIT_HEADWAY_TOKENS, Math.ceil(window * 0.05));
@@ -148,7 +188,7 @@ export class ContextLimit {
 		} else if (mode !== "side") {
 			// An unchanged retry needs the exact projection that failed, even before
 			// an assistant response has committed it for subsequent turns.
-			if (main && !this.failures) this.#pending = undefined;
+			if (main && !this.#failures) this.#pending = undefined;
 			const prior = main ? (this.#pending ?? this.#accepted) : this.#accepted;
 			if (prior) {
 				// Only append to an unchanged source. Never replay stale content after a rewrite.
@@ -162,10 +202,10 @@ export class ContextLimit {
 				) {
 					// Once a locally reduced request has also failed, the gateway may
 					// accept less than the token floor. Never trim a newly appended action.
-					if (this.failures > 2 && prior === this.#pending && prior.notice)
+					if (reductionLevel > 1 && prior === this.#pending && prior.notice)
 						prior.sent = reduceSerialHistory(prior.sent);
 					messages = prior.sent;
-					if (this.failures === 1 && prior === this.#pending && source.length === prior.source.length)
+					if (this.#failures === 1 && prior === this.#pending && source.length === prior.source.length)
 						retryMaxTokens = prior.maxTokens;
 					if (source.length > prior.source.length) {
 						messages = messages.slice();
@@ -191,12 +231,10 @@ export class ContextLimit {
 					? { due: size + framing >= (window * handoffPercent) / 100, maxTokens: options.maxTokens }
 					: undefined;
 		}
-		// The first retry is unchanged. On the second failure the sender gets
-		// the intact history for summarization before any lossy local projection.
-		const level = main ? Math.max(this.failures - 1, Number(this.compactionFailed)) : 0;
+		const level = main && this.compactionFailed ? Math.max(reductionLevel, 1) : reductionLevel;
 		const divisor = 2 ** Math.min(level, 16);
 		let budget = room - reserve;
-		if (level && (!this.failures || (this.failures > 2 && !this.incremental))) {
+		if (level && (!this.#failures || (reductionLevel > 1 && !this.#incremental))) {
 			const fixed = fixedCost(messages, tokenizer, false, true);
 			const history = Math.min(size, budget) - fixed;
 			budget = Math.min(budget, fixed + Math.max(MIN_RECOVERY_HISTORY, Math.floor(history / divisor)));

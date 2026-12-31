@@ -60,6 +60,7 @@ import {
 	takesPerMessageEffort,
 	type ThinkingLevelCeiling,
 	toReasoningEffort,
+	unpinnedThinkingLevel,
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { AgentSessionEvent } from "./agent-session-events";
@@ -727,9 +728,7 @@ export class ModelControls {
 	#reapplyThinkingLevel(fallback?: ThinkingLevel, applyCeiling: boolean = false): void {
 		const level = this.#autoThinking
 			? AUTO_THINKING
-			: this.#model?.resolveRequestModels
-				? undefined
-				: automaticThinkingLevel(this.#model, this.#thinkingLevel ?? fallback);
+			: automaticThinkingLevel(this.#model, unpinnedThinkingLevel(this.#model, this.#thinkingLevel ?? fallback));
 		if (applyCeiling) this.setThinkingLevelWithinCeiling(level);
 		else this.setThinkingLevel(level);
 	}

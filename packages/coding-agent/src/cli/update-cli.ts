@@ -2760,38 +2760,38 @@ async function stampCnbCandidate(
 	);
 }
 
-/**
- * Install the answered build at `targetPath`, replacing an existing file. The
- * existing file is the patch base when it is the build the patch starts from.
- */
+interface BinaryUpdateOptions extends BuildDownloadOptions {
+	/** Refuse replacement unless the existing path is a non-script OMP executable. */
+	validateExistingTarget?: boolean;
+	/** A regular update must still be newer when it holds the target lock. */
+	recheckCnbOffer?: Pick<UpdateRequest, "force">;
+	verifyInstalledVersion?: typeof verifyInstalledVersion;
+	forceTerminate?: ForceTerminateSteps;
+}
+
+/** Install in place, using the existing file as a patch base when possible. */
 export async function updateViaBinaryAt(
 	targetPath: string,
 	build: BuildAnswer,
-	options: BuildDownloadOptions & {
-		/** Refuse replacement unless the existing path is a non-script OMP executable. */
-		validateExistingTarget?: boolean;
-		/** A regular update must still be newer when it holds the target lock. */
-		recheckCnbOffer?: Pick<UpdateRequest, "force">;
-		verifyInstalledVersion?: typeof verifyInstalledVersion;
-		/** Overrides the Windows confirmation/termination steps (used by tests). */
-		forceTerminate?: ForceTerminateSteps;
-	} = {},
+	options: BinaryUpdateOptions = {},
 ): Promise<string | undefined> {
 	if (options.validateExistingTarget) await validateExistingUpdateTarget(targetPath);
-	// Unique per attempt so two overlapping `omp update` runs never share a temp
-	// or backup path. A fixed temp name (`<binary>.new`) let the second run's
-	// pre-download unlink delete the first run's still-downloading temp file; the
-	// first kept writing to its open fd (size + digest still passed), then chmod
-	// hit the missing path and the update aborted (issue #8434). The backup needs
-	// the same uniqueness: a stale backup from an earlier update may still be
-	// locked (the previous process image on Windows), so a fixed name would force
-	// the move-aside rename to overwrite it. pid, timestamp, and a process-local
-	// counter keep two updates started in the same millisecond from colliding.
+	return installBinary(targetPath, build, options);
+}
+
+/** Downloads may overlap. Hold the target lock through verification, rollback and cleanup. */
+async function installBinary(
+	targetPath: string,
+	build: BuildAnswer,
+	options: BinaryUpdateOptions,
+	takeover?: { launcherDir: string; verifyBinary?: typeof verifyBinaryAtPath },
+): Promise<string | undefined> {
+	// Neither a concurrent download nor a still-mapped backup may reuse another attempt's path (#8434).
 	const attempt = `${Date.now()}.${process.pid}.${updateAttemptSeq++}`;
 	const tempPath = `${targetPath}.${attempt}.new${options.cnb && process.platform === "win32" ? ".exe" : ""}`;
 	const backupPath = `${targetPath}.${attempt}.bak`;
 	const { signal, stop } = startBinaryUpdateCancellation();
-	// The unique download is safe to overlap; only the swap and sweep share a lock.
+	const shims = takeover && scriptLaunchers(takeover.launcherDir, attempt, signal);
 	let lock: FileLockHandle | undefined;
 	let verification: InstalledVersionVerification;
 	let version: string;
@@ -2802,52 +2802,60 @@ export async function updateViaBinaryAt(
 			options,
 			signal,
 		);
+		if (shims) options.onProgress?.({ phase: "installing", version });
 		lock = await retryUpdateStep(
 			`Could not lock ${targetPath}`,
 			() => acquireFileLock(targetPath, { signal }),
 			signal,
 		);
-		if (options.cnb && options.recheckCnbOffer) {
-			const comparison = options.cnb.updatedAt.getTime() - (await cnbInstalledTime(targetPath));
-			if (comparison < 0 || (comparison === 0 && !options.recheckCnbOffer.force)) {
-				await unlinkIfExists(tempPath);
-				console.log(chalk.green("Already up to date: another update installed this or a newer attachment."));
-				return undefined;
-			}
+		if (
+			!shims &&
+			options.cnb &&
+			options.recheckCnbOffer &&
+			(await cnbOffer(options.cnb.updatedAt, targetPath, options.recheckCnbOffer.force)) === "current"
+		) {
+			await unlinkIfExists(tempPath);
+			console.log(chalk.green("Already up to date: another update installed this or a newer attachment."));
+			return undefined;
 		}
-		options.onProgress?.({ phase: "installing", version });
-		console.log(chalk.dim("Installing update..."));
+		if (!shims) options.onProgress?.({ phase: "installing", version });
+		console.log(
+			chalk.dim(shims ? `Installing ${APP_NAME}.exe beside the script launcher...` : "Installing update..."),
+		);
 		if (options.cnb) await stampCnbCandidate(tempPath, options.cnb, signal);
+		const verify = takeover?.verifyBinary ?? verifyBinaryAtPath;
 		verification = await replaceBinaryForUpdate({
 			targetPath,
 			tempPath,
 			backupPath,
 			expectedVersion: version,
-			verifyInstalledVersion:
-				options.verifyInstalledVersion ?? (version => verifyBinaryAtPath(targetPath, version, signal)),
+			verifyInstalledVersion: options.verifyInstalledVersion ?? (version => verify(targetPath, version, signal)),
 			forceTerminate: options.forceTerminate,
+			hasFallbackLauncher: !!shims,
+			prepareInstalledBinary: shims?.retire,
 			signal,
 		});
-		// The launcher is no longer bun-managed: drop bun's metadata sidecar so
-		// the next update classifies this install as a standalone binary instead
-		// of reinstalling a package that can no longer own the launcher (bun
-		// tolerates failing to overwrite the running `.exe`, so that reinstall
-		// would leave the install pinned to the old version). Done after the
-		// verified swap, so a rollback still restores a working bun shim, and
-		// best effort: a leftover sidecar only costs one misrouted classification.
-		try {
-			await unlinkIfExists(bunShimMarkerPath(targetPath));
-		} catch {}
-		// Reclaim backups from earlier updates whose owning process has since exited.
+		if (!shims) {
+			// Only a verified swap may retire Bun's launcher marker; rollback still needs it.
+			try {
+				await unlinkIfExists(bunShimMarkerPath(targetPath));
+			} catch {}
+		}
 		await sweepStaleUpdateArtifacts(targetPath);
+		if (shims) await shims.sweep();
 	} catch (error) {
 		await unlinkIfExists(tempPath).catch(() => {});
+		if (shims) await shims.restore(error);
 		throw error;
 	} finally {
 		lock?.release();
 		stop();
 	}
-	await finishVerifiedUpdate({ ...verification, path: verification.path ?? targetPath }, version);
+	shims?.report();
+	await finishVerifiedUpdate(
+		{ ...verification, path: shims ? targetPath : (verification.path ?? targetPath) },
+		version,
+	);
 	console.log(chalk.dim(`Restart ${APP_NAME} to use the new version`));
 	return version;
 }
@@ -2888,64 +2896,39 @@ export async function updateViaShimTakeover(
 ): Promise<string> {
 	const launcherDir = path.dirname(shimPath);
 	const exePath = path.join(launcherDir, `${APP_NAME}.exe`);
-	const attempt = `${Date.now()}.${process.pid}.${updateAttemptSeq++}`;
-	const tempPath = `${exePath}.${attempt}.new${options.cnb && process.platform === "win32" ? ".exe" : ""}`;
-	const { signal, stop } = startBinaryUpdateCancellation();
+	const version = await installBinary(exePath, build, options, { launcherDir, verifyBinary: options.verifyBinary });
+	// Only an in-place CNB update can skip installation after taking the lock.
+	return version!;
+}
+
+function scriptLaunchers(launcherDir: string, attempt: string, signal: AbortSignal) {
+	const extensions = ["", ".cmd", ".ps1", ".bat"];
 	const forwarded: Array<{ launcher: string; original: string }> = [];
 	const retired: Array<{ launcher: string; backup: string }> = [];
-	// Serialize the launcher swap and artifact sweep so two overlapping updates
-	// never retire the same shims or reclaim a live run's backup before its
-	// verification can roll it back.
-	let lock: FileLockHandle | undefined;
-	let verification: InstalledVersionVerification;
-	let version: string;
-	try {
-		version = await downloadBuild(
-			build,
-			{ basePath: exePath, patchPath: `${exePath}.${attempt}.patch`, tempPath },
-			options,
-			signal,
-		);
-		options.onProgress?.({ phase: "installing", version });
-		lock = await retryUpdateStep(`Could not lock ${exePath}`, () => acquireFileLock(exePath, { signal }), signal);
-		console.log(chalk.dim(`Installing ${APP_NAME}.exe beside the script launcher...`));
-		if (options.cnb) await stampCnbCandidate(tempPath, options.cnb, signal);
-		const verify = options.verifyBinary ?? verifyBinaryAtPath;
-		verification = await replaceBinaryForUpdate({
-			targetPath: exePath,
-			tempPath,
-			backupPath: `${exePath}.${attempt}.bak`,
-			expectedVersion: version,
-			verifyInstalledVersion: expectedVersion => verify(exePath, expectedVersion, signal),
-			hasFallbackLauncher: true,
-			signal,
-			prepareInstalledBinary: async () => {
-				for (const ext of ["", ".cmd", ".ps1", ".bat"]) {
-					const launcher = path.join(launcherDir, `${APP_NAME}${ext}`);
-					const backup = `${launcher}.${attempt}.bak`;
-					await retryUpdateStep(
-						`Could not replace launcher ${launcher}`,
-						async () => {
-							try {
-								await fs.promises.rename(launcher, backup);
-								retired.push({ launcher, backup });
-							} catch (err) {
-								if (isEnoent(err)) return;
-								const original = await Bun.file(launcher).text();
-								await Bun.write(launcher, SHIM_FORWARDERS[ext]);
-								forwarded.push({ launcher, original });
-							}
-						},
-						signal,
-					);
-				}
-			},
-		});
-		for (const ext of [".exe", "", ".cmd", ".ps1", ".bat"]) {
-			await sweepStaleUpdateArtifacts(path.join(launcherDir, `${APP_NAME}${ext}`));
+
+	async function retire() {
+		for (const ext of extensions) {
+			const launcher = path.join(launcherDir, `${APP_NAME}${ext}`);
+			const backup = `${launcher}.${attempt}.bak`;
+			await retryUpdateStep(
+				`Could not replace launcher ${launcher}`,
+				async () => {
+					try {
+						await fs.promises.rename(launcher, backup);
+						retired.push({ launcher, backup });
+					} catch (err) {
+						if (isEnoent(err)) return;
+						const original = await Bun.file(launcher).text();
+						await Bun.write(launcher, SHIM_FORWARDERS[ext]);
+						forwarded.push({ launcher, original });
+					}
+				},
+				signal,
+			);
 		}
-	} catch (error) {
-		await unlinkIfExists(tempPath).catch(() => {});
+	}
+
+	async function restore(error: unknown) {
 		const restoreFailures: string[] = [];
 		for (const { launcher, backup } of retired) {
 			try {
@@ -2969,17 +2952,21 @@ export async function updateViaShimTakeover(
 		if (retired.length > 0 || forwarded.length > 0) {
 			throw new Error(`${errorMessage(error)}; restored previous ${APP_NAME} launcher`, { cause: error });
 		}
-		throw error;
-	} finally {
-		lock?.release();
-		stop();
 	}
-	for (const { launcher } of forwarded) {
-		console.log(chalk.dim(`Converted ${launcher} to a forwarder (it could not be removed).`));
+
+	async function sweep() {
+		for (const ext of extensions) {
+			await sweepStaleUpdateArtifacts(path.join(launcherDir, `${APP_NAME}${ext}`));
+		}
 	}
-	await finishVerifiedUpdate({ ...verification, path: exePath }, version);
-	console.log(chalk.dim(`Restart ${APP_NAME} to use the new version`));
-	return version;
+
+	function report() {
+		for (const { launcher } of forwarded) {
+			console.log(chalk.dim(`Converted ${launcher} to a forwarder (it could not be removed).`));
+		}
+	}
+
+	return { retire, restore, sweep, report };
 }
 
 /**
@@ -3107,9 +3094,12 @@ function announceOffer(version: string, request: UpdateRequest, currentVersion: 
 	return true;
 }
 
-/** Round the executable's modification time to CNB's second precision. */
-async function cnbInstalledTime(targetPath: string): Promise<number> {
-	return Math.floor((await fs.promises.stat(targetPath)).mtimeMs / 1000) * 1000;
+/** Compare at CNB's second precision both before download and again under the install lock. */
+async function cnbOffer(updatedAt: Date, targetPath: string | undefined, force: boolean) {
+	const installed = targetPath ? Math.floor((await fs.promises.stat(targetPath)).mtimeMs / 1000) * 1000 : -Infinity;
+	const comparison = updatedAt.getTime() - installed;
+	if (comparison > 0) return "newer";
+	return comparison === 0 && force ? "reinstall" : "current";
 }
 
 /** Compare the asset with the executable's on-disk time; force allows an equal timestamp. */
@@ -3118,17 +3108,16 @@ async function announceCnbOffer(
 	targetPath: string | undefined,
 	request: UpdateRequest,
 ): Promise<boolean> {
-	const localTime = targetPath ? await cnbInstalledTime(targetPath) : -Infinity;
-	const comparison = updatedAt.getTime() - localTime;
+	const offer = await cnbOffer(updatedAt, targetPath, request.force);
 	const published = formatCnbPublishedTime(updatedAt);
-	if (comparison < 0 || (comparison === 0 && !request.force)) {
+	if (offer === "current") {
 		const icon = currentTheme().symbols.symbol("status.success");
 		console.log(chalk.green(`${icon} Already up to date`));
 		console.log(chalk.dim(`Published binary time: ${published}`));
 		return false;
 	}
 	console.log(
-		comparison > 0
+		offer === "newer"
 			? chalk.cyan(`New binary available: ${published}`)
 			: chalk.yellow(`Forcing reinstall of binary from ${published}`),
 	);

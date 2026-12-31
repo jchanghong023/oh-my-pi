@@ -2,7 +2,6 @@ import { allowsLoginAt } from "@oh-my-pi/pi-catalog/compat/auth";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { stencilCloudTunnelUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { isUnexpectedSocketCloseMessage, resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
-import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
 import { isCompanyOffline } from "@oh-my-pi/pi-utils/dirs";
 import { ConfigurationError, ConnectionLostBeforeResponseError } from "../error";
 import type * as CoworkFetchModule from "../providers/cowork-fetch";
@@ -19,14 +18,7 @@ const lazyCoworkFetch: FetchImpl = async (input, init) => {
 };
 import type { Api, FetchImpl, Model } from "../types";
 import { getProxyForProvider, type SystemProxyRequestInit, withProxyInit } from "./proxy";
-import {
-	checkUploadHandoff,
-	dispatchBudgetedPrompt,
-	measureUpload,
-	rejectOversize,
-	REQUEST_BODY_LIMIT,
-	type RequestBudget,
-} from "./request-budget";
+import { dispatchBudgetedPrompt, requestBodyBytes, type RequestBudget } from "./request-budget";
 import { rejectedUploadBytes, wrapFetchForRequestCompression } from "./request-compression";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
 import type * as TunnelFetchModule from "./tunnel-fetch";
@@ -54,12 +46,6 @@ function lazyTunnelFetch(direct: FetchImpl, target: TunnelFetchModule.TunnelFetc
 function deltaTunnelUrl(model: Model<Api>): string | undefined {
 	if (model.transport === "pi-native") return piNativeTunnelUrl(model);
 	return resolveCatalogPolicy(model).supportsDeltaTunnel === true ? stencilCloudTunnelUrl(model.baseUrl) : undefined;
-}
-
-/** Bytes `fetch` sends for `body`, or `undefined` when only reading it would tell. */
-function requestBodyBytes(body: RequestInit["body"]): number | undefined {
-	if (typeof body === "string") return Buffer.byteLength(body);
-	return body instanceof ArrayBuffer || ArrayBuffer.isView(body) ? body.byteLength : undefined;
 }
 
 /**
@@ -105,34 +91,6 @@ export function armPromptDispatch(options?: { fetch?: FetchImpl; beforePromptDis
 	if (!options?.beforePromptDispatch) return;
 	const transport = (options.fetch as TransportFetch | undefined)?.[TRANSPORT_FETCH];
 	if (transport) (transport.budget ?? transport).beforePromptDispatch = options.beforePromptDispatch;
-}
-
-/** Check the bytes selected for HTTP, including an uncompressed resend. */
-function limitHttpBody(send: FetchImpl, budget: RequestBudget, codex: boolean): FetchImpl {
-	const limit = budget.maxUploadBytes ?? REQUEST_BODY_LIMIT;
-	const bounded: FetchImpl = async (input, init) => {
-		const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
-		signal?.throwIfAborted();
-		const body = init?.body;
-		let bytes = body instanceof Blob ? body.size : requestBodyBytes(body);
-		if (bytes === undefined) {
-			if (body == null && !(input instanceof Request && input.body)) return send(input, init);
-			// Preserve native serialization (for example, a multipart boundary) while
-			// retaining at most the budget, even for a streaming body.
-			const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
-			const data = await readBoundedBody(request, limit, { signal: request.signal });
-			if (data?.truncated) rejectOversize(budget, limit + 1, false);
-			input = request;
-			init = { ...init, headers: request.headers, body: data?.bytes as Uint8Array<ArrayBuffer> | undefined };
-			bytes = data?.bytes.byteLength ?? 0;
-		}
-		if (codex && budget.attempt !== undefined && !budget.upload) measureUpload(budget, bytes);
-		if (bytes > limit) rejectOversize(budget, bytes, false);
-		checkUploadHandoff(budget, bytes);
-		return send(input, init);
-	};
-	if (send.preconnect) bounded.preconnect = send.preconnect;
-	return bounded;
 }
 
 /**
@@ -246,11 +204,7 @@ export function transportFetch(
 		return result;
 	};
 	if (direct.preconnect) fetch.preconnect = direct.preconnect;
-	const send =
-		budget && !budget.independentGateway
-			? limitHttpBody(fetch, budget, model.api === "openai-codex-responses")
-			: fetch;
-	const result: TransportFetch = budget ? wrapFetchForRequestCompression(send, model, budget) : fetch;
+	const result: TransportFetch = budget ? wrapFetchForRequestCompression(fetch, model, budget) : fetch;
 	const stamp: NonNullable<TransportFetch[typeof TRANSPORT_FETCH]> = {
 		source: fetchImpl,
 		beforeDispatch,

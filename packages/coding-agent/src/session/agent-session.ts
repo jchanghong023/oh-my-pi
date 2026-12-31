@@ -843,7 +843,6 @@ import {
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
 	cfgCompactionSnapcompactReminder,
-	cfgCompactionThresholdPercent,
 	cfgCompactionV2RetainedMessageBudget,
 	cfgExtendedContext,
 	cfgWorkspaceAdditionalDirectories,
@@ -18870,24 +18869,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const bounded = isMain && model.api === "openai-codex-responses";
 			const active = bounded ? this.#boundedActiveMessages : undefined;
 			const attempted = active && this.#maintenance.boundedHandoffAttempted;
-			let handoffPercent: number | undefined;
-			// An encoding downgrade changes the upload size even on an otherwise identical retry.
-			if (active && !attempted && (!limit.failures || limit.rejectedEncodings?.size)) {
-				// An outstanding tool batch is still unread; only an earlier answer is processed history.
-				let pendingTools = false;
-				for (let i = active.length - 1; i >= 0; i--) {
-					const message = active[i]!;
-					if (message.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted")
-						continue;
-					if (!pendingTools && message.content.some(block => block.type === "toolCall")) {
-						pendingTools = true;
-						continue;
-					}
-					const percent = cfgCompactionThresholdPercent.get(this.settings);
-					handoffPercent = percent > 0 ? percent : 80;
-					break;
-				}
-			}
+			const handoffPercent =
+				active && !attempted && limit.canCheckHandoff ? this.#maintenance.boundedHandoffPercent(active) : undefined;
 			const fitted = limit.fit(
 				model,
 				context,

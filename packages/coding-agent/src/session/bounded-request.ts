@@ -407,10 +407,9 @@ export function streamBoundedRequest(
 				if (alreadyTried || !triedSummary) return;
 			}
 		}
-		if (source && (limit.failures === 2 || (limit.failures > 2 && !codex && limit.incremental))) {
-			const reduced = await output.trackLocalWork(
-				reduce({ incremental: !codex && limit.incremental }, codex ? limit.lastUpload : undefined),
-			);
+		if (source) {
+			const retry = limit.retryReduction(codex);
+			const reduced = retry && (await output.trackLocalWork(reduce(retry, retry.upload)));
 			if (reduced) {
 				context = reduced;
 				limit.stageRequest(source, context.messages, options.maxTokens);
@@ -469,11 +468,7 @@ export function streamBoundedRequest(
 					failure = { type: "error", reason: "error", error: createProviderErrorMessage(model, error) };
 			} finally {
 				rejectedEncodings = requestBudget.rejectedEncodings;
-				if (source && codex) {
-					limit.rejectedEncodings = rejectedEncodings;
-					if (!requestBudget.rejected || requestBudget.rejected.remote) limit.lastUpload = requestBudget.upload;
-				}
-				if (source) limit.incremental = !codex && requestBudget.incremental === true;
+				if (source) limit.noteUpload(requestBudget, codex);
 			}
 			const rejection = requestBudget.rejected;
 			options.signal?.throwIfAborted();

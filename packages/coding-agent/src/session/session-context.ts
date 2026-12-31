@@ -43,6 +43,7 @@ import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from 
 import { createCompactionMarker, pairedIdleCompaction } from "./transcript/idle-compaction-marker";
 import { isEvalStateContext } from "../eval/state";
 import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
+import { unpinnedThinkingLevel } from "../thinking/levels";
 import { clipUserText } from "./context-limit";
 import {
 	type CompactionEntry,
@@ -550,8 +551,7 @@ export function buildBranchContext(
 
 	for (const entry of path) {
 		if (entry.type === "thinking_level_change") {
-			// A null level on the free selector delegates effort to each serving model.
-			thinkingLevel = entry.thinkingLevel ?? (models.default === "opencode-go/free" ? undefined : "off");
+			thinkingLevel = entry.thinkingLevel ?? unpinnedThinkingLevel(models.default, "off");
 			configuredThinkingLevel = entry.configured ?? entry.thinkingLevel ?? undefined;
 			thinkingFromFallbackHop = previous?.type === "model_change" && previous.resolvedModelIsFallback === true;
 			if (!thinkingFromFallbackHop) hasSavedThinkingEntry = true;
