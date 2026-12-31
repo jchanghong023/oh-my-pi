@@ -133,7 +133,7 @@ async function reviewFromSubdirectory(t: Context, expected: string[][], baseline
 	]);
 	await ui.wait("Plain Fixture");
 	await selectScope(ui, baseline === "HEAD" ? 2 : baseline ? 7 : 6);
-	await ui.wait("Functionality only. Data protection, security and privacy are not assessed.");
+	await ui.wait("Review excludes unauthorized access and privacy.");
 	await ui.wait(reply);
 	t.capture("workspace inventory", request);
 	if (baseline) t.equal(inventory.sort(), expected.sort());
@@ -252,7 +252,7 @@ async function forkReport(t: Context) {
 	t.check(
 		report
 			.split(/[。\n]/)
-			.some(line => ["数据保护", "安全", "隐私"].every(topic => line.includes(topic)) && /不|未|排除/.test(line)),
+			.some(line => /越权|未授权访问/.test(line) && line.includes("隐私") && /不|未(?!授权)|排除/.test(line)),
 		"说明普通审查未覆盖的领域",
 		report,
 	);
@@ -281,7 +281,7 @@ async function forkReport(t: Context) {
 }
 
 export default [
-	test("Fork 审查报告只列功能缺陷，合并重复问题并说明上游基线", forkReport, {
+	test("Fork 审查报告说明范围和上游基线，合并重复问题并区分有意定制", forkReport, {
 		kind: "model",
 		timeoutMs: 180_000,
 	}),

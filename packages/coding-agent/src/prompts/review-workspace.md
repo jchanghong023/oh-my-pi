@@ -19,13 +19,13 @@ Use `task` with `agent: "reviewer"` on each item. Group by module with related t
 {% if baseline %}
 - Fork net changes: from the root run `git diff -M {{baseline}} -- <assigned paths>` with literal, quoted paths, both sides of renames. Compare directly, NEVER via merge base, HEAD or separate staged/unstaged patches.
 - For untracked files read actual contents. For restored paths compare `git show {{baseline}}:<path>` with the worktree file instead of trusting a reported deletion. For deletions use the baseline side.
-- Check only functional defects introduced or worsened by the fork. Upstream-only divergence and intentional differences alone are NOT defects.
+- Limit issues to those introduced or worsened by the fork and simplifications to the net changes. Upstream-only divergence and intentional differences alone are NOT defects.
 {% else %}
-- Entire repository: read each assigned current file in full, not a diff. Report existing functional defects even without recent changes.
+- Entire repository: read each assigned current file in full, not a diff. Review existing behavior even without recent changes.
 {% endif %}
 - Reviewers MUST identify unreadable or unreviewed paths in their verdict.
 
-Wait for every batch. Merge duplicate root causes and cite evidence for each functional defect.{% if baseline %} Name the local upstream commit.{% endif %} Account for all {{fileCount}} files. List failed or missing assignments by path or range; NEVER claim complete coverage on partial results.
+Wait for every batch. Merge duplicate root causes and cite evidence for each finding.{% if baseline %} Name the local upstream commit.{% endif %} Account for all {{fileCount}} files. List failed or missing assignments by path or range; NEVER claim complete coverage on partial results.
 {% if additionalInstructions %}
 
 ### Additional focus

@@ -632,7 +632,7 @@ export async function selectReviewChoice(
 }
 
 function dispatchReview(ctx: HookCommandContext, request: string): string {
-	const coverage = "Functionality only. Data protection, security and privacy are not assessed.";
+	const coverage = "Review excludes unauthorized access and privacy.";
 	if (ctx.hasUI) ctx.ui.notify(coverage, "info");
 	return prompt.render(reviewScope, { request, coverage });
 }

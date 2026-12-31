@@ -178,7 +178,7 @@ describe("ReviewCommand", () => {
 	it("uses prompt-style input for custom review instructions and skips blank ones", async () => {
 		const { result, editors, notices } = await review([], { editorValue: "Check authentication boundaries" });
 		expect(notices).toContainEqual({
-			message: "Functionality only. Data protection, security and privacy are not assessed.",
+			message: "Review excludes unauthorized access and privacy.",
 			type: "info",
 		});
 		expect(editors).toEqual([
