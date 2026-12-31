@@ -57,6 +57,14 @@
 - **WHEN** 没有受支持平台或架构、或原生 addon 缺失／版本不匹配
 - **THEN** 拒绝打包并指出缺少的前置条件，不产出不完整的 ZIP。
 
+### Requirement: 源码启动保留当前工作目录
+
+`bun run dev` 和 `bun run devNoRust` MUST 与直接运行 `omp` 一样，默认使用执行命令时所在的目录作为工作目录。
+
+#### Scenario: 从仓库根目录或子目录启动
+- **WHEN** 用户在仓库根目录或能调用根脚本的子目录执行任一启动命令
+- **THEN** OMP 从该目录解析相对路径，不切换到 `packages/coding-agent`，也不把子目录替换为仓库根目录。
+
 ### Requirement: Windows 免编译启动使用当前安装版
 
 `bun run devNoRust` MUST 从找到的 Windows 安装版 OMP 取得匹配的原生组件，不得用历史缓存推断当前安装版的构建。

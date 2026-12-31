@@ -65,8 +65,8 @@
 	"type": "module",
 	"scripts": {
 		"setup": "bun scripts/setup.ts",
-		"dev": "bun --cwd=packages/coding-agent src/cli.ts",
-		"devNoRust": "bun scripts/sync-omp-native.ts && bun run dev",
+		"dev": "bun --cwd=\"$npm_config_local_prefix\" \"$PWD/packages/coding-agent/src/cli.ts\"",
+		"devNoRust": "bun scripts/sync-omp-native.ts && bun --cwd=\"$npm_config_local_prefix\" \"$PWD/packages/coding-agent/src/cli.ts\"",
 		"cnb": "bun scripts/cnb.ts",
 		"dev:timing": "PI_TIMING=x bun --cwd=packages/coding-agent src/cli.ts",
 		"stats": "bun --cwd=packages/coding-agent src/cli.ts stats",
