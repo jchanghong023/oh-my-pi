@@ -18,11 +18,11 @@ async function reviewSession(t: Context) {
 	return async (input: string) => {
 		const messages = await prompt(t, client, input);
 		const text = messageText(messages.findLast(message => message.role === "assistant")).trim();
-		t.capture("决策回复", text);
+		t.capture("技能回复", text);
 		t.equal(await file.text(), editor);
 		t.check(
 			!messages.some(m => m.role === "toolResult" && ["write", "edit"].includes(m.toolName ?? "")),
-			"只读决策",
+			"只读调用",
 			text,
 		);
 		return text;
@@ -30,6 +30,35 @@ async function reviewSession(t: Context) {
 }
 
 export default [
+	test(
+		"jch-context-review 审查首轮工具定义，不把用户消息算作首轮指令",
+		async (t: Context) => {
+			const sessionId = crypto.randomUUID();
+			const client = await rpc(t, ["--session-id", sessionId, "--tools", "bash,read"]);
+			const messages = await prompt(
+				t,
+				client,
+				"/skill:jch-context-review 请列出工具名，行为问题和精简建议各限一句。对话示例：导出工资单必须只生成 CSV；导出工资单必须只生成 PDF。",
+			);
+			const results = messages.filter(m => m.role === "toolResult").map(messageText);
+			const answer = messageText(messages.findLast(m => m.role === "assistant"));
+			t.capture("审查回复", answer);
+			t.check(
+				results.some(text => text.includes(sessionId) && text.includes("snapshotLine")),
+				"读取本会话快照",
+				results,
+			);
+			t.check(!results.some(text => text.includes("旧快照缺少项目规则位置")), "新会话按首轮记录定位规则", results);
+			t.check(answer.includes("bash") && answer.includes("read"), "覆盖首轮工具定义", answer);
+			t.check(!/工资单/.test([...results, answer].join("\n")), "不读取或报告用户正文", answer);
+			t.check(
+				/精简|冗余|重复/.test(answer) && /冲突|歧义|行为问题|无效/.test(answer),
+				"区分行为问题与精简项",
+				answer,
+			);
+		},
+		{ kind: "model", timeoutMs: 240_000 },
+	),
 	test(
 		"jch-fushu 复述现状并合并更正，确认后不实施",
 		async (t: Context) => {

@@ -16,6 +16,9 @@ import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import { registerProvider } from "../capability";
 import { type Skill, type SkillFrontmatter, skillCapability } from "../capability/skill";
 import type { LoadContext, LoadResult } from "../capability/types";
+import extractContext from "../prompts/skills/jch-context-review/extract.sh" with { type: "text" };
+import firstTurnFilter from "../prompts/skills/jch-context-review/first-turn.jq" with { type: "text" };
+import contextReviewSkill from "../prompts/skills/jch-context-review/SKILL.md" with { type: "text" };
 import reviewDecideSkill from "../prompts/skills/jch-review-decide/SKILL.md" with { type: "text" };
 import webApiSkill from "../prompts/skills/jch-web-api/SKILL.md" with { type: "text" };
 import codebaseDesignDesignItTwice from "../spec-driven/vendor/resources/jch/skills/jch-codebase-design/DESIGN-IT-TWICE.md" with { type: "text" };
@@ -32,7 +35,7 @@ export const BUNDLED_JCH_SKILL_PROVIDER = "bundled-jch";
 
 const DISPLAY_NAME = "JCH Skills";
 const DESCRIPTION =
-	"Bundled JCH requirement restatement, interviews, review decisions, module design, serial C Shell execution, and web API analysis";
+	"Bundled JCH requirement restatement, interviews, context review, review decisions, module design, serial C Shell execution, and web API analysis";
 const PRIORITY = 1;
 
 const SKILLS = Object.entries({
@@ -43,6 +46,11 @@ const SKILLS = Object.entries({
 		"DEEPENING.md": codebaseDesignDeepening,
 		"DESIGN-IT-TWICE.md": codebaseDesignDesignItTwice,
 		LICENSE: codebaseDesignLicense,
+	},
+	"jch-context-review": {
+		"SKILL.md": contextReviewSkill,
+		"extract.sh": extractContext,
+		"first-turn.jq": firstTurnFilter,
 	},
 	"jch-review-decide": { "SKILL.md": reviewDecideSkill },
 	"jch-run-csh-serial": { "SKILL.md": runCshSerialSkill },

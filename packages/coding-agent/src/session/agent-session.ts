@@ -8994,10 +8994,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!fold) return;
 		this.#inFlightFold = undefined;
 		if (this.#unpersistedHead === fold) this.#unpersistedHead = undefined;
+		const firstHead = !this.sessionManager
+			.getEntriesView()
+			.some(entry => entry.type === "custom" && entry.customType === COMMITTED_HEAD_CUSTOM_TYPE);
 		const data: PersistedHeadData = {
 			version: this.piMode ? `${VERSION}:pi` : VERSION,
 			modelKey: fold.modelKey,
 			systemPrompt: [...fold.systemPrompt],
+			projectRuleRanges: firstHead ? fold.projectRuleRanges : undefined,
 			wire: fold.wire,
 			parameterHashes: fold.parameterHashes,
 		};

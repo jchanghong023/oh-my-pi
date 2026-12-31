@@ -560,6 +560,8 @@ interface RenderedHead {
 
 /** A committed head as persisted on the branch, so a resumed transcript keeps sending its bytes. */
 export interface PersistedHeadData {
+	/** First-turn project instructions; undefined for older snapshots. */
+	readonly projectRuleRanges?: SystemPromptSources["projectRuleRanges"];
 	/** The omp version that rendered the head; a resume under another version folds it (absent in older entries). */
 	readonly version?: string;
 	readonly modelKey: string;
@@ -634,6 +636,7 @@ export interface HeadsSnapshot {
 
 /** What a fold reports to the host. */
 export interface HeadFold {
+	readonly projectRuleRanges?: SystemPromptSources["projectRuleRanges"];
 	readonly modelKey: string;
 	readonly systemPrompt: readonly string[];
 	readonly wire: WireTools | undefined;
@@ -2329,6 +2332,9 @@ export class SessionTools {
 	#foldOf(head: CommittedHead): Omit<HeadFold, "changed" | "cause"> {
 		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes } = head;
 		return {
+			projectRuleRanges: head.sources?.blocks.every((text, index) => text === systemPrompt[index])
+				? head.sources.projectRuleRanges
+				: undefined,
 			modelKey,
 			systemPrompt,
 			wire,

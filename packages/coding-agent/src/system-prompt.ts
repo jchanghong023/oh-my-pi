@@ -744,10 +744,10 @@ function trackedSources(
 	block: number,
 	identities: readonly SourceIdentity[],
 ): SystemPromptSource[] {
-	return rendered.ranges.flatMap((ranges, index) =>
-		ranges.map(({ start, end }, occurrence) => ({
-			...identities[index]!,
-			id: occurrence === 0 ? identities[index]!.id : `${identities[index]!.id}-${occurrence + 1}`,
+	return identities.flatMap((identity, index) =>
+		rendered.ranges[index]!.map(({ start, end }, occurrence) => ({
+			...identity,
+			id: occurrence === 0 ? identity.id : `${identity.id}-${occurrence + 1}`,
 			block,
 			start,
 			end,
@@ -1156,7 +1156,9 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		content: prompt.format(prompt.closeCodeFence(file.content)),
 	}));
 	// Each `{% for %}` iteration over a context file or skill records where that source landed.
-	const sourceItems = [...promptContextFiles, ...filteredSkills];
+	// Track sticky project rules after the usage-attributed items. Do not count them as skills or files.
+	const projectRules = injectedAlwaysApplyRules.filter(rule => rule.name === "RULES@project");
+	const sourceItems = [...promptContextFiles, ...filteredSkills, ...projectRules];
 	const sourceIdentities: SourceIdentity[] = [
 		...promptContextFiles.map((file, index) => ({
 			id: `instruction-${index}`,
@@ -1258,7 +1260,18 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		rendered = renderBase(systemPromptTemplate);
 	}
 	const systemPrompt = [rendered.text];
-	const sources = trackedSources(rendered, 0, sourceIdentities);
+	const sources: SystemPromptSource[] = [];
+	const projectRuleRanges: Pick<SystemPromptSource, "block" | "start" | "end">[] = [];
+	function recordSources(result: prompt.TrackedRender, block: number) {
+		sources.push(...trackedSources(result, block, sourceIdentities));
+		for (const [index, ranges] of result.ranges.entries()) {
+			const file = promptContextFiles[index];
+			const projectFile = file?.depth !== undefined && path.basename(file.path).toLowerCase() === "agents.md";
+			if (!projectFile && index < sourceIdentities.length) continue;
+			for (const { start, end } of ranges) projectRuleRanges.push({ block, start, end });
+		}
+	}
+	recordSources(rendered, 0);
 	for (const prelude of evalPreludes) {
 		const guidance = prelude.guidance?.trim();
 		if (guidance) systemPrompt.push(guidance);
@@ -1278,7 +1291,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	for (const text of unplacedInstructions) project.block("append").append(text);
 	const projectPrompt = trimTracked(prompt.renderDocumentTracked(project, sourceItems));
 	if (projectPrompt.text) {
-		sources.push(...trackedSources(projectPrompt, systemPrompt.length, sourceIdentities));
+		recordSources(projectPrompt, systemPrompt.length);
 		systemPrompt.push(projectPrompt.text);
 	}
 
@@ -1302,6 +1315,6 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		systemPrompt: finalSystemPrompt,
 		toolCommandCatalogNames,
 		toolCatalog,
-		sources: { blocks: finalSystemPrompt.slice(), sources },
+		sources: { blocks: finalSystemPrompt.slice(), sources, projectRuleRanges },
 	};
 }

@@ -157,6 +157,8 @@ export interface SystemPromptSource {
 export interface SystemPromptSources {
 	readonly blocks: readonly string[];
 	readonly sources: readonly SystemPromptSource[];
+	/** UTF-16 spans of project AGENTS.md and .omp/RULES.md, separate from usage attribution. */
+	readonly projectRuleRanges?: readonly Pick<SystemPromptSource, "block" | "start" | "end">[];
 }
 
 /** Attribution of built sources in an effective system prompt. */

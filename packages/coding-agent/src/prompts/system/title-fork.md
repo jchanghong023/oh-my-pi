@@ -18,14 +18,14 @@ Name this session with a 3-6 word title for the user's goal, informed by the use
 {% if card %}
 - code: 1-6 capital letters or digits, never more, that name the subject at a glance, made from one word or name in the title: the whole word when it has 6 letters or fewer (SEED, SCOPE, FREEZE, Z3, 404), else cut to its first syllable or leading consonants (PROV for provider, FLBK for fallback). Never initials of several words unless the user writes them so (CTA, SDK), nor a code that passes for an unrelated name.
 {% endif %}
-- Title: imperative phrase built from the user's own key words: the feature, component, or error they name.
+- Title MUST be a Chinese imperative phrase regardless of the conversation language. Preserve technical names and identifiers.
 - No task to name (greeting, acknowledgement, gibberish)? Answer `<title/>`.
 - No quotes, trailing punctuation, or explanation.
 {% if nerdFonts %}
-Output exactly one line: `<title nf="nf-md-parking" emoji="🅿️" code="PARK">Fix flaky park tests</title>` (your own icon, emoji, code and title), or `<title/>`.
+Output exactly one line: `<title nf="nf-md-parking" emoji="🅿️" code="PARK">修复 park 测试偶发失败</title>` (your own icon, emoji, code and title), or `<title/>`.
 {% elif card %}
-Output exactly one line: `<title emoji="🅿️" code="PARK">Fix flaky park tests</title>` (your own emoji, code and title), or `<title/>`.
+Output exactly one line: `<title emoji="🅿️" code="PARK">修复 park 测试偶发失败</title>` (your own emoji, code and title), or `<title/>`.
 {% else %}
-Output exactly one line: `<title>Fix flaky park tests</title>` (your own title), or `<title/>`.
+Output exactly one line: `<title>修复 park 测试偶发失败</title>` (your own title), or `<title/>`.
 {% endif %}
 </title-request>
