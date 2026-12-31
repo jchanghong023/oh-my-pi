@@ -8,12 +8,14 @@ const manifest = `${agent}/package.json`;
 const tools = `${agent}/src/prompts/tools`;
 const bash = `${tools}/bash.md`;
 const grep = `${tools}/grep.md`;
-const copy = `${agent}/src/fork/prompts/pi/tools/bash.md`;
+const pi = `${agent}/src/fork/prompts/pi/tools`;
+const copy = `${pi}/bash.md`;
+const sloppy = "crates/edit/prompts/sloppy.md";
 const wildcard = { "./prompts/*": "./src/prompts/*.md" };
 const inherited = JSON.stringify({ exports: wildcard });
 const source = "prompt-baselines/source.json";
 
-async function repository(work: TempDir) {
+async function repository(work: TempDir, directImports = false) {
 	const env = {
 		...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_"))),
 		GIT_CONFIG_NOSYSTEM: "1",
@@ -59,9 +61,16 @@ async function repository(work: TempDir) {
 	git("switch", "-c", "upstream");
 	await write(bash, "Upstream shell");
 	await write(grep, "Search");
+	if (directImports) {
+		await write(sloppy, "Native edit");
+		git("add", "--", sloppy);
+	}
 	const upstream = publish();
 	git("branch", "--set-upstream-to=upstream/main", "upstream");
 	await write(copy, "PI shell");
+	if (directImports) {
+		for (const tool of ["grep", "bash-main", "edit"]) await write(`${pi}/${tool}.md`, `PI ${tool}`);
+	}
 	await write(
 		manifest,
 		JSON.stringify({ exports: { ...wildcard, "./prompts/tools/bash": "./src/fork/prompts/pi/tools/bash.md" } }),
@@ -98,6 +107,33 @@ test("drift distinguishes inherited updates, preview-only changes and merged cop
 	sync(update);
 	const report = drift(1);
 	for (const file of [bash, renamed, copy]) expect(report).toContain(file);
+}, 30_000);
+
+test("drift tracks direct PI variants through staged merges, renames and preview", async () => {
+	await using work = await TempDir.create("omp-prompt-direct-");
+	const { git, drift, write, publish, sync } = await repository(work, true);
+	git("switch", "upstream");
+	await write(grep, "Updated search");
+	const search = publish();
+	expect(drift(1, "--preview")).toContain(`Fork 需复核：${pi}/grep.md`);
+	sync(search, true);
+	expect(drift(0, "--merge", search)).toContain(`Fork 需复核：${pi}/grep.md`);
+	git("commit", "--no-edit");
+	expect(drift(1)).toContain(`Fork 需复核：${pi}/grep.md`);
+
+	git("switch", "upstream");
+	const renamed = `${tools}/shell.md`;
+	git("mv", bash, renamed);
+	await write(sloppy, "Updated native edit");
+	git("add", "--", sloppy);
+	sync(publish());
+	git("switch", "upstream");
+	await write(renamed, "Updated shell");
+	publish();
+	const report = drift(1, "--preview");
+	expect(report).toContain(`Fork 需复核：${pi}/edit.md`);
+	const preview = report.split("上游预览（未合入）")[1];
+	for (const file of [copy, `${pi}/bash-main.md`]) expect(preview).toContain(`Fork 需复核：${file}`);
 }, 30_000);
 
 test("drift flags lost exports and unstaged edits, deletions and untracked prompts", async () => {

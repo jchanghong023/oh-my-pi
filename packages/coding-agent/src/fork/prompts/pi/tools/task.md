@@ -13,6 +13,6 @@ Async IDs.{% if batchEnabled %} wake: each (default), all (brief grouping); per-
 {% endif %}{% if hasModelMentions %}m<N>: only when user names that model.
 {% endif %}Defaults: first usable model (`>`), else yours. Pinned: fail instead.
 Agents{% if batchEnabled %} per item{% endif %}{% if defaultAgent %} (default {{defaultAgent}}){% else %} (required){% endif %}; respect user choice, else most specific:
-{% for agent in agents %}{{agent.name}}{% if agent.models %} ({% if agent.modelRole %}{{agent.modelRole}}={% endif %}{{agent.models | join(" > ")}}{% if agent.pinned %}; pinned{% endif %}){% endif %}{% if agent.omitModel %} MUST omit `model`{% endif %}{% if agent.blocking %} (inline){% endif %}{% if agent.readOnly %} (read-only){% endif %}{% if agent.tools %} [{{agent.tools | join(",")}}]{% endif %}: {{agent.description}}
+{% for agent in agents %}{{agent.name}}{% if agent.models %} ({% if agent.modelRole %}{{agent.modelRole}}={% endif %}{{agent.models | join(" > ")}}{% if agent.pinned %}; pinned{% endif %}){% endif %}{% if agent.omitModel %} MUST omit `model`{% endif %}{% if agent.blocking %} (inline){% endif %}{% if agent.readOnly %} (read-only){% endif %}{% if agent.tools %} [{{agent.tools | join(",")}}]{% endif %}{% if agent.structured %} (STRUCTURED; schema result){% endif %}: {{agent.description}}
 {% endfor %}{% else %}No agents available.
 {% endif %}

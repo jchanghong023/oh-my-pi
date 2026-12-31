@@ -128,6 +128,7 @@ function renderContext(promptPath: string): Record<string, unknown> {
 		const pi = dir === PI_TOOLS;
 		switch (path.posix.basename(promptPath)) {
 			case "bash.md":
+			case "bash-main.md":
 				return {
 					builtins: shellBuiltins(),
 					defaultTimeoutSec: TOOL_TIMEOUTS.bash.default,
@@ -136,6 +137,7 @@ function renderContext(promptPath: string): Record<string, unknown> {
 					noWait: pi,
 				};
 			case "eval.md":
+			case "eval-main.md":
 				return {
 					...evalTemplateContext({ timedPromotion: false, completionOnlyWait: pi, spawns: !pi }),
 					preludes: [],

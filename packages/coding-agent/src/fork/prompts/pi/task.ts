@@ -17,7 +17,6 @@ export function piTaskAgent(agent: AgentDefinition, omitModel: boolean) {
 	if (omitModel) description = description.replace("omit `effort` and `model`", "omit `model` and `effort`");
 	return {
 		description,
-		tools: bundled ? undefined : agent.tools?.filter(tool => tool !== "yield"),
 		omitModel: omitModel && !description.includes("omit `model`"),
 	};
 }

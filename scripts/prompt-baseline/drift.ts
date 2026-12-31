@@ -75,13 +75,14 @@ export function inspectDrift(
 			console.log(`  ${action} ${paths.map(display).join(" → ")}`);
 			const affected = new Set<string>();
 			for (const file of paths) {
-				const copy = copies.get(file);
-				if (copy) affected.add(copy);
+				const variants = copies.get(file);
+				if (variants) for (const copy of variants) affected.add(copy);
 				if (divergent.has(file)) affected.add(file);
 			}
 			if (preview && from === base.upstream && paths.length === 2) {
-				const copy = copies.get(paths[0]);
-				if (copy && !copies.has(paths[1])) copies.set(paths[1], copy);
+				const previous = copies.get(paths[0]);
+				const current = copies.get(paths[1]);
+				if (previous) copies.set(paths[1], current ? previous.union(current) : previous);
 			}
 			for (const file of affected) {
 				console.log(`    Fork 需复核：${display(file)}`);

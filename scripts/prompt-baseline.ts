@@ -121,8 +121,13 @@ else if (action === "drift") {
 			endpoint,
 			samples: await samplesFile.json(),
 		};
-		await save(out, result);
-		assert.deepStrictEqual(await load(out), result, "保存后请求未能无损还原");
+		try {
+			await save(out, result);
+			assert.deepStrictEqual(await load(out), result, "保存后请求未能无损还原");
+		} catch (error) {
+			await rm(out, { recursive: true, force: true });
+			throw error;
+		}
 		if (exit !== 0) {
 			console.error(`部分场景失败，未发布基线。成功样本：${out}`);
 			process.exitCode = 1;
@@ -131,9 +136,6 @@ else if (action === "drift") {
 			console.log(`脱敏基线：${first ? reference : out}`);
 			if (!first && existsSync(reference)) report(await load(reference), result);
 		}
-	} catch (error) {
-		await rm(out, { recursive: true, force: true });
-		throw error;
 	} finally {
 		await rm(tmp, { recursive: true, force: true, maxRetries: 5 });
 	}

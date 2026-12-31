@@ -198,16 +198,14 @@ function renderDescription(options: TaskDescriptionOptions): string {
 			...configured,
 			pinned,
 			readOnly: isReadOnlyAgent(agent),
+			// `yield` is internal plumbing, never a capability the spawner routes on.
+			tools: agent.tools?.filter(tool => tool !== "yield"),
 			blocking: agent.blocking === true,
 			// Marked only while `task.structured` is off; with it on, every agent's result is structured.
 			structured: !options.structured && agent.structured === true,
 			...(options.piMode
 				? piTaskAgent(agent, options.perCallModelEnabled && (hasOverride || hasUserTaggedEffort(agent, userTagged)))
-				: {
-						description: agent.description,
-						// `yield` is internal plumbing, never a capability the spawner routes on.
-						tools: agent.tools?.filter(tool => tool !== "yield"),
-					}),
+				: { description: agent.description }),
 		};
 	});
 	if (options.piMode) {

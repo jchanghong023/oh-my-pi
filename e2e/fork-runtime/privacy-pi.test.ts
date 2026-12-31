@@ -73,6 +73,9 @@ export default [
 			const original = ordinary!.tools?.find(item => item.function.name === name)?.function;
 			t.equal(parameters, original?.parameters);
 			t.check(description.trim().length > 0, `${name} 保留使用指引`, name);
+			if (name === "bash") {
+				t.check(!description.includes("o2ctl services add"), "打印模式不提示接管后台进程", description);
+			}
 			if (name === "todo") {
 				t.check(
 					/\bcomplex\b/i.test(description) && /\bexplicit/i.test(description) && !/3\+/.test(description),
@@ -169,7 +172,14 @@ export default [
 		t.equal(chat.model, "fixture");
 		checkPi(t, chat);
 		const task = chat.tools?.find(tool => tool.function.name === "task")?.function.description;
-		const scout = task?.split("\n").find(line => line.startsWith("scout"));
+		const agents = task?.split("\n");
+		const scout = agents?.find(line => line.startsWith("scout"));
+		const reviewer = agents?.find(line => line.startsWith("reviewer"));
+		t.check(
+			scout?.includes("grep") && !scout.includes("bash") && reviewer?.includes("bash"),
+			"派工前能区分只用搜索工具的 scout 和能执行命令的 reviewer",
+			task,
+		);
 		t.check(
 			scout?.includes(`privacy-loopback/reviewer > ${model}`) && scout.includes("omit `model`"),
 			"PI 按配置顺序列出 scout 的候选模型，提示派工时省略冲突的 model 参数",
@@ -247,6 +257,7 @@ export default [
 		const refreshName = "privacy-reloaded-skill";
 		const refreshBody = "Privacy reloaded skill instructions canary.";
 		const fixture = await privacyFixture(t, {
+			settings: { launch: { enabled: true } },
 			respond(chat, count) {
 				const last = JSON.stringify(chat.messages.findLast(message => message.role === "user")?.content);
 				if (last?.includes("What is 17 times 23?")) return chatReply("391");
@@ -289,7 +300,10 @@ export default [
 			return fixture.chats[index]!;
 		}
 		await ui.wait(/π-debug[12]/, 7_000);
-		t.equal((await turn("Summarize the project.")).tools?.map(tool => tool.function.name).sort(), piTools);
+		const initial = await turn("Summarize the project.");
+		t.equal(initial.tools?.map(tool => tool.function.name).sort(), piTools);
+		const bash = initial.tools?.find(tool => tool.function.name === "bash")?.function.description;
+		t.check(bash?.includes("o2ctl services add"), "启用服务的交互模式保留后台进程接管指引", bash);
 		await submit("/requirements");
 		await ui.wait("/requirements mode enabled", 6_000);
 		const restricted =

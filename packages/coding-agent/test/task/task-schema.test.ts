@@ -338,6 +338,19 @@ describe("task spawn validation", () => {
 		expect(tool.description).not.toContain("mock/replacement");
 	});
 
+	it("identifies PI agents that retain schema results when task.structured is off", async () => {
+		const output = { type: "object", properties: { summary: { type: "string" } } };
+		mockDiscovery([
+			{ ...testAgent("reporter"), source: "project", output, structured: true, tools: ["read", "yield"] },
+			{ ...testAgent("writer"), source: "project", output },
+		]);
+		const session = createSession({ "task.structured": false });
+		Object.assign(session, { piMode: true });
+		const text = (await TaskTool.create(session)).description;
+		expect(text).toMatch(/^reporter .*\[read\].*STRUCTURED/m);
+		expect(text).not.toMatch(/^writer .*STRUCTURED/m);
+	});
+
 	it.each([
 		["permissive (default)", undefined, "default permissive"],
 		["strict", "strict", "default strict"],
