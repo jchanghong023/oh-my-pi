@@ -1,3 +1,4 @@
-Init ONLY on explicit request or complex multi-stage tracking, not routine fixes or call count. Init resets all; list each deliverable.
+Init ONLY on explicit request or complex multi-stage tracking, not routine fixes or call count. `init` replaces the list and resets statuses. Include each deliverable in `items` or phased `list` entries (`phase`, `items`).
 Same turn: `{"op":"init","items":["Parse","Save"]}` + parse; next: `{"op":"done","task":"Parse"}` + save. Skip start if active.
-start/done/rm: exact latest title, not ID. Miss? Await view. Follow phases; append items or rm obsolete open tasks to keep progress.
+`start` (one), `done`, `drop` (mark abandoned), `rm`: set `task` to the exact latest title, not an ID. No match? Call `view` to get current titles, then retry.
+Follow phases. Keep completed tasks: `append` nonempty `items` with optional `phase`; `rm` only obsolete open tasks.

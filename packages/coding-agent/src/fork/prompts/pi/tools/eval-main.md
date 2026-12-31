@@ -15,4 +15,4 @@ Read first: help://eval/helpers{% if evalTools %} (@tool){% endif %}, help://eva
 {% endfor %}
 {% endif %}
 {% endif %}
-{% if timedPromotion %}Long cells may background; backgrounding does not extend the deadline.{% endif %}A cell that reaches its deadline stops and loses kernel state; raise `timeout` for long work or pass `timeout: 0` to disable the deadline.
+{% if timedPromotion %}Long cells may background; backgrounding does not extend the deadline. {% endif %}A cell that reaches its deadline stops and loses kernel state; raise `timeout` for long work or pass `timeout: 0` to disable the deadline.

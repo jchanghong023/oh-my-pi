@@ -268,7 +268,7 @@ describe("--pi", () => {
 			messages: ["continue"],
 			unrecognizedFlags: [],
 		});
-		expect(parsed.systemPrompt).toContain("`task`: delegate independent work");
+		expect(parsed.systemPrompt).toContain("Handle simple tasks and direct lookups yourself.");
 		expect(parsed.noTools).toBeUndefined();
 		expect(parsed.tools).toBeUndefined();
 		expect(parsed.maxContext).toBeUndefined();

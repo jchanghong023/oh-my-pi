@@ -6,7 +6,7 @@ import { runtimeProvider, toolCall } from "./state-provider";
 
 const piTools = ["bash", "edit", "eval", "grep", "read", "task", "todo", "wait", "write"];
 const shortPrompt = "You are a coding assistant in OMP.";
-const verifyAtJoin = /verify (?:final edits|changes) once at join/i;
+const verifyAfterResults = /after collecting .*subagent results.*verify final changes once.*focused checks/i;
 const skillName = "privacy-local-skill";
 const skillBody = "Manual skill instructions: privacy-body-canary.";
 const context = "Project context privacy-context-canary.";
@@ -62,6 +62,12 @@ export default [
 		checkPi(t, pi!);
 		const main = systemText(pi!);
 		t.check(
+			/simple tasks and direct lookups yourself/i.test(main) &&
+				/delegate substantial independent work by scope.*`task`.*saves time or context/i.test(main),
+			"主代理自行处理简单查询，仅在节省时间或上下文时分派较大的独立任务",
+			main,
+		);
+		t.check(
 			main.includes("Parallelize independent calls") && /all requested outputs/i.test(main),
 			"主代理并行处理独立操作并完整交付",
 			main,
@@ -74,12 +80,13 @@ export default [
 		t.check(
 			/reuse evidence and calculations/i.test(main) &&
 				/recheck sources only.*gaps.*conflicts.*changes.*required/i.test(main) &&
-				verifyAtJoin.test(main),
+				verifyAfterResults.test(main),
 			"主代理复用计算结果，仅按需补查来源，汇总后统一验证改动",
 			main,
 		);
 		t.check(
-			/report checks\/gaps for code changes or if format allows/i.test(main),
+			/user's specified tools, order, arguments and scope/i.test(main) &&
+				/requested format.*for code changes, always report check results and gaps/i.test(main),
 			"代码改动保留验证汇报，非代码交付尊重指定回复格式",
 			main,
 		);
@@ -90,6 +97,22 @@ export default [
 			t.check(description.trim().length > 0, `${name} 保留使用指引`, name);
 			if (name === "bash") {
 				t.check(!description.includes("o2ctl services add"), "打印模式不提示接管后台进程", description);
+				t.check(
+					/notify.*regex.*matching output lines.*doesn't background/i.test(description) &&
+						/ready.*log.*regex.*port.*both must pass.*ready\.timeout.*30s/i.test(description),
+					"后台通知只报告匹配行，服务就绪条件同时设置时须全部满足",
+					description,
+				);
+			}
+			if (name === "eval") {
+				t.check(/(?:^|\s)A cell that reaches its deadline/m.test(description), "超时说明独立成句", description);
+			}
+			if (name === "grep") {
+				t.check(
+					/exclude with `!glob`.*skip.*paginates by matching files, not lines/is.test(description),
+					"说明排除语法和按命中文件分页",
+					description,
+				);
 			}
 			if (name === "task") {
 				const example = description.split("\n").find(line => line.startsWith("{"));
@@ -116,6 +139,13 @@ export default [
 				t.check(
 					/\bcomplex\b/i.test(description) && /\bexplicit/i.test(description) && !/3\+/.test(description),
 					"PI 仅建议为复杂任务或明确要求建立待办，不按固定步数触发",
+					description,
+				);
+				t.check(
+					/init.*replaces the list.*resets statuses/i.test(description) &&
+						/exact latest title.*call `view`.*then retry/i.test(description) &&
+						/keep completed tasks.*append.*items.*optional.*phase.*rm.*obsolete open/i.test(description),
+					"区分重建和修订清单，标题未命中时先查再重试",
 					description,
 				);
 			}
@@ -470,7 +500,7 @@ function delegationTest(title: string, tools?: string[]) {
 		const child = children[0]!;
 		const childSystem = systemText(child);
 		t.check(
-			childSystem.includes("verification is main agent's job") && !verifyAtJoin.test(childSystem),
+			childSystem.includes("verification is main agent's job") && !verifyAfterResults.test(childSystem),
 			"默认及受限子代理仅在受托时验证，不承担主代理的汇总验证",
 			childSystem,
 		);
