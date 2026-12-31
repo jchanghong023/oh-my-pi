@@ -169,6 +169,8 @@ function cnbResponse(command: string, code: number, out: string): unknown {
 // Invoke the official npm CLI through Node, supplying arguments over stdin. This
 // keeps the upload confirmation token out of the OS command line and logs.
 async function cnb(args: string[]): Promise<unknown> {
+	// Bun.which 找不到命令不代表未安装。先核对发布进程的 PATH 和已有的 Node.js、CNB CLI 安装位置，
+	// 优先让当前进程使用已有安装，不要仅凭查找失败就重复安装或重新登录。
 	const wrapper = Bun.which("cnb.cmd") ?? Bun.which("cnb");
 	const node = Bun.which("node.exe") ?? Bun.which("node");
 	if (!wrapper || !node)
