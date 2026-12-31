@@ -154,7 +154,16 @@ async function runPtyWorker(): Promise<void> {
 
 if (import.meta.main) await runPtyWorker();
 
-export async function terminal(t: Context, args: string[] = [], options: TerminalOptions = {}): Promise<Terminal> {
+export type TerminalContext = Pick<
+	Context,
+	"dir" | "cwd" | "env" | "signal" | "cliArgs" | "block" | "wait" | "equal" | "capture" | "defer"
+>;
+
+export async function terminal(
+	t: TerminalContext,
+	args: string[] = [],
+	options: TerminalOptions = {},
+): Promise<Terminal> {
 	if (process.platform !== "win32") t.block("真实终端验收需要 Windows ConPTY");
 	const argv = t.cliArgs(args);
 	const { cols, rows } = normalizePtyDimensions(options.cols ?? 120, options.rows ?? 40);

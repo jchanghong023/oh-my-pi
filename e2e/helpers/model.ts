@@ -8,7 +8,8 @@ import type { Context } from "./suite";
 
 const provider = "opencode-go";
 export const freeModel = `${provider}/free`;
-export const modelSessionDirectory = (t: Context) => path.join(t.dir, "model-sessions");
+type ModelContext = Pick<Context, "root" | "dir" | "cwd" | "profile" | "env" | "signal" | "step" | "block">;
+export const modelSessionDirectory = (t: Pick<Context, "dir">) => path.join(t.dir, "model-sessions");
 
 /** A worker can be registered before its file exists, or still be appending the last record. */
 export async function modelSessionEntries<T>(filename: string): Promise<T[]> {
@@ -45,7 +46,7 @@ async function exists(file: string): Promise<boolean> {
 }
 
 /** Read only active Go logins, retaining any OS-vault sealing. Never open the daily DB for migration. */
-async function copyModelLogin(t: Context, agentDir: string) {
+async function copyModelLogin(t: ModelContext, agentDir: string) {
 	const source = path.join(getBaseConfigRoot(), "agent", "agent.db");
 	type Login = { credential_type: string; data: string; salt: string | null; identity_key: string | null };
 	let logins: Login[];
@@ -72,7 +73,7 @@ async function copyModelLogin(t: Context, agentDir: string) {
 	for (const login of logins) insert.run(provider, login.credential_type, login.data, login.salt, login.identity_key);
 }
 
-export async function prepareModel(t: Context, spec: string): Promise<string[]> {
+export async function prepareModel(t: ModelContext, spec: string): Promise<string[]> {
 	const bundledSkills = spec === "bundled-workflows";
 	t.step("检查真实模型与统计隔离");
 	const base = t.env.OMP_CONFIG_ROOT;

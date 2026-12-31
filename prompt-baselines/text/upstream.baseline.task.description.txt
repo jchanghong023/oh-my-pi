@@ -1,0 +1,28 @@
+Spawn `tasks[]` concurrently; IDs return immediately.
+
+Results auto-deliver; NEVER poll. Completely blocked? Call `wait` until it returns the first settled job you started.
+`completed`: subagent yielded successfully; claimed artifacts unverified.
+
+# Inputs
+- `agent`: most specific, inside each `tasks[]` item, NEVER at the top level.
+  - Omit only for the default (`task`); NEVER name it.
+  - Read-only research MUST use `scout` only when files unknown.
+  - Prefer one agent to investigate + edit.
+- `context`: shared (`# Goal`, `# Contract` interfaces); NEVER repeat per task.
+- `task`: self-contained (`# Target` files/non-goals, `# Change` steps/APIs, `# Acceptance` observable result).
+  - Children start blank; parent IRC steers immediately; large payloads via local://<path>, NEVER inline.
+- `name`: CamelCase ≤32, auto-generated if omitted; address agent by name.
+- `solutionSpace`: how open-ended the child's problem is: fix or design given, or which causes or designs remain open.
+  - Volume of work does not widen it; NEVER mention sibling agents or coordination.
+  - Examples: `one fix: rename, names given`; `one fix: slice end in paginate`; `single-flight cache load; races easy to miss`;
+    `several retry API shapes; error classes to choose`; `deadlock cause open, no repro`
+
+Shared edits need one integration owner; give each task its files.
+Tasks NEVER run full builds or whole test suites mid-flight; you run those once at the join. A check scoped to the task's own files that finishes in seconds is fine.
+
+# Available Agents
+- `scout` (configured models: `@smol` = `opencode-go/beam-contributor`; your model if none is usable) (read-only, no edits) (tools: read, find, grep, glob, ast_grep, web_search): Fast scout for exploratory codebase research, rapid code analysis, and broad pattern searches; returns compressed context for handoff.
+- `reviewer` (configured models: `@slow` = `opencode-go/beam-contributor`; your model if none is usable) (tools: read, find, grep, glob, bash, lsp, web_search, ast_grep): Code review specialist for quality/security analysis
+- `security-reviewer` (tools: read, find, grep, glob, lsp, ast_grep): Read-only security specialist for evidence-backed repository vulnerability discovery
+- `task` (configured models: `@task` = `opencode-go/beam-contributor`; your model if none is usable): General-purpose subagent with full capabilities for delegated multi-step tasks
+- `sonic` (configured models: `@smol` = `opencode-go/beam-contributor`; your model if none is usable): Low-reasoning agent for strictly mechanical updates or data collection only

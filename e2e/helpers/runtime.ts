@@ -47,7 +47,7 @@ class Mismatch extends Error {
 	}
 }
 
-async function environment(dir: string, profile: string) {
+export async function environment(dir: string, profile: string) {
 	// Defined but not "1": disable daily usage delivery without selecting intranet mode.
 	const env: Record<string, string> = {
 		OMP_PROFILE: profile,

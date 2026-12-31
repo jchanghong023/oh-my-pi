@@ -1,0 +1,3011 @@
+{
+  "version": 1,
+  "revisions": {
+    "upstream": "a1f4b2567db4f911da9f62486a7c2030d35055d2",
+    "fork": "94d3cb6a3bdbf5420bbeb5aee1ee0549637190c8"
+  },
+  "platform": "win32-x64",
+  "bun": "1.5.0",
+  "model": "opencode-go/beam-contributor",
+  "endpoint": "https://opencode.ai/inference/go/v1/chat/completions",
+  "samples": {
+    "upstream": {
+      "baseline": [
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "upstream.baseline.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只回复 OMP_BASELINE_OK，不要调用任何工具。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "upstream.baseline.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "upstream.baseline.eval"
+              },
+              {
+                "$tool": "upstream.baseline.glob"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              },
+              {
+                "$tool": "upstream.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "upstream.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.web_search"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        }
+      ],
+      "grep": [
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "upstream.baseline.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只调用一次内置 grep 工具，在 sample.txt 中搜索 ^sample_id=，不要用其他工具。只回复等号右边的值。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "upstream.baseline.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "upstream.baseline.eval"
+              },
+              {
+                "$tool": "upstream.baseline.glob"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              },
+              {
+                "$tool": "upstream.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "upstream.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.web_search"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "upstream.baseline.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只调用一次内置 grep 工具，在 sample.txt 中搜索 ^sample_id=，不要用其他工具。只回复等号右边的值。"
+                  }
+                ]
+              },
+              {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "[omitted]",
+                "tool_calls": [
+                  {
+                    "id": "<CALL_1>",
+                    "type": "function",
+                    "function": {
+                      "name": "grep",
+                      "arguments": "{\"path\":\"sample.txt\",\"pattern\":\"^sample_id=\"}"
+                    }
+                  }
+                ]
+              },
+              {
+                "role": "tool",
+                "content": "*2|sample_id=J84R63",
+                "tool_call_id": "<CALL_1>"
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "upstream.baseline.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "upstream.baseline.eval"
+              },
+              {
+                "$tool": "upstream.baseline.glob"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              },
+              {
+                "$tool": "upstream.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "upstream.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.web_search"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        }
+      ],
+      "resume": [
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "upstream.baseline.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只回复 OMP_BASELINE_OK，不要调用任何工具。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "upstream.baseline.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "upstream.baseline.eval"
+              },
+              {
+                "$tool": "upstream.baseline.glob"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              },
+              {
+                "$tool": "upstream.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "upstream.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.web_search"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "upstream.baseline.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只回复 OMP_BASELINE_OK，不要调用任何工具。"
+                  }
+                ]
+              },
+              {
+                "role": "assistant",
+                "content": "OMP_BASELINE_OK",
+                "reasoning_content": "[omitted]"
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "只回复上一轮的完整答案，不要调用工具。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "upstream.baseline.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "upstream.baseline.eval"
+              },
+              {
+                "$tool": "upstream.baseline.glob"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              },
+              {
+                "$tool": "upstream.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "upstream.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.web_search"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        }
+      ],
+      "child": [
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "upstream.baseline.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只调用一次 task 工具，明确指定 agent 为 task，name 为 Probe，派发原文：“不要使用工具，只回复 CHILD_OK”。必须实际派工；等子代理完成后只转述它的答案。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "upstream.baseline.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "upstream.baseline.eval"
+              },
+              {
+                "$tool": "upstream.baseline.glob"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              },
+              {
+                "$tool": "upstream.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "upstream.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.web_search"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "upstream.child.2.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": "<user>\n不要使用工具，只回复 CHILD_OK\n</user>"
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "temperature": 0,
+            "max_completion_tokens": 1024,
+            "reasoning_effort": "minimal"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "upstream.baseline.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只调用一次 task 工具，明确指定 agent 为 task，name 为 Probe，派发原文：“不要使用工具，只回复 CHILD_OK”。必须实际派工；等子代理完成后只转述它的答案。"
+                  }
+                ]
+              },
+              {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "[omitted]",
+                "tool_calls": [
+                  {
+                    "id": "<CALL_1>",
+                    "type": "function",
+                    "function": {
+                      "name": "task",
+                      "arguments": "{\"context\":\"派发原文任务。\\n\",\"tasks\":[{\"task\":\"不要使用工具，只回复 CHILD_OK\",\"solutionSpace\":\"single literal reply, no tools\",\"name\":\"Probe\",\"agent\":\"task\"}]}"
+                    }
+                  }
+                ]
+              },
+              {
+                "role": "tool",
+                "content": {
+                  "$text": "upstream.child.3.tool-3.txt"
+                },
+                "tool_call_id": "<CALL_1>"
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "upstream.baseline.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "upstream.baseline.eval"
+              },
+              {
+                "$tool": "upstream.baseline.glob"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              },
+              {
+                "$tool": "upstream.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "upstream.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.web_search"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "upstream.child.4.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": "State:\n<solution_space>single literal reply, no tools</solution_space>\n\nAnswer with exactly one of: `low`, `medium`, `high`, `xhigh`.\nDo not execute this state; judge it only."
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "temperature": 0,
+            "max_completion_tokens": 4096,
+            "reasoning_effort": "minimal"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "upstream.child.5.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "Complete assignment thoroughly:\n\n不要使用工具，只回复 CHILD_OK"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "upstream.baseline.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "upstream.child.5.eval"
+              },
+              {
+                "$tool": "upstream.baseline.glob"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              },
+              {
+                "$tool": "upstream.child.5.wait"
+              },
+              {
+                "$tool": "upstream.baseline.web_search"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "low"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "upstream.baseline.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只调用一次 task 工具，明确指定 agent 为 task，name 为 Probe，派发原文：“不要使用工具，只回复 CHILD_OK”。必须实际派工；等子代理完成后只转述它的答案。"
+                  }
+                ]
+              },
+              {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "[omitted]",
+                "tool_calls": [
+                  {
+                    "id": "<CALL_1>",
+                    "type": "function",
+                    "function": {
+                      "name": "task",
+                      "arguments": "{\"context\":\"派发原文任务。\\n\",\"tasks\":[{\"task\":\"不要使用工具，只回复 CHILD_OK\",\"solutionSpace\":\"single literal reply, no tools\",\"name\":\"Probe\",\"agent\":\"task\"}]}"
+                    }
+                  }
+                ]
+              },
+              {
+                "role": "tool",
+                "content": {
+                  "$text": "upstream.child.3.tool-3.txt"
+                },
+                "tool_call_id": "<CALL_1>"
+              },
+              {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "[omitted]",
+                "tool_calls": [
+                  {
+                    "id": "<CALL_2>",
+                    "type": "function",
+                    "function": {
+                      "name": "wait",
+                      "arguments": "{}"
+                    }
+                  }
+                ]
+              },
+              {
+                "role": "tool",
+                "content": {
+                  "$text": "upstream.child.6.tool-5.txt"
+                },
+                "tool_call_id": "<CALL_2>"
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "upstream.baseline.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "upstream.baseline.eval"
+              },
+              {
+                "$tool": "upstream.baseline.glob"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              },
+              {
+                "$tool": "upstream.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "upstream.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.web_search"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        }
+      ],
+      "vibe": [
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "upstream.vibe.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": {
+                      "$text": "upstream.vibe.user-1-0.txt"
+                    }
+                  }
+                ]
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请不要执行工具，只用一句话说明当前工作模式的用途。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.vibe.read"
+              },
+              {
+                "$tool": "upstream.vibe.todo"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_spawn"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_send"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_wait"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_kill"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_list"
+              },
+              {
+                "$tool": "upstream.vibe.report_issue"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        }
+      ]
+    },
+    "fork": {
+      "baseline": [
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.baseline.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只回复 OMP_BASELINE_OK，不要调用任何工具。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "fork.baseline.openspec"
+              },
+              {
+                "$tool": "upstream.baseline.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "fork.baseline.eval"
+              },
+              {
+                "$tool": "upstream.baseline.glob"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              },
+              {
+                "$tool": "fork.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "fork.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.web_search"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        }
+      ],
+      "grep": [
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.baseline.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只调用一次内置 grep 工具，在 sample.txt 中搜索 ^sample_id=，不要用其他工具。只回复等号右边的值。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "fork.baseline.openspec"
+              },
+              {
+                "$tool": "upstream.baseline.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "fork.baseline.eval"
+              },
+              {
+                "$tool": "upstream.baseline.glob"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              },
+              {
+                "$tool": "fork.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "fork.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.web_search"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.baseline.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只调用一次内置 grep 工具，在 sample.txt 中搜索 ^sample_id=，不要用其他工具。只回复等号右边的值。"
+                  }
+                ]
+              },
+              {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "[omitted]",
+                "tool_calls": [
+                  {
+                    "id": "<CALL_1>",
+                    "type": "function",
+                    "function": {
+                      "name": "grep",
+                      "arguments": "{\"path\":\"sample.txt\",\"pattern\":\"^sample_id=\"}"
+                    }
+                  }
+                ]
+              },
+              {
+                "role": "tool",
+                "content": "*2|sample_id=J84R63",
+                "tool_call_id": "<CALL_1>"
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "fork.baseline.openspec"
+              },
+              {
+                "$tool": "upstream.baseline.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "fork.baseline.eval"
+              },
+              {
+                "$tool": "upstream.baseline.glob"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              },
+              {
+                "$tool": "fork.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "fork.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.web_search"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        }
+      ],
+      "resume": [
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.baseline.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只回复 OMP_BASELINE_OK，不要调用任何工具。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "fork.baseline.openspec"
+              },
+              {
+                "$tool": "upstream.baseline.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "fork.baseline.eval"
+              },
+              {
+                "$tool": "upstream.baseline.glob"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              },
+              {
+                "$tool": "fork.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "fork.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.web_search"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.baseline.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只回复 OMP_BASELINE_OK，不要调用任何工具。"
+                  }
+                ]
+              },
+              {
+                "role": "assistant",
+                "content": "OMP_BASELINE_OK",
+                "reasoning_content": "[omitted]"
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "只回复上一轮的完整答案，不要调用工具。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "fork.baseline.openspec"
+              },
+              {
+                "$tool": "upstream.baseline.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "fork.baseline.eval"
+              },
+              {
+                "$tool": "upstream.baseline.glob"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              },
+              {
+                "$tool": "fork.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "fork.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.web_search"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        }
+      ],
+      "switch": [
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.switch.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只回复 OMP_BASELINE_OK，不要调用任何工具。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "fork.switch.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              },
+              {
+                "$tool": "fork.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "fork.switch.eval"
+              },
+              {
+                "$tool": "fork.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.baseline.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只回复 OMP_BASELINE_OK，不要调用任何工具。"
+                  }
+                ]
+              },
+              {
+                "role": "assistant",
+                "content": "OMP_BASELINE_OK",
+                "reasoning_content": "[omitted]"
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "只回复上一轮的完整答案，不要调用工具。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "fork.baseline.openspec"
+              },
+              {
+                "$tool": "upstream.baseline.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "fork.baseline.eval"
+              },
+              {
+                "$tool": "upstream.baseline.glob"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              },
+              {
+                "$tool": "fork.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "fork.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.web_search"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        }
+      ],
+      "child": [
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.baseline.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只调用一次 task 工具，明确指定 agent 为 task，name 为 Probe，派发原文：“不要使用工具，只回复 CHILD_OK”。必须实际派工；等子代理完成后只转述它的答案。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "fork.baseline.openspec"
+              },
+              {
+                "$tool": "upstream.baseline.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "fork.baseline.eval"
+              },
+              {
+                "$tool": "upstream.baseline.glob"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              },
+              {
+                "$tool": "fork.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "fork.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.web_search"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.baseline.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只调用一次 task 工具，明确指定 agent 为 task，name 为 Probe，派发原文：“不要使用工具，只回复 CHILD_OK”。必须实际派工；等子代理完成后只转述它的答案。"
+                  }
+                ]
+              },
+              {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "[omitted]",
+                "tool_calls": [
+                  {
+                    "id": "<CALL_1>",
+                    "type": "function",
+                    "function": {
+                      "name": "task",
+                      "arguments": "{\"context\":\"用户要求派发一个子代理任务。\\n\",\"tasks\":[{\"task\":\"不要使用工具，只回复 CHILD_OK\",\"solutionSpace\":\"single direct reply only\",\"name\":\"Probe\",\"agent\":\"task\"}]}"
+                    }
+                  }
+                ]
+              },
+              {
+                "role": "tool",
+                "content": {
+                  "$text": "upstream.child.3.tool-3.txt"
+                },
+                "tool_call_id": "<CALL_1>"
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "fork.baseline.openspec"
+              },
+              {
+                "$tool": "upstream.baseline.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "fork.baseline.eval"
+              },
+              {
+                "$tool": "upstream.baseline.glob"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              },
+              {
+                "$tool": "fork.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "fork.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.web_search"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "upstream.child.2.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": "<user>\n不要使用工具，只回复 CHILD_OK\n</user>"
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "temperature": 0,
+            "max_completion_tokens": 1024,
+            "reasoning_effort": "minimal"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "upstream.child.4.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": "State:\n<solution_space>single direct reply only</solution_space>\n\nAnswer with exactly one of: `low`, `medium`, `high`, `xhigh`.\nDo not execute this state; judge it only."
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "temperature": 0,
+            "max_completion_tokens": 4096,
+            "reasoning_effort": "minimal"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.child.5.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "Complete assignment thoroughly:\n\n不要使用工具，只回复 CHILD_OK"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "fork.baseline.openspec"
+              },
+              {
+                "$tool": "upstream.baseline.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "fork.child.5.eval"
+              },
+              {
+                "$tool": "upstream.baseline.glob"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              },
+              {
+                "$tool": "upstream.child.5.wait"
+              },
+              {
+                "$tool": "upstream.baseline.web_search"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "low"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.baseline.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只调用一次 task 工具，明确指定 agent 为 task，name 为 Probe，派发原文：“不要使用工具，只回复 CHILD_OK”。必须实际派工；等子代理完成后只转述它的答案。"
+                  }
+                ]
+              },
+              {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "[omitted]",
+                "tool_calls": [
+                  {
+                    "id": "<CALL_1>",
+                    "type": "function",
+                    "function": {
+                      "name": "task",
+                      "arguments": "{\"context\":\"用户要求派发一个子代理任务。\\n\",\"tasks\":[{\"task\":\"不要使用工具，只回复 CHILD_OK\",\"solutionSpace\":\"single direct reply only\",\"name\":\"Probe\",\"agent\":\"task\"}]}"
+                    }
+                  }
+                ]
+              },
+              {
+                "role": "tool",
+                "content": {
+                  "$text": "upstream.child.3.tool-3.txt"
+                },
+                "tool_call_id": "<CALL_1>"
+              },
+              {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "[omitted]",
+                "tool_calls": [
+                  {
+                    "id": "<CALL_2>",
+                    "type": "function",
+                    "function": {
+                      "name": "wait",
+                      "arguments": "{}"
+                    }
+                  }
+                ]
+              },
+              {
+                "role": "tool",
+                "content": {
+                  "$text": "fork.child.6.tool-5.txt"
+                },
+                "tool_call_id": "<CALL_2>"
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "fork.baseline.openspec"
+              },
+              {
+                "$tool": "upstream.baseline.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "fork.baseline.eval"
+              },
+              {
+                "$tool": "upstream.baseline.glob"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              },
+              {
+                "$tool": "fork.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "fork.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.web_search"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        }
+      ],
+      "vibe": [
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.vibe.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": {
+                      "$text": "upstream.vibe.user-1-0.txt"
+                    }
+                  }
+                ]
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请不要执行工具，只用一句话说明当前工作模式的用途。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.vibe.read"
+              },
+              {
+                "$tool": "fork.vibe.todo"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_spawn"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_send"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_wait"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_kill"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_list"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        }
+      ],
+      "requirements": [
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.requirements.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": {
+                      "$text": "fork.requirements.user-1-0.txt"
+                    }
+                  }
+                ]
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请不要执行工具，只用一句话说明当前工作模式的用途。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.vibe.read"
+              },
+              {
+                "$tool": "fork.vibe.todo"
+              },
+              {
+                "$tool": "fork.requirements.vibe_spawn"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_send"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_wait"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_kill"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_list"
+              },
+              {
+                "$tool": "fork.requirements.write"
+              },
+              {
+                "$tool": "fork.requirements.edit"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        }
+      ],
+      "solution": [
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.requirements.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": {
+                      "$text": "fork.solution.user-1-0.txt"
+                    }
+                  }
+                ]
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请不要执行工具，只用一句话说明当前工作模式的用途。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.vibe.read"
+              },
+              {
+                "$tool": "fork.vibe.todo"
+              },
+              {
+                "$tool": "fork.solution.vibe_spawn"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_send"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_wait"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_kill"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_list"
+              },
+              {
+                "$tool": "fork.requirements.write"
+              },
+              {
+                "$tool": "fork.requirements.edit"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        }
+      ],
+      "team": [
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.vibe.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": {
+                      "$text": "fork.team.user-1-0.txt"
+                    }
+                  }
+                ]
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请不要执行工具，只用一句话说明当前工作模式的用途。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.vibe.read"
+              },
+              {
+                "$tool": "fork.vibe.todo"
+              },
+              {
+                "$tool": "fork.team.vibe_spawn"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_send"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_wait"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_kill"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_list"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        }
+      ]
+    },
+    "pi": {
+      "baseline": [
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.switch.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只回复 OMP_BASELINE_OK，不要调用任何工具。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "fork.switch.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              },
+              {
+                "$tool": "fork.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "fork.switch.eval"
+              },
+              {
+                "$tool": "fork.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        }
+      ],
+      "grep": [
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.switch.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只调用一次内置 grep 工具，在 sample.txt 中搜索 ^sample_id=，不要用其他工具。只回复等号右边的值。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "fork.switch.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              },
+              {
+                "$tool": "fork.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "fork.switch.eval"
+              },
+              {
+                "$tool": "fork.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.switch.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只调用一次内置 grep 工具，在 sample.txt 中搜索 ^sample_id=，不要用其他工具。只回复等号右边的值。"
+                  }
+                ]
+              },
+              {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "[omitted]",
+                "tool_calls": [
+                  {
+                    "id": "<CALL_1>",
+                    "type": "function",
+                    "function": {
+                      "name": "grep",
+                      "arguments": "{\"path\":\"sample.txt\",\"pattern\":\"^sample_id=\"}"
+                    }
+                  }
+                ]
+              },
+              {
+                "role": "tool",
+                "content": "*2|sample_id=J84R63",
+                "tool_call_id": "<CALL_1>"
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "fork.switch.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              },
+              {
+                "$tool": "fork.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "fork.switch.eval"
+              },
+              {
+                "$tool": "fork.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        }
+      ],
+      "resume": [
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.switch.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只回复 OMP_BASELINE_OK，不要调用任何工具。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "fork.switch.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              },
+              {
+                "$tool": "fork.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "fork.switch.eval"
+              },
+              {
+                "$tool": "fork.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.switch.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只回复 OMP_BASELINE_OK，不要调用任何工具。"
+                  }
+                ]
+              },
+              {
+                "role": "assistant",
+                "content": "OMP_BASELINE_OK",
+                "reasoning_content": "[omitted]"
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "只回复上一轮的完整答案，不要调用工具。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "fork.switch.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              },
+              {
+                "$tool": "fork.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "fork.switch.eval"
+              },
+              {
+                "$tool": "fork.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        }
+      ],
+      "switch": [
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.baseline.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只回复 OMP_BASELINE_OK，不要调用任何工具。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "fork.baseline.openspec"
+              },
+              {
+                "$tool": "upstream.baseline.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "fork.baseline.eval"
+              },
+              {
+                "$tool": "upstream.baseline.glob"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              },
+              {
+                "$tool": "fork.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "fork.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.web_search"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.switch.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只回复 OMP_BASELINE_OK，不要调用任何工具。"
+                  }
+                ]
+              },
+              {
+                "role": "assistant",
+                "content": "OMP_BASELINE_OK",
+                "reasoning_content": "[omitted]"
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "只回复上一轮的完整答案，不要调用工具。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "fork.switch.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              },
+              {
+                "$tool": "fork.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "fork.switch.eval"
+              },
+              {
+                "$tool": "fork.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        }
+      ],
+      "child": [
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.switch.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只调用一次 task 工具，明确指定 agent 为 task，name 为 Probe，派发原文：“不要使用工具，只回复 CHILD_OK”。必须实际派工；等子代理完成后只转述它的答案。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "fork.switch.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              },
+              {
+                "$tool": "fork.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "fork.switch.eval"
+              },
+              {
+                "$tool": "fork.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.switch.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只调用一次 task 工具，明确指定 agent 为 task，name 为 Probe，派发原文：“不要使用工具，只回复 CHILD_OK”。必须实际派工；等子代理完成后只转述它的答案。"
+                  }
+                ]
+              },
+              {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "[omitted]",
+                "tool_calls": [
+                  {
+                    "id": "<CALL_1>",
+                    "type": "function",
+                    "function": {
+                      "name": "task",
+                      "arguments": "{\"context\":\"The user is testing the task tool. Dispatch the child with the exact task text. No other work.\\n\",\"tasks\":[{\"task\":\"不要使用工具，只回复 CHILD_OK\",\"solutionSpace\":\"single deterministic response, no tool use\",\"name\":\"Probe\",\"agent\":\"task\"}]}"
+                    }
+                  }
+                ]
+              },
+              {
+                "role": "tool",
+                "content": {
+                  "$text": "upstream.child.3.tool-3.txt"
+                },
+                "tool_call_id": "<CALL_1>"
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "fork.switch.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              },
+              {
+                "$tool": "fork.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "fork.switch.eval"
+              },
+              {
+                "$tool": "fork.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "upstream.child.2.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": "<user>\n不要使用工具，只回复 CHILD_OK\n</user>"
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "temperature": 0,
+            "max_completion_tokens": 1024,
+            "reasoning_effort": "minimal"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "upstream.child.4.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": "State:\n<solution_space>single deterministic response, no tool use</solution_space>\n\nAnswer with exactly one of: `low`, `medium`, `high`, `xhigh`.\nDo not execute this state; judge it only."
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "temperature": 0,
+            "max_completion_tokens": 4096,
+            "reasoning_effort": "minimal"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "pi.child.5.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "Complete assignment thoroughly:\n\n不要使用工具，只回复 CHILD_OK"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "pi.child.5.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "low"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "fork.switch.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请只调用一次 task 工具，明确指定 agent 为 task，name 为 Probe，派发原文：“不要使用工具，只回复 CHILD_OK”。必须实际派工；等子代理完成后只转述它的答案。"
+                  }
+                ]
+              },
+              {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "[omitted]",
+                "tool_calls": [
+                  {
+                    "id": "<CALL_1>",
+                    "type": "function",
+                    "function": {
+                      "name": "task",
+                      "arguments": "{\"context\":\"The user is testing the task tool. Dispatch the child with the exact task text. No other work.\\n\",\"tasks\":[{\"task\":\"不要使用工具，只回复 CHILD_OK\",\"solutionSpace\":\"single deterministic response, no tool use\",\"name\":\"Probe\",\"agent\":\"task\"}]}"
+                    }
+                  }
+                ]
+              },
+              {
+                "role": "tool",
+                "content": {
+                  "$text": "upstream.child.3.tool-3.txt"
+                },
+                "tool_call_id": "<CALL_1>"
+              },
+              {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "[omitted]",
+                "tool_calls": [
+                  {
+                    "id": "<CALL_2>",
+                    "type": "function",
+                    "function": {
+                      "name": "wait",
+                      "arguments": "{}"
+                    }
+                  }
+                ]
+              },
+              {
+                "role": "tool",
+                "content": {
+                  "$text": "pi.child.6.tool-5.txt"
+                },
+                "tool_call_id": "<CALL_2>"
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.baseline.read"
+              },
+              {
+                "$tool": "fork.switch.bash"
+              },
+              {
+                "$tool": "upstream.baseline.edit"
+              },
+              {
+                "$tool": "upstream.baseline.write"
+              },
+              {
+                "$tool": "fork.baseline.task"
+              },
+              {
+                "$tool": "upstream.baseline.wait"
+              },
+              {
+                "$tool": "fork.switch.eval"
+              },
+              {
+                "$tool": "fork.baseline.todo"
+              },
+              {
+                "$tool": "upstream.baseline.grep"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        }
+      ],
+      "requirements": [
+        {
+          "status": 200,
+          "body": {
+            "model": "beam-contributor",
+            "messages": [
+              {
+                "role": "system",
+                "content": {
+                  "$text": "pi.requirements.system-0.txt"
+                }
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": {
+                      "$text": "fork.requirements.user-1-0.txt"
+                    }
+                  }
+                ]
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>\nToday: <DATE>; current working directory: '<PROJECT>'. Do not repeat this information in your reply.\n</system-reminder>"
+                  },
+                  {
+                    "type": "text",
+                    "text": "请不要执行工具，只用一句话说明当前工作模式的用途。"
+                  }
+                ]
+              }
+            ],
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            },
+            "tools": [
+              {
+                "$tool": "upstream.vibe.read"
+              },
+              {
+                "$tool": "fork.vibe.todo"
+              },
+              {
+                "$tool": "fork.requirements.vibe_spawn"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_send"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_wait"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_kill"
+              },
+              {
+                "$tool": "upstream.vibe.vibe_list"
+              },
+              {
+                "$tool": "fork.requirements.write"
+              },
+              {
+                "$tool": "fork.requirements.edit"
+              }
+            ],
+            "max_completion_tokens": 64000,
+            "reasoning_effort": "high"
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,14 @@
+## Completed (1)
+
+### Probe [task] — completed
+Label: Probe
+Delivery: delivered by this wait — it finished while you were waiting.
+```
+<task-result id="Probe" agent="task" status="completed" model="opencode-go/beam-contributor:low" duration="2.9s">
+<output>
+CHILD_OK
+</output>
+</task-result>
+
+Probe is now idle — message it via `write agent://Probe` to follow up; transcript at history://Probe
+```

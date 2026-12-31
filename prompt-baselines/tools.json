@@ -1,0 +1,1514 @@
+{
+  "upstream.baseline.read": {
+    "type": "function",
+    "function": {
+      "name": "read",
+      "description": {
+        "$text": "upstream.baseline.read.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Local path, internal URI, or URL; selectors inline."
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "upstream.baseline.bash": {
+    "type": "function",
+    "function": {
+      "name": "bash",
+      "description": {
+        "$text": "upstream.baseline.bash.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "timeout": {
+            "type": "number",
+            "description": "timeout in seconds; 0 disables the command deadline unless tools.maxTimeout caps it; nonzero values are clamped to 1-3600"
+          },
+          "pty": {
+            "type": "boolean"
+          },
+          "notify": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "pattern": "^(?:\\s*|[A-Za-z0-9][A-Za-z0-9._-]{0,47})$",
+            "description": "starts a long-lived supervised service under this name; omit for finite commands. 1-48 of [A-Za-z0-9._-]"
+          },
+          "ready": {
+            "type": "object",
+            "properties": {
+              "log": {
+                "type": "string"
+              },
+              "port": {
+                "type": "number"
+              },
+              "host": {
+                "type": "string",
+                "description": "host for the port probe; default localhost (127.0.0.1 and ::1)"
+              },
+              "timeout": {
+                "type": "number"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "upstream.baseline.edit": {
+    "type": "function",
+    "function": {
+      "name": "edit",
+      "description": {
+        "$text": "upstream.baseline.edit.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "input": {
+            "type": "string",
+            "description": "Edit script starting with `@@:open <path>` (`@@:find` / `@@:rep` / `@@:repn` / `@@:before` / `@@:after`)."
+          }
+        },
+        "required": [
+          "input"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "upstream.baseline.eval": {
+    "type": "function",
+    "function": {
+      "name": "eval",
+      "description": {
+        "$text": "upstream.baseline.eval.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "language": {
+            "enum": [
+              "py",
+              "js"
+            ],
+            "type": "string",
+            "description": "\"py\": Python; \"js\": Bun"
+          },
+          "code": {
+            "type": "string",
+            "description": "Code or standalone % command."
+          },
+          "title": {
+            "type": "string"
+          },
+          "timeout": {
+            "type": "number",
+            "description": "Cell deadline in seconds (default 30); nonzero values clamp to 1–3600; 0 disables it."
+          },
+          "reset": {
+            "type": "boolean",
+            "description": "Wipe only this kernel."
+          }
+        },
+        "required": [
+          "language",
+          "code"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "upstream.baseline.glob": {
+    "type": "function",
+    "function": {
+      "name": "glob",
+      "description": {
+        "$text": "upstream.baseline.glob.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "hidden": {
+            "type": "boolean"
+          },
+          "gitignore": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "upstream.baseline.grep": {
+    "type": "function",
+    "function": {
+      "name": "grep",
+      "description": {
+        "$text": "upstream.baseline.grep.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "pattern": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "case": {
+            "type": "boolean"
+          },
+          "gitignore": {
+            "type": "boolean"
+          },
+          "skip": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "upstream.baseline.task": {
+    "type": "function",
+    "function": {
+      "name": "task",
+      "description": {
+        "$text": "upstream.baseline.task.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "context": {
+            "type": "string"
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "task": {
+                  "type": "string"
+                },
+                "solutionSpace": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "agent": {
+                  "type": "string"
+                },
+                "wake": {
+                  "enum": [
+                    "each",
+                    "all"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "task",
+                "solutionSpace"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "wake": {
+            "enum": [
+              "each",
+              "all"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "context",
+          "tasks"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "upstream.baseline.wait": {
+    "type": "function",
+    "function": {
+      "name": "wait",
+      "description": {
+        "$text": "upstream.baseline.wait.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  },
+  "upstream.baseline.todo": {
+    "type": "function",
+    "function": {
+      "name": "todo",
+      "description": {
+        "$text": "upstream.baseline.todo.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "op": {
+            "enum": [
+              "init",
+              "start",
+              "done",
+              "rm",
+              "drop",
+              "append",
+              "view"
+            ],
+            "type": "string"
+          },
+          "list": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "phase": {
+                  "type": "string"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1
+                }
+              },
+              "required": [
+                "phase",
+                "items"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "task": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "phase": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "upstream.baseline.web_search": {
+    "type": "function",
+    "function": {
+      "name": "web_search",
+      "description": "Known URLs/programmatic data → `read`.\nQuery: site: or -site:, after: or before: YYYY-MM-DD, inurl:, intitle:, filetype:, \"phrase\", -term, OR.\nHacker News stories/comments → site:news.ycombinator.com.\nPrefer primary sources; MUST link citations.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "recency": {
+            "enum": [
+              "day",
+              "week",
+              "month",
+              "year"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "type": "number"
+          },
+          "max_tokens": {
+            "type": "number"
+          },
+          "temperature": {
+            "type": "number"
+          },
+          "num_search_results": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "upstream.baseline.write": {
+    "type": "function",
+    "function": {
+      "name": "write",
+      "description": "SHOULD `edit` existing files; `write` for required new files or whole-file replacement. NEVER create docs or emojis unless requested.\nArchive members and SQLite rows are writable too: help://read/sources.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "content"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "upstream.child.5.eval": {
+    "type": "function",
+    "function": {
+      "name": "eval",
+      "description": {
+        "$text": "upstream.child.5.eval.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "language": {
+            "enum": [
+              "py",
+              "js"
+            ],
+            "type": "string",
+            "description": "\"py\": Python; \"js\": Bun"
+          },
+          "code": {
+            "type": "string",
+            "description": "Code or standalone % command."
+          },
+          "title": {
+            "type": "string"
+          },
+          "timeout": {
+            "type": "number",
+            "description": "Cell deadline in seconds (default 30); nonzero values clamp to 1–3600; 0 disables it."
+          },
+          "reset": {
+            "type": "boolean",
+            "description": "Wipe only this kernel."
+          }
+        },
+        "required": [
+          "language",
+          "code"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "upstream.child.5.wait": {
+    "type": "function",
+    "function": {
+      "name": "wait",
+      "description": {
+        "$text": "upstream.child.5.wait.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  },
+  "upstream.vibe.read": {
+    "type": "function",
+    "function": {
+      "name": "read",
+      "description": {
+        "$text": "upstream.baseline.read.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "i": {
+            "type": "string",
+            "description": "concise intent"
+          },
+          "path": {
+            "type": "string",
+            "description": "Local path, internal URI, or URL; selectors inline."
+          }
+        },
+        "required": [
+          "path",
+          "i"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "upstream.vibe.todo": {
+    "type": "function",
+    "function": {
+      "name": "todo",
+      "description": {
+        "$text": "upstream.baseline.todo.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "i": {
+            "type": "string",
+            "description": "concise intent"
+          },
+          "op": {
+            "enum": [
+              "init",
+              "start",
+              "done",
+              "rm",
+              "drop",
+              "append",
+              "view"
+            ],
+            "type": "string"
+          },
+          "list": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "phase": {
+                  "type": "string"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1
+                }
+              },
+              "required": [
+                "phase",
+                "items"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "task": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "phase": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "op",
+          "i"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "upstream.vibe.vibe_spawn": {
+    "type": "function",
+    "function": {
+      "name": "vibe_spawn",
+      "description": {
+        "$text": "upstream.vibe.vibe_spawn.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "i": {
+            "type": "string",
+            "description": "concise intent"
+          },
+          "cli": {
+            "enum": [
+              "fast",
+              "good"
+            ],
+            "type": "string",
+            "description": "worker flavor: fast = low-latency model for mechanical work; good = strong model for hard work"
+          },
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "description": "first instruction; the worker starts with no other context"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 48,
+            "description": "optional session name; generated when omitted"
+          }
+        },
+        "required": [
+          "cli",
+          "prompt",
+          "i"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "upstream.vibe.vibe_send": {
+    "type": "function",
+    "function": {
+      "name": "vibe_send",
+      "description": {
+        "$text": "upstream.vibe.vibe_send.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "i": {
+            "type": "string",
+            "description": "concise intent"
+          },
+          "session": {
+            "type": "string",
+            "minLength": 1,
+            "description": "session id from vibe_spawn / vibe_list"
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1,
+            "description": "message for the session; steers mid-turn, else runs as its next turn"
+          }
+        },
+        "required": [
+          "session",
+          "message",
+          "i"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "upstream.vibe.vibe_wait": {
+    "type": "function",
+    "function": {
+      "name": "vibe_wait",
+      "description": {
+        "$text": "upstream.vibe.vibe_wait.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "i": {
+            "type": "string",
+            "description": "concise intent"
+          },
+          "sessions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "session ids to watch; omit to watch every session with a turn in flight"
+          },
+          "timeout": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "max seconds to wait (default 30)"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "i"
+        ]
+      }
+    }
+  },
+  "upstream.vibe.vibe_kill": {
+    "type": "function",
+    "function": {
+      "name": "vibe_kill",
+      "description": "Terminates worker session: aborts in-flight turn, if any; discards session. Conversation cannot continue; transcript remains readable at `history://<id>`.\n\nKill stuck, looping, or completed-workstream sessions. Free dead weight → legible roster.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "i": {
+            "type": "string",
+            "description": "concise intent"
+          },
+          "session": {
+            "type": "string",
+            "minLength": 1,
+            "description": "session id to terminate"
+          }
+        },
+        "required": [
+          "session",
+          "i"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "upstream.vibe.vibe_list": {
+    "type": "function",
+    "function": {
+      "name": "vibe_list",
+      "description": {
+        "$text": "upstream.vibe.vibe_list.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "i": {
+            "type": "string",
+            "description": "concise intent"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "i"
+        ]
+      }
+    }
+  },
+  "upstream.vibe.report_issue": {
+    "type": "function",
+    "function": {
+      "name": "report_issue",
+      "description": "Report unexpected tool behavior for automated QA as `<tool-name>: <concise description>`. A two-line form also works: tool name on line 1, report body below.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "report": {
+            "type": "string",
+            "description": "Report in `<tool-name>: <concise description>` form."
+          }
+        },
+        "required": [
+          "report"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "fork.baseline.openspec": {
+    "type": "function",
+    "function": {
+      "name": "openspec",
+      "description": "Manage the nearest OpenSpec project. Follow returned artifact paths; use `write`/`edit` for artifact bodies.\n",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "enum": [
+              "context",
+              "init",
+              "schemas",
+              "doctor",
+              "templates",
+              "new_change",
+              "list",
+              "show",
+              "status",
+              "instructions",
+              "validate",
+              "archive",
+              "lifecycle",
+              "artifact_path"
+            ],
+            "type": "string",
+            "description": "Omit unused fields"
+          },
+          "change": {
+            "description": "Change ID",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema": {
+            "description": "Workflow schema for new_change",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "description": "list: changes/specs; show: change/spec; validate: change/spec/all",
+            "enum": [
+              "changes",
+              "specs",
+              "change",
+              "spec",
+              "all",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Item ID for show or validate",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "artifact": {
+            "description": "Artifact ID",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "Concrete path relative to change root",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hook": {
+            "description": "Lifecycle hook",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "overview": {
+            "description": "Short show result",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "strict": {
+            "description": "Fail validation on warnings",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "preview": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              },
+              {
+                "const": ""
+              }
+            ],
+            "description": "Check archive destination without moving"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "fork.baseline.eval": {
+    "type": "function",
+    "function": {
+      "name": "eval",
+      "description": {
+        "$text": "fork.baseline.eval.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "language": {
+            "enum": [
+              "py",
+              "js"
+            ],
+            "type": "string",
+            "description": "\"py\": Python; \"js\": Bun"
+          },
+          "code": {
+            "type": "string",
+            "description": "Code or standalone % command."
+          },
+          "title": {
+            "type": "string"
+          },
+          "timeout": {
+            "type": "number",
+            "description": "Cell deadline in seconds (default 30); nonzero values clamp to 1–3600; 0 disables it."
+          },
+          "reset": {
+            "type": "boolean",
+            "description": "Wipe only this kernel."
+          }
+        },
+        "required": [
+          "language",
+          "code"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "fork.baseline.task": {
+    "type": "function",
+    "function": {
+      "name": "task",
+      "description": {
+        "$text": "fork.baseline.task.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "context": {
+            "type": "string"
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "task": {
+                  "type": "string"
+                },
+                "solutionSpace": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "agent": {
+                  "type": "string"
+                },
+                "wake": {
+                  "enum": [
+                    "each",
+                    "all"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "task",
+                "solutionSpace"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "wake": {
+            "enum": [
+              "each",
+              "all"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "context",
+          "tasks"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "fork.baseline.todo": {
+    "type": "function",
+    "function": {
+      "name": "todo",
+      "description": {
+        "$text": "fork.baseline.todo.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "op": {
+            "enum": [
+              "init",
+              "start",
+              "done",
+              "rm",
+              "drop",
+              "append",
+              "view"
+            ],
+            "type": "string"
+          },
+          "list": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "phase": {
+                  "type": "string"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1
+                }
+              },
+              "required": [
+                "phase",
+                "items"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "task": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "phase": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "fork.switch.bash": {
+    "type": "function",
+    "function": {
+      "name": "bash",
+      "description": {
+        "$text": "fork.switch.bash.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "timeout": {
+            "type": "number",
+            "description": "timeout in seconds; 0 disables the command deadline unless tools.maxTimeout caps it; nonzero values are clamped to 1-3600"
+          },
+          "pty": {
+            "type": "boolean"
+          },
+          "notify": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "pattern": "^(?:\\s*|[A-Za-z0-9][A-Za-z0-9._-]{0,47})$",
+            "description": "starts a long-lived supervised service under this name; omit for finite commands. 1-48 of [A-Za-z0-9._-]"
+          },
+          "ready": {
+            "type": "object",
+            "properties": {
+              "log": {
+                "type": "string"
+              },
+              "port": {
+                "type": "number"
+              },
+              "host": {
+                "type": "string",
+                "description": "host for the port probe; default localhost (127.0.0.1 and ::1)"
+              },
+              "timeout": {
+                "type": "number"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "fork.switch.eval": {
+    "type": "function",
+    "function": {
+      "name": "eval",
+      "description": {
+        "$text": "fork.switch.eval.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "language": {
+            "enum": [
+              "py",
+              "js"
+            ],
+            "type": "string",
+            "description": "\"py\": Python; \"js\": Bun"
+          },
+          "code": {
+            "type": "string",
+            "description": "Code or standalone % command."
+          },
+          "title": {
+            "type": "string"
+          },
+          "timeout": {
+            "type": "number",
+            "description": "Cell deadline in seconds (default 30); nonzero values clamp to 1–3600; 0 disables it."
+          },
+          "reset": {
+            "type": "boolean",
+            "description": "Wipe only this kernel."
+          }
+        },
+        "required": [
+          "language",
+          "code"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "fork.child.5.eval": {
+    "type": "function",
+    "function": {
+      "name": "eval",
+      "description": {
+        "$text": "fork.child.5.eval.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "language": {
+            "enum": [
+              "py",
+              "js"
+            ],
+            "type": "string",
+            "description": "\"py\": Python; \"js\": Bun"
+          },
+          "code": {
+            "type": "string",
+            "description": "Code or standalone % command."
+          },
+          "title": {
+            "type": "string"
+          },
+          "timeout": {
+            "type": "number",
+            "description": "Cell deadline in seconds (default 30); nonzero values clamp to 1–3600; 0 disables it."
+          },
+          "reset": {
+            "type": "boolean",
+            "description": "Wipe only this kernel."
+          }
+        },
+        "required": [
+          "language",
+          "code"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "fork.vibe.todo": {
+    "type": "function",
+    "function": {
+      "name": "todo",
+      "description": {
+        "$text": "fork.baseline.todo.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "i": {
+            "type": "string",
+            "description": "concise intent"
+          },
+          "op": {
+            "enum": [
+              "init",
+              "start",
+              "done",
+              "rm",
+              "drop",
+              "append",
+              "view"
+            ],
+            "type": "string"
+          },
+          "list": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "phase": {
+                  "type": "string"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1
+                }
+              },
+              "required": [
+                "phase",
+                "items"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "task": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "phase": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "op",
+          "i"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "fork.requirements.vibe_spawn": {
+    "type": "function",
+    "function": {
+      "name": "vibe_spawn",
+      "description": {
+        "$text": "fork.requirements.vibe_spawn.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "i": {
+            "type": "string",
+            "description": "concise intent"
+          },
+          "cli": {
+            "const": "scan",
+            "description": "worker flavor"
+          },
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "description": "first instruction; the worker starts with no other context"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 48,
+            "description": "optional session name; generated when omitted"
+          }
+        },
+        "required": [
+          "cli",
+          "prompt",
+          "i"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "fork.requirements.write": {
+    "type": "function",
+    "function": {
+      "name": "write",
+      "description": "SHOULD `edit` existing files; `write` for required new files or whole-file replacement. NEVER create docs or emojis unless requested.\nArchive members and SQLite rows are writable too: help://read/sources.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "i": {
+            "type": "string",
+            "description": "concise intent"
+          },
+          "path": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "content",
+          "i"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "fork.requirements.edit": {
+    "type": "function",
+    "function": {
+      "name": "edit",
+      "description": {
+        "$text": "upstream.baseline.edit.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "i": {
+            "type": "string",
+            "description": "concise intent"
+          },
+          "input": {
+            "type": "string",
+            "description": "Edit script starting with `@@:open <path>` (`@@:find` / `@@:rep` / `@@:repn` / `@@:before` / `@@:after`)."
+          }
+        },
+        "required": [
+          "input",
+          "i"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "fork.solution.vibe_spawn": {
+    "type": "function",
+    "function": {
+      "name": "vibe_spawn",
+      "description": {
+        "$text": "fork.requirements.vibe_spawn.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "i": {
+            "type": "string",
+            "description": "concise intent"
+          },
+          "cli": {
+            "enum": [
+              "scout",
+              "reviewer"
+            ],
+            "type": "string",
+            "description": "worker flavor"
+          },
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "description": "first instruction; the worker starts with no other context"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 48,
+            "description": "optional session name; generated when omitted"
+          }
+        },
+        "required": [
+          "cli",
+          "prompt",
+          "i"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "fork.team.vibe_spawn": {
+    "type": "function",
+    "function": {
+      "name": "vibe_spawn",
+      "description": {
+        "$text": "fork.team.vibe_spawn.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "i": {
+            "type": "string",
+            "description": "concise intent"
+          },
+          "cli": {
+            "enum": [
+              "fast",
+              "good",
+              "scout",
+              "reviewer",
+              "tester"
+            ],
+            "type": "string",
+            "description": "worker flavor"
+          },
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "description": "first instruction; the worker starts with no other context"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 48,
+            "description": "optional session name; generated when omitted"
+          }
+        },
+        "required": [
+          "cli",
+          "prompt",
+          "i"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "pi.child.5.bash": {
+    "type": "function",
+    "function": {
+      "name": "bash",
+      "description": {
+        "$text": "pi.child.5.bash.description.txt"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "timeout": {
+            "type": "number",
+            "description": "timeout in seconds; 0 disables the command deadline unless tools.maxTimeout caps it; nonzero values are clamped to 1-3600"
+          },
+          "pty": {
+            "type": "boolean"
+          },
+          "notify": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "pattern": "^(?:\\s*|[A-Za-z0-9][A-Za-z0-9._-]{0,47})$",
+            "description": "starts a long-lived supervised service under this name; omit for finite commands. 1-48 of [A-Za-z0-9._-]"
+          },
+          "ready": {
+            "type": "object",
+            "properties": {
+              "log": {
+                "type": "string"
+              },
+              "port": {
+                "type": "number"
+              },
+              "host": {
+                "type": "string",
+                "description": "host for the port probe; default localhost (127.0.0.1 and ::1)"
+              },
+              "timeout": {
+                "type": "number"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "additionalProperties": false
+      }
+    }
+  }
+}
