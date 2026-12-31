@@ -1,1 +1,1 @@
-Only when blocked on your job/service/task: `{}`. NEVER poll. Still blocked after timeout? Repeat. Use delivered output directly. Get required results before replying.
+Await own jobs/tasks/services: `{}` only if blocked. NEVER poll. Timeout? Repeat if blocked. Use results directly. Only for gaps, truncation or conflicts: `read` log URI as-is if available.

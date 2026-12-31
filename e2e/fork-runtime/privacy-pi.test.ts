@@ -76,6 +76,27 @@ export default [
 			if (name === "bash") {
 				t.check(!description.includes("o2ctl services add"), "打印模式不提示接管后台进程", description);
 			}
+			if (name === "task") {
+				const example = description.split("\n").find(line => line.startsWith("{"));
+				t.check(example, "PI 提供可直接使用的批量派工示例", description);
+				const { context, wake, tasks } = JSON.parse(example) as {
+					context: string;
+					wake: string;
+					tasks: { name: string; task: string }[];
+				};
+				t.check(context && wake === "all" && tasks.length === 2, "共享说明与两项任务在同一批中提交", example);
+				for (const scope of ["CLI", "SDK"]) {
+					const item = tasks.find(entry => entry.task.includes(scope));
+					t.check(item?.name?.toUpperCase().includes(scope), "仅凭回执中的代理名可区分任务范围", tasks);
+				}
+			}
+			if (name === "wait") {
+				t.check(
+					/only for.*truncat.*conflict/i.test(description) && /`read`.*URI/.test(description),
+					"仅在现有输出不够用、被截断或有冲突时按原地址补读日志",
+					description,
+				);
+			}
 			if (name === "todo") {
 				t.check(
 					/\bcomplex\b/i.test(description) && /\bexplicit/i.test(description) && !/3\+/.test(description),
