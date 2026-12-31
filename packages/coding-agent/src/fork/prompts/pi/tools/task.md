@@ -1,9 +1,9 @@
 {% if agents %}
-{% if batchEnabled %}Parallel: ONE call for ALL items. {% endif %}{% if defaultAgent %}Default requested? Omit `agent` even for research. {% endif %}No parent chat. Give scope, goal, constraints, acceptance. One writer/file.
-{% if batchEnabled %}{"context":"Report gaps","wake":"all","tasks":[{% endif %}{{ '{' }}{% if not defaultAgent %}"agent":"{{agents[0].name}}",{% endif %}{% if steps %}"steps":["Check CLI","Report gaps"]{% else %}"task":"Check CLI"{% endif %},"solutionSpace":"open"}{% if batchEnabled %},{{ '{' }}{% if not defaultAgent %}"agent":"{{agents[0].name}}",{% endif %}{% if steps %}"steps":["Check SDK","Report gaps"]{% else %}"task":"Check SDK"{% endif %},"solutionSpace":"open"}]}{% endif %}
+{% if batchEnabled %}ONE call: context + ALL tasks[] (+ wake). {% endif %}{% if defaultAgent %}Default requested? Omit `agent` even for research. {% endif %}No parent chat. Give scope, goal, constraints, acceptance. One writer/file.
+{% if batchEnabled %}{"context":"Report gaps","wake":"all","tasks":[{% endif %}{"name":"CheckCli",{% if not defaultAgent %}"agent":"{{agents[0].name}}",{% endif %}{% if steps %}"steps":["Check CLI","Report gaps"]{% else %}"task":"Check CLI"{% endif %},"solutionSpace":"open"}{% if batchEnabled %},{"name":"CheckSdk",{% if not defaultAgent %}"agent":"{{agents[0].name}}",{% endif %}{% if steps %}"steps":["Check SDK","Report gaps"]{% else %}"task":"Check SDK"{% endif %},"solutionSpace":"open"}]}{% endif %}
 {% if steps %}Steps sequential; only final result returned.
-{% endif %}solutionSpace: uncertainty, not workload or peers. name: CamelCase <=32.
-Async IDs.{% if batchEnabled %} wake: each (default), all (brief grouping); per-item overrides.{% endif %} Await and verify results.
+{% endif %}solutionSpace: uncertainty, not workload or peers. name by scope: CamelCase <=32.
+Async IDs.{% if batchEnabled %} wake: each (default), all (brief batch); item overrides.{% endif %} Await results. Reuse findings; verify changes once.
 {% if isolationEnabled %}isolated: worktree; changes {% if applyIsolatedChanges %}apply on success{% else %}retained separately{% endif %}.
 {% endif %}{% if structured %}outputSchema overrides agent schema; schemaMode defaults to {% if strictSchemaDefault %}strict{% else %}permissive{% endif %}.
 {% endif %}{% if effortEnabled %}effort by uncertainty.
