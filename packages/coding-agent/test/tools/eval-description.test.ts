@@ -95,6 +95,17 @@ describe("eval tool description", () => {
 		expect(tool.description).not.toContain("agent/completion barrier");
 		expect(tool.description).toContain("completion barrier");
 		expect(tool.description).toContain("Session tool names: read.");
+		expect(tool.description).toContain("deadline stops and loses kernel state");
+		expect(tool.description).toContain("backgrounding does not extend the deadline");
+		expect(tool.description).toContain("timeout: 0");
+		expect(tool.description).toContain("%pip install");
+		expect(tool.description).toContain("%environment applies to JS cells only");
+	});
+
+	it("keeps the normal eval description free of the PI-only deadline and install notes", () => {
+		const description = new EvalTool(makeSession({ spawns: "*" })).description;
+		expect(description).not.toContain("deadline stops and loses kernel state");
+		expect(description).not.toContain("%environment applies to JS cells only");
 	});
 
 	it("gates only tool-definition guidance, not budget or completion", () => {

@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
+	$which,
 	acquireFileLock,
 	getAgentCacheDir,
 	intranetFallbackPath,
@@ -77,6 +78,34 @@ function managedEnvironment(root: string): JsPackageEnvironment {
 	return { mode: "managed", root, packageRoot: root, description: `OMP-managed environment at ${root}` };
 }
 
+/** Inputs for {@link resolveBunAddInvocation}; production callers pass none. */
+export interface BunAddInvocationOptions {
+	/** Executable that re-enters the CLI (default: the running executable). */
+	executable?: string;
+	/** `bun` lookup on PATH (default: `$which`). */
+	which?: (command: string) => string | null;
+}
+
+/**
+ * Pick the command that runs `bun add` for eval package installs.
+ *
+ * A real `bun` on PATH runs the package manager directly. Compiled omp builds
+ * may reject `BUN_BE_BUN=1` ("doesn't include the Bun command line"), so
+ * re-entering the running executable is only a fallback for machines without
+ * bun installed.
+ */
+export function resolveBunAddInvocation(options: BunAddInvocationOptions = {}): {
+	command: string;
+	env: Record<string, string | undefined>;
+} {
+	const bun = (options.which ?? (command => $which(command)))("bun");
+	if (bun) return { command: bun, env: { ...Bun.env } };
+	// In a compiled distribution the resolved executable is omp.
+	// BUN_BE_BUN re-enters Bun's real package-manager
+	// CLI instead of recursively dispatching omp's command parser.
+	return { command: options.executable ?? resolveExecutablePath(), env: { ...Bun.env, BUN_BE_BUN: "1" } };
+}
+
 async function ensureManagedManifest(
 	environment: JsPackageEnvironment,
 	autoProvision: boolean,
@@ -128,10 +157,14 @@ function installFailure(
 ): ToolError {
 	const exactOutput = [stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join("\n");
 	const detail = exactOutput || "Bun produced no diagnostic output.";
+	const hint = /doesn't include the Bun command line/i.test(stderr)
+		? "Install bun on PATH and retry; the compiled omp executable has no Bun package-manager CLI.\n"
+		: "";
 	return new ToolError(
 		`Bun could not update the ${environment.description} (exit ${exitCode ?? "unknown"}). ` +
 			"Any existing retained JS worker was not restarted. " +
 			"Lifecycle scripts are disabled for eval installs; packages that require postinstall/native builds must be prepared explicitly outside eval.\n" +
+			hint +
 			detail,
 	);
 }
@@ -181,12 +214,10 @@ export async function installJsPackages(options: InstallJsPackagesOptions): Prom
 			: await prepare(requested);
 	try {
 		const tracker = trackDownload("npm packages", { detail: packages.join(" ") });
+		const bun = resolveBunAddInvocation();
 		const result = await ptree
-			.exec([resolveExecutablePath(), "add", "--cwd", environment.root, "--ignore-scripts", ...packages], {
-				// In a compiled distribution the resolved executable is omp.
-				// BUN_BE_BUN re-enters Bun's real package-manager
-				// CLI instead of recursively dispatching omp's command parser.
-				env: { ...Bun.env, BUN_BE_BUN: "1" },
+			.exec([bun.command, "add", "--cwd", environment.root, "--ignore-scripts", ...packages], {
+				env: bun.env,
 				signal: options.signal,
 				allowNonZero: true,
 				stderr: "full",

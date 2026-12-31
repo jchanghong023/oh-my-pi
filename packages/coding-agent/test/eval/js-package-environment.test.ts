@@ -3,12 +3,14 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as dirs from "@oh-my-pi/pi-utils/dirs";
+import * as piUtils from "@oh-my-pi/pi-utils";
 import { ptree, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../src/config/settings";
 import { disposeAllVmContexts } from "../../src/eval/js/context-manager";
 import { executeJs } from "../../src/eval/js/executor";
 import type { JsExecutorOptions } from "../../src/eval/js/executor";
 import { installJsPackages, resolveJsPackageEnvironment } from "../../src/eval/js/package-installer";
+import { resolveExecutablePath } from "../../src/subprocess/worker-client";
 import type { ToolSession } from "../../src/tools";
 import { beginSettingsTest, restoreSettingsTestState } from "../helpers/settings-test-state";
 
@@ -207,5 +209,62 @@ describe("persistent JavaScript package environments", () => {
 		} finally {
 			restoreSettingsTestState(settingsState);
 		}
+	});
+
+	it("prefers a real bun on PATH for package installs", async () => {
+		using workspace = TempDir.createSync("omp-js-package-bun-path-");
+		const environment = resolveJsPackageEnvironment(workspace.path());
+		managedRoots.push(environment.root);
+		const realBun = path.join(workspace.path(), "bin", "bun");
+		const actualWhich = piUtils.$which;
+		using which = spyOn(piUtils, "$which").mockImplementation(command =>
+			command === "bun" ? realBun : actualWhich(command),
+		);
+		using install = spyOn(ptree, "exec").mockResolvedValue({ ok: true, stdout: "", stderr: "", exitCode: 0 });
+
+		await installJsPackages({ cwd: workspace.path(), packages: ["sample"], autoProvision: true });
+
+		expect(install).toHaveBeenCalledTimes(1);
+		const [argv, options] = install.mock.calls[0]!;
+		expect(argv).toEqual([realBun, "add", "--cwd", environment.root, "--ignore-scripts", "sample"]);
+		expect(options?.env?.BUN_BE_BUN).toBeUndefined();
+	});
+
+	it("falls back to re-entering the executable when no bun is on PATH", async () => {
+		using workspace = TempDir.createSync("omp-js-package-bun-fallback-");
+		const environment = resolveJsPackageEnvironment(workspace.path());
+		managedRoots.push(environment.root);
+		const actualWhich = piUtils.$which;
+		using which = spyOn(piUtils, "$which").mockImplementation(command =>
+			command === "bun" ? null : actualWhich(command),
+		);
+		using install = spyOn(ptree, "exec").mockResolvedValue({ ok: true, stdout: "", stderr: "", exitCode: 0 });
+
+		await installJsPackages({ cwd: workspace.path(), packages: ["sample"], autoProvision: true });
+
+		expect(install).toHaveBeenCalledTimes(1);
+		const [argv, options] = install.mock.calls[0]!;
+		expect(argv?.[0]).toBe(resolveExecutablePath());
+		expect(options?.env?.BUN_BE_BUN).toBe("1");
+	});
+
+	it("tells the model to install bun when the executable has no Bun CLI", async () => {
+		using workspace = TempDir.createSync("omp-js-package-no-bun-cli-");
+		const environment = resolveJsPackageEnvironment(workspace.path());
+		managedRoots.push(environment.root);
+		const actualWhich = piUtils.$which;
+		using which = spyOn(piUtils, "$which").mockImplementation(command =>
+			command === "bun" ? null : actualWhich(command),
+		);
+		using install = spyOn(ptree, "exec").mockResolvedValue({
+			ok: false,
+			stdout: "",
+			stderr: "error: BUN_BE_BUN is set, but this executable doesn't include the Bun command line. Run bun instead.",
+			exitCode: 70,
+		});
+
+		await expect(
+			installJsPackages({ cwd: workspace.path(), packages: ["sample"], autoProvision: true }),
+		).rejects.toThrow("Install bun on PATH and retry");
 	});
 });

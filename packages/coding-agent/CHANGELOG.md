@@ -145,6 +145,7 @@
 
 ### Fixed
 
+- Eval 的 `%bun add` 优先使用 PATH 上的 `bun`，编译版 OMP 不再因可执行文件不含 Bun 命令行而失败；`--pi` 的 Eval 说明补充到达截止时间会丢失内核状态、`%environment` 仅用于 JS 单元及 `%pip` 安装到内核解释器。
 - 从 `/requirements` 或 `/solution` 用 `/resume` 切回普通会话后，恢复原先可用的工具。
 - 在 `--pi` 下使用 `jchw` 时，工作流改用可用的 `task` 派工和 `wait` 等待，不再要求通过 Eval 派工。
 - `opencode-go/free` 未指定思考等级时，底栏显示首选型号的默认等级，不再误报为关闭。
