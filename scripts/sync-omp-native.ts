@@ -4,28 +4,12 @@ import { pathExists } from "@oh-my-pi/pi-utils/fs-error";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { initLoaderContext, loadNative, nativeAddonStatus } from "../packages/natives/native/loader-state.js";
 import { containsLegacyVersionSentinel, containsVersionStamp } from "../packages/natives/native/version-sentinel.js";
+import { findInstalledOmp } from "./installed-omp";
 
 if (process.platform !== "win32") throw new Error("devNoRust 仅支持 Windows。");
 
 const { nativeDir, addonFilename, packageVersion } = initLoaderContext();
 const dest = path.join(nativeDir, addonFilename);
-// Bun prepends workspace node_modules/.bin launchers to PATH. Those run the
-// checkout itself and cannot extract an installed binary's embedded addon.
-async function findInstalledOmp(): Promise<string> {
-	const override = Bun.env.PI_INSTALL_DIR?.trim();
-	const dirs = override ? [override] : (Bun.env.PATH ?? "").split(path.delimiter);
-	if (!override && Bun.env.LOCALAPPDATA) dirs.push(path.join(Bun.env.LOCALAPPDATA, "omp"));
-	for (const entry of dirs) {
-		const dir = entry.trim().replace(/^"|"$/g, "");
-		if (!dir || (!override && !path.isAbsolute(dir))) continue;
-		const exe = path.resolve(dir, "omp.exe");
-		if (exe.toLowerCase().split(path.sep).includes("node_modules")) continue;
-		if (await Bun.file(exe).exists()) return exe;
-	}
-	if (override) throw new Error(`PI_INSTALL_DIR 必须指向安装版 omp.exe 所在目录，请检查：${override}`);
-	throw new Error("未找到安装版 omp.exe，请将 PI_INSTALL_DIR 指向安装版 omp.exe 所在目录。");
-}
-
 const omp = await findInstalledOmp();
 const installDir = path.dirname(omp);
 const names = [addonFilename];

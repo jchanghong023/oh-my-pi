@@ -4,7 +4,7 @@ import { executeBash, sessionShellEnv } from "@oh-my-pi/pi-coding-agent/exec/bas
 import { buildSystemPrompt, loadProjectContextFiles } from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-const script = path.resolve(import.meta.dir, "../src/prompts/skills/jch-context-review/extract.sh");
+const script = path.resolve(import.meta.dir, "../src/prompts/skills/jch-context/extract.sh");
 
 async function review(cwd: string, data: object) {
 	const file = path.join(cwd, "session.jsonl");

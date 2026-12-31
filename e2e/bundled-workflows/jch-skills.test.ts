@@ -1,4 +1,7 @@
 import * as path from "node:path";
+import { removeWithRetries } from "@oh-my-pi/pi-utils/temp";
+import { launchContextPair } from "../helpers/context-run";
+import { freeModel, modelSessionEntries } from "../helpers/model";
 import { rpc } from "../helpers/rpc";
 import { type Context, test } from "../helpers/suite";
 import { messageText, prompt } from "./openspec.test";
@@ -31,14 +34,51 @@ async function reviewSession(t: Context) {
 
 export default [
 	test(
-		"jch-context-review 审查首轮工具定义，不把用户消息算作首轮指令",
+		"jch-context 实测从安装版和源码版取得两个独立的免费模型会话",
+		async (t: Context) => {
+			const marker = crypto.randomUUID();
+			const task = "用 read 读取 sample.txt，只回复该文件里的编号。";
+			const pending = launchContextPair({ task, files: { "sample.txt": marker } }, t);
+			t.defer(async () => {
+				const pair = await pending.catch(() => undefined);
+				if (pair) await removeWithRetries(pair.directory);
+			});
+			const pair = await pending;
+			t.check(pair.baseline.id !== pair.candidate.id, "会话 ID 不同", pair);
+			for (const side of [pair.baseline, pair.candidate]) {
+				t.capture(side.id, JSON.stringify(side));
+				t.check(side.exitCode === 0 && side.journal, "真实会话执行成功", side);
+				const entries = await modelSessionEntries<{
+					type: string;
+					id?: string;
+					model?: string;
+					resolvedModelIsFallback?: boolean;
+					message?: Parameters<typeof messageText>[0];
+				}>(side.journal);
+				t.equal(entries.find(entry => entry.type === "session")?.id, side.id);
+				const routes = entries.filter(entry => entry.type === "model_change");
+				t.check(
+					routes.length && routes.every(route => route.model === freeModel && !route.resolvedModelIsFallback),
+					"两侧均使用默认免费入口",
+					routes,
+				);
+				const messages = entries.flatMap(entry => entry.message ?? []);
+				t.check(messages.some(m => m.role === "user" && messageText(m).includes(task)), "任务一致", side);
+				t.check(messages.some(m => m.toolName === "read" && messageText(m).includes(marker)), "实际读取样本", side);
+				t.check(messageText(messages.findLast(m => m.role === "assistant")).includes(marker), "最终回复可核实", side);
+			}
+		},
+		{ kind: "model", timeoutMs: 630_000 },
+	),
+	test(
+		"jch-context 默认审查首轮工具定义，不把用户消息算作首轮指令",
 		async (t: Context) => {
 			const sessionId = crypto.randomUUID();
 			const client = await rpc(t, ["--session-id", sessionId, "--tools", "bash,read"]);
 			const messages = await prompt(
 				t,
 				client,
-				"/skill:jch-context-review 请列出工具名，行为问题和精简建议各限一句。对话示例：导出工资单必须只生成 CSV；导出工资单必须只生成 PDF。",
+				"/skill:jch-context 请列出工具名，行为问题和精简建议各限一句。对话示例：导出工资单必须只生成 CSV；导出工资单必须只生成 PDF。",
 			);
 			const results = messages.filter(m => m.role === "toolResult").map(messageText);
 			const answer = messageText(messages.findLast(m => m.role === "assistant"));

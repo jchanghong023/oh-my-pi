@@ -340,7 +340,7 @@ describe("bundled JCH skill discovery", () => {
 			const bundled = skills.filter(skill => skill._source?.provider === "bundled-jch");
 			expect(names(bundled)).toEqual([
 				"jch-codebase-design",
-				"jch-context-review",
+				"jch-context",
 				"jch-fushu",
 				"jch-grill-me",
 				"jch-review-decide",
@@ -358,7 +358,7 @@ describe("bundled JCH skill discovery", () => {
 			expect(prompt).toContain("jch-codebase-design");
 			expect(prompt).toContain("jch-fushu");
 			expect(prompt).toContain("jch-web-api");
-			expect(prompt).not.toContain("jch-context-review");
+			expect(prompt).not.toContain("jch-context");
 			expect(prompt).not.toContain("jch-grill-me");
 			expect(prompt).not.toContain("jch-review-decide");
 			expect(prompt).not.toContain("jch-run-csh-serial");

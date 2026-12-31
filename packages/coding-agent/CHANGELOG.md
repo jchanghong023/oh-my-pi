@@ -26,7 +26,7 @@
 ### Added
 
 - `omp probe-upload` 使用 GPT-6 Luna medium 从 80 KB 起每次增加 5 KB，首次失败即停止并报告最大成功上传量；会消耗模型额度，可用 `--count 3` 限制次数。
-- 手动调用 `/skill:jch-context-review` 可从当前会话文件审查首轮上下文，按来源排除项目 `AGENTS.md` 和 `.omp/RULES.md`、保留用户规则；快照不完整时标明缺口并继续审查可用内容。
+- `/skill:jch-context` 替代 `/skill:jch-context-review`，默认只读审查首轮上下文；加 `实测` 可用同一任务对比安装版 `omp` 和源码版 `bun dev` 的两个真实会话，默认免费模型，本次手动指定的模型优先。
 - 输入“需求复述”或调用 `/skill:jch-fushu` 可逐轮核对需求、合并更正，确认后不会自动开始实施。
 - 可随时用 `/fasthandleoff [压缩重点]` 快速交接。沿用原生交接的主模型、提示缓存和文件记录，正文最多 4096 token。另附最近五条用户摘录，工具只保留最后一轮已处理调用的名称和参数，不带输出。原有 `/handoff` 和 `/compact` 不变。
 - `/review` 新增全仓库审查：即使工作区没有改动，也能检查现存代码，包括未被忽略的新文件。

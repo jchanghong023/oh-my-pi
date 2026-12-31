@@ -16,9 +16,9 @@ import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import { registerProvider } from "../capability";
 import { type Skill, type SkillFrontmatter, skillCapability } from "../capability/skill";
 import type { LoadContext, LoadResult } from "../capability/types";
-import extractContext from "../prompts/skills/jch-context-review/extract.sh" with { type: "text" };
-import firstTurnFilter from "../prompts/skills/jch-context-review/first-turn.jq" with { type: "text" };
-import contextReviewSkill from "../prompts/skills/jch-context-review/SKILL.md" with { type: "text" };
+import extractContext from "../prompts/skills/jch-context/extract.sh" with { type: "text" };
+import firstTurnFilter from "../prompts/skills/jch-context/first-turn.jq" with { type: "text" };
+import contextSkill from "../prompts/skills/jch-context/SKILL.md" with { type: "text" };
 import reviewDecideSkill from "../prompts/skills/jch-review-decide/SKILL.md" with { type: "text" };
 import webApiSkill from "../prompts/skills/jch-web-api/SKILL.md" with { type: "text" };
 import codebaseDesignDesignItTwice from "../spec-driven/vendor/resources/jch/skills/jch-codebase-design/DESIGN-IT-TWICE.md" with { type: "text" };
@@ -47,8 +47,8 @@ const SKILLS = Object.entries({
 		"DESIGN-IT-TWICE.md": codebaseDesignDesignItTwice,
 		LICENSE: codebaseDesignLicense,
 	},
-	"jch-context-review": {
-		"SKILL.md": contextReviewSkill,
+	"jch-context": {
+		"SKILL.md": contextSkill,
 		"extract.sh": extractContext,
 		"first-turn.jq": firstTurnFilter,
 	},

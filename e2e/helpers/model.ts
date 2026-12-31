@@ -6,8 +6,8 @@ import { getBaseConfigRoot } from "@oh-my-pi/pi-utils/dirs";
 import { Database } from "bun:sqlite";
 import type { Context } from "./suite";
 
-const provider = "opencode-go";
-export const freeModel = `${provider}/free`;
+const freeProvider = "opencode-go";
+export const freeModel = `${freeProvider}/free`;
 type ModelContext = Pick<Context, "root" | "dir" | "cwd" | "profile" | "env" | "signal" | "step" | "block">;
 export const modelSessionDirectory = (t: Pick<Context, "dir">) => path.join(t.dir, "model-sessions");
 
@@ -45,9 +45,12 @@ async function exists(file: string): Promise<boolean> {
 	}
 }
 
-/** Read only active Go logins, retaining any OS-vault sealing. Never open the daily DB for migration. */
-async function copyModelLogin(t: ModelContext, agentDir: string) {
+/** Copy only the selected provider's active logins. Never open the daily DB for migration. */
+async function copyModelLogin(t: ModelContext, agentDir: string, provider: string) {
 	const source = path.join(getBaseConfigRoot(), "agent", "agent.db");
+	// The registry can discover these providers without a login. Keep any configured login when present.
+	const optional = ["ollama", "llama.cpp", "lm-studio", "local", "web"].includes(provider);
+	if (optional && !(await exists(source))) return;
 	type Login = { credential_type: string; data: string; salt: string | null; identity_key: string | null };
 	let logins: Login[];
 	try {
@@ -59,9 +62,12 @@ async function copyModelLogin(t: ModelContext, agentDir: string) {
 			)
 			.all(provider);
 	} catch {
-		t.block("无法读取默认环境的 OpenCode Go 登录库，请检查登录和文件权限");
+		t.block(`无法读取默认环境的 ${provider} 登录库，请检查登录和文件权限`);
 	}
-	if (!logins.length) t.block("默认环境没有启用的 OpenCode Go 登录");
+	if (!logins.length) {
+		if (optional) return;
+		t.block(`默认环境没有启用的 ${provider} 登录`);
+	}
 	await fs.mkdir(agentDir, { recursive: true, mode: 0o700 });
 	t.signal.throwIfAborted();
 	using db = new Database(path.join(agentDir, "agent.db"), { create: true });
@@ -74,7 +80,18 @@ async function copyModelLogin(t: ModelContext, agentDir: string) {
 }
 
 export async function prepareModel(t: ModelContext, spec: string): Promise<string[]> {
-	const bundledSkills = spec === "bundled-workflows";
+	return prepareIsolatedModel(t, spec, freeModel);
+}
+
+/** Manual context comparisons only. Automatic tests always enter via prepareModel. */
+export async function prepareContextRun(t: ModelContext, model = freeModel): Promise<string[]> {
+	if (!/^[\w.-]+\/[^\s,*?]+$/.test(model)) t.block("请明确指定单个 provider/model");
+	return prepareIsolatedModel(t, "context-run", model);
+}
+
+async function prepareIsolatedModel(t: ModelContext, spec: string, model: string): Promise<string[]> {
+	const provider = model.slice(0, model.indexOf("/"));
+	const bundledSkills = spec === "bundled-workflows" || spec === "context-run";
 	t.step("检查真实模型与统计隔离");
 	const base = t.env.OMP_CONFIG_ROOT;
 	const home = t.env.USERPROFILE || t.env.HOME;
@@ -110,7 +127,7 @@ export async function prepareModel(t: ModelContext, spec: string): Promise<strin
 		}
 	}
 	t.signal.throwIfAborted();
-	await copyModelLogin(t, path.join(base, "profiles", t.profile, "agent"));
+	await copyModelLogin(t, path.join(base, "profiles", t.profile, "agent"), provider);
 
 	// Resolve constants from the checkout under test, not the runner's host workspace.
 	const requireProduct = createRequire(path.join(t.root, "package.json"));
@@ -134,9 +151,10 @@ export async function prepareModel(t: ModelContext, spec: string): Promise<strin
 			"skillshare",
 		);
 	}
-	const modelRoles = Object.fromEntries(MODEL_ROLE_IDS.map(role => [role, freeModel]));
+	const modelRoles = Object.fromEntries(MODEL_ROLE_IDS.map(role => [role, model]));
 	const fallbackChains = Object.fromEntries(MODEL_ROLE_IDS.map(role => [role, []]));
 	const agents = ["task", "tester", "reviewer", "scout"];
+	if (spec === "context-run") agents.push("sonic", "scan", "security-reviewer");
 	const preset = `e2e-${crypto.randomUUID()}`;
 	const overlayPath = path.join(t.dir, "model-policy.yml");
 	const sessions = modelSessionDirectory(t);
@@ -145,7 +163,7 @@ export async function prepareModel(t: ModelContext, spec: string): Promise<strin
 	await Bun.write(
 		overlayPath,
 		JSON.stringify({
-			enabledModels: [freeModel],
+			enabledModels: [model],
 			disabledProviders,
 			modelRoles,
 			modelPresets: { [preset]: { modelRoles } },
@@ -159,7 +177,7 @@ export async function prepareModel(t: ModelContext, spec: string): Promise<strin
 			"task.perCallModel": "off",
 			"task.isolation.enabled": false,
 			"task.crossInstance": false,
-			"task.agentModelOverrides": Object.fromEntries(agents.map(agent => [agent, freeModel])),
+			"task.agentModelOverrides": Object.fromEntries(agents.map(agent => [agent, model])),
 			"task.prewalk": false,
 			"task.disabledAgents": [],
 			"task.agentMcp": Object.fromEntries(agents.map(agent => [agent, "none"])),
@@ -193,9 +211,9 @@ export async function prepareModel(t: ModelContext, spec: string): Promise<strin
 		"--preset",
 		preset,
 		"--model",
-		freeModel,
+		model,
 		"--models",
-		freeModel,
+		model,
 		...(bundledSkills ? [] : ["--untrusted-project", "--no-skills"]),
 		// --no-extensions also suppresses bundled /review. Its project stays untrusted.
 		...(spec === "personal-commands" ? [] : ["--no-extensions"]),
@@ -231,7 +249,7 @@ export function modelBlocked(output: string): boolean {
 			if (
 				typeof error === "string" &&
 				(goUnavailable(error) ||
-					(message.provider === provider &&
+					(message.provider === freeProvider &&
 						/\b(?:401|403|429|unauthori[sz]ed|invalid api key|authentication failed|rate limit(?:ed)?|usage limit)\b/i.test(
 							error,
 						)))
