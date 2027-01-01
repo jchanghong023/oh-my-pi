@@ -60,6 +60,19 @@ export default [
 		}
 		const [ordinary, pi] = fixture.chats;
 		checkPi(t, pi!);
+		for (const system of [systemText(ordinary!), systemText(pi!)]) {
+			t.check(
+				/verify every code change after your last edit.*except to reproduce bugs or diagnose issues/i.test(system),
+				"主代理可先复现和诊断，最后一次编辑后仍须验证",
+				system,
+			);
+			t.check(
+				/missing input, authorization or an unavailable dependency prevents further progress/i.test(system) &&
+					/avoid futile retries.*checks attempted.*unverified.*unblock.*do not claim completion or a pass/i.test(system),
+				"无法继续时主代理停止无效重试，报告验证缺口和恢复条件，不宣称通过",
+				system,
+			);
+		}
 		const main = systemText(pi!);
 		t.check(
 			/simple tasks and direct lookups yourself/i.test(main) &&
@@ -508,7 +521,10 @@ function delegationTest(title: string, tools?: string[]) {
 			childSystem,
 		);
 		t.check(
-			childSystem.includes("verification is main agent's job") && !verifyAfterResults.test(childSystem),
+			childSystem.includes("verification is main agent's job") &&
+				!verifyAfterResults.test(childSystem) &&
+				!childSystem.includes("except to reproduce bugs") &&
+				!childSystem.includes("avoid futile retries"),
 			"默认及受限子代理仅在受托时验证，不承担主代理的汇总验证",
 			childSystem,
 		);
