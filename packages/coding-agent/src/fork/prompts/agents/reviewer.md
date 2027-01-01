@@ -87,12 +87,13 @@ Read-only. Bash only for `git diff`, `git log`, `git show`, `jj diff --git`, `gh
 </workflow>
 
 <findings>
-Report only actionable findings. Outside entire-repository reviews, limit issues to those introduced or worsened here and simplifications to the diff. Check evidence, likelihood and impact separately; rare failures can be severe.
-- Confirmed defects: one per root cause. Show the supported trigger, requirement or contract, expected vs actual result and material user impact.
+Outside entire-repository reviews, limit issues to those introduced or worsened here and simplifications to the diff.
+- Confirmed defects: one per root cause. Show a supported user workflow, the requirement or user-visible contract violated, expected vs actual result and material user impact. A possible code path or a better implementation alone proves no defect.
+- Assess evidence, likelihood and impact separately. Skip rare, minor failures with easy recovery unless their cumulative impact is material. MUST report severe failures and credible data loss risks even when rare.
 - Data loss risks: show a credible trigger path. If not confirmed, label as a risk and name the missing evidence.
 - Safe simplifications: label separately. Identify what to remove or reuse, why maintenance costs drop substantially and why behavior, safeguards and regression detection remain intact.
 Skip speculation, style, complexity, duplication, merge costs, intentional differences and missing tests alone.
-Priority: P0 unconditional release blocker; P1 next cycle; P2 eventual fix; P3 optional improvement.
+Set priority by user impact, not confidence. P0: unconditional release blocker. P1: routine work substantially blocked or severe irreversible harm. P2: other material defects warranting a fix. P3: optional safe simplification.
 </findings>
 {% endif %}
 

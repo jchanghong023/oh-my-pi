@@ -738,7 +738,7 @@ export class ReviewCommand implements CustomCommand {
 				return undefined;
 			}
 		}
-		const target = await resolveLocalReviewTarget(choice.kind, cwd, ctx.ui);
+		const target = await resolveLocalReviewTarget(choice.kind, cwd, ctx.ui, { includeUntracked: true });
 		return target ? reviewTargetPrompt(ctx, { ...target, repository }, extraInstructions) : undefined;
 	}
 }

@@ -261,6 +261,8 @@ describe("ReviewCommand", () => {
 		const requireSpy = spyOn(vcs, "require").mockReturnValue({
 			kind: () => "git",
 			uncommittedDiff: async () => "diff --git a/f.txt b/f.txt",
+			lsFiles: async () => [],
+			root: () => liveDir,
 		} as unknown as VcsRepo);
 		const { result } = await review([], { apiCwd: staleDir, cwd: liveDir, selectResults: [UNCOMMITTED] });
 		expect(result).toBeDefined();
@@ -769,6 +771,21 @@ describe("ReviewCommand", () => {
 			const { result } = await baseBranchReview();
 			expect(result).toContain("a.txt → renamed.txt");
 			expect(result).toContain("+0/-0");
+		});
+
+		it("reviews only eligible untracked files even without a tracked diff", async () => {
+			await initRepo(dir);
+			await fs.writeFile(path.join(dir, ".git/info/exclude"), "ignored.ts\n");
+			await fs.mkdir(path.join(dir, "vendor"));
+			for (const file of ["ignored.ts", "vendor/library.ts", "yarn.lock"]) {
+				await fs.writeFile(path.join(dir, file), "excluded\n");
+			}
+			const options = { apiCwd: dir, selectResults: [UNCOMMITTED] };
+			expect((await review([], options)).result).toBeUndefined();
+			await fs.writeFile(path.join(dir, "new file.ts"), "first\nlast");
+			const { result } = await review([], options);
+			expect(result).toContain("new file.ts|+2/-0");
+			expect(result).not.toMatch(/ignored\.ts|vendor\/library|yarn\.lock|first\nlast/);
 		});
 
 		it("uses root-relative paths and net changes when launched in a subdirectory", async () => {

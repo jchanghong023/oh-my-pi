@@ -25,12 +25,13 @@ type RenderedAnnotation = CodeReviewAnnotation & {
 interface ReviewPromptFile {
 	path: string;
 	oldPath?: string;
-	diffIndex: number;
+	diffIndex?: number;
+	untracked?: boolean;
 	diffUrl?: string;
 	linesAdded: number;
 	linesRemoved: number;
 	ext: string;
-	hunksPreview: string;
+	hunksPreview?: string;
 }
 
 function formatPathLabel(annotation: CodeReviewAnnotation): string {
@@ -164,13 +165,19 @@ export function buildReviewPrompt(
 	const files = target.snapshot.files.map(file =>
 		renderReviewPromptFile(file, linesPerFile, target.prDiffUrl, prDiffQuery),
 	);
-	const agentCount = getRecommendedReviewAgentCount(target.snapshot);
+	let { totalAdded } = target.snapshot;
+	for (const { path, linesAdded } of target.untracked ?? []) {
+		files.push({ path, linesAdded, linesRemoved: 0, ext: path.match(/\.([^.]+)$/)?.[1] ?? "", untracked: true });
+		totalAdded += linesAdded;
+	}
+	const agentCount = getRecommendedReviewAgentCount(files.length, totalAdded + target.snapshot.totalRemoved);
 	return prompt.render(reviewRequestTemplate, {
 		mode: target.mode,
 		repository: target.repository,
 		files,
 		excluded: target.snapshot.excluded,
-		totalAdded: target.snapshot.totalAdded,
+		totalAdded,
+		hasUntracked: !!target.untracked?.length,
 		totalRemoved: target.snapshot.totalRemoved,
 		agentCount,
 		multiAgent: agentCount > 1,

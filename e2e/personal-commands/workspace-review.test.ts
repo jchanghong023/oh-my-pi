@@ -99,7 +99,10 @@ async function reviewFromSubdirectory(t: Context, expected: string[][], baseline
 		request = review;
 		inventory =
 			baseline === "HEAD"
-				? Array.from(review.matchAll(/^\|([^|]+)\|\+\d+\/-\d+\|/gm), ([, file]) => ["changed", file])
+				? Array.from(review.matchAll(/^\|([^|]+)\|\+\d+\/-\d+\|([^|]*)\|/gm), ([, file, type]) => [
+						type.includes("(untracked)") ? "untracked" : "changed",
+						file,
+					])
 				: review
 						.split("\n")
 						.map(line => line.trim())
@@ -336,19 +339,22 @@ export default [
 		await git(t, t.cwd, "add", "outside.txt");
 		await Bun.write(path.join(t.cwd, "outside.txt"), "outside-sentinel\n");
 		await Bun.write(path.join(t.cwd, "src/inside.txt"), "inside-sentinel\n");
+		await Bun.write(path.join(t.cwd, "fresh.txt"), "fresh-sentinel\n");
 		const evidence = await reviewFromSubdirectory(
 			t,
 			[
 				["changed", "outside.txt"],
 				["changed", "src/inside.txt"],
+				["untracked", "fresh.txt"],
 			],
 			"HEAD",
 		);
 		t.check(
 			evidence.includes("+outside-sentinel") &&
 				evidence.includes("+inside-sentinel") &&
+				evidence.includes("fresh-sentinel") &&
 				!evidence.includes("staged-sentinel"),
-			"审查员按所传根目录读取两个文件的最终改动，不包含中间暂存版本",
+			"审查员读取未跟踪文件和已跟踪文件的最终改动，不包含中间暂存版本",
 			evidence,
 		);
 	}),

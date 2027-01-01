@@ -148,9 +148,7 @@ export function parseReviewDiffSnapshot(rawDiff: string): ReviewDiffSnapshot {
 	return { files, excluded, totalAdded, totalRemoved };
 }
 
-export function getRecommendedReviewAgentCount(snapshot: ReviewDiffSnapshot): number {
-	const totalLines = snapshot.totalAdded + snapshot.totalRemoved;
-	const fileCount = snapshot.files.length;
+export function getRecommendedReviewAgentCount(fileCount: number, totalLines: number): number {
 	if (totalLines < 100 || fileCount <= 2) return 1;
 	if (totalLines < 500) return Math.min(2, fileCount);
 	if (totalLines < 2000) return Math.min(4, Math.ceil(fileCount / 3));

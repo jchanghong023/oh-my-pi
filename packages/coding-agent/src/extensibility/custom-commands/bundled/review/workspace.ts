@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { FileType, glob, type VcsGitRepo } from "@oh-my-pi/pi-natives";
+import { FileType, glob, type VcsGitRepo, type VcsRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
 import { mapWithConcurrencyLimit } from "../../../../task/parallel";
@@ -25,6 +25,29 @@ async function workspaceKind(root: string, file: string) {
 		if (!isEnoent(error) && !isEnotdir(error)) throw error;
 	}
 	return undefined;
+}
+
+export async function untrackedReviewFiles(repo: VcsRepo) {
+	const paths = await repo.lsFiles(true, true);
+	const root = repo.root();
+	const { results } = await mapWithConcurrencyLimit(paths, 16, async file => {
+		if (reviewExclusionReason(file)) return undefined;
+		const absolute = path.join(root, file);
+		const stat = await fs.lstat(absolute);
+		if (stat.isSymbolicLink()) return { path: file, linesAdded: 1 };
+		if (!stat.isFile()) return undefined;
+
+		// Count additions without retaining a patch or loading large files into memory.
+		let linesAdded = 0;
+		let partial = false;
+		for await (const chunk of Bun.file(absolute).stream()) {
+			if (chunk.includes(0)) return { path: file, linesAdded: 0 };
+			for (let i = chunk.indexOf(10); i !== -1; i = chunk.indexOf(10, i + 1)) linesAdded++;
+			partial = chunk.at(-1) !== 10;
+		}
+		return { path: file, linesAdded: linesAdded + Number(partial) };
+	});
+	return results.filter(file => file !== undefined);
 }
 
 async function entireRepository(cwd: string) {

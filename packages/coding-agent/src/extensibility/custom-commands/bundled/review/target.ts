@@ -2,6 +2,7 @@ import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import { parseReviewDiffSnapshot, type ReviewDiffSnapshot } from "./diff";
+import { untrackedReviewFiles } from "./workspace";
 
 export type LocalReviewKind = "base-branch" | "uncommitted" | "commit";
 
@@ -12,6 +13,7 @@ export interface ResolvedReviewTarget {
 	mode: string;
 	rawDiff: string;
 	snapshot: ReviewDiffSnapshot;
+	untracked?: { path: string; linesAdded: number }[];
 	emptyMessage: string;
 	filteredMessage?: string;
 	diffInstruction?: string;
@@ -60,6 +62,7 @@ export function createResolvedReviewTarget(
 }
 
 export function getReviewTargetIssue(target: ResolvedReviewTarget): string | undefined {
+	if (target.untracked?.length) return undefined;
 	if (!target.rawDiff.trim()) return target.emptyMessage;
 	if (target.snapshot.files.length === 0) {
 		return target.filteredMessage ?? "No reviewable files (all changes filtered out)";
@@ -74,17 +77,22 @@ export function reviewRepository(reviewCwd: string, sessionCwd: string): string 
 }
 
 /** Read staged + unstaged (or jj working-copy) changes; throws when no repository is available. */
-export async function readUncommittedReviewTarget(cwd: string): Promise<ResolvedReviewTarget> {
+export async function readUncommittedReviewTarget(cwd: string, includeUntracked = false): Promise<ResolvedReviewTarget> {
 	const repository = vcs.require(cwd);
 	const diffText = await repository.uncommittedDiff([]);
 	const isJj = repository.kind() === "jj";
-	return createResolvedReviewTarget(
+	const target = createResolvedReviewTarget(
 		"uncommitted",
 		isJj ? "Reviewing JJ working-copy changes" : "Reviewing uncommitted changes (staged + unstaged)",
 		diffText,
 		isJj || !diffText.trim() ? "No uncommitted changes found" : "No diff content found",
 		{ diffInstruction: isJj ? JJ_UNCOMMITTED_DIFF_INSTRUCTION : GIT_UNCOMMITTED_DIFF_INSTRUCTION },
 	);
+	if (includeUntracked && !isJj) {
+		target.untracked = await untrackedReviewFiles(repository);
+		if (target.untracked.length) target.mode = "Reviewing uncommitted changes (staged + unstaged + untracked)";
+	}
+	return target;
 }
 
 async function listGitBranches(cwd: string): Promise<string[]> {
@@ -115,6 +123,7 @@ export async function resolveLocalReviewTarget(
 	kind: LocalReviewKind,
 	cwd: string,
 	ui: ReviewTargetUI,
+	options?: { includeUntracked: boolean },
 ): Promise<ResolvedReviewTarget | undefined> {
 	switch (kind) {
 		case "base-branch": {
@@ -152,7 +161,7 @@ export async function resolveLocalReviewTarget(
 		}
 		case "uncommitted":
 			try {
-				return await readUncommittedReviewTarget(cwd);
+				return await readUncommittedReviewTarget(cwd, options?.includeUntracked);
 			} catch (error) {
 				ui.notify(`Failed to get diff: ${errorMessage(error)}`, "error");
 				return undefined;

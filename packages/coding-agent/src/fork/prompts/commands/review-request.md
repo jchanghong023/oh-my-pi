@@ -25,7 +25,7 @@ Index is the file's 1-based position in the full PR diff; excluded files leave g
 |File|+/-|Type|
 |---|---|---|
 {% for file in files %}
-|{% if localReview and file.oldPath %}{{ file.oldPath }} → {% endif %}{{ file.path }}|+{{ file.linesAdded }}/-{{ file.linesRemoved }}|{{ file.ext }}|
+|{% if localReview and file.oldPath %}{{ file.oldPath }} → {% endif %}{{ file.path }}|+{{ file.linesAdded }}/-{{ file.linesRemoved }}|{{ file.ext }}{% if file.untracked %} (untracked){% endif %}|
 {% endfor %}
 {% endif %}
 {% else %}
@@ -65,6 +65,9 @@ Reviewer MUST:
 {% elif localReview == "commit" %}
    Run `git show -m --first-parent -M <commit> -- <paths>` using the commit in Mode.
 {% else %}
+{% if hasUntracked %}
+   Untracked: MUST `read` each assigned workspace file as an addition. NEVER stage files. Use Git diffs only for tracked entries.
+{% endif %}
    Git: run `git diff -M HEAD -- <paths>` for net changes. Only for an unborn branch, run both `git diff -M --cached -- <paths>` and `git diff -M -- <paths>`.
    JJ: run `jj --ignore-working-copy diff --git -- <paths>`.
 {% endif %}
