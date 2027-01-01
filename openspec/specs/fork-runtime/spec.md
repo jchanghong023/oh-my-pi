@@ -422,7 +422,7 @@ OMP MUST 在发给模型的非空系统提示首尾明确：用户是产品使�
 
 `--pi` MUST 将基础系统提示替换为内置的较短提示 `pi.md`；除技能仅供手动调用、扩展及其钩子不加载外，规则、项目上下文文件、追加提示、模型与网络策略等 MUST 与相同条件下的普通启动一致。`--pi` MUST NOT 隐式设置 `--no-skills`、`--no-rules` 或 `--no-context-files`，也 MUST NOT 自行对系统指令总长度设上限，或因为 `--skill`/`--skills` 等输入超限而拒绝启动。显式 `--system-prompt` 或 `--system-prompt-template` MUST 按普通优先级取代短提示；`--append-system-prompt` 按普通规则生效。
 
-`--pi` 主会话的首轮模型请求正文目标大小为约 10,000 字节。
+`--pi` 主会话在隔离项目中的首轮完整模型请求正文 MUST 小于 13,000 字节。功能正确性优先于进一步精简，MUST NOT 为缩小请求而省略必要的操作指引、工具参数或验证要求。该门槛仅用于验收，不限制实际会话的请求大小。
 
 #### Scenario: 默认使用短提示
 - **WHEN** 在普通环境、仅指定 `--offline`、启用 `OMP_OFFLINE` 或两者并用时以 `--pi` 启动

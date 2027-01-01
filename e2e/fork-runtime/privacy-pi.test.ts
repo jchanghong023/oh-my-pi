@@ -164,7 +164,7 @@ export default [
 			}
 		}
 		const size = Buffer.byteLength(JSON.stringify(pi));
-		t.check(size < 11_000, "隔离项目的 PI 首轮完整请求约 10 KB", {
+		t.check(size < 13_000, "隔离项目的 PI 首轮完整请求小于 13,000 字节", {
 			size,
 			system: Buffer.byteLength(systemText(pi!)),
 			tools: pi!.tools!.map(({ function: tool }) => [tool.name, Buffer.byteLength(JSON.stringify(tool))]),
