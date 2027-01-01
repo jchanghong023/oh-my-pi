@@ -23,6 +23,7 @@ function makeCtx(isStreaming = false, messages: AgentMessage[] = [], session: ob
 	const onInput = vi.fn();
 	const sessionManager = {
 		sessionId: "session-a",
+		getCwd: () => process.cwd(),
 		getSessionId: () => sessionManager.sessionId,
 		getLeafId: () => null,
 	};

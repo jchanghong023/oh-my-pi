@@ -28,6 +28,7 @@ import type { AutocompleteProvider, SlashCommand } from "../../autocomplete/auto
 import { expandEmoticons } from "../../autocomplete/emoji";
 import { createModelMentionSource } from "../../autocomplete/model-mention";
 import { createPromptActionAutocompleteProvider } from "../../autocomplete/prompt-actions";
+import { findRepoRoot } from "../../capability/fs";
 import { type Keybinding, KEYBINDINGS } from "../../config/keybindings/app-keybindings";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
 import { resolveModelRoleValue } from "../../config/model-resolver";
@@ -2361,6 +2362,17 @@ export class InputController {
 				return;
 			}
 			// Normal message submission
+			if (!submittedMode && !submittedText.includes("/")) {
+				const root = await findRepoRoot(this.ctx.sessionManager.getCwd());
+				if (root) {
+					try {
+						const prefix = await Bun.file(path.join(root, "USER.md")).text();
+						if (prefix) richText = [{ type: "md", data: `${prefix}\n\n` }, ...(richText ?? [text])];
+					} catch (error) {
+						if (!isEnoent(error)) throw error;
+					}
+				}
+			}
 			// While loop mode is on without a captured prompt (fresh or paused), an idle
 			// user-typed prompt becomes the loop prompt that auto-resubmits after each yield. This arms synchronously,
 			// before any await: arming after a turn-length dispatch would race the
