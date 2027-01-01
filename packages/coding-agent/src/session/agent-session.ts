@@ -139,6 +139,7 @@ import {
 	postmortem,
 	prompt,
 	sanitizeText,
+	structuredCloneJSON,
 	Snowflake,
 	stringProperty,
 	toError,
@@ -666,6 +667,7 @@ import { completionRecord, journalCompletion } from "./model-usage-journal";
 import {
 	type BranchSummaryEntry,
 	COMMITTED_HEAD_CUSTOM_TYPE,
+	FIRST_TURN_DELIVERY_CUSTOM_TYPE,
 	isAutomaticForkTrigger,
 	type ModelUsageEntry,
 	type NewSessionOptions,
@@ -721,7 +723,9 @@ import type { SessionObserverRegistry } from "../task/session-observer-registry"
 import { isPromptCachePersistent } from "@oh-my-pi/pi-catalog/compat/prompt-cache-persistent";
 import {
 	samePromptBlocks,
+	type FirstTurnDeliveryData,
 	type HeadFold,
+	mapProjectRuleRangesToDelivery,
 	type PersistedHead,
 	type PersistedHeadData,
 	persistedHeadOf,
@@ -3756,8 +3760,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#replyPendingFor = model ? cacheModelKey(model.provider, model.id) : undefined;
 		});
 		// Commit the captured head at the model dispatch checkpoint, after provider slot admission.
-		this.agent.setOnModelCallDispatch(() => {
-			this.#persistFoldedHead();
+		this.agent.setOnModelCallDispatch(context => {
+			this.#persistFoldedHead(context);
 			this.#tools.markHeadSent();
 		});
 		this.#secrets =
@@ -8989,13 +8993,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Writes the fold the dispatched request captured to the branch as that request goes out. A fold
 	 * made while it was in flight stays unpersisted until a request sends it.
 	 */
-	#persistFoldedHead(): void {
+	#persistFoldedHead(context?: Context): void {
 		const fold = this.#inFlightFold;
 		if (!fold) return;
 		this.#inFlightFold = undefined;
 		if (this.#unpersistedHead === fold) this.#unpersistedHead = undefined;
-		const firstHead = !this.sessionManager
-			.getEntriesView()
+		const branch = this.sessionManager.getBranchView();
+		const segmentStart = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
+		const firstHead = !branch
+			.slice(segmentStart)
 			.some(entry => entry.type === "custom" && entry.customType === COMMITTED_HEAD_CUSTOM_TYPE);
 		const data: PersistedHeadData = {
 			version: this.piMode ? `${VERSION}:pi` : VERSION,
@@ -9006,6 +9012,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			parameterHashes: fold.parameterHashes,
 		};
 		this.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, data);
+		if (firstHead && context) {
+			const systemPrompt = [...(context.systemPrompt ?? [])];
+			const delivery: FirstTurnDeliveryData = {
+				systemPrompt,
+				tools: context.tools === undefined ? null : structuredCloneJSON(context.tools),
+				...(context.inactiveTools !== undefined
+					? { inactiveTools: structuredCloneJSON(context.inactiveTools) }
+					: {}),
+				...(context.supersededTools !== undefined
+					? { supersededTools: structuredCloneJSON(context.supersededTools) }
+					: {}),
+				...mapProjectRuleRangesToDelivery(fold.systemPrompt, systemPrompt, fold.projectRuleRanges),
+			};
+			this.sessionManager.appendCustomEntry(FIRST_TURN_DELIVERY_CUSTOM_TYPE, delivery);
+		}
 	}
 
 	/** Count of forced head-fold events so far (mode changes, compaction, explicit reloads, extension rewrites). */

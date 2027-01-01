@@ -562,7 +562,7 @@ export class Agent {
 	#onBeforeYield?: () => Promise<void> | void;
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
-	#onModelCallDispatch?: () => void;
+	#onModelCallDispatch?: (context: Context) => void;
 	#onInputMessagesDispatched?: (messages: readonly AgentMessage[]) => void;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
@@ -1731,8 +1731,8 @@ export class Agent {
 		this.#onModelCallSystemPrompt = fn;
 	}
 
-	/** Called at provider dispatch after the slot and dispatch guard, or at entry to a custom stream. */
-	setOnModelCallDispatch(fn: (() => void) | undefined): void {
+	/** Called with the final provider context at dispatch, after the slot and dispatch guard, or at entry to a custom stream. */
+	setOnModelCallDispatch(fn: ((context: Context) => void) | undefined): void {
 		this.#onModelCallDispatch = fn;
 	}
 
@@ -2652,7 +2652,7 @@ export class Agent {
 			getPruneToolDescriptions: () => this.#pruneToolDescriptions,
 			onModelCallDispatch: (context, inputs) => {
 				this.#noteDispatchedContext(context);
-				this.#onModelCallDispatch?.();
+				this.#onModelCallDispatch?.(context);
 				if (inputs.length > 0) this.#onInputMessagesDispatched?.(inputs);
 			},
 			getWireTools: requested => {

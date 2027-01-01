@@ -40,6 +40,9 @@ export const TITLE_CHANGE_ENTRY_TYPE = "title_change";
  */
 export const COMMITTED_HEAD_CUSTOM_TYPE = "committed-head";
 
+/** Custom entry holding the first request's provider-facing context before it is sent. */
+export const FIRST_TURN_DELIVERY_CUSTOM_TYPE = "first-turn-delivery";
+
 /** Marks the end of a `/tan` session's inherited history; data is the fork's session ID. */
 export const TAN_FORK_BOUNDARY_CUSTOM_TYPE = "tan-fork-boundary";
 

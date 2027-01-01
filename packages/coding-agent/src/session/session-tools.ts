@@ -54,7 +54,7 @@ import { namespacedMCPToolNames } from "../mcp/namespaces";
 import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-bridge";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
-import { invalidateToolSchemaMetadata, type SystemPromptSources } from "./context-usage";
+import { invalidateToolSchemaMetadata, type SystemPromptSource, type SystemPromptSources } from "./context-usage";
 import type { MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "../task/model-approval";
 import type { AgentDefinition } from "../task/types";
@@ -556,6 +556,49 @@ interface RenderedHead {
 	readonly candidate: PromptSurface;
 	readonly signature: string;
 	readonly activeToolNames: string[];
+}
+
+/** The provider-facing first request context, saved at dispatch without changing the request. */
+export interface FirstTurnDeliveryData {
+	readonly systemPrompt: string[];
+	readonly tools: unknown;
+	readonly inactiveTools?: unknown;
+	readonly supersededTools?: unknown;
+	/** Mapped from the first snapshot; absent when that snapshot predates range tracking. */
+	readonly projectRuleRanges?: SystemPromptSources["projectRuleRanges"];
+	/** False when a recorded range could not be aligned to the delivered prompt. */
+	readonly projectRuleRangesComplete?: boolean;
+}
+
+/** Align the first snapshot's project-rule ranges to the provider prompt's matching blocks. */
+export function mapProjectRuleRangesToDelivery(
+	snapshotBlocks: readonly string[],
+	deliveredBlocks: readonly string[],
+	ranges: SystemPromptSources["projectRuleRanges"],
+): Pick<FirstTurnDeliveryData, "projectRuleRanges" | "projectRuleRangesComplete"> {
+	if (ranges === undefined) return { projectRuleRangesComplete: false };
+	const used = new Set<number>();
+	const blockMap = new Map<number, number>();
+	for (const [index, block] of snapshotBlocks.entries()) {
+		const mapped = deliveredBlocks.findIndex(
+			(candidate, candidateIndex) => !used.has(candidateIndex) && candidate === block,
+		);
+		if (mapped < 0) continue;
+		used.add(mapped);
+		blockMap.set(index, mapped);
+	}
+	const mapped: Pick<SystemPromptSource, "block" | "start" | "end">[] = [];
+	let complete = true;
+	for (const range of ranges) {
+		const block = blockMap.get(range.block);
+		const delivered = block === undefined ? undefined : deliveredBlocks[block];
+		if (block === undefined || delivered === undefined || range.end > delivered.length) {
+			complete = false;
+			continue;
+		}
+		mapped.push({ block, start: range.start, end: range.end });
+	}
+	return { projectRuleRanges: mapped, projectRuleRangesComplete: complete };
 }
 
 /** A committed head as persisted on the branch, so a resumed transcript keeps sending its bytes. */

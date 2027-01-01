@@ -4,7 +4,12 @@ import { buildSessionTraceFromSnapshots } from "@oh-my-pi/omp-stats/trace";
 import type { SessionTrace } from "@oh-my-pi/omp-stats/types";
 import type { AgentState } from "@oh-my-pi/pi-agent-core";
 import { APP_NAME, isCompiledBinary, isEnoent, VERSION } from "@oh-my-pi/pi-utils";
-import { COMMITTED_HEAD_CUSTOM_TYPE, type SessionEntry, type SessionHeader } from "../../session/session-entries";
+import {
+	COMMITTED_HEAD_CUSTOM_TYPE,
+	FIRST_TURN_DELIVERY_CUSTOM_TYPE,
+	type SessionEntry,
+	type SessionHeader,
+} from "../../session/session-entries";
 import { SessionManager } from "../../session/session-manager";
 import type { SessionStorage } from "../../session/session-storage";
 import { collectSubSessions, type SubSession } from "../../session/sub-sessions";
@@ -192,15 +197,19 @@ function sessionHeaderForExport(header: SessionHeader | null): SessionHeader | n
 }
 
 /**
- * `entries` without replay-only state: a `committed-head` entry holds a full system prompt (workspace
- * rules, context files, injected memory) for resuming its transcript, not for a viewer. The entry
- * itself stays, data cleared, so the tree keeps its parent links.
+ * `entries` without replay-only state: `committed-head` and `first-turn-delivery` entries hold full
+ * prompts and tools for resuming or reviewing its transcript, not for a viewer. The entries stay,
+ * data cleared, so the tree keeps its parent links.
  */
 function entriesForExport(entries: SessionEntry[]): SessionEntry[] {
 	let exported: SessionEntry[] | undefined;
 	for (let index = 0; index < entries.length; index++) {
 		const entry = entries[index]!;
-		if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
+		if (
+			entry.type !== "custom" ||
+			(entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE && entry.customType !== FIRST_TURN_DELIVERY_CUSTOM_TYPE)
+		)
+			continue;
 		exported ??= entries.slice();
 		exported[index] = { ...entry, data: undefined };
 	}
