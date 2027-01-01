@@ -2367,7 +2367,9 @@ export class InputController {
 				if (root) {
 					try {
 						const prefix = await Bun.file(path.join(root, "USER.md")).text();
-						if (prefix) richText = [{ type: "md", data: `${prefix}\n\n` }, ...(richText ?? [text])];
+						if (prefix && !submittedText.includes(prefix)) {
+							richText = [{ type: "md", data: `${prefix}\n\n` }, ...(richText ?? [text])];
+						}
 					} catch (error) {
 						if (!isEnoent(error)) throw error;
 					}

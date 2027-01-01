@@ -43,15 +43,16 @@ export default [
 				{ step: "前缀文件缺失", code: "NONE" },
 				{ step: "新建前缀文件", code: "CEDAR", prefix: "Code: CEDAR\n\nFirst template: {{message}}" },
 				{ step: "修改前缀文件", code: "MAPLE", prefix: "Code: MAPLE\n\nUpdated template: {{message}}" },
-				{ step: "原始输入含正斜杠", code: "NONE", label: "4/5" },
+				{ step: "原始输入含正斜杠", code: "NONE", label: "4/6" },
+				{ step: "输入中已包含完整前缀", code: "NONE", prefix: "Reply with the Code value", alreadyIncluded: true },
 				{ step: "删除前缀文件", code: "NONE", remove: true },
 			];
-			for (const [index, { step, code, prefix, label, remove }] of rounds.entries()) {
+			for (const [index, { step, code, prefix, label, remove, alreadyIncluded }] of rounds.entries()) {
 				t.step(step);
 				if (prefix) await Bun.write(prefixFile, prefix);
 				if (remove) await unlink(prefixFile);
 				const input = `Check ${label ?? index + 1}: Reply with the Code value from this message only, or NONE if it has no Code line.`;
-				const expected = prefix ? `${prefix}\n\n${input}` : input;
+				const expected = prefix && !alreadyIncluded ? `${prefix}\n\n${input}` : input;
 				history.push(expected);
 				await submit(ui, input);
 				await t.wait(async () => {

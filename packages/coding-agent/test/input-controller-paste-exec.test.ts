@@ -35,6 +35,8 @@ describe("a collapsed paste opening with `!`", () => {
 		{ inRepo: false, page: PAGE.replace("https://example.com/", ""), prefixed: false },
 		{ inRepo: true, page: PAGE.replace("https://example.com/", ""), prefixed: true },
 		{ inRepo: true, page: PAGE, prefixed: false },
+		{ inRepo: true, page: PAGE.replace("https://example.com/", "!Keep pasted text intact."), prefixed: false },
+		{ inRepo: true, page: PAGE.replace("https://example.com/", "!Keep pasted text"), prefixed: true },
 	])("sends paste case %# as a message", async ({ inRepo, page, prefixed }) => {
 		using temp = TempDir.createSync("omp-paste-command-");
 		if (inRepo) await mkdir(temp.join(".git"));
