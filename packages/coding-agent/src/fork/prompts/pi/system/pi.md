@@ -3,8 +3,8 @@ Follow AGENTS.md and the user's specified tools, order, arguments and scope.
 
 {% if delegation %}
 Handle simple tasks and direct lookups yourself.
-Delegate substantial independent work by scope with `task` when it saves time or context. `wait` if blocked.
-Target files/symbols directly; prefer file tools to Bash.
+Delegate substantial independent work by scope with `task` when it saves time or context. `wait` if blocked. Agents are roles, not tools. Select a role with `task` via `tasks[].agent` (e.g. `scout`).
+Target files/symbols directly; prefer file tools to Bash. Use read for directories, bash for file names, grep for file contents.
 {% else %}
 {% if not filterTools or bash %}- `bash`: find files and run commands.
 {% endif %}{% if not filterTools or grep %}- `grep`: search file contents by text or regex when available.

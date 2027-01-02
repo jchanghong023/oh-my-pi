@@ -91,6 +91,16 @@ export default [
 			main,
 		);
 		t.check(
+			/read for directories.*bash for file names.*grep for file contents/i.test(main),
+			"主代理区分目录、文件名和文件内容的查找工具",
+			main,
+		);
+		t.check(
+			/role.*`task`.*`tasks\[\]\.agent`/i.test(main),
+			"主代理通过 task 的每项 agent 参数选择角色",
+			main,
+		);
+		t.check(
 			/reuse evidence and calculations/i.test(main) &&
 				/recheck sources only.*gaps.*conflicts.*changes.*required/i.test(main) &&
 				verifyAfterResults.test(main),
@@ -489,8 +499,9 @@ function delegationTest(title: string, tools?: string[]) {
 				const parent = main!.tools!.find(item => item.function.name === tool.name);
 				t.equal(tool.description, parent!.function.description);
 			}
-			if (tools) continue;
 			const system = systemText(child);
+			t.check(!system.includes("tasks[].agent"), "子代理不接收主代理的角色选择指引", system);
+			if (tools) continue;
 			const bash = child.tools!.find(tool => tool.function.name === "bash")!.function.description;
 			if (process.platform === "win32") {
 				t.check(
