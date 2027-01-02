@@ -1,5 +1,8 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { titleTextFromSkillPrompt } from "../packages/coding-agent/src/session/transcript/skill-title-input";
+import { patchInputPaths } from "../packages/utils/src/edit-input-paths";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -17,6 +20,7 @@ export interface ParsedContextJournal {
 export interface FileChange {
 	path: string;
 	status: "added" | "modified" | "deleted";
+	/** Null for a deletion or when a former regular file was replaced by another entry type. */
 	bytes: number | null;
 }
 
@@ -45,7 +49,30 @@ export interface ContextUsageEvidence {
 	missingFields: string[];
 }
 
+interface FileEffect {
+	path: string;
+	before?: string | null;
+	after?: string | null;
+}
+
+export interface ContextToolCall {
+	name: string;
+	error: boolean | null;
+	turn?: number;
+	paths?: string[];
+	effects?: FileEffect[];
+	noop?: true;
+	operation?: string;
+	retry?: true;
+}
+
+export function contentDigest(bytes: string | Buffer): string {
+	return createHash("sha256").update(bytes).digest("hex");
+}
+
 export interface ContextSessionEvidence {
+	/** First observed model request body, in bytes before transport compression. */
+	requestBytes: number | null;
 	sessionId: string | null;
 	headerLine: number | null;
 	model: {
@@ -55,7 +82,7 @@ export interface ContextSessionEvidence {
 		routes: Array<{ model: string; fallback: boolean }>;
 	};
 	input: { taskMatched: boolean | null };
-	toolCalls: Array<{ name: string; error: boolean | null }>;
+	toolCalls: ContextToolCall[];
 	errors: Array<{ kind: string; message: string }>;
 	retries: Array<{ kind: string; detail: string }>;
 	usage: ContextUsageEvidence;
@@ -68,6 +95,7 @@ export interface ContextSessionEvidence {
 }
 
 export interface AnalyzeOptions {
+	requestBytes?: number;
 	task: string;
 	requestedModel: string;
 	expectedSessionId: string;
@@ -148,6 +176,79 @@ function isFirstUserEntry(entry: JsonRecord): boolean {
 	return entry.type === "custom_message" && entry.attribution === "user";
 }
 
+function matchesUserInput(entry: JsonRecord, task: string): boolean {
+	if (entry.type === "message") return text(record(entry.message).content).includes(task);
+	if (entry.customType !== "skill-prompt") return text(entry.content).includes(task);
+	const details = record(entry.details);
+	// The expanded skill body is not what the user asked, even when it contains the task text.
+	return (
+		titleTextFromSkillPrompt({ ...entry, role: "custom" })?.includes(task) === true ||
+		(typeof details.prompt === "string" && details.prompt.includes(task)) ||
+		(typeof details.args === "string" && details.args.includes(task))
+	);
+}
+
+function toolPath(value: unknown, cwd: unknown): string | undefined {
+	if (typeof value !== "string" || !value || /^(?:\w+:\/\/|[~@](?:\/|\\))/.test(value)) return undefined;
+	const raw = value.replaceAll("\\", "/");
+	const absolute = raw.startsWith("/") || /^[a-z]:/i.test(raw);
+	const root = typeof cwd === "string" ? cwd.replaceAll("\\", "/") : "";
+	const impl = /^[a-z]:/i.test(raw) || /^[a-z]:/i.test(root) || root.startsWith("//") ? path.win32 : path.posix;
+	if (absolute && !impl.isAbsolute(root)) return undefined;
+	const name = (absolute ? impl.relative(root, raw) : impl.normalize(raw)).replaceAll("\\", "/");
+	return name && name !== "." && name !== ".." && !name.startsWith("../") && !impl.isAbsolute(name) ? name : undefined;
+}
+
+function callPaths(name: string, args: unknown, cwd: unknown): string[] {
+	const { path: target, input, edits } = record(args);
+	const script = typeof input === "string" ? input : typeof args === "string" ? args : "";
+	const candidates =
+		name === "edit" || name === "apply_patch"
+			? [target, ...patchInputPaths(script), ...list(edits).map(edit => record(edit).rename)]
+			: [target];
+	return [...new Set(candidates.map(value => toolPath(value, cwd)).filter(value => value !== undefined))];
+}
+
+function operationDigest(toolName: string, args: unknown): string | undefined {
+	if (args === undefined || args === null || (typeof args === "object" && !Object.keys(args).length)) return undefined;
+	const tool = toolName === "apply_patch" ? "edit" : toolName;
+	return contentDigest(
+		`${tool}:${JSON.stringify(args, (_key, value: unknown) => {
+			const object = record(value);
+			return value && typeof value === "object" && !Array.isArray(value)
+				? Object.fromEntries(
+						Object.keys(object)
+							.sort()
+							.map(key => [key, object[key]]),
+					)
+				: value;
+		})}`,
+	);
+}
+
+function editEffects(message: JsonRecord, cwd: unknown): FileEffect[] {
+	if (message.noop === true) return [];
+	const details = record(message.details);
+	const files = Array.isArray(details.perFileResults) ? details.perFileResults.map(record) : [details];
+	return files.flatMap(file => {
+		const target = toolPath(file.path, cwd);
+		if (!target || file.isError === true || file.rejected || file.snapshotsPruned === true) return [];
+		const source = toolPath(file.sourcePath, cwd);
+		const destination = toolPath(file.move, cwd) ?? target;
+		const moved = (source ?? target) !== destination;
+		const before =
+			typeof file.oldText === "string" ? contentDigest(file.oldText) : file.op === "create" ? null : undefined;
+		const after =
+			typeof file.newText === "string" ? contentDigest(file.newText) : file.op === "delete" ? null : undefined;
+		if (moved)
+			return [
+				{ path: source ?? target, before, after: null },
+				{ path: destination, before: null, after },
+			];
+		return [{ path: target, before, after }];
+	});
+}
+
 function promptEvidenceOf(records: readonly JournalRecord[]): PromptDeliveryEvidence {
 	const boundary = records.findIndex(recordEntry => isFirstUserEntry(recordEntry.data));
 	const beforeBoundary = boundary >= 0 ? records.slice(0, boundary) : records;
@@ -218,8 +319,11 @@ export function analyzeContextEvidence(journal: ParsedContextJournal, options: A
 	const actualModels = new Set<string>();
 	const errors: Array<{ kind: string; message: string }> = [];
 	const retries: Array<{ kind: string; detail: string }> = [];
-	const toolCalls: Array<{ name: string; error: boolean | null }> = [];
+	const toolCalls: ContextToolCall[] = [];
 	const callByKey = new Map<string, number>();
+	const callMetadata: Array<{ turn: number; id?: string }> = [];
+	const failedOperations = new Map<string, number>();
+	const cwd = header?.data.cwd;
 	const usageObjects: Array<{ source: string; usage: JsonRecord }> = [];
 	let assistantTurns = 0;
 	let lastAssistantText: string | null = null;
@@ -250,22 +354,46 @@ export function analyzeContextEvidence(journal: ParsedContextJournal, options: A
 			});
 			continue;
 		}
+		if (isFirstUserEntry(entry)) {
+			if (firstUserMatched === null) firstUserMatched = matchesUserInput(entry, options.task);
+			continue;
+		}
 		if (entry.type !== "message") continue;
 		const message = record(entry.message);
 		const role = message.role;
-		if (role === "user") {
-			if (firstUserMatched === null) {
-				firstUserMatched = text(message.content).includes(options.task);
-			}
-			continue;
-		}
 		if (role === "toolResult") {
 			const name = typeof message.toolName === "string" ? message.toolName : "";
 			if (!name) continue;
-			const key = typeof message.toolCallId === "string" ? message.toolCallId : name;
-			let index = callByKey.get(key);
-			if (index === undefined) index = toolCalls.findIndex(call => call.name === name && call.error === null);
-			if (index >= 0) toolCalls[index]!.error = message.isError === true;
+			const id = typeof message.toolCallId === "string" ? message.toolCallId : undefined;
+			let index = id ? callByKey.get(id) : undefined;
+			if (index === undefined) {
+				const pending = toolCalls.flatMap((call, i) =>
+					call.name === name && call.error === null && (!id || !callMetadata[i]?.id) ? [i] : [],
+				);
+				if (pending.length === 1) index = pending[0];
+			}
+			const call = index === undefined ? undefined : toolCalls[index];
+			const metadata = index === undefined ? undefined : callMetadata[index];
+			if (!call || !metadata || call.error !== null) continue;
+			call.error = message.isError === true;
+			if (call.error) {
+				if (call.operation)
+					failedOperations.set(call.operation, Math.max(failedOperations.get(call.operation) ?? 0, metadata.turn));
+				continue;
+			}
+			if (message.noop === true) {
+				call.noop = true;
+			} else if (call.name === "edit" || call.name === "apply_patch") {
+				call.effects = editEffects(message, cwd);
+			} else if (call.name === "write") {
+				const details = record(message.details);
+				const target = toolPath(details.resolvedPath, cwd);
+				if (target) call.paths = [target];
+				const preview = record(details.filePreview);
+				if (details.touchesNoFiles === true || details.filePreview === null) call.noop = true;
+				else if (target && typeof preview.content === "string" && preview.truncated === false)
+					call.effects = [{ path: target, after: contentDigest(preview.content) }];
+			}
 			continue;
 		}
 		if (role !== "assistant") continue;
@@ -279,8 +407,27 @@ export function analyzeContextEvidence(journal: ParsedContextJournal, options: A
 			if (item.type === "toolCall" || item.type === "tool_call") {
 				const name = typeof item.name === "string" ? item.name : "";
 				if (!name) continue;
-				const index = toolCalls.push({ name, error: null }) - 1;
-				if (typeof item.id === "string" && item.id) callByKey.set(item.id, index);
+				const args = item.arguments ?? item.args ?? item.input;
+				const id = typeof item.id === "string" && item.id ? item.id : undefined;
+				const operation = operationDigest(name, args);
+				const failureTurn = operation === undefined ? undefined : failedOperations.get(operation);
+				const retry = operation !== undefined && failureTurn !== undefined && failureTurn < assistantTurns;
+				const paths = callPaths(name, args, cwd);
+				const index =
+					toolCalls.push({
+						name,
+						error: null,
+						turn: assistantTurns,
+						...(paths.length ? { paths } : {}),
+						...(operation ? { operation } : {}),
+						...(retry ? { retry: true } : {}),
+					}) - 1;
+				callMetadata.push({ turn: assistantTurns, id });
+				if (id) callByKey.set(id, index);
+				if (retry) {
+					failedOperations.delete(operation);
+					retries.push({ kind: "tool-retry", detail: `${name} #${index + 1}` });
+				}
 			}
 		}
 		const answer = text(content).trim();
@@ -334,6 +481,7 @@ export function analyzeContextEvidence(journal: ParsedContextJournal, options: A
 	gaps.push(...promptEvidence.gaps);
 
 	return {
+		requestBytes: options.requestBytes ?? null,
 		sessionId,
 		headerLine: header?.line ?? null,
 		model: {
@@ -361,41 +509,42 @@ export function analyzeContextEvidence(journal: ParsedContextJournal, options: A
 	};
 }
 
-async function projectFileNames(root: string, relative = ""): Promise<string[]> {
-	const names: string[] = [];
-	const entries = await fs.readdir(path.join(root, relative), { withFileTypes: true });
-	for (const entry of entries) {
-		const child = path.posix.join(relative.replaceAll("\\", "/"), entry.name);
-		if (entry.isDirectory()) names.push(...(await projectFileNames(root, child)));
-		else if (entry.isFile()) names.push(child);
+async function projectFileEntries(root: string, prefix = ""): Promise<Array<{ name: string; file: boolean }>> {
+	const names: Array<{ name: string; file: boolean }> = [];
+	for (const entry of await fs.readdir(path.join(root, prefix), { withFileTypes: true })) {
+		const name = path.posix.join(prefix, entry.name);
+		names.push({ name, file: entry.isFile() });
+		if (entry.isDirectory()) names.push(...(await projectFileEntries(root, name)));
 	}
 	return names;
 }
 
 /** Compare the final project tree with the files written before the session launched. */
 export async function compareProjectFiles(root: string, initial: Record<string, string>): Promise<FileChange[]> {
-	const current = new Set(await projectFileNames(root));
-	const initialNames = Object.keys(initial).map(name => name.replaceAll("\\", "/"));
-	const names = [...new Set([...current, ...initialNames])].sort();
+	const keyOf = (name: string) => (process.platform === "win32" ? name.toLowerCase() : name);
+	const current = new Map((await projectFileEntries(root)).map(entry => [keyOf(entry.name), entry]));
+	const before = new Map(
+		Object.entries(initial).map(([file, text]) => {
+			const name = file.replaceAll("\\", "/");
+			return [keyOf(name), { name, text }];
+		}),
+	);
 	const changes: FileChange[] = [];
-	for (const name of names) {
-		const inInitial = Object.hasOwn(initial, name);
-		const inCurrent = current.has(name);
-		if (!inInitial) {
-			changes.push({ path: name, status: "added", bytes: (await Bun.file(path.join(root, name)).bytes()).length });
+	for (const [key, entry] of current) {
+		const original = before.get(key);
+		if (!entry.file) {
+			if (original) changes.push({ path: entry.name, status: "modified", bytes: null });
 			continue;
 		}
-		if (!inCurrent) {
-			changes.push({ path: name, status: "deleted", bytes: null });
-			continue;
-		}
-		const bytes = await Bun.file(path.join(root, name)).bytes();
-		const expected = Buffer.from(initial[name]!, "utf8");
-		if (bytes.length !== expected.length || Buffer.compare(Buffer.from(bytes), expected) !== 0) {
-			changes.push({ path: name, status: "modified", bytes: bytes.length });
+		const bytes = await Bun.file(path.join(root, entry.name)).bytes();
+		if (!original || !Buffer.from(original.text).equals(bytes)) {
+			changes.push({ path: entry.name, status: original ? "modified" : "added", bytes: bytes.length });
 		}
 	}
-	return changes;
+	for (const [key, entry] of before) {
+		if (!current.has(key)) changes.push({ path: entry.name, status: "deleted", bytes: null });
+	}
+	return changes.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
 
 /** Offline self-check used by the launcher before any real model call. */

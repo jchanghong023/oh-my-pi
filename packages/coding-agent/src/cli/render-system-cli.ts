@@ -20,6 +20,7 @@ import { providerSystemPrompt } from "../system-prompt";
 import { parseArgs } from "./args";
 
 export interface RenderSystemCommandArgs {
+	pi?: boolean;
 	/** Render what print mode (`omp -p`) sends instead of the interactive TUI's prompt. */
 	print: boolean;
 	/** Model selector the session starts on, as `--model` takes it; unset keeps the launch default. */
@@ -32,6 +33,8 @@ export interface RenderSystemCommandArgs {
 	noSkills: boolean;
 	/** Leave out rules, as `--no-rules` does. */
 	noRules: boolean;
+	/** Skip ambient extension discovery, as `--no-extensions` does. */
+	noExtensions?: boolean;
 	/**
 	 * Print tool prompts instead of the system prompt: every active tool's when empty, else only these tools'.
 	 * Unset prints the system prompt.
@@ -44,10 +47,12 @@ export interface RenderSystemCommandArgs {
  * to stdout, a blank line apart. A `toolPrompts` name no active tool has fails with exit code 1.
  */
 export async function runRenderSystemCommand(cmd: RenderSystemCommandArgs): Promise<void> {
-	const launch = parseArgs([]);
+	const launch = parseArgs(cmd.pi ? ["--pi"] : []);
+	if (cmd.pi && cmd.systemPromptTemplate !== undefined) launch.systemPrompt = undefined;
+	launch.systemPromptTemplate = cmd.systemPromptTemplate;
+	if (cmd.noExtensions) launch.noExtensions = true;
 	launch.print = cmd.print;
 	launch.model = cmd.model;
-	launch.systemPromptTemplate = cmd.systemPromptTemplate;
 	launch.noContextFiles = cmd.noProject;
 	launch.noSkills = cmd.noSkills;
 	launch.noRules = cmd.noRules;

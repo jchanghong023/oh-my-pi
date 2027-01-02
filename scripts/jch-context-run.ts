@@ -5,8 +5,9 @@ import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { modelSessionDirectory, prepareContextRun } from "../e2e/helpers/model";
 import { environment, safe } from "../e2e/helpers/runtime";
 import type { Context } from "../e2e/helpers/suite";
-import type { FileChange } from "./jch-context-evidence";
 import { findInstalledOmp } from "./installed-omp";
+import { launchContextBatch, type BatchInput } from "./jch-context-batch";
+import { type ContextScore, type ScoreInput, scoreSide, validateScore } from "./jch-context-score";
 import {
 	type ContextRunInput,
 	evaluatePreflight,
@@ -37,7 +38,8 @@ interface PhaseRecord {
 	detail?: string;
 }
 
-interface SideResult {
+export interface SideResult {
+	score?: ContextScore;
 	label: "baseline" | "candidate";
 	command: string[];
 	id: string;
@@ -52,19 +54,14 @@ interface SideResult {
 	stderrPath: string | null;
 }
 
-interface ContextPairResult {
-	mode: "version" | "variant";
+export interface ContextPairResult {
+	mode: NormalizedContextRun["mode"];
 	model: string;
 	directory: string;
 	status: "ready" | "preflight-failed" | "partial" | "failed";
 	requiresUserDecision: boolean;
 	preflight: PreflightResult;
-	variable?: {
-		name: string;
-		text: string;
-		changedProjectFiles: string[];
-		changedSourcePaths: string[];
-	};
+	variable?: NormalizedContextRun["variable"];
 	baseline: SideResult | null;
 	candidate: SideResult | null;
 	phases: PhaseRecord[];
@@ -197,19 +194,25 @@ function previewCommand(
 }
 
 function launchCommand(
-	label: NormalizedSide["label"],
+	side: NormalizedSide,
 	normalized: NormalizedContextRun,
 	preload: string | undefined,
 	installed: string | undefined,
 ): string[] {
-	if (normalized.mode === "version" && label === "baseline") {
-		if (!installed) throw new Error("未找到安装版 omp.exe");
-		return [installed];
-	}
-	if (normalized.mode === "variant") {
-		return [process.execPath, ...(preload ? ["--preload", preload] : []), cliPath];
-	}
-	return [process.execPath, "dev"];
+	const command =
+		normalized.mode === "version"
+			? side.label === "baseline"
+				? previewCommand(side.label, normalized, preload, installed)
+				: [process.execPath, "run", "dev"]
+			: [
+					process.execPath,
+					"--preload",
+					path.join(import.meta.dir, "jch-context-request.ts"),
+					...(preload ? ["--preload", preload] : []),
+					cliPath,
+				];
+	if (side.pi) command.push("--pi");
+	return command;
 }
 
 function parseToolNames(output: string): string[] {
@@ -234,12 +237,23 @@ async function renderPreflightSide(
 		const timeout = AbortSignal.timeout(60_000);
 		const signal = t?.signal ? AbortSignal.any([t.signal, timeout]) : timeout;
 		const { env, cwd } = await prepareSide(dir, side, normalized, signal);
-		const previewEnv = { ...env, PI_CONFIG_FILES: path.join(dir, "model-policy.yml") };
+		const previewEnv = { ...env, JCH_CONTEXT_PREFLIGHT: "1", PI_CONFIG_FILES: path.join(dir, "model-policy.yml") };
 		const preload = await writeVariantPreload(dir, side.source);
 		const base = previewCommand(label, normalized, preload, installed);
+		base.push("render-system", "-p");
+		// Older installed builds lack this flag. An empty isolated profile and a plain
+		// fixture have no project extension source; require the flag for project config.
+		if (
+			normalized.mode !== "version" ||
+			label !== "baseline" ||
+			Object.keys(side.files).some(name => /^(?:\.omp|\.pi|\.claude|\.agents)\//i.test(name))
+		) {
+			base.push("--no-extensions");
+		}
+		if (side.pi) base.push("--pi");
 		const run = async (extra: string[]) => {
 			try {
-				const result = await exec([...base, "render-system", "-p", ...extra, "--model", normalized.model], {
+				const result = await exec([...base, ...extra, "--model", normalized.model], {
 					cwd,
 					env: previewEnv,
 					signal,
@@ -307,6 +321,46 @@ async function runPreflight(
 	return result;
 }
 
+async function collectSide(
+	result: SideResult,
+	side: NormalizedSide,
+	normalized: NormalizedContextRun,
+	score?: ScoreInput,
+) {
+	const { journal, project } = result;
+	const parsed = await readContextJournal(journal);
+	const bytes = journal
+		? Number(
+				await Bun.file(path.join(path.dirname(journal), "first-request.bytes"))
+					.text()
+					.catch(() => ""),
+			)
+		: 0;
+	let fileError: string | undefined;
+	const fileChanges = project
+		? await compareProjectFiles(project, side.files).catch(error => {
+				fileError = safe(String(error));
+				return [];
+			})
+		: [];
+	const evidence = analyzeContextEvidence(parsed, {
+		task: normalized.task,
+		requestedModel: normalized.model,
+		expectedSessionId: result.id,
+		requestBytes: Number.isSafeInteger(bytes) && bytes > 0 ? bytes : undefined,
+		elapsedMs: result.elapsedMs,
+		exitCode: result.exitCode,
+		fileChanges,
+	});
+	result.evidence = evidence;
+	if (fileError) {
+		evidence.gaps.push(`采集项目文件变动失败：${fileError}`);
+		result.evidenceError = fileError;
+	} else if (project && !result.error) {
+		result.score = await scoreSide(score, side.files, project, evidence);
+	}
+}
+
 async function launchSide(
 	label: NormalizedSide["label"],
 	normalized: NormalizedContextRun,
@@ -314,6 +368,8 @@ async function launchSide(
 	t: Pick<Context, "signal"> | undefined,
 	installed: string | undefined,
 	phases: PhaseRecord[],
+	score: ScoreInput | undefined,
+	onSideFailure?: () => void,
 ): Promise<SideResult> {
 	const side = label === "baseline" ? normalized.baseline : normalized.candidate;
 	const id = crypto.randomUUID();
@@ -349,7 +405,7 @@ async function launchSide(
 		cwd = prepared.cwd;
 		const args = prepared.args;
 		const preload = await writeVariantPreload(dir, side.source);
-		command = launchCommand(label, normalized, preload, installed);
+		command = launchCommand(side, normalized, preload, installed);
 		baseResult.command = [...command, ...args, "--session-id", id, "--no-title", "--print", "--", normalized.task];
 		sessionPhase = progress(phases, `session-${label}`, "running", started);
 		const start = performance.now();
@@ -371,19 +427,13 @@ async function launchSide(
 		const elapsedMs = Math.round(performance.now() - start);
 		baseResult.elapsedMs = elapsedMs;
 		baseResult.exitCode = result?.exitCode ?? null;
+		if (execError || signal.aborted || result?.exitCode !== 0) onSideFailure?.();
 		if (t?.signal?.aborted) t.signal.throwIfAborted();
 		await fs.mkdir(destination, { recursive: true });
 		const project = path.join(destination, "project");
 		const sessions = path.join(destination, "sessions");
-		let fileChanges: FileChange[] = [];
-		let fileChangeError: string | undefined;
 		let sessionMoveError: string | undefined;
 		if (cwd) {
-			try {
-				fileChanges = await compareProjectFiles(cwd, side.files);
-			} catch (error) {
-				fileChangeError = error instanceof Error ? error.message : String(error);
-			}
 			await fs.rename(cwd, project);
 			baseResult.project = project;
 		}
@@ -393,6 +443,18 @@ async function launchSide(
 			try {
 				const [found] = new Bun.Glob(`*_${id}.jsonl`).scanSync({ cwd: sourceSessions });
 				journalFile = found;
+				if (found && !execError && result?.exitCode === 0 && !signal.aborted) {
+					await Bun.write(
+						path.join(destination, "exit.json"),
+						JSON.stringify({
+							id,
+							command: baseResult.command,
+							elapsedMs,
+							exitCode: result.exitCode,
+							journalFile: found,
+						}),
+					);
+				}
 				await fs.rename(sourceSessions, sessions);
 			} catch (error) {
 				sessionMoveError = error instanceof Error ? error.message : String(error);
@@ -414,29 +476,23 @@ async function launchSide(
 			else if (!journal) baseResult.error = "未生成会话文件";
 			else baseResult.error = safe(result?.stderr || result?.stdout || "").slice(-800);
 		}
-		const parsed = await readContextJournal(journal);
+		if (baseResult.error) onSideFailure?.();
 		try {
-			const evidence = analyzeContextEvidence(parsed, {
-				task: normalized.task,
-				requestedModel: normalized.model,
-				expectedSessionId: id,
-				elapsedMs,
-				exitCode: baseResult.exitCode,
-				fileChanges,
-			});
-			if (fileChangeError) evidence.gaps.push(`采集项目文件变动失败：${safe(fileChangeError)}`);
-			if (sessionMoveError) evidence.gaps.push(`收集会话记录失败：${safe(sessionMoveError)}`);
-			baseResult.evidence = evidence;
+			await collectSide(baseResult, side, normalized, score);
+			if (sessionMoveError) baseResult.evidence?.gaps.push(`收集会话记录失败：${safe(sessionMoveError)}`);
 		} catch (error) {
 			baseResult.evidenceError = error instanceof Error ? error.message : String(error);
 		}
-		progress(phases, `collect-${label}`, baseResult.error ? "failed" : "ok", started, baseResult.error);
+		if (!sideComplete(baseResult)) onSideFailure?.();
+		const failure = baseResult.error ?? baseResult.evidenceError;
+		progress(phases, `collect-${label}`, failure ? "failed" : "ok", started, failure);
 		if (sessionPhase) {
-			sessionPhase.status = baseResult.error ? "failed" : "ok";
+			sessionPhase.status = failure ? "failed" : "ok";
 			sessionPhase.elapsedMs = Math.round(performance.now() - started);
 		}
 	} catch (error) {
 		if (t?.signal?.aborted) throw error;
+		onSideFailure?.();
 		baseResult.error = safe(error instanceof Error ? error.message : String(error)).slice(-800);
 		if (sessionPhase) {
 			sessionPhase.status = "failed";
@@ -458,17 +514,21 @@ async function launchSide(
 export async function launchContextPair(
 	input: ContextRunInput,
 	t?: Pick<Context, "signal" | "block">,
+	options: { outputDirectory?: string; parallel?: boolean; onSideFailure?: () => void } = {},
 ): Promise<ContextPairResult> {
 	const normalized = await normalizeContextInput(input, root);
+	validateScore(input.score, normalized.baseline.files);
+	validateScore(input.score, normalized.candidate.files);
 	let installed: string | undefined;
 	if (normalized.mode === "version") installed = await findInstalledOmp(t?.block);
-	const output = await TempDir.create("omp-context-pair-");
+	const directory = options.outputDirectory ?? (await TempDir.create("omp-context-pair-")).path();
+	if (options.outputDirectory) await fs.mkdir(directory, { recursive: true });
 	const phases: PhaseRecord[] = [];
 	const notes: string[] = [];
 	let preflight: PreflightResult;
 	const started = performance.now();
 	try {
-		preflight = await runPreflight(normalized, output.path(), t, installed, phases);
+		preflight = await runPreflight(normalized, directory, t, installed, phases);
 	} catch (error) {
 		if (t?.signal?.aborted) throw error;
 		const failure = safe(error instanceof Error ? error.message : String(error)).slice(-800);
@@ -504,20 +564,11 @@ export async function launchContextPair(
 	const base: ContextPairResult = {
 		mode: normalized.mode,
 		model: normalized.model,
-		directory: output.path(),
+		directory,
 		status: preflight.ok ? "ready" : "preflight-failed",
 		requiresUserDecision: false,
 		preflight,
-		...(normalized.variable
-			? {
-					variable: {
-						name: normalized.variable.name,
-						text: normalized.variable.text,
-						changedProjectFiles: normalized.variable.changedProjectFiles,
-						changedSourcePaths: normalized.variable.changedSourcePaths,
-					},
-				}
-			: {}),
+		variable: normalized.variable,
 		baseline: null,
 		candidate: null,
 		phases,
@@ -527,20 +578,38 @@ export async function launchContextPair(
 		notes.push("离线校验未通过，未启动真实会话；修正输入或环境后重试。");
 		return base;
 	}
-	const baseline = await launchSide("baseline", normalized, output.path(), t, installed, phases);
-	const candidate = await launchSide("candidate", normalized, output.path(), t, installed, phases);
-	base.baseline = baseline;
-	base.candidate = candidate;
-	const ok = (side: SideResult) =>
+	if (options.parallel) await Bun.write(path.join(directory, "preflight.json"), JSON.stringify(base));
+	const launch = (label: NormalizedSide["label"]) =>
+		launchSide(label, normalized, directory, t, installed, phases, input.score, options.onSideFailure);
+	const [baseline, candidate] = options.parallel
+		? await Promise.all([launch("baseline"), launch("candidate")])
+		: [await launch("baseline"), await launch("candidate")];
+	return finishPair(base, baseline, candidate);
+}
+
+function sideComplete(side: SideResult) {
+	return (
 		side.exitCode === 0 &&
 		side.journal !== null &&
 		side.error === undefined &&
 		side.evidenceError === undefined &&
 		side.evidence?.sessionId === side.id &&
 		side.evidence.model.actual.length > 0 &&
-		side.evidence.finalAnswer !== null;
-	const allOk = ok(baseline) && ok(candidate);
-	base.status = allOk ? "ready" : ok(baseline) || ok(candidate) ? "partial" : "failed";
+		side.evidence.input.taskMatched === true &&
+		side.evidence.model.fallback !== true &&
+		side.evidence.finalAnswer !== null
+	);
+}
+
+function finishPair(base: ContextPairResult, baseline: SideResult, candidate: SideResult): ContextPairResult {
+	base.baseline = baseline;
+	base.candidate = candidate;
+	const { notes } = base;
+	const allOk = sideComplete(baseline) && sideComplete(candidate);
+	if (baseline.evidence?.requestBytes == null || candidate.evidence?.requestBytes == null) {
+		notes.push("首轮请求字节数未记录的一侧以 null 表示；安装版对照或不支持的传输方式不估算。");
+	}
+	base.status = allOk ? "ready" : sideComplete(baseline) || sideComplete(candidate) ? "partial" : "failed";
 	base.requiresUserDecision = !allOk;
 	if (!allOk) {
 		notes.push(
@@ -550,10 +619,73 @@ export async function launchContextPair(
 	return base;
 }
 
+/** Only successful exits with both archived projects and matching journals are recoverable. */
+export async function recoverContextPair(input: ContextRunInput, directory: string): Promise<ContextPairResult | null> {
+	const file = Bun.file(path.join(directory, "preflight.json"));
+	if (!(await file.exists())) return null;
+	const base: ContextPairResult | null = await file.json().catch(() => null);
+	const normalized = await normalizeContextInput(input, root);
+	if (
+		!base?.preflight?.ok ||
+		base.directory !== directory ||
+		base.mode !== normalized.mode ||
+		base.model !== normalized.model
+	)
+		return null;
+	const recovered: SideResult[] = [];
+	for (const label of ["baseline", "candidate"] as const) {
+		const dir = path.join(directory, label);
+		const exit = Bun.file(path.join(dir, "exit.json"));
+		if (!(await exit.exists())) return null;
+		const checkpoint = await exit.json().catch(() => null);
+		if (!checkpoint) return null;
+		const { id, command, elapsedMs, exitCode, journalFile } = checkpoint;
+		if (
+			exitCode !== 0 ||
+			!id ||
+			!Number.isFinite(elapsedMs) ||
+			!journalFile?.endsWith(`_${id}.jsonl`) ||
+			path.basename(journalFile) !== journalFile ||
+			command?.at(-1) !== normalized.task
+		)
+			return null;
+		const project = path.join(dir, "project");
+		const journal = path.join(dir, "sessions", journalFile);
+		if (!(await Bun.file(journal).exists()) || !(await fs.stat(project).catch(() => null))?.isDirectory())
+			return null;
+		const output = async (name: string) =>
+			(await Bun.file(path.join(dir, name)).exists()) ? path.join(dir, name) : null;
+		recovered.push({
+			id,
+			command,
+			elapsedMs,
+			label,
+			exitCode,
+			project,
+			journal,
+			evidence: null,
+			stdoutPath: await output("stdout.txt"),
+			stderrPath: await output("stderr.txt"),
+		});
+	}
+	for (const side of recovered) {
+		await collectSide(side, normalized[side.label], normalized, input.score);
+		if (!sideComplete(side) || side.evidence?.gaps.some(gap => /会话文件|行无法解析|行不是对象/.test(gap)))
+			return null;
+	}
+	base.notes.push("从两侧已有退出记录和会话恢复，未追加模型调用。");
+	return finishPair(base, recovered[0]!, recovered[1]!);
+}
+
 if (import.meta.main) {
 	try {
-		const input = (await Bun.stdin.json()) as ContextRunInput;
-		const pair = await launchContextPair(input);
+		const input = (await Bun.stdin.json()) as ContextRunInput | BatchInput;
+		const outputDirectory = process.env.JCH_CONTEXT_OUTPUT_DIR;
+		if (outputDirectory && (await fs.readdir(outputDirectory)).length) throw new Error("验收输出目录必须为空");
+		const pair =
+			input.mode === "batch"
+				? await launchContextBatch(input, undefined, outputDirectory)
+				: await launchContextPair(input, undefined, { outputDirectory });
 		console.log(JSON.stringify(pair, null, 2));
 		if (pair.status !== "ready") process.exitCode = 1;
 	} catch (error) {

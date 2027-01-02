@@ -378,6 +378,16 @@ describe("bundled JCH skill discovery", () => {
 		try {
 			const discover = async () => (await loadCustom([], { cwd: temp.path(), agentDir })).skills;
 			const skills = await discover();
+			const context = skills.find(candidate => candidate.name === "jch-context")!;
+			const entry = (await loadSkillPrompt(context)).body;
+			for (const [file, command] of [
+				["review.md", "extract.sh"],
+				["experiment.md", "bun scripts/jch-context-run.ts"],
+			] as const) {
+				expect(entry).toContain(`{"path":"<技能目录>/${file}"}`);
+				expect(entry).not.toContain(command);
+				await expect(fs.readFile(path.join(context.baseDir, file), "utf8")).resolves.toContain(command);
+			}
 			const skill = skills.find(candidate => candidate.name === "jch-codebase-design")!;
 			expect(skill.filePath).toBe(path.join(getBundledJchResourceRoot(agentDir), "jch-codebase-design", "SKILL.md"));
 			const linkedDocument = path.join(skill.baseDir, "DEEPENING.md");

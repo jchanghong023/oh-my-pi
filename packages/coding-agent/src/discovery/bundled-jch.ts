@@ -16,8 +16,10 @@ import { withCacheFallback } from "@oh-my-pi/pi-utils/cache-fallback";
 import { registerProvider } from "../capability";
 import { type Skill, type SkillFrontmatter, skillCapability } from "../capability/skill";
 import type { LoadContext, LoadResult } from "../capability/types";
+import contextExperiment from "../prompts/skills/jch-context/experiment.md" with { type: "text" };
 import extractContext from "../prompts/skills/jch-context/extract.sh" with { type: "text" };
 import firstTurnFilter from "../prompts/skills/jch-context/first-turn.jq" with { type: "text" };
+import contextReview from "../prompts/skills/jch-context/review.md" with { type: "text" };
 import contextSkill from "../prompts/skills/jch-context/SKILL.md" with { type: "text" };
 import reviewDecideSkill from "../prompts/skills/jch-review-decide/SKILL.md" with { type: "text" };
 import webApiSkill from "../prompts/skills/jch-web-api/SKILL.md" with { type: "text" };
@@ -49,6 +51,8 @@ const SKILLS = Object.entries({
 	},
 	"jch-context": {
 		"SKILL.md": contextSkill,
+		"review.md": contextReview,
+		"experiment.md": contextExperiment,
 		"extract.sh": extractContext,
 		"first-turn.jq": firstTurnFilter,
 	},

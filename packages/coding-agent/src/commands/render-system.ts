@@ -10,6 +10,11 @@ import { runRenderSystemCommand } from "../cli/render-system-cli";
 export default class RenderSystem extends Command {
 	static description = commandHelp.description;
 	static flags = {
+		// Only the isolated jch-context preflight needs the experiment launch flags.
+		...(process.env.JCH_CONTEXT_PREFLIGHT === "1" && {
+			pi: Flags.boolean(),
+			"no-extensions": Flags.boolean(),
+		}),
 		print: Flags.boolean({
 			char: "p",
 			description: "Render what print mode (`omp -p`) sends: no TUI rendering notes, no personality",
@@ -48,11 +53,13 @@ export default class RenderSystem extends Command {
 		const tools = flags.tool ?? [];
 		await runRenderSystemCommand({
 			print: flags.print ?? false,
+			pi: Boolean(flags.pi),
 			model: flags.model,
 			systemPromptTemplate: flags["system-prompt-template"],
 			noProject: flags["no-project"] ?? false,
 			noSkills: flags["no-skills"] ?? false,
 			noRules: flags["no-rules"] ?? false,
+			noExtensions: Boolean(flags["no-extensions"]),
 			toolPrompts: tools.length > 0 || flags["tool-prompts"] ? tools : undefined,
 		});
 		// MCP servers and model discovery can leave handles that outlive the disposed session.
